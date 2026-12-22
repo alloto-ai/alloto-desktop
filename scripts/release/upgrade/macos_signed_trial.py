@@ -1091,6 +1091,14 @@ class MacSignedTrial(HELPERS.Trial):
         return {"real_home": summary, "known_appkit_preference": known,
                 "login_keychain_unchanged": True}
 
+    # -- per-phase hooks; the inert base keeps the historical paths unchanged --
+
+    def prepare_phase(self) -> None:
+        """Run before the real-home snapshot; the historical path does nothing."""
+
+    def finish_phase(self, result: dict) -> None:
+        """Run after the final isolation check; the historical path does nothing."""
+
     # -- phases --
 
     def common(self, phase: str, status: str, version: str, executable_sha256: str,
@@ -1221,6 +1229,7 @@ class MacSignedTrial(HELPERS.Trial):
     def run(self) -> dict:
         self.verify_guest()
         self.ensure_dirs()
+        self.prepare_phase()
         before = self.home_snapshot()
         self.network_witness = self.network_control()
         if self.phase == "bootstrap":
@@ -1233,6 +1242,7 @@ class MacSignedTrial(HELPERS.Trial):
         isolation = self.check_isolation(before, after)
         isolation["network_deny_control"] = self.network_witness
         result["isolation"] = isolation
+        self.finish_phase(result)
         if self.pending_state is not None:
             # Bootstrap's checkpoint is the last write: it exists only once
             # every final isolation check has passed.

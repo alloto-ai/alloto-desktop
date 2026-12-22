@@ -208,40 +208,68 @@ python3 -B scripts/release/upgrade/macos_archive_stage.py \
 函数；不复制也不修改它们。测试：
 `python3 -B -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。
 
-## 五、`macos_hosted_signed_trial.py`（GitHub-hosted ARM64）
+## 五、`macos_hosted_signed_trial.py`（GitHub-hosted macOS ARM64 / x86_64）
 
 `macos_signed_trial.py` 的宿主契约是「一次性 Tart guest」，本文件是同一套已验证
-安装/启动/回退流程在 **GitHub-hosted macOS ARM64 runner** 上的测试专用适配器。
+安装/启动/回退流程在 **GitHub-hosted macOS runner** 上的测试专用适配器。
 它按路径只读加载原驱动（内存编译，不写 `__pycache__`），不复制、不修改归档校验、
 同卷原子交换、PID/窗口/版本证明、精确 exit 23 故障注入与旧版恢复；只替换宿主证明：
 
 - 必须同时满足 `GITHUB_ACTIONS=true`、`RUNNER_ENVIRONMENT=github-hosted`、
-  `RUNNER_OS=macOS`、`RUNNER_ARCH=ARM64`、`GITHUB_REPOSITORY=alloto-ai/alloto-desktop`，
-  并有数字 `GITHUB_RUN_ID`/`GITHUB_RUN_ATTEMPT` 和普通 `GITHUB_JOB`；
+  `RUNNER_OS=macOS`、`GITHUB_REPOSITORY=alloto-ai/alloto-desktop`，并有数字
+  `GITHUB_RUN_ID`/`GITHUB_RUN_ATTEMPT` 和普通 `GITHUB_JOB`；
+- `RUNNER_ARCH` 只接受 `ARM64`（`macos-15`）或 `X64`（`macos-15-intel`），
+  并归一到同一原生 Mach-O 名（`arm64` / `x86_64`）和产物后缀
+  （`aarch64` / `x64`）；标记与 `platform.machine()` 不一致时拒绝；
 - 同时带 `TART_CI=1` 的环境被拒绝，本地 shell 或自托管 runner 无法只靠一个变量进入；
 - `--workspace` 必须是 `RUNNER_TEMP` 的严格子目录，且不在 `GITHUB_WORKSPACE`
-  内；工作区仍须与 `/` 共享本机 APFS container，并要求原生 arm64、GUI 会话和
-  可用空间。
+  内；工作区仍须与 `/` 共享本机 APFS container，并要求 GUI 会话和可用空间。
 
-命令行与原驱动完全一致，两条 lane 各自使用独立工作区：
+命令行与原驱动完全一致，另可加 `--retention-seed`（只读观察，不点击）：
+
+- 用 Darwin 账户数据库（`getpwuid`，不是 `HOME`）解析真实 runner 账户 home，并要求
+  继承的 `HOME` 和 passwd home 都是字面相同的规范路径（否则拒绝 seed；真实启动、sandbox
+  和最终 home guard 因而使用同一路径）；**每条 lane 的 bootstrap** 要求
+  `Library/Application Support/Alloto` 整棵树初始不存在，并写入固定的 v1 偏好文件
+  （`language = chinese`、两个开关 `false`、`selected_model =` 空、
+  `target_scope = native`，0600，0700 的 `Alloto`/`desktop` 目录）并核对文件 SHA-256；
+  已存在的 `Alloto`（即使空目录或字节完全相同）只被检查、绝不被 adopt 或清理；
+  seed 从独占 `mkdir`/`open` 起记录每个新建条目的 dev/inode，失败时只删除这次
+  确实创建且身份仍匹配的条目；**该 lane 的 apply/fail 阶段只读取同一份文件**，不重写、
+  不重新 seed，并依据 bootstrap 启动应用前写入 lane 工作区的 `retention-seed-checkpoint.json`（UID、passwd home、
+  root/desktop/preferences 的 dev/inode、文件 SHA-256）验证所有权后才复用；缺失或
+  未知 checkpoint 一律拒绝而不是 adopt；进程停止后除 SHA-256 外还核对同一 dev/inode，
+  证明"No-write relaunch"没有替换文件；lane 结束时只删除可证明属于本次 seed 的树；
+- 以 `LANG=LC_ALL=en_US.UTF-8`（系统语言 English）启动真实安装的
+  `Alloto.app`，在窗口存活期间抓取该 PID 的窗口截图并用 Vision OCR 读取；
+  只要出现精确英文标题/动作就判定矛盾并失败，缺截图或 OCR 结果则记录
+  `unproven`，绝不当作通过；进程停止后再核对文件 SHA-256 完全未变；
+- 结束时只删自己创建的 `Alloto`/`desktop`/`preferences`（以及产品文档化的
+  `.preferences.lock`）；发现任何其他条目就拒绝删除并失败；没有 click、
+  键盘输入、Accessibility 提示、TCC 修改或 Settings 自动化。
+
+两条 lane 各自使用独立工作区：
 
 ```sh
 # 成功 lane
 python3 -B scripts/release/upgrade/macos_hosted_signed_trial.py --phase bootstrap \
   --staged-dmg /…/RUNNER_TEMP/lane-success/old.dmg --staged-sha256 <hex> \
-  --staged-size <bytes> --workspace /…/RUNNER_TEMP/lane-success --expected-version <old-version>
+  --staged-size <bytes> --workspace /…/RUNNER_TEMP/lane-success --expected-version <old-version> \
+  --retention-seed
 
 python3 -B scripts/release/upgrade/macos_hosted_signed_trial.py --phase apply \
   --staged-archive /…/RUNNER_TEMP/lane-success/Alloto_0.1.72_aarch64.app.tar.gz \
   --staged-sha256 3e0236dfda0d93f9c7ac2ca397768eac278a4517fec228db14f9905ae1de9009 \
   --staged-size 6401259 --workspace /…/RUNNER_TEMP/lane-success \
   --expected-version 0.1.72 \
-  --expected-executable-sha256 2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d
+  --expected-executable-sha256 2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d \
+  --retention-seed
 
 # 失败 lane：同一 bootstrap，然后在第二个工作区跑 --phase fail
 python3 -B scripts/release/upgrade/macos_hosted_signed_trial.py --phase fail \
   --staged-archive … --staged-sha256 … --staged-size … \
-  --workspace /…/RUNNER_TEMP/lane-failure --expected-version 0.1.72 …
+  --workspace /…/RUNNER_TEMP/lane-failure --expected-version 0.1.72 … \
+  --retention-seed
 ```
 
 stdout 只有一个 JSON 文档；证据用 `host`（含 runner 身份、`RUNNER_TEMP` 工作区、
@@ -260,8 +288,8 @@ marker」；原 Tart 路径与 #85 行为不变，两套 marker 同时出现时�
 
 `macos_hosted_archive_input.example.json` 是可信 workflow 交给
 `macos_hosted_archive_trial.py` 的调用方示例：只有摘要/大小/版本事实，没有测试端点、
-签名信任层或生产 key。`.github/workflows/desktop-hosted-arm64-acceptance.yml` 的
-`lane: signed-archive` job 用 `build_pair.py --retain-archive` 保留钉死打包器实际产出的
+签名信任层或生产 key。`.github/workflows/desktop-hosted-arm64-acceptance.yml` 的唯一
+`signed_archive` job 用 `build_pair.py --retain-archive` 保留钉死打包器实际产出的
 新 `.app.tar.gz`，再由 `scripts/upgrade-tests/macos-overlay/archive_input.py` 依据本次
 run/attempt 和 manifest 生成这份输入；本 CLI 只消费它，不自行生成事实。
 
@@ -281,6 +309,9 @@ sha256/size/executable_sha256，文件名必须是 `.app.tar.gz`。示例：
            "dmg": { "file_name": "Alloto_0.1.64_aarch64.dmg",
                     "sha256": "…64 hex…", "size": 100000000 } },
   "new": { "version": "0.1.72", "commit": "0a8c…64 hex…",
+           "dmg": { "file_name": "Alloto-new-0.1.72-0a8c74bd95e7-aarch64.dmg",
+                    "sha256": "…64 hex…", "size": 100000001,
+                    "executable_sha256": "…64 hex…", "artifact_arch": "aarch64" },
            "archive": { "file_name": "Alloto_0.1.72_aarch64.app.tar.gz",
                         "sha256": "…64 hex…", "size": 6401259,
                         "executable_sha256": "…64 hex…" } }
@@ -294,12 +325,13 @@ python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py \
   --input "$RUNNER_TEMP/hosted-archive-input.json" \
   --old-dmg "$RUNNER_TEMP/Alloto_0.1.64_aarch64.dmg" \
   --archive "$RUNNER_TEMP/Alloto_0.1.72_aarch64.app.tar.gz" \
+  --new-dmg "$RUNNER_TEMP/Alloto-new-0.1.72-0a8c74bd95e7-aarch64.dmg" \
   --scratch-parent "$RUNNER_TEMP"
 ```
 
 行为：
 
-1. 为 success/failure 两条 lane 各建一个全新 0700 工作区，复制并逐字节核对旧 DMG
+1. 为 success/failure 两条归档 lane 各建一个全新的 0700 工作区，复制并逐字节核对旧 DMG
    与新归档的 size/SHA-256；
 2. 在每条 lane 里运行零退出的 Rust staging（`cargo test --locked --manifest-path
    crates/alloto-updater/Cargo.toml --lib -- --ignored --exact
@@ -308,14 +340,29 @@ python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py \
    出现一个全新的 `signed-archive-facts-trial.json` receipt，且 workspace、staged
    路径、size、SHA-256、版本与输入事实一致；
 3. 只有 receipt 通过后才调用 `macos_hosted_signed_trial.py` 的 bootstrap 与
-   apply/fail，用 receipt 的路径/大小/摘要完成真实安装和 exit-23 恢复。
+   apply/fail（始终带 `--retention-seed`），用 receipt 的路径/大小/摘要完成真实安装
+   和 exit-23 恢复；每个 native phase 还必须带回对应 role 的 retention 证据：
+   seed 路径/0600 值/SHA-256、English 系统语言、真实 PID 窗口的截图 + Vision OCR、
+   停止后的同摘要同 dev/inode 文件、checkpoint ownership、以及已删除的自有目录。
+   缺截图/OCR 记录为 `unproven`；seed 摘要跨四个 phase 必须相同，文件和 seed 摘要
+   必须逐字节相等；
+4. 另建一个**独立**的 manual-overlay lane：不经过 Rust archive staging，逐字节核对
+   `new.dmg` 的 size/SHA-256/executable/architecture 后，先 bootstrap 旧 DMG，再把
+   真实的 reviewed new DMG 安装到**同一路径**；它同样要求旧/新两次窗口 OCR 的 seeded
+   Chinese 与停止后完全相同的文件 digest，并显式标记 `independent: true`、
+   `archive_staging: false`、`developer_id: false`、`signed_evidence: false`。
+   它不是 archive staging 证据，也不是 Developer ID/签名证据。
 
-stdout 只有一个 JSON 文档。成功时 `signed_evidence: true`，并分别记录
-run/attempt、old/new 的 SHA/版本/old DMG/new archive + executable digest、两条
-lane 的 receipt 与 native 证据；Rust 的 synthetic catalog rollback 单列为
-`is_native_evidence: false`。直接给 `macos_hosted_signed_trial.py` 传
-`--staged-archive` 只是 raw-archive 宿主证据；本 CLI 绝不把它算作 signed evidence，
-缺少/陈旧/不匹配的 receipt 会在任何 native 阶段之前失败。
+stdout 只有一个 JSON 文档。成功时 `signed_evidence: true` 仅指两条归档 lane，并分别记录
+run/attempt、old/new 的 SHA/版本/old DMG/new DMG/new archive + executable digest、两条
+归档 lane 的 receipt、native 证据、独立的 `manual_overlay`/`manual_overlay_retention`，
+以及顶层 `retention`（四个独立 phase 的 `proven` 或 `unproven`）；Rust 的 synthetic
+catalog rollback 单列为 `is_native_evidence: false`。直接给
+`macos_hosted_signed_trial.py` 传 `--staged-archive` 只是 raw-archive 宿主证据；本 CLI
+绝不把它算作 signed evidence，缺少/陈旧/不匹配的 receipt 会在任何 native 阶段之前失败。
+若 bootstrap 调用或后续 phase 失败，编排器仅使用 bootstrap 启动应用前写在固定 lane 路径的
+checkpoint，核对 workspace、UID、passwd home 及 root/desktop/file dev+inode 后清理该 lane 的
+seed，不使用子进程的输出作为删除依据。缺少 checkpoint 或校验不通过时拒绝删除。
 
 ## 六、已验证 / 未验证
 

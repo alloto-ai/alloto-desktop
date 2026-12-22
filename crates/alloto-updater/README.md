@@ -345,7 +345,10 @@ regular older/newer build pair. It is deliberately separate from the pinned #85
 archive trial, so neither fixture can silently stand in for the other. It is
 `#[ignore]`, returns immediately unless `ALLOTO_MACOS_SIGNED_ARCHIVE_FACTS_TRIAL`
 is set, and uses the same Tart-or-positive-GitHub-hosted proof as the other real
-trials.
+trials. Its catalog target and artifact path use this test process's native
+Mach-O slice: `aarch64` on `macos-15`/Tart and `x86_64` on `macos-15-intel`
+(`RUNNER_ARCH=X64`). A runner marker that disagrees with the native process is
+refused, and no universal or cross-built archive is accepted as that slice.
 
 | variable | meaning |
 | --- | --- |
@@ -687,7 +690,7 @@ Coverage includes:
   published artifact or production trust is claimed;
 - the opt-in workflow-facts archive staging trial (ignored,
   `ALLOTO_MACOS_SIGNED_ARCHIVE_FACTS_TRIAL`, the same Tart or positive
-  GitHub-hosted proof, macOS ARM64): it accepts the digest, size, and version
+  GitHub-hosted proof, native arm64 or x86_64): it accepts the digest, size, and version
   facts the trusted hosted workflow computed from its reviewed regular build
   pair, proves the same signed-loopback check/download/stage ordering, publishes
   one fresh receipt carrying the staged path, size, and SHA-256, and keeps the

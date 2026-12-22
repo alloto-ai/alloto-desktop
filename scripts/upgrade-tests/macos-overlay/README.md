@@ -297,47 +297,58 @@ witnesses can be re-checked independently. The separate `gui-probe.py` method
 probe writes `gui-probe/probe.json` and its screenshots under the same artifacts
 root.
 
-## Hosted ARM64 first row (manual)
+## Hosted ARM64 / x86_64 signed-archive row (manual)
 
 `desktop-hosted-arm64-acceptance.yml` is the disposable GitHub-hosted
-`macos-15` companion. It builds the old pinned commit (`0a8c74b`) and the
-reviewed merged `origin/main` commit with the trusted, tracked `build_pair.py`
-and the pinned `cargo-packager` `0.11.8` into two real unsigned DMGs, then
-installs the old DMG read-only into a throwaway Applications root and drives the
-installed ordinary window with the same window-only screenshot and Vision OCR
-helpers, but with hosted-only synthetic input. That Settings row uses no Tart
-guest, artifact upload, release, test endpoint, loopback worker, or Key action.
+`macos-15` (ARM64) and `macos-15-intel` (x86_64) companion for the
+signed-archive and independent manual-overlay lanes. Each matrix leg builds the
+old pinned commit (`0a8c74b`) plus the pinned packager's actual new
+`.app.tar.gz` and the reviewed new DMG (`build_pair.py --retain-archive`)
+natively for that runner with the pinned `cargo-packager` `0.11.8`;
+`build_pair.py` normalizes the runner, Mach-O slice and artifact suffix
+(`arm64`/`aarch64`, `x86_64`/`x64`) and refuses a bundle whose single native
+slice does not match. `archive_input.py` turns that manifest into the
+archive-trial input facts with `archive_input.py --run-id
+"$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"`, and the workflow runs
+`scripts/release/upgrade/macos_hosted_archive_trial.py`. Its success (apply) and
+failure (exact exit-23 then old restore) lanes stay separate, and its
+manual-overlay lane installs the reviewed new DMG at the same path.
 
-The pair uses the ordinary (non-test) Cargo feature set. The acceptance proves
-only the ordinary Settings language choice: it verifies the DMG, mounted and
-installed executable digests, PID, path, and version, makes one real language
-change, then checks the same visible value and preference digest across a
-PID-scoped normal quit+reopen and the same-path new-version overlay, and one
-more explicit change plus quit+reopen in the new build.
+The same job also runs the no-click retention witness: each lane's bootstrap
+phase requires the account's `Library/Application Support/Alloto` tree to be
+absent and seeds the pinned Chinese v1 preferences there (0700 product
+directories, 0600 record). An occupied `Alloto` tree, even an empty or
+byte-identical one, is inspected only and never adopted or cleaned. Seeding
+journals each entry from its exclusive create; a partial seed removes only the
+exact dev/inode it created; the final seed path is created exclusively, never
+replaced. Before launching, bootstrap writes `retention-seed-checkpoint.json`
+to its lane workspace. Apply/fail reuse the seed without rewriting it, and the
+orchestrator recovers it on failure, only from that checkpoint when it binds
+the workspace, account UID and home, root/desktop/file dev+inode, and exact
+digest. A missing or invalid checkpoint authorizes no orchestrator cleanup.
+Inherited `HOME` and the passwd home must be identical literal canonical paths,
+so the launch, sandbox and home guard use the same account. The installed PID's
+window is captured and read with the system Vision OCR helper, then the exact file
+SHA-256 and dev/inode are checked again after the process stops. The record is
+removed only at the end of that lane, and only when its ownership matches. A
+missing screenshot or OCR result is reported as not proven; an English window is
+a contradiction and fails. No click, key input, Accessibility prompt, TCC
+change, or Settings automation is used.
 
-Input is required, not assumed. Clicks use OCR coordinates from a window-only
-capture; scrolls use the captured window's center, with no focus click. Before
-each event, the hosted helper checks that the installed PID is frontmost/active,
-its only on-screen layer-0 window still matches the captured ID and bounds, and
-that window is the first front-to-back hit at the event point. It posts only to
-that PID. If posting access or window proof is unavailable, the run stops further
-input and exits non-zero with `result=pending-input`; it never claims a Settings
-result. Every quit and cleanup is scoped to the exact launched PID.
+A third, independent manual-overlay lane installs the reviewed new DMG over the
+bootstrap's bundle at the same path. It re-verifies the new DMG size, SHA-256,
+executable, and architecture, then repeats the old/new seeded window and exact
+file witness. It is labelled `manual-overlay`/`independent` with
+`archive_staging: false`, `developer_id: false`, and `signed_evidence: false`:
+it consumes no Rust archive staging receipt and claims neither signed-archive
+evidence nor Developer ID signing. The summary separates seeded-language OCR
+from the unproven Settings UI, and claims no Settings edit or Key retention and
+no live or production update. It also states that staging is the
+#90 signed-loopback path with in-process transient test signing only, so it is
+not a production key and not the Key test endpoint or a Key loopback.
 
-The workflow prints the separate `settings_retention` outcome and states that
-Key is out of scope, so an unavailable Key or signing cannot affect the result.
-It never edits TCC, automates a SecurityAgent dialog, changes the Dock, stops
-unrelated processes, or implements the signed invocation driver that is still
-pending.
-
-The same workflow's manual `lane: signed-archive` choice runs one independent
-job instead of the Settings row. It builds the same old DMG plus the pinned
-packager's actual new `.app.tar.gz` (`build_pair.py --retain-archive`), turns
-that manifest into the archive-trial input facts with
-`archive_input.py --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"`,
-and runs `scripts/release/upgrade/macos_hosted_archive_trial.py` unchanged. Its
-success (apply) and failure (exact exit-23 then old restore) lanes stay
-separate; the summary claims no Key or Settings retention and no live or
-production update. It also states that staging is the #90 signed-loopback
-path with in-process transient test signing only, so it is not a production
-key and not the Key test endpoint or a Key loopback.
+The workflow is dispatched from `main` with only `reviewed_sha`; it has no
+`lane` choice and no Settings job. The former hosted Settings clicking row
+(`hosted_settings.py` with `macos-hosted-input.swift`) is retired from
+production acceptance: those files remain in the tree as unrun historical
+tooling with local inert unit tests only, and no workflow runs them.
