@@ -127,6 +127,11 @@ calls the existing guarded `scripts/release/package-macos.sh` with
 `--packager-flag=<flag>` (the `--packager-flag=` form is required for values
 that begin with `--`) and the real `cargo-packager 0.11.8` executable.
 
+The Intel packager output is unsigned. In each disposable attempt, `build.py`
+ad-hoc signs the nested helper first, then the outer app, and rebuilds the
+trial archive with the same tar recipe. The manifest and fixture signer use
+these exact sealed bytes; the unused DMG and release packaging are unchanged.
+
 For each side it verifies:
 
 * exactly one native `x86_64` Mach-O slice (`lipo`) for both `alloto-desktop`

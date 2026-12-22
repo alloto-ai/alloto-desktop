@@ -12,14 +12,16 @@ never edited.
 Each side is built by the repository's existing guarded package entry point with
 the product-owned, nondefault coverage fixture enabled. The real
 ``cargo-packager 0.11.8`` run must still emit the ordinary
-``Alloto_<version>_x64.app.tar.gz`` update payload. The script verifies the
-single native x86_64 Mach-O slice, the bundle version/identifier/minimum,
-the embedded macOS 12.0 build command, and that the archive contains exactly
-that app bundle with the same executable digest.
+``Alloto_<version>_x64.app.tar.gz`` update payload. The disposable fixture
+helper and app are then ad-hoc signed and the archive is rebuilt with the
+same recipe. The script verifies the single native x86_64 Mach-O slice,
+the bundle version/identifier/minimum, the embedded macOS 12.0 build command,
+and that the archive contains exactly that app bundle with the same
+executable and helper digests.
 
-It only builds. It never installs, mounts, launches, upgrades, rolls back,
-signs, uploads, or publishes a package, and it never reads a real client
-config, credential, keychain item, or update source.
+It never installs, mounts, launches, upgrades, rolls back, uploads, or
+publishes a package, and it never reads a real client config, credential,
+keychain item, or update source.
 """
 
 from __future__ import annotations
@@ -410,6 +412,19 @@ def verify_archive(
     }
 
 
+def seal_fixture_payload(app: Path, archive: Path) -> None:
+    if archive.is_symlink() or not archive.is_file():
+        fail(f"update archive is missing or not a regular file: {archive}")
+    # Intel does not get linker ad-hoc signatures; the updater requires sealed code.
+    helper = app / "Contents" / "MacOS" / "alloto-update-helper"
+    for path, identifier in ((helper, f"{BUNDLE_IDENTIFIER}.update-helper"), (app, BUNDLE_IDENTIFIER)):
+        run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",
+             "--identifier", identifier, str(path)], env={})
+    with archive.open("wb") as stream:
+        subprocess.run(["/usr/bin/tar", "-czf", "-", app.name], cwd=app.parent,
+                       stdout=stream, env={"COPYFILE_DISABLE": "1"}, check=True)
+
+
 def build_side(
     repo: Path,
     commit: str,
@@ -468,6 +483,7 @@ def build_side(
     out = attempts[0] / "out"
     app = out / "Alloto.app"
     archive = out / f"Alloto_{version}_{ARCH_SUFFIX}.app.tar.gz"
+    seal_fixture_payload(app, archive)
     inspected = inspect_bundle(app, version)
     payload = verify_archive(
         archive, version, inspected["executable_sha256"], inspected["helper_sha256"], snapshot_root
