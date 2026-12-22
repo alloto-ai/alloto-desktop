@@ -184,7 +184,7 @@ if (unset GITHUB_ACTIONS; bash "$script" --mode unknown --screenshot "$work/disa
   >"$work/unknown-mode.txt" 2>&1; then
   fail "the script accepted an unknown mode"
 fi
-grep -q -- '--mode must be probe, ordinary, or test-endpoint' "$work/unknown-mode.txt" ||
+grep -q -- '--mode must be probe, ordinary, test-endpoint, or window-setup' "$work/unknown-mode.txt" ||
   fail "the unknown mode did not stop at argument parsing"
 
 # 7. End-to-end fixture run with fake mount/copy/capture tools. No DMG, app,
@@ -635,5 +635,262 @@ fi
 grep -q 'contains ALLOTO_TEST_ENDPOINT_PORT' "$work/variant-stray-marker.log" ||
   fail "missing unexpected-marker diagnostic"
 [ ! -e "$work/env-stray-marker.log" ] || fail "launched a regular variant that contains the marker"
+
+# 13. The valid-port window-setup lane: inert fixture apps/tools, a real
+# loopback fixture and the real macOS sandbox, and a fake OCR/click state
+# machine. No real app, credential, or user config is involved.
+mkdir -p "$fake_repo/scripts/client-verification" "$work/temp"
+ln -s "$work" "$work/temp-parent-alias"
+cp "$repo_root/scripts/client-verification/loopback_server.py" \
+  "$fake_repo/scripts/client-verification/loopback_server.py"
+printf '0' >"$work/window-state"
+cat >"$work/fake-window-app" <<'FAKE_WINDOW_APP'
+#!/bin/bash
+# ALLOTO_TEST_ENDPOINT_PORT
+set -euo pipefail
+printf '%s\n' "${RUNNER_TEMP:-unset}" >"$TMPDIR/runner-temp-observed"
+exec /bin/sleep 60
+FAKE_WINDOW_APP
+chmod +x "$work/fake-window-app"
+mkdir -p "$work/real-home/.claude" "$work/real-home/.codex"
+printf 'real-config\n' >"$work/real-home/.claude/settings.json"
+cat >"$work/fake-window-screencapture" <<'FAKE_WINDOW_SCREENCAPTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "${1:-}" = "-x" ] || exit 1
+shift
+[ "${1:-}" = "-o" ] || exit 1
+shift
+case "${1:-}" in
+  -l*) ;;
+  *) exit 1 ;;
+esac
+[ -n "${2:-}" ] || exit 1
+printf '%s\n' "$1" >>"${FAKE_CAPTURE_LOG:?}"
+printf '\211PNG\r\n\032\n\000\000\000\015IHDR\000\000\002\370\000\000\001\244' >"$2"
+FAKE_WINDOW_SCREENCAPTURE
+cat >"$work/fake-window-bounds" <<'FAKE_BOUNDS'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 1 ] || exit 64
+printf '{"number": 4242, "pid": %s, "x": 100, "y": 100, "width": 760, "height": 420}\n' "$1"
+FAKE_BOUNDS
+cat >"$work/fake-pbcopy" <<'FAKE_PBCOPY'
+#!/usr/bin/env bash
+set -euo pipefail
+cat >"${FAKE_PASTEBOARD:?}"
+[ -s "$FAKE_PASTEBOARD" ] || exit 1
+FAKE_PBCOPY
+cat >"$work/fake-action-xcrun" <<'FAKE_ACTION_XCRUN'
+#!/usr/bin/env python3
+import glob
+import hashlib
+import json
+import os
+import shutil
+import sys
+import urllib.request
+
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "lipo" and args[1] == "-archs":
+    print("arm64")
+    sys.exit(0)
+if len(args) < 3 or args[0] != "swift":
+    sys.exit(64)
+script = args[1]
+state_path = os.environ["FAKE_SCREEN_STATE"]
+with open(state_path, encoding="utf-8") as stream:
+    state = int(stream.read().strip())
+roots = [
+    candidate
+    for candidate in glob.glob(os.path.join(os.environ["FAKE_RUN_ROOT"], "alloto-installed-smoke-*"))
+    if os.path.exists(os.path.join(candidate, "loopback-fixture.json"))
+]
+if not roots:
+    sys.exit("the fixture run root is missing")
+root = sorted(roots)[-1]
+with open(os.path.join(root, "loopback-fixture.json"), encoding="utf-8") as stream:
+    config = json.load(stream)
+screens = {
+    0: ["Paste", "Test key", "Connect", "Clients"],
+    1: ["Test key", "Paste", "Connect", "Clients"],
+    2: ["Clients"],  # Test key success has no OCR-visible text.
+    3: ["Select all", "Configure selected", "Claude Code", "Clients"],
+    4: ["Configure selected", "Select all", "Claude Code", "Clients"],
+    5: ["Undo", "Undo all", "Configuration results"],
+    6: ["Undo", "Undo all", "Configuration results"],
+}
+if script.endswith("macos-ocr-text.swift"):
+    if state == 2:
+        with open(os.path.join(root, "loopback-evidence.json"), encoding="utf-8") as stream:
+            requests = json.load(stream)["requests"]
+        if not any(record["authenticated"] is True and record["status"] == 200 for record in requests):
+            sys.exit("OCR ran before the fixture recorded the authenticated request")
+    entries = [
+        {"text": text, "confidence": 1.0, "x": 20, "y": 20 + index * 30,
+         "width": 160, "height": 20}
+        for index, text in enumerate(screens[min(state, 6)])
+    ]
+    print(json.dumps(entries))
+    sys.exit(0)
+if not script.endswith("macos-input.swift"):
+    sys.exit(64)
+if len(args) != 5 or args[2] != "click":
+    sys.exit(64)
+try:
+    float(args[3])
+    float(args[4])
+except ValueError:
+    sys.exit(64)
+
+
+def private_directories(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+settings = os.path.join(root, "home", ".claude", "settings.json")
+originals = os.path.join(root, "original-settings.json")
+if state == 1:
+    request = urllib.request.Request(
+        config["url"] + "/v1/models",
+        headers={"Authorization": "Bearer " + config["api_key"]})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        if response.status != 200:
+            sys.exit("the fixture request was not accepted")
+elif state == 4:
+    with open(originals, "rb") as stream:
+        original = stream.read()
+    payload = {
+        "env": {
+            "KEEP": "original",
+            "ANTHROPIC_BASE_URL": config["anthropic_base_url"],
+            "ANTHROPIC_AUTH_TOKEN": config["api_key"],
+            "ALLOTO_MANAGED": "1",
+        },
+        "permissions": {"allow": ["Read"]},
+    }
+    with open(settings, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream)
+    os.chmod(settings, 0o600)
+    state_dir = os.path.join(
+        root, "home", "Library", "Application Support", "Alloto", "desktop")
+    backups = os.path.join(state_dir, "backups")
+    digest = hashlib.sha256(b"claude-code@native").hexdigest()
+    mutation = os.path.join(backups, digest, "18f-12345-0")
+    rollback = os.path.join(mutation, "rollback")
+    files = os.path.join(mutation, "files")
+    private_directories(os.path.dirname(state_dir))
+    private_directories(state_dir)
+    private_directories(backups)
+    private_directories(os.path.dirname(mutation))
+    private_directories(mutation)
+    private_directories(rollback)
+    private_directories(files)
+    for path in (os.path.join(files, "0.baseline"), os.path.join(rollback, "0.rollback")):
+        with open(path, "wb") as stream:
+            stream.write(original)
+        os.chmod(path, 0o400)
+elif state == 5:
+    shutil.copyfile(originals, settings)
+    os.chmod(settings, 0o600)
+with open(state_path, "w", encoding="utf-8") as stream:
+    stream.write(str(state + 1))
+sys.exit(0)
+FAKE_ACTION_XCRUN
+chmod +x "$work/fake-window-screencapture" "$work/fake-window-bounds" \
+  "$work/fake-pbcopy" "$work/fake-action-xcrun"
+
+run_window_setup_fixture() {
+  local fake_out="$fake_repo/target/packager/macos-fixture/out"
+  rm -f "$fake_out"/Alloto_*.dmg
+  printf 'fixture-dmg' >"$fake_out/Alloto_0.1.0_aarch64-test-endpoint.dmg"
+  cp "$work/fake-window-app" "$fake_out/Alloto.app/Contents/MacOS/alloto-desktop"
+  chmod +x "$fake_out/Alloto.app/Contents/MacOS/alloto-desktop"
+  env \
+    HOME="$work/real-home" \
+    GITHUB_ACTIONS=true \
+    RUNNER_ENVIRONMENT=github-hosted \
+    RUNNER_OS=macOS \
+    RUNNER_ARCH=ARM64 \
+    RUNNER_TEMP="$work/temp-parent-alias/temp/" \
+    PATH="$work/fake-bin:$PATH" \
+    SHASUM=/usr/bin/shasum \
+    HDIUTIL="$work/fake-bin/hdiutil" \
+    DITTO="$work/fake-bin/ditto" \
+    SIPS="$work/fake-bin/sips" \
+    STRINGS="$work/fake-bin/strings" \
+    FOREGROUND_LOOKUP="$work/fake-foreground" \
+    WINDOW_BOUNDS_LOOKUP="$work/fake-window-bounds" \
+    PBCOPY="$work/fake-pbcopy" \
+    SANDBOX_EXEC=/usr/bin/sandbox-exec \
+    PYTHON="$(command -v python3)" \
+    FAKE_DMG_APP="$work/fake-window-app" \
+    FAKE_CAPTURE_LOG="$work/window-capture.log" \
+    FAKE_SCREEN_STATE="$work/window-state" \
+    FAKE_RUN_ROOT="$work/temp" \
+    FAKE_PASTEBOARD="$work/pasteboard" \
+    bash -c '
+set -euo pipefail
+SCREENCAPTURE=$1
+XCRUN=$2
+script=$3
+shift 3
+. "$script"
+main "$@"
+' _ "$work/fake-window-screencapture" "$work/fake-action-xcrun" \
+    "$fake_scripts/smoke-installed-macos.sh" \
+    --mode window-setup \
+    --screenshot "$work/window-setup.png" \
+    --github-summary "$work/window-setup.md"
+}
+
+if ! run_window_setup_fixture >"$work/window-setup.log" 2>&1; then
+  cat "$work/window-setup.log" >&2
+  fail "the inert window-setup fixture lane did not complete"
+fi
+grep -q 'ok    the installed ordinary window tested the synthetic key' "$work/window-setup.log" ||
+  fail "the window-setup lane did not report its file-backed result"
+grep -q 'fixture: 1 authenticated GET /v1/models request' "$work/window-setup.log" ||
+  fail "the window-setup lane did not assert the loopback Models request"
+grep -q 'configured settings: exact Claude auth/base/managed fields' "$work/window-setup.log" ||
+  fail "the window-setup lane did not assert the exact configured auth fields"
+grep -q 'sealed files/0.baseline and rollback/0.rollback, mode=400, both hold exact original bytes' \
+  "$work/window-setup.log" || fail "the window-setup lane did not prove both sealed backups"
+grep -q 'restored settings: exact original bytes' "$work/window-setup.log" ||
+  fail "the window-setup lane did not assert the exact restored bytes"
+grep -q 'only IPv4 TCP to the fixture port was allowed inside' "$work/window-setup.log" ||
+  fail "the window-setup lane did not observe the bounded IPv4 loopback controls"
+grep -q 'Observed real-root confinement:' "$work/window-setup.log" ||
+  fail "the window-setup lane did not observe real-root confinement"
+grep -q 'Real runner client configuration' "$work/window-setup.md" &&
+  fail "the smoke summary claimed the workflow-level real-config hash"
+grep -q 'visual record only' "$work/window-setup.md" ||
+  fail "the window-setup summary did not limit the screenshot to a visual record"
+for launch_observation in "$work"/temp/alloto-installed-smoke-*/tmp/runner-temp-observed; do
+  [ "$(cat "$launch_observation")" = "$(cd "$work/temp" && pwd -P)" ] ||
+    fail "the installed fixture app did not receive canonical RUNNER_TEMP"
+done
+fixture_key=$(python3 -I -B -c '
+import glob
+import json
+import os
+import sys
+roots = [
+    candidate
+    for candidate in glob.glob(os.path.join(sys.argv[1], "alloto-installed-smoke-*"))
+    if os.path.exists(os.path.join(candidate, "loopback-fixture.json"))
+]
+with open(os.path.join(sorted(roots)[-1], "loopback-fixture.json"), encoding="utf-8") as stream:
+    print(json.load(stream)["api_key"])
+' "$work/temp")
+[ -n "$fixture_key" ] || fail "the fixture did not publish a synthetic key"
+[ "$(cat "$work/pasteboard")" = "$fixture_key" ] ||
+  fail "the fixture key was not placed on the pasteboard through the fake pbcopy"
+[ "$(cat "$work/window-state")" = "6" ] ||
+  fail "the fake window state machine did not receive exactly six clicks"
+if grep -qF -- "$fixture_key" "$work/window-setup.log" "$work/window-setup.md"; then
+  fail "the synthetic fixture key was printed"
+fi
 
 echo "PASS: installed smoke fixtures, containment, hosted refusal, and static contracts are inert and fail closed"

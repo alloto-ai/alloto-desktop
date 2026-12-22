@@ -1,28 +1,43 @@
 # Manual, non-release acceptance for the installed ordinary test-endpoint seam.
 #
-# This workflow is the invalid-port/no-network launch smoke only. It builds the
-# package with the explicit `alloto-desktop/test-endpoint` feature and launches
-# the installed app with the malformed port `ALLOTO_TEST_ENDPOINT_PORT=0` under
-# a deny-all network profile. It proves only:
-#   * the default release binary does not contain the endpoint variable,
-#   * the test-endpoint package does,
-#   * the installed test-endpoint app launches with a malformed port (0) under
-#     a deny-all network profile, fails closed to Disabled without production or
-#     loopback I/O, and still paints its owned window twice.
+# This workflow holds two independent lanes on disposable GitHub-hosted macOS
+# runners:
 #
-# The literal-loopback Test Key path is exercised by the existing Rust UI test,
-# not by this workflow. A valid-port hosted pair launch, a GUI action, and any
-# Save/reopen evidence belong to a separate workflow owned by another worker.
-# No GUI action, no Test click, and no Save/reopen step is attempted here.
+#   * `test-endpoint` (unchanged): builds the explicit
+#     `alloto-desktop/test-endpoint` package and launches the installed app with
+#     the malformed port `ALLOTO_TEST_ENDPOINT_PORT=0` under a deny-all network
+#     profile. It proves only that the default release binary does not contain
+#     the endpoint variable, the test-endpoint package does, and the installed
+#     app fails closed to Disabled without production or loopback I/O while
+#     still painting its owned window twice. It performs no GUI action.
 #
-# It never uses a real credential or the production endpoint, never uploads,
-# never signs, notarizes, releases, or publishes, and never uses a paid runner.
+#   * `window-setup`: builds the same package, starts the private #74 loopback
+#     fixture on 127.0.0.1, and launches the installed app with that valid port
+#     under a bounded profile that allows only outbound TCP to the fixture's one
+#     loopback port, denies every other outbound/inbound connect and all IPv6
+#     outbound, and denies reading or writing the runner's real client and
+#     Alloto roots. With the approved PID-bound input helper it then drives the
+#     ordinary window: Paste -> Test key -> Clients -> Select all -> Configure
+#     selected -> Undo. It proves the fixture received the authenticated Models
+#     request before Test key is accepted, that Claude Code was configured under
+#     a synthetic HOME with a private file and private, contained, non-symlink
+#     backups holding the exact original bytes, and that Undo restored the exact
+#     original bytes and mode. Screenshots and OCR only locate controls; they
+#     are never the result.
+#
+# Both lanes use a synthetic HOME/XDG/TMPDIR rooted under one owned private
+# direct child of RUNNER_TEMP and never read a real credential or the runner's
+# real client configuration beyond the pre/post hash recorded by the
+# window-setup lane (which also covers Alloto's own durable-state root, so a
+# preferences leak cannot pass). Neither lane uploads a screenshot, log,
+# installer, or artifact; neither signs, notarizes, releases, or publishes; and
+# neither uses a paid runner.
 #
 # Every job starts with a case-sensitive pre-checkout guard that requires the
 # exact workflow name, workflow ref on main, repository, manual dispatch, and a
 # full lowercase 64-hex reviewed SHA-256, equal to the dispatch commit. Only
 # then does it check out that exact SHA and verify HEAD before invoking any
-# repository code.
+# repository code. That guard step is identical in both jobs and unchanged.
 
 name: desktop-installed-test-endpoint
 
@@ -209,7 +224,7 @@ jobs:
           {
             echo "### Installed test-endpoint invalid-port launch smoke: capability record"
             echo ""
-            echo "- Scope: invalid-port/no-network installed launch smoke only (\`--mode test-endpoint --test-endpoint-port 0\`). This workflow performs no GUI action, no Test click, and no Save/reopen step."
+            echo "- Scope: invalid-port/no-network installed launch smoke only (\`--mode test-endpoint --test-endpoint-port 0\`). This job performs no GUI action, no Test click, and no Save/reopen step."
             if [ "$GUARD_OUTCOME" != "success" ] || [ "$VERIFY_OUTCOME" != "success" ]; then
               echo "- Not attempted: the exact main-dispatch SHA guard or the reviewed-HEAD verification did not pass. No installed launch or success is claimed."
             elif [ "$SMOKE_OUTCOME" = "success" ]; then
@@ -217,9 +232,246 @@ jobs:
             else
               echo "- Not proven: the guard and HEAD verification passed, but the installed test-endpoint smoke did not pass or did not run. No installed launch or success is claimed."
             fi
-            echo "- The Test Key against the literal loopback endpoint is exercised by the existing Rust UI test, not by synthetic input into the installed window."
-            echo "- No valid-port hosted pair launch, GUI action, Test click, or Save/reopen evidence is attempted or claimed here; that workflow is owned separately."
+            echo "- The valid-port ordinary window flow is a separate job in this workflow; this job makes no claim about it."
             echo "- No synthetic GPUI input, rendered-model observation, OCR, native keyboard/mouse, accessibility, production endpoint, real credential, updater, signing, notarization, upload, release, or publication is claimed."
+            echo "- Windows is not attempted in this workflow."
+            echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  window-setup:
+    name: installed ordinary window setup flow (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Guard exact workflow, repository, main dispatch, and reviewed SHA
+        id: guard
+        shell: bash
+        env:
+          LC_ALL: C
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_WORKFLOW:-}" = "desktop-installed-test-endpoint" ] ||
+            fail "unexpected workflow name: ${GITHUB_WORKFLOW:-unset}"
+          [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-installed-test-endpoint.yml@refs/heads/main" ] ||
+            fail "workflow ref is not the exact protected main workflow: ${GITHUB_WORKFLOW_REF:-unset}"
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository: ${GITHUB_REPOSITORY:-unset}"
+          [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] ||
+            fail "this trial requires a manual workflow_dispatch: ${GITHUB_EVENT_NAME:-unset}"
+          [ "${GITHUB_REF:-}" = "refs/heads/main" ] ||
+            fail "this trial must be dispatched from main: ${GITHUB_REF:-unset}"
+          case "${REVIEWED_SHA:-}" in
+            '' | *[!0-9a-f]*)
+              fail "reviewed_sha must be a full lowercase 64-hex SHA-256"
+              ;;
+          esac
+          [ "${#REVIEWED_SHA}" -eq 64 ] ||
+            fail "reviewed_sha must be exactly 64 characters, got ${#REVIEWED_SHA}"
+          [ "$REVIEWED_SHA" = "${GITHUB_SHA:-}" ] ||
+            fail "reviewed_sha must equal the main dispatch GITHUB_SHA"
+          echo "guard=passed workflow=$GITHUB_WORKFLOW ref=$GITHUB_WORKFLOW_REF sha=$REVIEWED_SHA"
+
+      - name: Checkout the reviewed commit
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out HEAD is the reviewed commit
+        id: verify
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$REVIEWED_SHA" ||
+            { echo "FAIL: checked-out HEAD is not the reviewed SHA" >&2; exit 1; }
+          test -z "$(git status --porcelain)" ||
+            { echo "FAIL: the reviewed checkout is dirty" >&2; exit 1; }
+          echo "verified HEAD=$REVIEWED_SHA"
+
+      - name: Hash the runner real client configuration before the launch
+        id: real-config-before
+        shell: bash
+        run: |
+          set -euo pipefail
+          hash_real_client_config() {
+            local path count=0 digest=absent
+            local -a roots=()
+            for path in "$HOME/.claude" "$HOME/.codex" "$HOME/Library/Application Support/Claude"* "$HOME/Library/Application Support/Alloto"; do
+              [ -e "$path" ] || continue
+              roots+=("$path")
+            done
+            if [ "${#roots[@]}" -gt 0 ]; then
+              count=$(
+                for path in "${roots[@]}"; do
+                  find "$path" -type f
+                done | wc -l | tr -d ' '
+              )
+              if [ "$count" -gt 0 ]; then
+                digest=$(
+                  {
+                    for path in "${roots[@]}"; do
+                      find "$path" -type f -print0 | LC_ALL=C sort -z | xargs -0 -r /usr/bin/shasum -a 256
+                    done
+                  } | LC_ALL=C sort | /usr/bin/shasum -a 256 | awk '{print $1}'
+                )
+              fi
+            fi
+            printf '%s %s\n' "$digest" "$count"
+          }
+          read -r digest count <<<"$(hash_real_client_config)"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "count=$count" >>"$GITHUB_OUTPUT"
+          echo "real client configuration before: digest=$digest files=$count"
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Pin the macOS deployment target
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-window-setup
+          save-if: false
+
+      - name: Setup Python for packaging and the loopback fixture
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run offline seam contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/tests/test_installed_test_endpoint_smoke.py
+          bash scripts/release/tests/test_smoke_installed_macos.sh
+          python3 -B scripts/release/tests/test_installed_ordinary_smoke.py
+
+      - name: Install pinned cargo-packager
+        shell: bash
+        run: cargo install cargo-packager --version =0.11.8 --locked
+
+      - name: Build the guarded test-endpoint macOS package
+        shell: bash
+        run: bash scripts/release/package-macos.sh --test-endpoint
+
+      - name: Prove the packaged app contains the explicit seam variable
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$(find "$CARGO_TARGET_DIR/packager" -mindepth 3 -maxdepth 3 \
+            -path '*/out/Alloto.app' -type d)"
+          [ "$(printf '%s\n' "$app" | wc -l | tr -d ' ')" -eq 1 ] ||
+            { echo "FAIL: expected exactly one packaged app" >&2; exit 1; }
+          exe="$app/Contents/MacOS/alloto-desktop"
+          [ -x "$exe" ] || { echo "FAIL: packaged executable is missing" >&2; exit 1; }
+          listing="$RUNNER_TEMP/test-endpoint-package-strings.txt"
+          /usr/bin/strings "$exe" >"$listing"
+          grep -qF 'ALLOTO_TEST_ENDPOINT_PORT' "$listing" ||
+            { echo "FAIL: the test-endpoint package lacks the seam variable" >&2; exit 1; }
+          echo "ok    packaged test-endpoint app contains ALLOTO_TEST_ENDPOINT_PORT"
+
+      - name: Drive the installed ordinary window through Test key, Configure, and Undo
+        id: smoke
+        shell: bash
+        env:
+          SMOKE_SCREENSHOT: ${{ runner.temp }}/alloto-window-setup-window.png
+        run: |
+          set -euo pipefail
+          bash scripts/release/smoke-installed-macos.sh \
+            --mode window-setup \
+            --screenshot "$SMOKE_SCREENSHOT" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare the runner real client configuration after the launch
+        if: always()
+        shell: bash
+        env:
+          BEFORE_DIGEST: ${{ steps.real-config-before.outputs.digest }}
+          BEFORE_COUNT: ${{ steps.real-config-before.outputs.count }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          if [ -z "${BEFORE_DIGEST:-}" ]; then
+            echo "not attempted: the pre-launch hash step did not run; no comparison is claimed"
+            exit 0
+          fi
+          hash_real_client_config() {
+            local path count=0 digest=absent
+            local -a roots=()
+            for path in "$HOME/.claude" "$HOME/.codex" "$HOME/Library/Application Support/Claude"* "$HOME/Library/Application Support/Alloto"; do
+              [ -e "$path" ] || continue
+              roots+=("$path")
+            done
+            if [ "${#roots[@]}" -gt 0 ]; then
+              count=$(
+                for path in "${roots[@]}"; do
+                  find "$path" -type f
+                done | wc -l | tr -d ' '
+              )
+              if [ "$count" -gt 0 ]; then
+                digest=$(
+                  {
+                    for path in "${roots[@]}"; do
+                      find "$path" -type f -print0 | LC_ALL=C sort -z | xargs -0 -r /usr/bin/shasum -a 256
+                    done
+                  } | LC_ALL=C sort | /usr/bin/shasum -a 256 | awk '{print $1}'
+                )
+              fi
+            fi
+            printf '%s %s\n' "$digest" "$count"
+          }
+          read -r digest count <<<"$(hash_real_client_config)"
+          [ "$digest" = "$BEFORE_DIGEST" ] ||
+            fail "the runner's real client/Alloto state changed during the window-setup lane (before=$BEFORE_DIGEST after=$digest)"
+          [ "$count" = "$BEFORE_COUNT" ] ||
+            fail "the runner's real client/Alloto state file count changed (before=$BEFORE_COUNT after=$count)"
+          echo "real client and Alloto state after: digest=$digest files=$count (unchanged)"
+          {
+            echo ""
+            echo "- Real runner client configuration and Alloto durable state (\`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`, \`Library/Application Support/Alloto\`): before/after SHA-256 \`$digest\` unchanged with $count file(s); only this hash read them, so the launch stayed on the owned synthetic roots and bound no durable preferences."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Record capability limits and non-claims
+        if: always()
+        shell: bash
+        env:
+          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          {
+            echo "### Installed ordinary window setup flow: capability record"
+            echo ""
+            if [ "$GUARD_OUTCOME" != "success" ] || [ "$VERIFY_OUTCOME" != "success" ]; then
+              echo "- Not attempted: the exact main-dispatch SHA guard or the reviewed-HEAD verification did not pass. No installed launch, click, configuration, or restore is claimed."
+            elif [ "$SMOKE_OUTCOME" = "success" ]; then
+              echo "- Claimed by the step summary above only: the private #74 fixture received the authenticated Models request for the synthetic key; Claude Code was configured under a synthetic HOME with a private file and private backups; Undo restored the exact original bytes and mode. A screenshot or the launch alone is never the result."
+            else
+              echo "- Not proven: the guard and HEAD verification passed, but the window-setup smoke did not pass or did not run. No click, configuration, or restore is claimed."
+            fi
+            echo "- The invalid-port/no-network lane is a separate job in this workflow; this job makes no claim about it."
+            echo "- No real API key, production endpoint, production traffic, real user configuration, native keychain, saved-key reopen, or durable preferences is claimed."
+            echo "- No signing, notarization, Gatekeeper/quarantine trial, updater staging or activation, upload, release, or publication is claimed."
             echo "- Windows is not attempted in this workflow."
             echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."
           } >>"$GITHUB_STEP_SUMMARY"
