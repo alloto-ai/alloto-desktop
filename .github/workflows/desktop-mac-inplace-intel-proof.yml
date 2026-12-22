@@ -1,0 +1,346 @@
+# Push-only trial for one macOS Intel in-place update proof.
+#
+# This workflow is deliberately not on main and is not part of ci.yml. A push
+# to the exact same-repository branch `desktop-product/mac-inplace-intel-proof`
+# is the only trigger; there is no tag, pull_request, schedule, release,
+# environment, secret, write token, paid or self-hosted runner.
+#
+# Scope, when the product-owned coverage fixture exists:
+#   * build an isolated old 0.1.0 and new 0.1.1 app with the real
+#     `cargo-packager 0.11.8` entry point, each from a disposable snapshot of
+#     this exact commit, with the nondefault fixture feature enabled,
+#   * sign the exact new `.app.tar.gz` bytes with the repository's existing
+#     `alloto-update-sign` helper and the published inert test seed, then
+#     independently verify both signatures with CryptoKit and the published
+#     inert public key,
+#   * serve one literal 127.0.0.1 catalog plus the exact app archive,
+#   * launch the installed old app with zero arguments and the proposed
+#     `ALLOTO_UPDATE_TEST_{ROOT,PORT,CASE}` interface so the app itself performs
+#     check, download, verification, install, and relaunch,
+#   * corroborate the result externally through `proc_pidpath`, the installed
+#     bundle's Info.plist, the executable SHA-256, liveness, and the PID-owned
+#     layer-0 window.
+#
+# Cases: `ready` (new identity comes up), `no-ready` (candidate installed, no
+# ready window, old version externally restored within the 30 s helper budget
+# plus relaunch slack), and `tampered` (one altered byte refused before any
+# install or handoff; old bundle, process, and window unchanged).
+#
+# What this workflow does not do: no copy, swap, restore, rollback, or readiness
+# action by the harness after the trigger; no Developer ID signing,
+# notarization, Apple environment approval, production key, production route,
+# persistent credential, Keychain item, real client config, artifact upload,
+# release, tag, or publication. It also never runs the app or signs bytes on a
+# developer machine.
+#
+# Fail closed: the reviewed prep commit does not provide the installed-app
+# in-place case interface, the Intel-capable hosted fixture, or a packager entry
+# flag for the nondefault feature. Preflight names every missing piece and exits
+# non-zero before any build, baseline, signing, or trigger.
+
+name: desktop-mac-inplace-intel-proof
+
+on:
+  push:
+    branches:
+      - "desktop-product/mac-inplace-intel-proof"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+  # Proposed interface; the product owner confirms these exact names.
+  ALLOTO_INPLACE_FIXTURE_FEATURE: inplace-update-test
+  ALLOTO_INPLACE_PACKAGER_FLAG: --inplace-test
+  TRIAL_BRANCH: desktop-product/mac-inplace-intel-proof
+
+concurrency:
+  group: desktop-mac-inplace-intel-proof-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  inplace_intel:
+    name: in-place update (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 240
+    steps:
+      - name: Guard exact trial branch, repository, Intel runner, and GUI session
+        id: guard
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_ACTIONS:-}" = "true" ] ||
+            fail "this proof requires GitHub Actions, got ${GITHUB_ACTIONS:-unset}"
+          [ "${GITHUB_EVENT_NAME:-}" = "push" ] ||
+            fail "this proof requires a push to the exact same-repository trial branch, got ${GITHUB_EVENT_NAME:-unset}"
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository: ${GITHUB_REPOSITORY:-unset}"
+          [ "${GITHUB_REF:-}" = "refs/heads/${TRIAL_BRANCH}" ] ||
+            fail "unexpected ref: ${GITHUB_REF:-unset}; expected refs/heads/${TRIAL_BRANCH}"
+          [ "${GITHUB_WORKFLOW:-}" = "desktop-mac-inplace-intel-proof" ] ||
+            fail "unexpected workflow name: ${GITHUB_WORKFLOW:-unset}"
+          [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-mac-inplace-intel-proof.yml@refs/heads/${TRIAL_BRANCH}" ] ||
+            fail "workflow ref is not the exact trial branch: ${GITHUB_WORKFLOW_REF:-unset}"
+          [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] ||
+            fail "this proof requires a GitHub-hosted runner, got ${RUNNER_ENVIRONMENT:-unset}"
+          [ "${RUNNER_OS:-}" = "macOS" ] ||
+            fail "this proof requires RUNNER_OS=macOS, got ${RUNNER_OS:-unset}"
+          [ "${RUNNER_ARCH:-}" = "X64" ] ||
+            fail "this proof requires the native Intel runner (RUNNER_ARCH=X64), got ${RUNNER_ARCH:-unset}"
+          [ "$(uname -m)" = "x86_64" ] ||
+            fail "uname -m reports $(uname -m), expected native x86_64"
+          arm="$(/usr/sbin/sysctl -in hw.optional.arm64 2>/dev/null || true)"
+          case "$arm" in
+            "" | "0") ;;
+            *) fail "hw.optional.arm64=${arm} is not the native Intel runner posture" ;;
+          esac
+          us_ver="$(/usr/bin/sw_vers -productVersion)"
+          us_major="${us_ver%%.*}"
+          case "$us_major" in
+            '' | *[!0-9]*) fail "unexpected macOS version: ${us_ver}" ;;
+          esac
+          [ "$us_major" -ge 12 ] ||
+            fail "the macOS floor is 12.0, got ${us_ver}"
+          /bin/launchctl print "gui/$(id -u)" >/dev/null 2>&1 ||
+            fail "no GUI session is available for the installed app"
+          console_user="$(/usr/bin/stat -f '%Su' /dev/console)"
+          [ "$console_user" = "$(id -un)" ] ||
+            fail "the GUI console owner is ${console_user}, not $(id -un)"
+          /usr/bin/xcrun --find swift >/dev/null 2>&1 ||
+            fail "the Swift toolchain is unavailable"
+          /usr/bin/xcrun --find swiftc >/dev/null 2>&1 ||
+            fail "the Swift compiler is unavailable"
+          [ -z "${ALLOTO_UPDATE_TEST_ROOT:-}" ] ||
+            fail "an ambient ALLOTO_UPDATE_TEST_ROOT would escape the proof root"
+          [ -z "${ALLOTO_UPDATE_TEST_PORT:-}" ] ||
+            fail "an ambient ALLOTO_UPDATE_TEST_PORT would escape the proof fixture"
+          [ -z "${ALLOTO_UPDATE_TEST_CASE:-}" ] ||
+            fail "an ambient ALLOTO_UPDATE_TEST_CASE would pre-empt the chosen case"
+          existing_root="$(/usr/bin/find "$RUNNER_TEMP" -maxdepth 1 -name 'alloto-inplace-proof*' -print 2>/dev/null)"
+          [ -z "$existing_root" ] ||
+            fail "a prior proof root already exists: $existing_root"
+          echo "guard=passed branch=${GITHUB_REF} sha=${GITHUB_SHA} arch=${RUNNER_ARCH} macos=${us_ver}"
+
+      - name: Check out the exact pushed trial commit and full history
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify HEAD, clean tree, and exact remote trial branch
+        id: verify
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA" ||
+            fail "checked-out HEAD is not the pushed commit"
+          test -z "$(git status --porcelain)" ||
+            fail "the pushed commit is dirty"
+          test "$(git rev-parse --verify "refs/remotes/origin/${TRIAL_BRANCH}^{commit}")" = "$GITHUB_SHA" ||
+            fail "origin/${TRIAL_BRANCH} is not the pushed commit"
+          echo "verified HEAD=${GITHUB_SHA} origin/${TRIAL_BRANCH}=${GITHUB_SHA}"
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the exact real packager
+        id: packager
+        shell: bash
+        run: cargo install cargo-packager --version =0.11.8 --locked
+
+      - name: Fail closed unless the compiled in-place case interface exists
+        id: preflight
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          python3 -B scripts/release/mac-inplace-intel-proof/preflight.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --feature "$ALLOTO_INPLACE_FIXTURE_FEATURE" \
+            --packager-flag "$ALLOTO_INPLACE_PACKAGER_FLAG"
+
+      - name: Create the owned 0700 proof root under RUNNER_TEMP
+        id: proof_root
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          umask 077
+          runner_temp="$(cd "$RUNNER_TEMP" && pwd -P)"
+          root="$(mktemp -d "$runner_temp/alloto-inplace-proof.XXXXXXXX")" ||
+            fail "mktemp -d under RUNNER_TEMP failed"
+          chmod 700 "$root"
+          root="$(cd "$root" && pwd -P)"
+          case "$root" in
+            "$runner_temp"/*) ;;
+            *) fail "proof root is not a canonical descendant of RUNNER_TEMP: $root" ;;
+          esac
+          [ "$root" != "$runner_temp" ] || fail "proof root must be a private child of RUNNER_TEMP"
+          [ "$(/usr/bin/stat -f '%Lp' "$root")" = "700" ] ||
+            fail "proof root must be mode 0700, got $(/usr/bin/stat -f '%Lp' "$root")"
+          [ "$(/usr/bin/stat -f '%u' "$root")" = "$(id -u)" ] ||
+            fail "proof root is not owned by the runner user"
+          echo "ALLOTO_INPLACE_ROOT=$root" >> "$GITHUB_ENV"
+          echo "proof root=$root mode=0700" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build isolated old and new Intel apps with the real packager
+        id: build
+        shell: bash
+        run: |
+          python3 -B scripts/release/mac-inplace-intel-proof/build.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --commit "$GITHUB_SHA" \
+            --root "$ALLOTO_INPLACE_ROOT/build" \
+            --old-version 0.1.0 \
+            --new-version 0.1.1 \
+            --cargo-packager-bin "$(command -v cargo-packager)" \
+            --packager-flag "$ALLOTO_INPLACE_PACKAGER_FLAG"
+
+      - name: Build the test signer and sign the exact new archive bytes
+        id: sign
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p alloto-updater --bin alloto-update-sign --release
+          signer="${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/release/alloto-update-sign"
+          test -x "$signer" || { echo "FAIL: the test signer was not built: $signer" >&2; exit 1; }
+          umask 077
+          mkdir -m 700 "$ALLOTO_INPLACE_ROOT/fixture"
+          python3 -B scripts/release/mac-inplace-intel-proof/fixture.py sign \
+            --repo "$GITHUB_WORKSPACE" \
+            --manifest "$ALLOTO_INPLACE_ROOT/build/manifest.json" \
+            --fixture-dir "$ALLOTO_INPLACE_ROOT/fixture" \
+            --signer "$signer" \
+            --verifier "$GITHUB_WORKSPACE/scripts/release/mac-inplace-intel-proof/ed25519_verify.swift"
+
+      - name: Prepare all three synthetic baselines before any trigger
+        id: baselines
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$ALLOTO_INPLACE_ROOT/cases"
+          chmod 700 "$ALLOTO_INPLACE_ROOT/cases"
+          for case in ready no-ready tampered; do
+            root="$ALLOTO_INPLACE_ROOT/cases/$case"
+            mkdir -m 700 "$root"
+            chmod 700 "$root"
+            echo "::group::case ${case} baseline"
+            python3 -B scripts/release/mac-inplace-intel-proof/observe.py baseline \
+              --repo "$GITHUB_WORKSPACE" \
+              --manifest "$ALLOTO_INPLACE_ROOT/build/manifest.json" \
+              --case-root "$root"
+            echo "::endgroup::"
+          done
+
+      - name: Run ready, no-ready, and tampered cases with the app performing the update
+        id: cases
+        shell: bash
+        run: |
+          set -uo pipefail
+          umask 077
+          overall=0
+          for case in ready no-ready tampered; do
+            root="$ALLOTO_INPLACE_ROOT/cases/$case"
+            if [ ! -f "$root/baseline.json" ]; then
+              echo "case=${case} baseline=missing; no trigger"
+              overall=1
+              continue
+            fi
+            echo "::group::case ${case} trigger and external observation"
+            if ! python3 -B scripts/release/mac-inplace-intel-proof/observe.py run \
+              --repo "$GITHUB_WORKSPACE" \
+              --manifest "$ALLOTO_INPLACE_ROOT/build/manifest.json" \
+              --fixture-root "$ALLOTO_INPLACE_ROOT/fixture" \
+              --case-root "$root" \
+              --case "$case"; then
+              overall=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$overall"
+
+      - name: Record external evidence and non-claims
+        if: always()
+        shell: bash
+        env:
+          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          PACKAGER_OUTCOME: ${{ steps.packager.outcome }}
+          PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          SIGN_OUTCOME: ${{ steps.sign.outcome }}
+          BASELINES_OUTCOME: ${{ steps.baselines.outcome }}
+          CASES_OUTCOME: ${{ steps.cases.outcome }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### macOS Intel in-place update proof (trial branch)"
+            echo ""
+            if [ "$GUARD_OUTCOME" != "success" ] || [ "$VERIFY_OUTCOME" != "success" ]; then
+              echo "- Not attempted: the exact trial-branch/Intel/GUI guard or the pushed-HEAD/origin-branch verification did not pass. No build, baseline, install, update, relaunch, readiness, or recovery evidence is claimed."
+            elif [ "$PACKAGER_OUTCOME" != "success" ]; then
+              echo "- Not attempted: the pinned Rust/Python toolchain or the exact cargo-packager 0.11.8 setup did not complete. No build, baseline, install, update, relaunch, readiness, or recovery evidence is claimed."
+            elif [ "$PREFLIGHT_OUTCOME" != "success" ]; then
+              echo "- Not attempted: the compiled nondefault in-place update fixture or its exact \`ALLOTO_UPDATE_TEST_{ROOT,PORT,CASE}\` interface is unavailable in this commit. No build, baseline, install, update, relaunch, readiness, or recovery evidence is claimed. The exact missing pieces are in the preflight step output."
+            elif [ "$BUILD_OUTCOME" != "success" ] || [ "$SIGN_OUTCOME" != "success" ]; then
+              echo "- Not proven: the isolated two-sided build or the exact test-signed archive did not complete. No case was triggered and no update or readiness result is claimed."
+            elif [ "$BASELINES_OUTCOME" != "success" ]; then
+              echo "- Not proven: one or more synthetic old-version baselines were not installed and proven before the trigger. No case was triggered and no update or readiness result is claimed."
+            else
+              echo "- Case outcome: $CASES_OUTCOME"
+              echo "- External process/bundle/window checks:"
+              if [ -n "${ALLOTO_INPLACE_ROOT:-}" ]; then
+                python3 -B scripts/release/mac-inplace-intel-proof/observe.py summary \
+                  --root "$ALLOTO_INPLACE_ROOT" || true
+              else
+                echo "  - no proof root was recorded; no verdict exists."
+              fi
+              echo ""
+              echo "- The installed app, not the harness, was triggered to handle check, download, verification, install, and relaunch. The harness only prepared the initial baseline and observed the installed path, executable digest, bundle version, liveness, and PID-owned window."
+            fi
+            echo "- Scope: trial branch only; no main, tag, release, deploy, artifact upload, environment, secret, write token, Developer ID signing, notarization, production key, production route, persistent credential, Keychain item, or real client config."
+            echo "- This workflow is push-only and is not referenced by ci.yml; it does not change the required merge gate."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the disposable proof root
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ALLOTO_INPLACE_ROOT:-}" ]; then
+            echo "no proof root was recorded; nothing to remove"
+            exit 0
+          fi
+          runner_temp="$(cd "$RUNNER_TEMP" && pwd -P)"
+          case "$ALLOTO_INPLACE_ROOT" in
+            "$runner_temp"/*) rm -rf -- "$ALLOTO_INPLACE_ROOT" ;;
+            *) echo "FAIL: refuse to remove an unexpected proof root: $ALLOTO_INPLACE_ROOT" >&2; exit 1 ;;
+          esac
