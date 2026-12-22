@@ -893,4 +893,89 @@ if grep -qF -- "$fixture_key" "$work/window-setup.log" "$work/window-setup.md"; 
   fail "the synthetic fixture key was printed"
 fi
 
+# 14. Fixture readiness must not wait on the reverse-DNS lookup that
+# `http.server.HTTPServer.server_bind` performs for the bound address. A hosted
+# run stalled that lookup past the readiness budget, so the fixture stayed alive
+# and silent and the lane failed before any launch. This stand-in stalls every
+# `socket.getfqdn` call; the fixture must still publish its private
+# configuration inside the unchanged budget, and the stand-in itself must be
+# proven to stall so the check cannot pass vacuously.
+real_python=$(command -v python3)
+cat >"$work/stalled-resolver-python" <<STALLED_RESOLVER
+#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+real = "$real_python"
+stall = os.environ.get("STALLED_RESOLVER_SECONDS", "12")
+program = None
+if sys.argv[1:4] == ["-I", "-B", "-"]:
+    program = (
+        "import socket, time\n"
+        'socket.getfqdn = lambda *args, **kwargs: (time.sleep(%s), "stalled")[1]\n'
+        % stall
+    ) + sys.stdin.read()
+    completed = subprocess.run([real, *sys.argv[1:]], input=program, text=True)
+    sys.exit(completed.returncode)
+os.execv(real, [real, *sys.argv[1:]])
+STALLED_RESOLVER
+chmod +x "$work/stalled-resolver-python"
+if ! STALLED_RESOLVER_SECONDS=1 "$work/stalled-resolver-python" -I -B - \
+  >"$work/stalled-resolver-probe.log" 2>&1 <<'PROBE'
+import socket
+import time
+
+started = time.monotonic()
+name = socket.getfqdn("127.0.0.1")
+elapsed = time.monotonic() - started
+if name != "stalled" or elapsed < 1:
+    raise SystemExit(f"stalled resolver stand-in is not armed: {name} {elapsed:.1f}s")
+print(f"stalled resolver stand-in armed: {name} {elapsed:.1f}s")
+PROBE
+then
+  cat "$work/stalled-resolver-probe.log" >&2
+  fail "the stalled-resolver stand-in did not stall socket.getfqdn"
+fi
+resolver_root="$work/fixture-stalled-resolver"
+mkdir -m 700 "$resolver_root"
+if ! env PYTHON="$work/stalled-resolver-python" bash -c '
+set -euo pipefail
+. "$1"
+start_loopback_fixture "$2" "$3" || exit 1
+stop_loopback_fixture "$3"
+' _ "$script" "$fake_repo" "$resolver_root" \
+  >"$work/stalled-resolver-fixture.log" 2>&1; then
+  cat "$work/stalled-resolver-fixture.log" >&2
+  fail "the fixture did not publish its configuration behind a stalled resolver"
+fi
+if ! python3 -I -B - "$resolver_root/loopback-fixture.json" \
+  "$fake_repo/scripts/client-verification" <<'PUBLISHED'
+import json
+import sys
+
+sys.path.insert(0, sys.argv[2])
+import loopback_server
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    config = json.load(stream)
+assert config["api_key"] == loopback_server.TEST_API_KEY, "unexpected fixture key"
+assert config["model"] == loopback_server.TEST_MODEL, "unexpected fixture model"
+assert config["loopback_only"] is True, "the fixture is not loopback-only"
+assert config["anthropic_base_url"].startswith("http://127.0.0.1:"), "not loopback"
+print("stalled-resolver fixture published the fixed loopback configuration")
+PUBLISHED
+then
+  fail "the stalled-resolver fixture did not publish its private configuration"
+fi
+grep -q . "$resolver_root/loopback-evidence.json" || fail "the stalled-resolver fixture published no evidence"
+if grep -qF -- "$(python3 -I -B -c '
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    print(json.load(stream)["api_key"])
+' "$resolver_root/loopback-fixture.json")" "$work/stalled-resolver-fixture.log"; then
+  fail "the stalled-resolver fixture printed its synthetic key"
+fi
+
 echo "PASS: installed smoke fixtures, containment, hosted refusal, and static contracts are inert and fail closed"
