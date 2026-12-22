@@ -3145,9 +3145,123 @@ mod tests {
 
     // --- D4: exact backup inventory and selected restore ------------------
 
-    // These tests use only a synthetic temporary home/state root; every
-    // context is built explicitly and no ambient home or client directory is
-    // read or written.
+    #[cfg(windows)]
+    #[test]
+    fn windows_public_exact_restore_fails_closed() {
+        const CHILD: &str = "ALLOTO_TEST_WINDOWS_EXACT_RESTORE_CHILD";
+        const CHECKED: &str = "checked native and WSL exact restore";
+        const INVALID_OVERRIDE: &str = "relative-codex-dir";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(std::env::var("CODEX_HOME").as_deref(), Ok(INVALID_OVERRIDE));
+            for target in [
+                Target::native("claude-code").unwrap(),
+                Target::wsl("claude-code", "Ubuntu").unwrap(),
+            ] {
+                let report = crate::setup::restore_selected(&[BackupRef {
+                    mutation_id: "synthetic-generation".to_owned(),
+                    target,
+                }]);
+                assert_eq!(report.command, "undo");
+                assert_eq!(report.exit_code(), 1);
+                assert!(
+                    report.results.is_empty(),
+                    "no target or fallback: {report:?}"
+                );
+                assert_eq!(report.error.unwrap().code, ErrorCode::UnsupportedReplace);
+            }
+            println!("{CHECKED}");
+            return;
+        }
+
+        let temp = test_tempdir();
+        let claude = temp.path().join(".claude");
+        let local = temp.path().join("AppData/Local");
+        let state = local.join("Alloto/desktop");
+        let config = claude.join("settings.json");
+        let journal = Store::new(&state).journal_path();
+        let config_bytes = b"{}\n";
+        let journal_bytes = br#"{"mutation_id":"torn","target_key":"#;
+        write_private_fixture(&config, config_bytes);
+        write_private_fixture(&journal, journal_bytes);
+
+        // Windows Known Folders do not use these env overrides. If the gate
+        // regresses, the relative client override stops resolution before any
+        // lock or profile file access. Set it only in the isolated child.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "setup::execute::tests::windows_public_exact_restore_fails_closed",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("USERPROFILE", temp.path())
+            .env("LOCALAPPDATA", &local)
+            .env("CLAUDE_CONFIG_DIR", &claude)
+            .env("CODEX_HOME", INVALID_OVERRIDE)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == CHECKED),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(config).unwrap(), config_bytes);
+        assert_eq!(std::fs::read(journal).unwrap(), journal_bytes);
+        assert!(!state.join("locks").try_exists().unwrap());
+    }
+
+    #[test]
+    fn restore_rejects_an_ambiguous_selection_before_resolving() {
+        let target = Target::native("claude-code").unwrap();
+        let references = ["synthetic-generation", "other-generation"].map(|id| BackupRef {
+            mutation_id: id.to_owned(),
+            target: target.clone(),
+        });
+        let report = restore_selected_with(
+            &references,
+            |_| panic!("an ambiguous selection must not resolve a target"),
+            || panic!("an ambiguous selection must not reach undo planning"),
+        );
+
+        assert_eq!(report.results.len(), 2);
+        for row in report.results {
+            assert_eq!(row.state, RowState::Error);
+            assert_eq!(row.client_id, "claude-code");
+            assert_eq!(row.scope, "native");
+            assert_eq!(row.error.unwrap().code, ErrorCode::Conflict);
+        }
+    }
+
+    #[test]
+    fn restore_rejects_wsl_without_native_fallback() {
+        let reference = BackupRef {
+            mutation_id: "synthetic-generation".to_owned(),
+            target: Target::wsl("claude-code", "Ubuntu").unwrap(),
+        };
+        let report = restore_selected_with(
+            std::slice::from_ref(&reference),
+            |target| {
+                assert_eq!(target, &reference.target, "must not resolve native");
+                Err(paths::scope_home(&target.scope, Path::new("unused")).unwrap_err())
+            },
+            || panic!("a WSL selection must not reach undo planning"),
+        );
+
+        assert_eq!(report.results.len(), 1);
+        let row = &report.results[0];
+        assert_eq!(row.state, RowState::Error);
+        assert_eq!(row.client_id, "claude-code");
+        assert_eq!(row.scope, "wsl:Ubuntu");
+        assert_eq!(
+            row.error.as_ref().unwrap().code,
+            ErrorCode::UnsupportedReplace
+        );
+    }
+
+    // The retained-write fixtures use the real macOS/Linux backend against
+    // synthetic client directories and a synthetic state root.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn synthetic_context(temp: &Path, client: &str) -> TargetContext {
         let home = temp.join("home");
         if client == "claude-code" {
@@ -3160,6 +3274,7 @@ mod tests {
         test_context(client, &home, &temp.join("state"), Platform::MacOs)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn backup_ref(record: &Record) -> BackupRef {
         BackupRef {
             mutation_id: record.mutation_id.clone(),
@@ -3175,6 +3290,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn inventory_for(context: &TargetContext) -> BackupInventory {
         let home = context.home.clone();
         let state = context.state_root.clone();
@@ -3189,6 +3305,7 @@ mod tests {
         })
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn restore_for(context: &TargetContext, references: &[BackupRef]) -> Report {
         let home = context.home.clone();
         let state = context.state_root.clone();
@@ -3206,6 +3323,7 @@ mod tests {
         )
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn configure_temp(context: &TargetContext) -> Record {
         let key = ApiKey::parse("sk-test").unwrap();
         let catalog = catalog(&key);
@@ -3217,6 +3335,7 @@ mod tests {
             .expect("applied record")
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn inventory_lists_only_eligible_applied_current_backups() {
         let temp = test_tempdir();
@@ -3235,6 +3354,7 @@ mod tests {
         assert_eq!(entry.reference().unwrap(), backup_ref(&record));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn inventory_withholds_a_pending_target_but_keeps_another_entry() {
         let temp = test_tempdir();
@@ -3256,6 +3376,7 @@ mod tests {
         assert_eq!(inventory.issues[0].code, ErrorCode::RecoveryRequired);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn restore_rejects_a_stale_generation_without_writing() {
         let temp = test_tempdir();
@@ -3284,6 +3405,7 @@ mod tests {
         assert!(stored.is_applied());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn restore_rejects_a_pending_mutation_without_recovering_it() {
         let temp = test_tempdir();
@@ -3310,25 +3432,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn restore_rejects_an_ambiguous_selection_without_writing() {
-        let temp = test_tempdir();
-        let context = synthetic_context(temp.path(), "claude-code");
-        let record = configure_temp(&context);
-        let path = context.home.join(".claude/settings.json");
-        let before = std::fs::read(&path).unwrap();
-        let mut other_generation = backup_ref(&record);
-        other_generation.mutation_id.push_str("-other");
-
-        let report = restore_for(&context, &[backup_ref(&record), other_generation]);
-
-        assert_eq!(report.results.len(), 2);
-        assert!(report.results.iter().all(|row| {
-            row.error.as_ref().map(|issue| issue.code) == Some(ErrorCode::Conflict)
-        }));
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn restore_selected_restores_only_the_current_generation_and_leaves_other_records() {
         let temp = test_tempdir();
@@ -3382,6 +3486,7 @@ mod tests {
         assert!(codex_after.is_applied());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn restore_selected_removes_a_config_that_was_originally_absent() {
         let temp = test_tempdir();
@@ -3397,6 +3502,7 @@ mod tests {
         assert!(!path.try_exists().unwrap());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn restore_rejects_an_incomplete_journal_tail_without_repairing_it() {
         let temp = test_tempdir();
@@ -3432,6 +3538,7 @@ mod tests {
         assert!(stored.is_applied());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn restore_selected_refuses_a_client_edit_before_undo_planning() {
         let temp = test_tempdir();
@@ -3500,6 +3607,7 @@ mod tests {
         assert!(!config.contains("alloto-model-a"), "{config}");
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn inventory_keeps_healthy_entries_when_one_record_is_unreadable() {
         let temp = test_tempdir();
