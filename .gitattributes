@@ -2,3 +2,7 @@
 # checked-in payload bytes against the digest and base64 embedded in the
 # envelope. Keep this file out of EOL conversion on Windows checkouts.
 crates/alloto-updater/fixtures/sample-payload.json -text
+# The downloads rehearsal compares the generated manifest and the tiny installer
+# bytes exactly, so keep both out of EOL conversion on Windows checkouts.
+scripts/release/tests/fixtures/downloads-manifest/downloads.json -text
+scripts/release/tests/fixtures/downloads-manifest/artifacts/** -text
