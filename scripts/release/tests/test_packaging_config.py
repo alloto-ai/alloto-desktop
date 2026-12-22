@@ -248,6 +248,54 @@ class PayloadEvidenceTests(unittest.TestCase):
         self.assertIn("bytes: 1234", text[observed:])
         self.assertIn("nothing was installed", text[observed:])
 
+    def test_markdown_reports_verified_host_and_never_claims_native_for_cross(self):
+        cfg = {"macos": {"minimumSystemVersion": "12.0"}}
+        cross = CHECKER_MODULE.payload_evidence_markdown(
+            "macos-arm64", "macos", cfg, Path("Alloto_0.1.0_aarch64.app.tar.gz"),
+            1234, "a" * 64, host_arch="x86_64",
+        )
+        self.assertIn("- target: macos-arm64 (aarch64 package)", cross)
+        self.assertIn("- build host: x86_64 (verified on this macOS runner)", cross)
+        self.assertIn("- native: false", cross)
+        self.assertNotIn("native aarch64", cross)
+        native = CHECKER_MODULE.payload_evidence_markdown(
+            "macos-x64", "macos", cfg, Path("Alloto_0.1.0_x64.app.tar.gz"),
+            1234, "a" * 64, host_arch="x86_64",
+        )
+        self.assertIn("- native: true", native)
+
+    def test_verified_host_arch_must_match_the_hosted_runner(self):
+        with patch.object(CHECKER_MODULE.sys, "platform", "darwin"), \
+                patch.object(CHECKER_MODULE.subprocess, "check_output",
+                             return_value="0\n"), \
+                patch.dict(CHECKER_MODULE.os.environ,
+                           {"GITHUB_ACTIONS": "true", "RUNNER_ARCH": "X64"}):
+            self.assertEqual(CHECKER_MODULE.verified_macos_host_arch(), "x86_64")
+        with patch.object(CHECKER_MODULE.sys, "platform", "darwin"), \
+                patch.object(CHECKER_MODULE.subprocess, "check_output",
+                             return_value="0\n"), \
+                patch.dict(CHECKER_MODULE.os.environ,
+                           {"GITHUB_ACTIONS": "true", "RUNNER_ARCH": "ARM64"}):
+            with self.assertRaisesRegex(ValueError, "does not match the verified"):
+                CHECKER_MODULE.verified_macos_host_arch()
+
+    def test_verify_payload_summary_reports_intel_cross_without_a_native_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "target" / "packager"
+            out = stage / "macos-demo" / "out"
+            out.mkdir(parents=True)
+            (out / "Alloto_0.1.0_aarch64.app.tar.gz").write_bytes(b"payload")
+            summary = Path(tmp).resolve() / "summary.md"
+            with patch.object(CHECKER_MODULE, "STAGE_ROOT", stage), \
+                    patch.object(CHECKER_MODULE.sys, "platform", "darwin"), \
+                    patch.object(CHECKER_MODULE, "verified_macos_host_arch",
+                                 return_value="x86_64"):
+                CHECKER_MODULE.verify_payload("macos-arm64", summary)
+            text = summary.read_text(encoding="utf-8")
+            self.assertIn("- build host: x86_64 (verified on this macOS runner)", text)
+            self.assertIn("- native: false", text)
+            self.assertNotIn("native aarch64", text)
+
     def test_verify_payload_requires_exactly_one_fresh_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp).resolve() / "target" / "packager"
@@ -375,6 +423,164 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual([path.name for path in archives], ["Alloto_0.1.0_aarch64.app.tar.gz"])
             self.assertEqual(archives[0].read_bytes(), b"archive")
             self.assertFalse((archives[0].parent / "Alloto.app.tar.gz").exists())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX harness for macOS package flow")
+    def test_explicit_arm64_target_cross_builds_on_the_intel_host(self):
+        runner = CHECKER_MODULE
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "target" / "packager"
+            packager = Path("/fixture/cargo-packager")
+            cargo = Path("/fixture/cargo")
+            commands = []
+
+            def run(argv, **kwargs):
+                commands.append(argv)
+                if argv[0] == cargo:
+                    self.assertEqual(argv[argv.index("--target") + 1], "aarch64-apple-darwin")
+                    build = argv[argv.index("--target-dir") + 1]
+                    exe = build / "aarch64-apple-darwin/release/alloto-desktop"
+                    exe.parent.mkdir(parents=True)
+                    exe.write_bytes(b"fresh arm cross build")
+                elif argv[0] == packager:
+                    base = kwargs["cwd"]
+                    self.assertEqual(
+                        argv,
+                        [packager, "--config", base / "Packager.toml",
+                         "--formats", "app,dmg", "--target", "aarch64-apple-darwin"],
+                    )
+                    out = base / "out"
+                    app = out / "Alloto.app/Contents/MacOS"
+                    app.mkdir(parents=True)
+                    (app / "alloto-desktop").write_bytes(b"fresh arm cross build")
+                    (out / "Alloto_0.1.0_aarch64.dmg").write_bytes(b"dmg")
+                elif argv[0] == "/usr/bin/tar":
+                    kwargs["stdout"].write(b"archive")
+                else:
+                    self.fail(f"unexpected command: {argv}")
+
+            with (patch.object(runner, "STAGE_ROOT", stage),
+                  patch.object(runner.sys, "platform", "darwin"),
+                  patch.object(runner, "executable", return_value=cargo),
+                  patch.object(runner, "packager_executable", return_value=packager),
+                  # The explicit target must not consult the host architecture.
+                  patch.object(runner.subprocess, "check_output",
+                               side_effect=AssertionError("host architecture probe")),
+                  patch.object(runner.subprocess, "run", side_effect=run),
+                  patch.object(runner, "verify_macos_binary") as verify):
+                runner.package("macos", target_arch="arm64")
+            exe, machine, _ = verify.call_args.args
+            self.assertEqual((exe.read_bytes(), machine), (b"fresh arm cross build", "arm64"))
+            archives = list(stage.glob("macos-*/out/*.app.tar.gz"))
+            self.assertEqual([path.name for path in archives],
+                             ["Alloto_0.1.0_aarch64.app.tar.gz"])
+            self.assertTrue(list(stage.glob("macos-*/out/Alloto_0.1.0_aarch64.dmg")))
+            self.assertEqual(
+                [argv[0] for argv in commands if argv[0] in (cargo, packager)],
+                [cargo, packager],
+            )
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX harness for macOS package flow")
+    def test_source_only_native_x86_64_skips_the_unused_dmg(self):
+        runner = CHECKER_MODULE
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "target" / "packager"
+            packager = Path("/fixture/cargo-packager")
+            cargo = Path("/fixture/cargo")
+            commands = []
+
+            def run(argv, **kwargs):
+                commands.append(argv)
+                if argv[0] == cargo:
+                    self.assertEqual(argv[argv.index("--target") + 1], "x86_64-apple-darwin")
+                    build = argv[argv.index("--target-dir") + 1]
+                    exe = build / "x86_64-apple-darwin/release/alloto-desktop"
+                    exe.parent.mkdir(parents=True)
+                    exe.write_bytes(b"fresh x86_64 build")
+                elif argv[0] == packager:
+                    base = kwargs["cwd"]
+                    self.assertEqual(
+                        argv,
+                        [packager, "--config", base / "Packager.toml",
+                         "--formats", "app", "--target", "x86_64-apple-darwin"],
+                    )
+                    out = base / "out"
+                    app = out / "Alloto.app/Contents/MacOS"
+                    app.mkdir(parents=True)
+                    (app / "alloto-desktop").write_bytes(b"fresh x86_64 build")
+                elif argv[0] == "/usr/bin/tar":
+                    kwargs["stdout"].write(b"archive")
+                else:
+                    self.fail(f"unexpected command: {argv}")
+
+            with (patch.object(runner, "STAGE_ROOT", stage),
+                  patch.object(runner.sys, "platform", "darwin"),
+                  patch.object(runner, "executable", return_value=cargo),
+                  patch.object(runner, "packager_executable", return_value=packager),
+                  # The native x86_64 host is not the Intel-to-ARM cross target.
+                  patch.object(runner.subprocess, "check_output", return_value=""),
+                  patch.object(runner.subprocess, "run", side_effect=run),
+                  patch.object(runner, "verify_macos_binary") as verify):
+                runner.package("macos", source_only=True)
+            exe, machine, _ = verify.call_args.args
+            self.assertEqual((exe.read_bytes(), machine), (b"fresh x86_64 build", "x86_64"))
+            self.assertFalse(list(stage.glob("macos-*/out/*.dmg")))
+            archives = list(stage.glob("macos-*/out/*.app.tar.gz"))
+            self.assertEqual([path.name for path in archives],
+                             ["Alloto_0.1.0_x64.app.tar.gz"])
+            self.assertEqual(archives[0].read_bytes(), b"archive")
+            self.assertEqual(
+                [argv[0] for argv in commands if argv[0] in (cargo, packager)],
+                [cargo, packager],
+            )
+
+    def test_explicit_target_is_regular_macos_only(self):
+        for argv, expected in (
+            (["--package", "windows", "--target-arch", "arm64"],
+             "--target-arch requires --package macos"),
+            (["--target-arch", "arm64"], "--target-arch requires --package macos"),
+            (["--package", "macos", "--target-arch", "arm64", "--test-endpoint"],
+             "cannot be combined with --test-endpoint"),
+        ):
+            with self.subTest(argv=argv):
+                result = subprocess.run(
+                    [sys.executable, str(CHECKER), *argv],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+        with patch.object(CHECKER_MODULE.sys, "platform", "darwin"):
+            with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                CHECKER_MODULE.package("macos", target_arch="arm64", test_endpoint=True)
+
+    def test_source_only_is_the_native_x86_64_producer_only(self):
+        for argv, expected in (
+            (["--package", "windows", "--source-only"],
+             "--source-only requires --package macos"),
+            (["--source-only"], "--source-only requires --package macos"),
+            (["--dry-run", "macos", "--source-only"],
+             "--source-only requires --package macos"),
+            (["--package", "macos", "--source-only", "--test-endpoint"],
+             "--source-only cannot be combined with --test-endpoint"),
+            (["--package", "macos", "--source-only", "--target-arch", "arm64"],
+             "--source-only cannot be combined with --target-arch"),
+        ):
+            with self.subTest(argv=argv):
+                result = subprocess.run(
+                    [sys.executable, str(CHECKER), *argv],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+        with patch.object(CHECKER_MODULE.sys, "platform", "darwin"):
+            with self.assertRaisesRegex(ValueError, "cannot be combined with --test-endpoint"):
+                CHECKER_MODULE.package("macos", source_only=True, test_endpoint=True)
+            with self.assertRaisesRegex(ValueError, "cannot be combined with --target-arch"):
+                CHECKER_MODULE.package("macos", source_only=True, target_arch="arm64")
+            with patch.object(CHECKER_MODULE, "packager_executable",
+                              return_value=Path("/fixture/cargo-packager")), patch.object(
+                CHECKER_MODULE.subprocess, "check_output", return_value="1\n"):
+                with self.assertRaisesRegex(ValueError, "native x86_64 producer"):
+                    CHECKER_MODULE.package("macos", source_only=True)
 
     @unittest.skipIf(sys.platform == "win32", "POSIX harness for macOS package flow")
     def test_test_endpoint_package_builds_the_explicit_feature_without_an_archive(self):

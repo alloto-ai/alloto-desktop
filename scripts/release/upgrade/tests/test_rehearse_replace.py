@@ -199,6 +199,16 @@ class RehearsalMatrixTests(unittest.TestCase):
                 MODULE.rehearse("windows-exe", "after-verify")
 
 
+class DigestTests(unittest.TestCase):
+    def test_sha256_file_streams_across_chunks_with_the_standard_digest(self):
+        payload = b"alloto-digest-chunk-" * 131072  # more than two 1 MiB chunks
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "payload"
+            path.write_bytes(payload)
+            expected = hashlib.sha256(payload).hexdigest()
+            self.assertEqual(MODULE.sha256_file(path), expected)
+
+
 class StageSafetyTests(unittest.TestCase):
     def test_fresh_stage_is_private_and_inside_the_trusted_temp_root(self):
         stage = MODULE.prepare_stage()

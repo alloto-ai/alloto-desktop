@@ -22,13 +22,16 @@ version and therefore no pair:
     prepare-source.py --single-version VERSION --app APP \
         --arch {arm64|x86_64} --out DIR
 
-It requires a positive GitHub-hosted native macOS runner whose ``RUNNER_ARCH``
-and native machine both equal ``--arch``, the event tag-or-main ``GITHUB_REF``
-and full ``GITHUB_SHA``, and the event numeric run id/attempt (no overrides).
-``APP`` must be that hosted run's existing unpacked, unsigned (or linker-ad-hoc)
-thin ``APP`` Mach-O bundle at ``VERSION``; the producer re-verifies it with the
-same shipped-tool checks the sealer applies. It then stages exactly
-``DIR/Alloto.app`` and ``DIR/source-manifest.json`` under the
+It requires a positive GitHub-hosted macOS runner whose ``RUNNER_ARCH`` and
+native machine both equal ``--arch``. The one exception is the regular thin
+``arm64`` target cross-built on the true Intel (``x86_64``) hosted runner: that
+producer records ``native: false`` with its real ``x86_64`` host architecture
+instead of claiming a native ARM run. The event tag-or-main ``GITHUB_REF`` and
+full ``GITHUB_SHA``, and the event numeric run id/attempt (no overrides) are also
+required. ``APP`` must be that hosted run's existing unpacked, unsigned (or
+linker-ad-hoc) thin ``APP`` Mach-O bundle at ``VERSION``; the producer
+re-verifies it with the same shipped-tool checks the sealer applies. It then
+stages exactly ``DIR/Alloto.app`` and ``DIR/source-manifest.json`` under the
 ``alloto-macos-signing-source-single/v1`` contract, with genuine executable and
 tree digests and ``build.origin_main`` set to the dispatched origin-main release
 commit. There is no pair digest and no self-claimed job/artifact success: the
@@ -433,14 +436,22 @@ def assemble(pair: dict, inputs: dict, output: Path, run_id: str,
 # --------------------------------------------------------------------------- #
 # Opt-in single-version producer (first formal release, no pair)
 # --------------------------------------------------------------------------- #
-def require_native_hosted(environ: dict, arch: str) -> str:
-    """Reuse the sealer's positive hosted-proof for the requested target."""
+def require_hosted_target(environ: dict, arch: str) -> dict[str, object]:
+    """Prove the hosted runner and whether the target is native.
+
+    The only accepted non-native pairing is the regular Intel-to-ARM cross
+    build. The producer records the real host architecture and ``native: false``
+    for that pair; it never claims the ARM consumer's own architecture.
+    """
     if arch not in contract.ARCHES:
         fail(f"--arch must be one of {sorted(contract.ARCHES)!r}")
     hosted = sealer.hosted_platform(environ)
-    if hosted["arch"] != arch:
-        fail("the requested --arch does not match the native hosted runner")
-    return hosted["runner_arch"]
+    host_arch = hosted["arch"]
+    native = host_arch == arch
+    if not native and not (host_arch == "x86_64" and arch == "arm64"):
+        fail("the requested --arch is neither the native hosted architecture "
+             f"{host_arch!r} nor the supported Intel-to-ARM cross build")
+    return {"host_arch": host_arch, "native": native}
 
 
 def single_event(environ: dict) -> dict[str, str]:
@@ -504,7 +515,7 @@ def stage_single(version: str, app: Path, arch: str, out: Path, environ: dict,
                  run_id: str, run_attempt: str) -> dict:
     """Stage exactly ``DIR/{Alloto.app,source-manifest.json}`` for one target."""
     contract.semver_key(version)
-    require_native_hosted(environ, arch)
+    producer = require_hosted_target(environ, arch)
     event = single_event(environ)
     if contract.RUN_MARKER_RE.fullmatch(run_id or "") is None:
         fail("the event run id must be an exact numeric identifier")
@@ -553,7 +564,8 @@ def stage_single(version: str, app: Path, arch: str, out: Path, environ: dict,
             "version": version,
             "arch": arch,
             "run": {"id": run_id, "attempt": run_attempt, "arch": arch},
-            "producer": {"hosted": True, "native": True, "arch": arch},
+            "producer": {"hosted": True, "native": producer["native"],
+                         "arch": producer["host_arch"]},
             # The dispatched origin-main release commit; never a pair digest.
             "build": {"origin_main": event["sha"], "secret_free": True},
             "app": single_app_record(staged, arch),

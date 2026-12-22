@@ -21,7 +21,9 @@ the API digest before safe extraction, and:
   sealer and verifies their recorded source manifests,
 * verifies the sealed installers and Windows installers, then builds the
   four-installer stage consumed by the sibling publisher,
-* verifies that stage before the publish job reads any secret, and
+* verifies that stage before the publish job reads any secret,
+* records one unsigned ARM DMG companion and stages the same-attempt Intel-built
+  ARM source slice with it for the manual hosted `macos-15` window smoke, and
 * writes the offline #116 rehearsal plan for a manual run.
 
 The macOS source manifests are produced by the sibling
@@ -71,16 +73,32 @@ STAGE_SCHEMA = "alloto-desktop-release-stage/v1"
 STAGE_KIND = "alloto-desktop-release-stage"
 SELECTION_SCHEMA = "alloto-desktop-release-selection/v1"
 SELECTION_KIND = "alloto-desktop-release-selection"
+REHEARSAL_DMG_SCHEMA = "alloto-desktop-rehearsal-dmg/v1"
+REHEARSAL_DMG_KIND = "alloto-desktop-rehearsal-dmg"
+ARM_REHEARSAL_ATTEMPT = "macos-arm-rehearsal"
+ARM_REHEARSAL_ARCH = "arm64"
+REHEARSAL_DMG_ARTIFACT = re.compile(
+    r"^desktop-rehearsal-dmg-macos-aarch64-r([1-9][0-9]*)-a([1-9][0-9]*)$"
+)
+ARM_SOURCE_ARTIFACT = re.compile(
+    r"^desktop-native-macos-aarch64-r([1-9][0-9]*)-a([1-9][0-9]*)$"
+)
 
 MACOS_TARGETS = {"macos-aarch64": ("aarch64", "arm64"), "macos-x86_64": ("x86_64", "x86_64")}
+# The exact `native (macos-aarch64)` job is the only cross producer: its thin
+# ARM app is built on the true X64 `macos-15-intel` host. The x86_64 target is
+# native, and no arm64-to-x86_64 or other cross direction is accepted.
+MACOS_ARM_CROSS_HOST = "x86_64"
 WINDOWS_TARGETS = {"windows-x86_64": "x86_64", "windows-aarch64": "aarch64"}
 PACKAGE_ARCH = {"x86_64": "x64", "aarch64": "arm64"}
 TARGETS = (*MACOS_TARGETS, *WINDOWS_TARGETS)
 APP_NAME = "Alloto.app"
 MANIFEST_NAME = "source-manifest.json"
+SLICE_ARCHIVE_NAME = "source-slice.tar"
 EXECUTABLE_REL = "Alloto.app/Contents/MacOS/alloto-desktop"
 APP_IDENTIFIER = "ai.alloto.desktop"
 MAX_INSTALLER_BYTES = 128 * 1024 * 1024
+MAX_REHEARSAL_DMG_BYTES = 256 * 1024 * 1024
 MAX_ARTIFACT_ZIP_BYTES = 512 * 1024 * 1024
 MAX_ARTIFACT_EXTRACT_BYTES = 640 * 1024 * 1024
 MAX_ARTIFACT_MEMBERS = 4096
@@ -230,6 +248,8 @@ def write_json(path: Path, value: dict) -> None:
 
 
 JOB_NAMES = {
+    # These are the workflow's exact job names. The macOS ARM target is still
+    # `native (macos-aarch64)` even when that job runs on the Intel cross host.
     "macos-aarch64": "native (macos-aarch64)",
     "macos-x86_64": "native (macos-x86_64)",
     "windows-x86_64": "native (windows-x86_64)",
@@ -676,6 +696,28 @@ def verify_mac_app(app: Path, expected_arch: str, version: str) -> dict:
     }
 
 
+def validate_macos_producer(producer: dict, *, arch: str, label: str) -> dict:
+    """Accept a native producer or only the exact Intel-to-ARM cross producer."""
+    producer = require_mapping(producer, label)
+    if set(producer) != {"hosted", "native", "arch"}:
+        fail(f"the {label} record has unexpected fields")
+    if producer.get("hosted") is not True:
+        fail(f"the {label} does not prove a hosted producer")
+    producer_arch = require_string(producer, "arch", label)
+    if producer_arch not in ("arm64", "x86_64"):
+        fail(f"the {label} architecture is not a known macOS architecture")
+    native = producer.get("native")
+    if native is True:
+        if producer_arch != arch:
+            fail(f"the {label} native architecture does not match this target")
+    elif native is False:
+        if not (arch == "arm64" and producer_arch == MACOS_ARM_CROSS_HOST):
+            fail(f"the {label} is not the permitted Intel-to-ARM cross build")
+    else:
+        fail(f"the {label} must record native true or false")
+    return producer
+
+
 def validate_source_manifest(data: dict, app_root: Path, *, version: str, ref: str,
                              sha: str, signing_arch: str, origin_main: str) -> dict:
     data = require_mapping(data, "single source manifest")
@@ -699,13 +741,8 @@ def validate_source_manifest(data: dict, app_root: Path, *, version: str, ref: s
     require_run_marker(run, "attempt", "single source run")
     if require_string(run, "arch", "single source run") != signing_arch:
         fail("the source manifest run architecture does not match this target")
-    producer = require_mapping(data.get("producer"), "single source producer")
-    if set(producer) != {"hosted", "native", "arch"}:
-        fail("the source manifest producer record has unexpected fields")
-    if producer.get("hosted") is not True or producer.get("native") is not True:
-        fail("the source manifest does not prove a hosted native producer")
-    if producer.get("arch") != signing_arch:
-        fail("the source manifest producer architecture does not match this target")
+    producer = validate_macos_producer(data.get("producer"), arch=signing_arch,
+                                       label="single source producer")
     build = require_mapping(data.get("build"), "single source build")
     if set(build) != {"origin_main", "secret_free"}:
         fail("the source manifest build record has unexpected fields")
@@ -1125,6 +1162,25 @@ def _download_verified_zip(api: GitHubActionsClient, identity: dict, zip_path: P
     extract_verified_zip(zip_path, destination)
 
 
+def source_slice_archive(slice_dir: Path, meta: dict) -> Path:
+    """Return the literal source-slice.tar whose bytes match the metadata."""
+    archive_meta = require_mapping(meta.get("archive"), "source slice archive")
+    name = require_string(archive_meta, "name", "source slice archive")
+    if name != SLICE_ARCHIVE_NAME:
+        fail(
+            "the source slice archive metadata must name the literal "
+            f"{SLICE_ARCHIVE_NAME!r}, got {name!r}"
+        )
+    archive = require_regular(Path(slice_dir) / name, "source slice archive")
+    expected_digest = require_digest(archive_meta, "sha256", "slice archive")
+    if sha256_file(archive) != expected_digest:
+        fail("the source slice archive digest does not match its metadata")
+    expected_bytes = require_size(archive_meta, "bytes", "slice archive")
+    if archive.stat().st_size != expected_bytes:
+        fail("the source slice archive size does not match its metadata")
+    return archive
+
+
 def verify_source_slice(slice_dir: Path, *, version: str, ref: str, sha: str,
                         signing_arch: str, origin_main: str) -> dict:
     meta = read_json(slice_dir / "slice.json", "slice.json")
@@ -1136,17 +1192,274 @@ def verify_source_slice(slice_dir: Path, *, version: str, ref: str, sha: str,
         fail("the source slice does not match this release")
     if meta.get("arch") != signing_arch:
         fail("the source slice architecture does not match this target")
-    archive = require_regular(slice_dir / meta.get("archive", {}).get("name", ""), "source slice archive")
-    require_digest(meta.get("archive", {}), "sha256", "slice archive")
-    if sha256_file(archive) != meta["archive"]["sha256"]:
-        fail("the source slice archive digest does not match its metadata")
-    if archive.stat().st_size != require_size(meta["archive"], "bytes", "slice archive"):
-        fail("the source slice archive size does not match its metadata")
+    validate_macos_producer(meta.get("producer"), arch=signing_arch,
+                            label="source slice producer")
+    archive = source_slice_archive(slice_dir, meta)
     with tarfile.open(archive, "r:*") as tar:
         names = {_member_parts(member) for member in tar}
     if not any(parts[0] == APP_NAME for parts in names):
         fail("the source slice archive has no Alloto.app")
     return meta
+
+
+def require_arm_cross_producer(producer: dict, label: str) -> dict:
+    """The rehearsal consumes only the exact Intel-to-ARM cross producer."""
+    producer = validate_macos_producer(producer, arch=ARM_REHEARSAL_ARCH, label=label)
+    if producer.get("native") is not False or producer.get("arch") != MACOS_ARM_CROSS_HOST:
+        fail(f"the {label} is not the exact Intel-to-ARM cross producer")
+    return producer
+
+
+def rehearsal_dmg(dmg: Path, app: Path, *, version: str, ref: str, sha: str,
+                  run_id: str, run_attempt: str, producer_arch: str,
+                  native: bool) -> dict:
+    """Record one unsigned ARM DMG companion without signing or mounting it."""
+    validate_context(version=version, ref=ref, sha=sha, run_id=run_id,
+                     run_attempt=run_attempt)
+    dmg = require_regular(Path(dmg), "rehearsal DMG")
+    expected_name = f"Alloto_{version}_aarch64.dmg"
+    if dmg.name != expected_name:
+        fail(f"the rehearsal DMG must be named {expected_name!r}, got {dmg.name!r}")
+    size = dmg.stat().st_size
+    if size <= 0 or size > MAX_REHEARSAL_DMG_BYTES:
+        fail(f"the rehearsal DMG size is out of bounds: {size}")
+    app_record = verify_mac_app(Path(app), ARM_REHEARSAL_ARCH, version)
+    producer = {"hosted": True, "native": native, "arch": producer_arch}
+    require_arm_cross_producer(producer, "rehearsal DMG producer")
+    return {
+        "schema": REHEARSAL_DMG_SCHEMA,
+        "kind": REHEARSAL_DMG_KIND,
+        "repository": REPOSITORY,
+        "version": version,
+        "ref": ref,
+        "sha": sha,
+        "arch": ARM_REHEARSAL_ARCH,
+        "run": {"id": run_id, "attempt": run_attempt, "arch": ARM_REHEARSAL_ARCH},
+        "producer": producer,
+        "app": app_record,
+        "dmg": {
+            "name": expected_name,
+            "sha256": sha256_file(dmg),
+            "bytes": dmg.stat().st_size,
+        },
+    }
+
+
+def verify_rehearsal_dmg(meta: dict, *, version: str, ref: str, sha: str,
+                         run_id: str, attempt: str, dmg_path: Path,
+                         source_app: dict) -> dict:
+    meta = require_mapping(meta, "rehearsal DMG manifest")
+    if set(meta) != {"schema", "kind", "repository", "version", "ref", "sha", "arch",
+                     "run", "producer", "app", "dmg"}:
+        fail("the rehearsal DMG manifest has unexpected fields")
+    if meta.get("schema") != REHEARSAL_DMG_SCHEMA or meta.get("kind") != REHEARSAL_DMG_KIND:
+        fail("the rehearsal DMG manifest has the wrong schema")
+    if meta.get("repository") != REPOSITORY:
+        fail("the rehearsal DMG is not from the reviewed repository")
+    for key, expected in (("version", version), ("ref", ref), ("sha", sha),
+                          ("arch", ARM_REHEARSAL_ARCH)):
+        if meta.get(key) != expected:
+            fail(f"the rehearsal DMG {key} does not match this rehearsal")
+    run = require_mapping(meta.get("run"), "rehearsal DMG run")
+    if set(run) != {"id", "attempt", "arch"}:
+        fail("the rehearsal DMG run record has unexpected fields")
+    if run.get("id") != run_id or run.get("attempt") != attempt:
+        fail("the rehearsal DMG run/attempt does not match its artifact")
+    if run.get("arch") != ARM_REHEARSAL_ARCH:
+        fail("the rehearsal DMG run architecture does not match ARM64")
+    require_arm_cross_producer(meta.get("producer"), "rehearsal DMG producer")
+    app = require_mapping(meta.get("app"), "rehearsal DMG app")
+    if app != source_app:
+        fail("the rehearsal DMG app record does not match the source slice")
+    dmg = require_mapping(meta.get("dmg"), "rehearsal DMG file")
+    if set(dmg) != {"name", "sha256", "bytes"}:
+        fail("the rehearsal DMG file record has unexpected fields")
+    expected_name = f"Alloto_{version}_aarch64.dmg"
+    if dmg.get("name") != expected_name:
+        fail(f"the rehearsal DMG must be named {expected_name!r}")
+    dmg_path = require_regular(Path(dmg_path), "rehearsal DMG")
+    if dmg_path.name != expected_name:
+        fail("the downloaded rehearsal DMG has an unexpected name")
+    if dmg_path.stat().st_size <= 0 or dmg_path.stat().st_size > MAX_REHEARSAL_DMG_BYTES:
+        fail("the downloaded rehearsal DMG size is out of bounds")
+    expected_digest = require_digest(dmg, "sha256", "rehearsal DMG file")
+    expected_bytes = require_size(dmg, "bytes", "rehearsal DMG file")
+    if sha256_file(dmg_path) != expected_digest:
+        fail("the rehearsal DMG digest does not match its manifest")
+    if dmg_path.stat().st_size != expected_bytes:
+        fail("the rehearsal DMG size does not match its manifest")
+    return meta
+
+
+def _rehearsal_rows(artifacts: list[dict], run_id: str) -> tuple[dict, dict]:
+    sources: dict[str, dict] = {}
+    companions: dict[str, dict] = {}
+    for raw in artifacts:
+        row = require_mapping(raw, "GitHub artifact row")
+        name = row.get("name")
+        if not isinstance(name, str):
+            continue
+        for pattern, bucket, label in (
+            (ARM_SOURCE_ARTIFACT, sources, "ARM source slice"),
+            (REHEARSAL_DMG_ARTIFACT, companions, "rehearsal DMG companion"),
+        ):
+            match = pattern.fullmatch(name)
+            if match is None:
+                continue
+            observed_run, attempt = match.groups()
+            if observed_run != run_id:
+                fail(f"the {label} artifact {name} is not from this workflow run")
+            if attempt in bucket:
+                fail(f"multiple {label} artifacts claim attempt {attempt}")
+            bucket[attempt] = row
+            break
+    return sources, companions
+
+
+def _check_rehearsal_repo(repo: Path) -> tuple[Path, Path]:
+    repo = require_directory(Path(repo), "rehearsal repository")
+    stage = repo / "target" / "packager"
+    if stage.exists() or stage.is_symlink():
+        require_directory(stage, "packaging stage root")
+        existing = sorted(path.name for path in stage.glob("macos-*"))
+        if existing:
+            fail(
+                "an existing macOS packaging attempt would confuse the installed smoke: "
+                f"{existing}"
+            )
+    return repo, stage
+
+
+def _prepare_rehearsal_attempt(repo: Path) -> Path:
+    repo, stage = _check_rehearsal_repo(repo)
+    if stage.exists():
+        pass
+    else:
+        target = repo / "target"
+        if target.exists() or target.is_symlink():
+            require_directory(target, "repository target root")
+        else:
+            target.mkdir(mode=0o700)
+        stage.mkdir(mode=0o700)
+    attempt = stage / ARM_REHEARSAL_ATTEMPT
+    require_new(attempt, "rehearsal packaging attempt")
+    attempt.mkdir(mode=0o700)
+    out = attempt / "out"
+    out.mkdir(mode=0o700)
+    return out
+
+
+def stage_arm_rehearsal(repo: Path, download_root: Path, *, version: str, ref: str,
+                        sha: str, run_id: str, api: GitHubActionsClient) -> dict:
+    """Stage one same-attempt ARM source slice and its unsigned DMG companion."""
+    stable_version(version)
+    if COMMIT_RE.fullmatch(sha) is None:
+        fail("sha must be a full lowercase commit SHA")
+    if RUN_MARKER.fullmatch(run_id) is None:
+        fail("run id must be an exact numeric identifier")
+    if ref != "refs/heads/main":
+        fail("the ARM window rehearsal is manual-main only")
+    _check_rehearsal_repo(Path(repo))
+    artifacts = api.list_artifacts(run_id)
+    sources, companions = _rehearsal_rows(artifacts, run_id)
+    attempts = sorted(set(sources) & set(companions), key=int, reverse=True)
+    if not attempts:
+        fail("no same-attempt ARM source slice and DMG companion exist in this run")
+    root = require_new(Path(download_root), "rehearsal download root")
+    root.mkdir(mode=0o700, parents=False, exist_ok=False)
+    attempt_dir: Path | None = None
+    try:
+        for attempt in attempts:
+            try:
+                job = api.prove_job(run_id, attempt, "macos-aarch64")
+            except InputError:
+                # The companion and source may both exist while the producer job
+                # later failed; only a fully successful attempt is acceptable.
+                continue
+            source_row = sources[attempt]
+            companion_row = companions[attempt]
+            source_identity = api.prove_artifact(run_id, source_row["name"],
+                                                 artifacts=artifacts)
+            companion_identity = api.prove_artifact(run_id, companion_row["name"],
+                                                    artifacts=artifacts)
+            source_dir = root / f"source-a{attempt}"
+            companion_dir = root / f"dmg-a{attempt}"
+            _download_verified_zip(api, source_identity,
+                                   root / f".source-a{attempt}.zip", source_dir)
+            _download_verified_zip(api, companion_identity,
+                                   root / f".dmg-a{attempt}.zip", companion_dir)
+            source_meta = verify_source_slice(
+                source_dir, version=version, ref=ref, sha=sha,
+                signing_arch=ARM_REHEARSAL_ARCH, origin_main=sha,
+            )
+            if source_meta.get("run", {}).get("attempt") != attempt:
+                fail("the ARM source slice attempt does not match its artifact name")
+            extracted = root / f"extract-a{attempt}"
+            unpack_slice(source_slice_archive(source_dir, source_meta), extracted)
+            if sha256_file(extracted / MANIFEST_NAME) != require_digest(
+                source_meta, "source_manifest_sha256", "slice.json"
+            ):
+                fail("the ARM source manifest digest does not match its slice metadata")
+            manifest = read_json(extracted / MANIFEST_NAME, "source-manifest.json")
+            manifest = validate_source_manifest(
+                manifest, extracted / APP_NAME, version=version, ref=ref, sha=sha,
+                signing_arch=ARM_REHEARSAL_ARCH, origin_main=sha,
+            )
+            require_arm_cross_producer(source_meta.get("producer"),
+                                       "ARM source slice producer")
+            require_arm_cross_producer(manifest.get("producer"),
+                                       "ARM source manifest producer")
+            if source_meta.get("producer") != manifest.get("producer"):
+                fail("the ARM slice metadata and source manifest producers disagree")
+            run = require_mapping(manifest.get("run"), "source run")
+            if run.get("id") != run_id or run.get("attempt") != attempt:
+                fail("the ARM source manifest run does not match its artifact")
+            companion_path = companion_dir / f"Alloto_{version}_aarch64.dmg"
+            verify_rehearsal_dmg(
+                read_json(companion_dir / "companion.json", "companion.json"),
+                version=version, ref=ref, sha=sha, run_id=run_id, attempt=attempt,
+                dmg_path=companion_path, source_app=manifest["app"],
+            )
+            out = _prepare_rehearsal_attempt(Path(repo))
+            attempt_dir = out.parent
+            shutil.copytree(extracted / APP_NAME, out / APP_NAME, symlinks=False)
+            shutil.copyfile(extracted / MANIFEST_NAME, out / MANIFEST_NAME)
+            shutil.copyfile(companion_path, out / companion_path.name)
+            os.chmod(out / MANIFEST_NAME, 0o600)
+            os.chmod(out / companion_path.name, 0o600)
+            if {entry.name for entry in os.scandir(out)} != {
+                APP_NAME, MANIFEST_NAME, companion_path.name
+            }:
+                fail("the rehearsal packaging output has an unexpected layout")
+            return {
+                "schema": "alloto-desktop-arm-rehearsal-stage/v1",
+                "kind": "alloto-desktop-arm-rehearsal-stage",
+                "version": version,
+                "ref": ref,
+                "sha": sha,
+                "run": {"id": run_id, "attempt": attempt},
+                "job": job,
+                "source": {
+                    "artifact": source_identity["name"],
+                    "artifact_id": source_identity["id"],
+                    "zip_sha256": source_identity["sha256"],
+                },
+                "dmg": {
+                    "artifact": companion_identity["name"],
+                    "artifact_id": companion_identity["id"],
+                    "zip_sha256": companion_identity["sha256"],
+                    "name": companion_path.name,
+                    "sha256": sha256_file(companion_path),
+                    "bytes": companion_path.stat().st_size,
+                },
+                "staged": {"out": str(out)},
+            }
+        fail("no successful same-attempt ARM source slice and DMG companion exist")
+    except BaseException:
+        if attempt_dir is not None:
+            shutil.rmtree(attempt_dir, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def select(root: Path, prefix: str, *, version: str, ref: str, sha: str, run_id: str,
@@ -1366,10 +1679,14 @@ def materialize(selection: Path, *, version: str, ref: str, sha: str, run_id: st
         ):
             fail(f"the {target} source manifest digest does not match its slice metadata")
         manifest = read_json(extracted / MANIFEST_NAME, "source-manifest.json")
-        validate_source_manifest(
+        manifest = validate_source_manifest(
             manifest, extracted / APP_NAME, version=version, ref=ref, sha=sha,
             signing_arch=signing_arch, origin_main=origin_main,
         )
+        # Both records were validated above; they must still name the exact same
+        # native or Intel-to-ARM producer before this slice reaches the sealer.
+        if meta.get("producer") != manifest.get("producer"):
+            fail(f"the {target} slice metadata and source manifest producers disagree")
         run = require_mapping(manifest.get("run"), "source run")
         if run.get("attempt") != candidate.get("attempt") or run.get("id") != run_id:
             fail(f"the {target} source manifest run does not match its artifact")
@@ -1686,6 +2003,8 @@ def command_pack_slice(args: argparse.Namespace) -> int:
             fail("the source manifest version does not match")
         if manifest.get("arch") != args.signing_arch:
             fail("the source manifest architecture does not match")
+        validate_macos_producer(manifest.get("producer"), arch=args.signing_arch,
+                                label="source manifest producer")
         run = require_mapping(manifest.get("run"), "source manifest run")
         if run.get("id") != args.run_id or run.get("attempt") != args.run_attempt:
             fail("the source manifest run/attempt does not match")
@@ -1740,6 +2059,27 @@ def command_build_stage(args: argparse.Namespace) -> int:
 
 def command_verify_stage(args: argparse.Namespace) -> int:
     verify_stage(Path(args.artifact), version=args.version, sha=args.sha, run_id=args.run_id)
+    return 0
+
+
+def command_record_dmg(args: argparse.Namespace) -> int:
+    document = rehearsal_dmg(
+        Path(args.dmg), Path(args.app), version=args.version, ref=args.ref,
+        sha=args.sha, run_id=args.run_id, run_attempt=args.run_attempt,
+        producer_arch=args.producer_arch, native=args.native,
+    )
+    write_json(Path(args.out), document)
+    return 0
+
+
+def command_stage_arm_rehearsal(args: argparse.Namespace) -> int:
+    token = args.github_token or os.environ.get("GITHUB_TOKEN", "")
+    api = GitHubActionsClient(token, repository=REPOSITORY)
+    record = stage_arm_rehearsal(
+        Path(args.repo), Path(args.download_root), version=args.version,
+        ref=args.ref, sha=args.sha, run_id=args.run_id, api=api,
+    )
+    print(json.dumps(record, indent=2, sort_keys=True))
     return 0
 
 
@@ -1834,6 +2174,36 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--sha", required=True)
     verify.add_argument("--run-id", required=True)
     verify.set_defaults(func=command_verify_stage)
+
+    companion = sub.add_parser(
+        "record-dmg", help="record one unsigned ARM DMG companion for the manual smoke"
+    )
+    companion.add_argument("--dmg", required=True)
+    companion.add_argument("--app", required=True)
+    companion.add_argument("--version", required=True)
+    companion.add_argument("--ref", required=True)
+    companion.add_argument("--sha", required=True)
+    companion.add_argument("--run-id", required=True)
+    companion.add_argument("--run-attempt", required=True)
+    companion.add_argument("--producer-arch", choices=("arm64", "x86_64"), required=True)
+    companion.add_argument("--native", action="store_true",
+                           help="record a native producer; omitted means the Intel-to-ARM cross")
+    companion.add_argument("--out", required=True)
+    companion.set_defaults(func=command_record_dmg)
+
+    arm = sub.add_parser(
+        "stage-arm-rehearsal",
+        help="stage the same-attempt ARM source slice and unsigned DMG companion",
+    )
+    arm.add_argument("--repo", required=True)
+    arm.add_argument("--download-root", required=True)
+    arm.add_argument("--version", required=True)
+    arm.add_argument("--ref", required=True)
+    arm.add_argument("--sha", required=True)
+    arm.add_argument("--run-id", required=True)
+    arm.add_argument("--github-token", default=os.environ.get("GITHUB_TOKEN", ""),
+                     help="read-only token for the same-run job/artifact proof")
+    arm.set_defaults(func=command_stage_arm_rehearsal)
 
     plan = sub.add_parser("write-rehearsal-plan", help="write the offline #116 rehearsal plan")
     plan.add_argument("--stage", required=True)

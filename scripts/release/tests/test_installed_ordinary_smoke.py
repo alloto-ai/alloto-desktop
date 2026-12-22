@@ -166,6 +166,29 @@ prove_sandbox_denies_all_loopback "$2" "$profile"
         self.assertEqual(re.findall(r'(?m)^  (check_ordinary_capture_binding|"\$SCREENCAPTURE") ', function),
                          ["check_ordinary_capture_binding", '"$SCREENCAPTURE"', "check_ordinary_capture_binding"] * 2)
 
+    def test_regular_summary_acknowledges_runner_local_queries(self) -> None:
+        function = ordinary_function(SMOKE.read_text(encoding="utf-8"))
+        # Execute only the summary block, never the launch or capture code.
+        summary_block = function.split('  if [ -n "$summary" ]; then', 1)[1].split('\n  echo "ok ', 1)[0]
+        with tempfile.TemporaryDirectory() as root:
+            for variant in ("regular", "test-endpoint"):
+                with self.subTest(variant=variant):
+                    summary = Path(root) / variant
+                    subprocess.run(
+                        ["/bin/bash", "-c", 'if [ -n "$summary" ]; then' + summary_block],
+                        env={"PATH": os.environ["PATH"], "summary": str(summary), "variant": variant},
+                        check=True, timeout=10,
+                    )
+                    report = summary.read_text(encoding="utf-8")
+                    self.assertNotIn("native keychain, or native clipboard is read", report)
+                    if variant == "regular":
+                        self.assertIn("no user personal configs or credentials are provisioned", report)
+                        self.assertIn("may read runner-local preferences", report)
+                        self.assertIn("noninteractively query the runner-local Keychain", report)
+                    else:
+                        self.assertIn("Neither route attaches durable preferences or a credential store", report)
+                        self.assertNotIn("runner-local Keychain", report)
+
     def test_foreground_helper_is_metadata_only(self) -> None:
         text = FOREGROUND.read_text(encoding="utf-8")
         self.assertIn("frontmostApplication", text)

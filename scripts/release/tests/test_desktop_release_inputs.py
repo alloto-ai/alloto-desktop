@@ -88,7 +88,8 @@ def make_app(root: Path, arch: str, version: str = VERSION) -> Path:
 
 def source_manifest(app: Path, arch: str, *, run_id: str = RUN_ID,
                     attempt: str = ATTEMPT, ref: str = REF, sha: str = SHA,
-                    version: str = VERSION, origin_main: str | None = None) -> dict:
+                    version: str = VERSION, origin_main: str | None = None,
+                    producer: dict | None = None) -> dict:
     executable = app / "Contents" / "MacOS" / "alloto-desktop"
     tree = HELPER_MODULE.tree_digest(app)
     return {
@@ -102,7 +103,7 @@ def source_manifest(app: Path, arch: str, *, run_id: str = RUN_ID,
         "version": version,
         "arch": arch,
         "run": {"id": run_id, "attempt": attempt, "arch": arch},
-        "producer": {"hosted": True, "native": True, "arch": arch},
+        "producer": producer or {"hosted": True, "native": True, "arch": arch},
         "build": {"secret_free": True, "origin_main": origin_main or sha},
         "app": {
             "bundle_identifier": "ai.alloto.desktop",
@@ -185,6 +186,73 @@ def write_fake_7z(path: Path, bundled: bytes, *, entries=None, symlink: bool = F
 def make_nsis_installer(path: Path) -> Path:
     path.write_bytes(make_pe(0x14C) + b"nsis-compressed-payload")
     return path
+
+
+class SourceManifestTests(unittest.TestCase):
+    def _validate(self, root: Path, arch: str, producer: dict) -> dict:
+        app = make_app(root, arch)
+        manifest = source_manifest(app, arch, producer=producer)
+        return HELPER_MODULE.validate_source_manifest(
+            manifest, app, version=VERSION, ref=REF, sha=SHA,
+            signing_arch=arch, origin_main=SHA,
+        )
+
+    def test_native_default_and_the_one_arm_cross_producer_are_accepted(self):
+        for arch, producer in (
+            ("arm64", {"hosted": True, "native": True, "arch": "arm64"}),
+            ("x86_64", {"hosted": True, "native": True, "arch": "x86_64"}),
+            ("arm64", {"hosted": True, "native": False, "arch": "x86_64"}),
+        ):
+            with self.subTest(arch=arch, producer=producer), \
+                    tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                document = self._validate(root, arch, producer)
+                self.assertEqual(document["producer"], producer)
+                self.assertEqual(document["arch"], arch)
+
+    def test_forged_or_other_cross_producers_fail_closed(self):
+        cases = {
+            "arm native on intel": ("arm64", {"hosted": True, "native": True,
+                                              "arch": "x86_64"}),
+            "intel native on arm": ("x86_64", {"hosted": True, "native": True,
+                                               "arch": "arm64"}),
+            "arm cross on arm": ("arm64", {"hosted": True, "native": False,
+                                           "arch": "arm64"}),
+            "intel cross": ("x86_64", {"hosted": True, "native": False,
+                                       "arch": "x86_64"}),
+            "unhosted cross": ("arm64", {"hosted": False, "native": False,
+                                         "arch": "x86_64"}),
+            "non-boolean native": ("arm64", {"hosted": True, "native": "yes",
+                                             "arch": "x86_64"}),
+            "unknown producer arch": ("arm64", {"hosted": True, "native": False,
+                                                "arch": "aarch64"}),
+        }
+        for label, (arch, producer) in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as raw:
+                with self.assertRaises(HELPER_MODULE.InputError):
+                    self._validate(Path(raw), arch, producer)
+
+    def test_slice_metadata_rejects_a_forged_producer(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            slice_root = make_slice(root / "slice", "arm64", producer={
+                "hosted": True, "native": True, "arch": "x86_64",
+            })
+            archive = root / "source-slice.tar"
+            HELPER_MODULE.pack_slice(slice_root, archive)
+            meta = json.loads((slice_root / "source-manifest.json").read_text())
+            document = HELPER_MODULE.slice_metadata(
+                slice_root, meta, archive, signing_arch="arm64",
+            )
+            pack = root / "pack"
+            pack.mkdir()
+            shutil.copyfile(archive, pack / "source-slice.tar")
+            write_json(pack / "slice.json", document)
+            with self.assertRaises(HELPER_MODULE.InputError):
+                HELPER_MODULE.verify_source_slice(
+                    pack, version=VERSION, ref=REF, sha=SHA,
+                    signing_arch="arm64", origin_main=SHA,
+                )
 
 
 class SliceTests(unittest.TestCase):
@@ -537,20 +605,25 @@ def write_json(path: Path, value: dict) -> None:
 
 
 def native_artifact(root: Path, target: str, attempt: str, *, run_id: str = RUN_ID,
-                    ref: str = REF, tamper: bool = False) -> Path:
+                    ref: str = REF, tamper: bool = False,
+                    producer: dict | None = None,
+                    slice_producer: dict | None = None) -> Path:
     directory = root / f"desktop-native-{target}-r{run_id}-a{attempt}"
     directory.mkdir(parents=True, exist_ok=True)
     platform, wire_arch = target.split("-", 1)
     if platform == "macos":
         signing_arch = "arm64" if wire_arch == "aarch64" else "x86_64"
         with tempfile.TemporaryDirectory() as raw:
-            slice_root = make_slice(Path(raw) / "slice", signing_arch, attempt=attempt)
+            slice_root = make_slice(Path(raw) / "slice", signing_arch, attempt=attempt,
+                                    producer=producer)
             archive = directory / "source-slice.tar"
             manifest = HELPER_MODULE.pack_slice(slice_root, archive)
             archive_bytes = archive.read_bytes()
             meta = HELPER_MODULE.slice_metadata(
                 slice_root, manifest, archive, signing_arch=signing_arch,
             )
+        if slice_producer is not None:
+            meta["producer"] = slice_producer
         if tamper:
             archive.write_bytes(archive_bytes[:-1])
         else:
@@ -571,7 +644,9 @@ def native_artifact(root: Path, target: str, attempt: str, *, run_id: str = RUN_
 
 
 def build_native_artifacts(root: Path, attempts: tuple[str, ...] = (ATTEMPT,),
-                           *, targets=None, tamper_target: str | None = None):
+                           *, targets=None, tamper_target: str | None = None,
+                           producers: dict[str, dict] | None = None,
+                           slice_producers: dict[str, dict] | None = None):
     targets = tuple(targets or HELPER_MODULE.TARGETS)
     rows: list[dict] = []
     zips: dict[int, bytes] = {}
@@ -581,6 +656,8 @@ def build_native_artifacts(root: Path, attempts: tuple[str, ...] = (ATTEMPT,),
             directory = native_artifact(
                 root / attempt, target, attempt,
                 tamper=(target == tamper_target),
+                producer=(producers or {}).get(target),
+                slice_producer=(slice_producers or {}).get(target),
             )
             data = make_zip_bytes(directory)
             row = artifact_row(directory.name, artifact_id, data)
@@ -588,6 +665,338 @@ def build_native_artifacts(root: Path, attempts: tuple[str, ...] = (ATTEMPT,),
             zips[artifact_id] = data
             artifact_id += 1
     return rows, zips
+
+
+MANUAL_REF = "refs/heads/main"
+ARM_CROSS = {"hosted": True, "native": False, "arch": "x86_64"}
+
+
+def arm_rehearsal_dirs(root: Path, attempt: str, *, version: str = VERSION,
+                       ref: str = MANUAL_REF,
+                       source_producer: dict | None = None,
+                       companion_producer: dict | None = None,
+                       tamper_dmg: bool = False,
+                       app_tamper: str | None = None) -> tuple[Path, Path]:
+    """Inert same-attempt ARM source slice plus unsigned DMG companion."""
+    base = root / attempt
+    source_dir = base / f"desktop-native-macos-aarch64-r{RUN_ID}-a{attempt}"
+    companion_dir = base / f"desktop-rehearsal-dmg-macos-aarch64-r{RUN_ID}-a{attempt}"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    companion_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as raw:
+        slice_root = make_slice(
+            Path(raw) / "slice", "arm64", attempt=attempt, ref=ref,
+            producer=source_producer or ARM_CROSS,
+        )
+        archive = source_dir / "source-slice.tar"
+        manifest = HELPER_MODULE.pack_slice(slice_root, archive)
+        meta = HELPER_MODULE.slice_metadata(
+            slice_root, manifest, archive, signing_arch="arm64",
+        )
+        write_json(source_dir / "slice.json", meta)
+        dmg = companion_dir / f"Alloto_{version}_aarch64.dmg"
+        dmg.write_bytes(f"unsigned-arm-dmg-fixture-{attempt}".encode())
+        document = HELPER_MODULE.rehearsal_dmg(
+            dmg, slice_root / HELPER_MODULE.APP_NAME, version=version, ref=ref,
+            sha=SHA, run_id=RUN_ID, run_attempt=attempt,
+            producer_arch=ARM_CROSS["arch"], native=ARM_CROSS["native"],
+        )
+        if companion_producer is not None:
+            document["producer"] = companion_producer
+        if app_tamper is not None:
+            document["app"] = dict(document["app"], tree_sha256=app_tamper)
+        write_json(companion_dir / "companion.json", document)
+        if tamper_dmg:
+            dmg.write_bytes(b"tampered-arm-dmg")
+    return source_dir, companion_dir
+
+
+def add_artifact(rows: list[dict], zips: dict[int, bytes], directory: Path,
+                 artifact_id: int) -> None:
+    data = make_zip_bytes(directory)
+    rows.append(artifact_row(directory.name, artifact_id, data))
+    zips[artifact_id] = data
+
+
+class ArmRehearsalTests(unittest.TestCase):
+    def stage(self, root: Path, rows: list[dict], zips: dict[int, bytes], *,
+              failed_jobs: set[tuple[str, str]] | None = None):
+        repo = root / "repo"
+        repo.mkdir()
+        api = ScriptedGitHub(rows, zips, failed_jobs=failed_jobs or set())
+        record = HELPER_MODULE.stage_arm_rehearsal(
+            repo, root / "downloads", version=VERSION, ref=MANUAL_REF, sha=SHA,
+            run_id=RUN_ID, api=api,
+        )
+        return record, repo
+
+    def test_record_dmg_rejects_native_arm_companion(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            slice_root = make_slice(root / "slice", "arm64")
+            dmg = root / f"Alloto_{VERSION}_aarch64.dmg"
+            dmg.write_bytes(b"unsigned-arm-dmg")
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "exact Intel-to-ARM cross producer"
+            ):
+                HELPER_MODULE.rehearsal_dmg(
+                    dmg, slice_root / HELPER_MODULE.APP_NAME, version=VERSION,
+                    ref=MANUAL_REF, sha=SHA, run_id=RUN_ID, run_attempt=ATTEMPT,
+                    producer_arch="arm64", native=True,
+                )
+
+    def test_record_dmg_cli_writes_the_exact_unsigned_companion(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            slice_root = make_slice(root / "slice", "arm64", ref=MANUAL_REF)
+            dmg = root / f"Alloto_{VERSION}_aarch64.dmg"
+            dmg.write_bytes(b"unsigned-arm-dmg")
+            out = root / "companion.json"
+            result = subprocess.run(
+                [
+                    sys.executable, "-B", str(HELPER), "record-dmg",
+                    "--dmg", str(dmg),
+                    "--app", str(slice_root / HELPER_MODULE.APP_NAME),
+                    "--version", VERSION,
+                    "--ref", MANUAL_REF,
+                    "--sha", SHA,
+                    "--run-id", RUN_ID,
+                    "--run-attempt", ATTEMPT,
+                    "--producer-arch", "x86_64",
+                    "--out", str(out),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            document = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(document["schema"], HELPER_MODULE.REHEARSAL_DMG_SCHEMA)
+            self.assertEqual(document["producer"], ARM_CROSS)
+            self.assertEqual(document["dmg"]["sha256"], sha256(dmg))
+            self.assertEqual(document["dmg"]["bytes"], dmg.stat().st_size)
+
+    def test_stage_uses_the_exact_authenticated_same_attempt_artifacts(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            source, companion = arm_rehearsal_dirs(root, ATTEMPT)
+            add_artifact(rows, zips, source, 5001)
+            add_artifact(rows, zips, companion, 5002)
+            record, repo = self.stage(root, rows, zips)
+            out = repo / "target" / "packager" / HELPER_MODULE.ARM_REHEARSAL_ATTEMPT / "out"
+            self.assertEqual(
+                {entry.name for entry in os.scandir(out)},
+                {HELPER_MODULE.APP_NAME, HELPER_MODULE.MANIFEST_NAME,
+                 f"Alloto_{VERSION}_aarch64.dmg"},
+            )
+            self.assertEqual(record["run"]["attempt"], ATTEMPT)
+            self.assertEqual(record["source"]["artifact_id"], 5001)
+            self.assertEqual(record["dmg"]["artifact_id"], 5002)
+            self.assertEqual(record["source"]["zip_sha256"], sha256_bytes(zips[5001]))
+            self.assertEqual(record["dmg"]["zip_sha256"], sha256_bytes(zips[5002]))
+            dmg = out / f"Alloto_{VERSION}_aarch64.dmg"
+            self.assertEqual(record["dmg"]["sha256"], sha256(dmg))
+            self.assertEqual(record["dmg"]["bytes"], dmg.stat().st_size)
+            self.assertEqual(stat.S_IMODE((out / HELPER_MODULE.MANIFEST_NAME).stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(dmg.stat().st_mode), 0o600)
+            executable = out / HELPER_MODULE.APP_NAME / "Contents" / "MacOS" / "alloto-desktop"
+            self.assertTrue(os.access(executable, os.X_OK))
+            staged_manifest = json.loads(
+                (out / HELPER_MODULE.MANIFEST_NAME).read_text(encoding="utf-8")
+            )
+            companion_manifest = json.loads(
+                (companion / "companion.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(staged_manifest["app"], companion_manifest["app"])
+
+    def _source_with_manifest(self, root: Path):
+        source, companion = arm_rehearsal_dirs(root, ATTEMPT)
+        return source, companion, source / "slice.json"
+
+    def test_stage_rejects_a_differently_named_archive_even_with_a_valid_digest(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source, companion, manifest_path = self._source_with_manifest(root)
+            original = source / HELPER_MODULE.SLICE_ARCHIVE_NAME
+            other = source / "payload.tar"
+            shutil.copyfile(original, other)
+            meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            meta["archive"] = {
+                "name": other.name,
+                "sha256": sha256(other),
+                "bytes": other.stat().st_size,
+            }
+            manifest_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            add_artifact(rows, zips, source, 6001)
+            add_artifact(rows, zips, companion, 6002)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "literal 'source-slice.tar'"
+            ):
+                self.stage(root, rows, zips)
+
+    def test_stage_rejects_metadata_for_a_different_archive_body(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source, companion, manifest_path = self._source_with_manifest(root)
+            other = source / "payload.tar"
+            other.write_bytes(b"not-the-referenced-source-slice")
+            meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            meta["archive"]["sha256"] = sha256(other)
+            meta["archive"]["bytes"] = other.stat().st_size
+            manifest_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            add_artifact(rows, zips, source, 6101)
+            add_artifact(rows, zips, companion, 6102)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "source slice archive digest"
+            ):
+                self.stage(root, rows, zips)
+
+    def test_stage_rejects_an_archive_path_escape(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source, companion, manifest_path = self._source_with_manifest(root)
+            outside = source.parent / "payload.tar"
+            shutil.copyfile(source / HELPER_MODULE.SLICE_ARCHIVE_NAME, outside)
+            meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            meta["archive"] = {
+                "name": "../payload.tar",
+                "sha256": sha256(outside),
+                "bytes": outside.stat().st_size,
+            }
+            manifest_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            add_artifact(rows, zips, source, 6201)
+            add_artifact(rows, zips, companion, 6202)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "literal 'source-slice.tar'"
+            ):
+                self.stage(root, rows, zips)
+
+    def test_stage_reuses_the_highest_attempt_that_has_both_artifacts(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            source_one, companion_one = arm_rehearsal_dirs(root, "1")
+            add_artifact(rows, zips, source_one, 5101)
+            add_artifact(rows, zips, companion_one, 5102)
+            source_two, _ = arm_rehearsal_dirs(root, "2")
+            add_artifact(rows, zips, source_two, 5201)
+            record, _ = self.stage(root, rows, zips)
+            self.assertEqual(record["run"]["attempt"], "1")
+            self.assertEqual(record["source"]["artifact_id"], 5101)
+
+    def test_stage_reuses_a_lower_attempt_when_the_higher_job_failed(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            for attempt, first_id in (("1", 5301), ("2", 5401)):
+                source, companion = arm_rehearsal_dirs(root, attempt)
+                add_artifact(rows, zips, source, first_id)
+                add_artifact(rows, zips, companion, first_id + 1)
+            record, _ = self.stage(
+                root, rows, zips, failed_jobs={("macos-aarch64", "2")}
+            )
+            self.assertEqual(record["run"]["attempt"], "1")
+
+    def test_stage_fails_without_a_same_attempt_pair(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            source, _ = arm_rehearsal_dirs(root, "1")
+            add_artifact(rows, zips, source, 5501)
+            _, companion = arm_rehearsal_dirs(root, "2")
+            add_artifact(rows, zips, companion, 5502)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "no same-attempt"
+            ):
+                self.stage(root, rows, zips)
+
+    def test_stage_rejects_a_tampered_dmg_or_a_forged_app_record(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            source, companion = arm_rehearsal_dirs(root, ATTEMPT, tamper_dmg=True)
+            add_artifact(rows, zips, source, 5601)
+            add_artifact(rows, zips, companion, 5602)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "rehearsal DMG digest"
+            ):
+                self.stage(root, rows, zips)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            source, companion = arm_rehearsal_dirs(
+                root, ATTEMPT, app_tamper="b" * 64
+            )
+            add_artifact(rows, zips, source, 5701)
+            add_artifact(rows, zips, companion, 5702)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "app record does not match"
+            ):
+                self.stage(root, rows, zips)
+
+    def test_stage_rejects_a_native_or_foreign_arm_producer(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            source, companion = arm_rehearsal_dirs(
+                root, ATTEMPT,
+                source_producer={"hosted": True, "native": True, "arch": "arm64"},
+            )
+            add_artifact(rows, zips, source, 5801)
+            add_artifact(rows, zips, companion, 5802)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "exact Intel-to-ARM cross producer"
+            ):
+                self.stage(root, rows, zips)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            source, companion = arm_rehearsal_dirs(
+                root, ATTEMPT,
+                companion_producer={"hosted": True, "native": True, "arch": "arm64"},
+            )
+            add_artifact(rows, zips, source, 5901)
+            add_artifact(rows, zips, companion, 5902)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "exact Intel-to-ARM cross producer"
+            ):
+                self.stage(root, rows, zips)
+
+    def test_stage_refuses_an_existing_macos_attempt_and_non_main_ref(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            repo = root / "repo"
+            (repo / "target" / "packager" / "macos-other").mkdir(parents=True)
+            api = ScriptedGitHub([], {})
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "would confuse the installed smoke"
+            ):
+                HELPER_MODULE.stage_arm_rehearsal(
+                    repo, root / "downloads", version=VERSION, ref=MANUAL_REF,
+                    sha=SHA, run_id=RUN_ID, api=api,
+                )
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "manual-main only"
+            ):
+                HELPER_MODULE.stage_arm_rehearsal(
+                    root / "repo", root / "downloads", version=VERSION, ref=REF,
+                    sha=SHA, run_id=RUN_ID, api=ScriptedGitHub([], {}),
+                )
 
 
 class SelectionTests(unittest.TestCase):
@@ -652,6 +1061,20 @@ class SelectionTests(unittest.TestCase):
                 HELPER_MODULE.select(
                     root / "downloaded", "desktop-native", version=VERSION, ref=REF, sha=SHA,
                     run_id=RUN_ID, out=root / "selection.json", api=api,
+                )
+
+    def test_select_rejects_forged_cross_provenance(self):
+        forged = {"hosted": True, "native": False, "arch": "x86_64"}
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows, zips = build_native_artifacts(
+                root / "src", (ATTEMPT,), producers={"macos-x86_64": forged},
+            )
+            with self.assertRaises(HELPER_MODULE.InputError):
+                HELPER_MODULE.select(
+                    root / "downloaded", "desktop-native", version=VERSION, ref=REF,
+                    sha=SHA, run_id=RUN_ID, out=root / "selection.json",
+                    api=ScriptedGitHub(rows, zips),
                 )
 
     def test_select_rejects_a_different_run(self):
@@ -914,6 +1337,59 @@ class EndToEndTests(unittest.TestCase):
                 "archive_sha256": sha256(archive),
             })
         return sealed
+
+    def test_materialize_accepts_the_arm_cross_producer_and_keeps_the_arm_target(self):
+        cross = {"hosted": True, "native": False, "arch": "x86_64"}
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            rows, zips = build_native_artifacts(
+                root / "src", (ATTEMPT,), producers={"macos-aarch64": cross},
+            )
+            selection = root / "selection.json"
+            HELPER_MODULE.select(
+                root / "downloaded", "desktop-native", version=VERSION, ref=REF,
+                sha=SHA, run_id=RUN_ID, out=selection,
+                api=ScriptedGitHub(rows, zips),
+            )
+            source = root / "source"
+            HELPER_MODULE.materialize(
+                selection, version=VERSION, ref=REF, sha=SHA, run_id=RUN_ID,
+                origin_main=SHA, mac_out=source, windows_out=root / "windows",
+            )
+            manifest = json.loads(
+                (source / "arm64" / "source-manifest.json").read_text())
+            self.assertEqual(manifest["producer"], cross)
+            self.assertEqual(manifest["arch"], "arm64")
+            self.assertEqual(manifest["run"]["arch"], "arm64")
+            self.assertEqual(manifest["app"]["architectures"], "arm64")
+
+    def test_materialize_rejects_disagreeing_valid_producers(self):
+        native = {"hosted": True, "native": True, "arch": "arm64"}
+        cross = {"hosted": True, "native": False, "arch": "x86_64"}
+        for label, manifest_producer, slice_producer in (
+            ("slice native, manifest cross", cross, native),
+            ("slice cross, manifest native", native, cross),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                rows, zips = build_native_artifacts(
+                    root / "src", (ATTEMPT,),
+                    producers={"macos-aarch64": manifest_producer},
+                    slice_producers={"macos-aarch64": slice_producer},
+                )
+                selection = root / "selection.json"
+                HELPER_MODULE.select(
+                    root / "downloaded", "desktop-native", version=VERSION, ref=REF,
+                    sha=SHA, run_id=RUN_ID, out=selection,
+                    api=ScriptedGitHub(rows, zips),
+                )
+                with self.assertRaisesRegex(
+                        HELPER_MODULE.InputError, "producers disagree"):
+                    HELPER_MODULE.materialize(
+                        selection, version=VERSION, ref=REF, sha=SHA,
+                        run_id=RUN_ID, origin_main=SHA,
+                        mac_out=root / "source", windows_out=root / "windows",
+                    )
 
     def test_materialize_build_stage_verify_and_rehearse(self):
         with tempfile.TemporaryDirectory() as raw:
