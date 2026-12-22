@@ -32,9 +32,12 @@
 //! their own Mac. It requires `R` to be the exact canonical synthetic root that
 //! the environment already proves, uses the fixed literal `127.0.0.1:47654`
 //! endpoint with the private #74 fixture, and ignores the hosted markers and
-//! `ALLOTO_TEST_ENDPOINT_PORT` entirely. A bad argument or environment exits
-//! before any inventory, key, preference, credential-store, or network access;
-//! the zero-argument and production launches are unchanged.
+//! `ALLOTO_TEST_ENDPOINT_PORT` entirely. The window reads the one fixture key
+//! from `R/loopback-fixture.json` (private, regular, no link) and refuses any
+//! other key before a request or store, so a real key on the clipboard is
+//! never sent. A bad argument or environment exits before any inventory, key,
+//! preference, credential-store, or network access; the zero-argument and
+//! production launches are unchanged.
 //!
 //! The production launch opens the setup handoff: a validated
 //! `configure_validated` or `undo` call routes the key-bound catalog and the
@@ -75,18 +78,28 @@ enum ModelRoute {
 /// The single read-only model request used by the ordinary launch.
 struct ModelValidator {
     route: ModelRoute,
+    /// Manual acceptance window only: the one fixture key read from the
+    /// validated synthetic root's private fixture record. Every other launch,
+    /// including the hosted test-endpoint launch and production, leaves this
+    /// `None` and is unchanged.
+    #[cfg(feature = "test-endpoint")]
+    manual_key: Option<Vec<u8>>,
 }
 
 impl ModelValidator {
     fn production() -> Self {
         Self {
             route: ModelRoute::Production,
+            #[cfg(feature = "test-endpoint")]
+            manual_key: None,
         }
     }
 
     fn disabled() -> Self {
         Self {
             route: ModelRoute::Disabled,
+            #[cfg(feature = "test-endpoint")]
+            manual_key: None,
         }
     }
 
@@ -94,10 +107,33 @@ impl ModelValidator {
     fn loopback(endpoint: model_api::Endpoint) -> Self {
         Self {
             route: ModelRoute::Loopback(endpoint),
+            #[cfg(feature = "test-endpoint")]
+            manual_key: None,
+        }
+    }
+
+    /// The manual acceptance window's validator: the literal loopback route,
+    /// gated by the one fixture key from the validated synthetic root. Any
+    /// other key is refused before the transport is called, so no request or
+    /// store happens and the input is never echoed.
+    #[cfg(feature = "test-endpoint")]
+    fn loopback_gated(endpoint: model_api::Endpoint, expected: Vec<u8>) -> Self {
+        Self {
+            route: ModelRoute::Loopback(endpoint),
+            manual_key: Some(expected),
         }
     }
 
     fn fetch(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        #[cfg(feature = "test-endpoint")]
+        if let Some(expected) = &self.manual_key
+            && !constant_time_eq(key.expose().as_bytes(), expected)
+        {
+            return Err(map_models_issue(model_api::Issue::new(
+                model_api::ErrorCode::InvalidKey,
+                "The manual window accepts only its synthetic fixture key.",
+            )));
+        }
         let key = model_api::ApiKey::parse(key.expose()).map_err(map_models_issue)?;
         let catalog = match &self.route {
             ModelRoute::Production => model_api::fetch_models(&key).map_err(map_models_issue),
@@ -138,6 +174,19 @@ impl KeyValidator for ModelValidator {
     fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         self.fetch(key)
     }
+}
+
+/// Compare the exact fixture key without an early exit on the first differing
+/// byte. The length still contributes to the result; no input is logged.
+#[cfg(feature = "test-endpoint")]
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        difference |= usize::from(a ^ b);
+    }
+    difference == 0
 }
 
 /// Map the transport's stable codes onto the UI contract. No message, endpoint,
@@ -581,6 +630,28 @@ impl OrdinaryCore {
         Ok(Self {
             detection: Some(detection),
             validator: Arc::new(ModelValidator::loopback(endpoint)),
+            routes: Arc::new(PublicSetupRoutes),
+            inventory: None,
+            setup_writes_enabled: true,
+            hosted_root: Some(root),
+        })
+    }
+
+    /// The manual acceptance launch: the validated hosted endpoint plus the
+    /// single fixture key from the proven synthetic root. The validator
+    /// refuses every other key before any request, and the setup routes keep
+    /// the hosted-root recheck before every mutation.
+    #[cfg(feature = "test-endpoint")]
+    fn with_validated_hosted_manual_endpoint(
+        detection: Detection,
+        port: u16,
+        root: alloto_core::setup::hosted::HostedRoot,
+        fixture_key: Vec<u8>,
+    ) -> Result<Self, Issue> {
+        let endpoint = model_api::Endpoint::test_loopback(port).map_err(map_models_issue)?;
+        Ok(Self {
+            detection: Some(detection),
+            validator: Arc::new(ModelValidator::loopback_gated(endpoint, fixture_key)),
             routes: Arc::new(PublicSetupRoutes),
             inventory: None,
             setup_writes_enabled: true,
@@ -1124,22 +1195,71 @@ fn session_for_core(core: OrdinaryCore, language: Language) -> UiSession {
         .with_key_entry(Arc::new(super::credentials::SessionOnlyCredentials))
 }
 
+/// Read the one fixture key the manual window accepts from the validated
+/// synthetic root's private fixture record. The file must be a regular,
+/// non-symlink file owned by the same account as the proven root, mode 0600 on
+/// Unix, and bounded; any failure refuses the launch before inventory, store,
+/// or network. The value never comes from argv or the environment and is never
+/// logged.
+#[cfg(feature = "test-endpoint")]
+fn read_manual_fixture_key(root: &std::path::Path) -> Result<Vec<u8>, Issue> {
+    const MAX_FIXTURE_BYTES: u64 = 4096;
+    let refused = || Issue::new(ErrorCode::UnsafePath);
+    let path = root.join("loopback-fixture.json");
+    let metadata = std::fs::symlink_metadata(&path).map_err(|_| refused())?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_FIXTURE_BYTES {
+        return Err(refused());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root_metadata = std::fs::symlink_metadata(root).map_err(|_| refused())?;
+        if !root_metadata.file_type().is_dir()
+            || metadata.uid() != root_metadata.uid()
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err(refused());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    let text = std::fs::read_to_string(&path).map_err(|_| refused())?;
+    let document: serde_json::Value = serde_json::from_str(&text).map_err(|_| refused())?;
+    let key = document
+        .get("api_key")
+        .and_then(serde_json::Value::as_str)
+        .filter(|key| {
+            !key.is_empty() && key.len() <= 512 && key.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .ok_or_else(refused)?;
+    Ok(key.as_bytes().to_vec())
+}
+
 /// Build the manual acceptance window for one explicit synthetic root.
 ///
 /// This is the only manual entry point. The shared Core proof of the exact
-/// canonical root and its environment runs first; a missing, redirected, or
-/// mismatched root returns an error so the caller exits before any install
-/// inventory read, key read, durable preference or credential store, or
-/// network request. Nothing falls back to Production or to the hosted marker
-/// launch. A valid root keeps the ordinary GUI and setup paths: real install
+/// canonical root and its environment runs first, then the one fixture key is
+/// read from that root's private fixture record; a missing, redirected,
+/// mismatched, or keyless root returns an error so the caller exits before any
+/// install inventory read, key entry, durable preference or credential store,
+/// or network request. Nothing falls back to Production or to the hosted marker
+/// launch. The validator refuses every key other than that exact fixture key
+/// before any request, so a real key pasted from the clipboard is never sent
+/// or kept. A valid root keeps the ordinary GUI and setup paths: real install
 /// detection, the ordinary setup routes, the hosted-root recheck before every
 /// mutation, the session-only credential store, and no preference provider.
 #[cfg(feature = "test-endpoint")]
 pub fn manual_window_session(root: &std::path::Path) -> Result<UiSession, Issue> {
     let root =
         alloto_core::setup::hosted::HostedRoot::validate_at(root).map_err(map_setup_issue)?;
+    let fixture_key = read_manual_fixture_key(root.root())?;
     let detection = current_detection();
-    let core = OrdinaryCore::with_validated_hosted_endpoint(detection, MANUAL_WINDOW_PORT, root)?;
+    let core = OrdinaryCore::with_validated_hosted_manual_endpoint(
+        detection,
+        MANUAL_WINDOW_PORT,
+        root,
+        fixture_key,
+    )?;
     Ok(session_for_core(core, detect_system_language()))
 }
 
@@ -2457,5 +2577,81 @@ mod tests {
             session.key_entry_can_test(),
             "loopback Test remains available without persistence"
         );
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn manual_validator_refuses_a_non_fixture_key_before_any_request() {
+        assert!(constant_time_eq(b"fixture-key", b"fixture-key"));
+        assert!(!constant_time_eq(b"fixture-key", b"real-key"));
+        assert!(!constant_time_eq(b"fixture", b"fixture-key"));
+        let endpoint =
+            model_api::Endpoint::test_loopback(MANUAL_WINDOW_PORT).expect("loopback endpoint");
+        let validator = ModelValidator::loopback_gated(endpoint, b"fixture-key".to_vec());
+        for candidate in [
+            "final-api-key-not-the-fixture-0000000000000000",
+            "fixture-key ",
+            "",
+        ] {
+            // The gate runs before the transport, so this cannot make a
+            // request even though the loopback fixture is not running.
+            let error = match validator.fetch(&ApiKey::new(candidate)) {
+                Ok(_) => panic!("a non-fixture key must be refused"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code, ErrorCode::InvalidKey);
+        }
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn manual_fixture_key_requires_the_private_regular_record() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "alloto-manual-fixture-key-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).expect("create temp root");
+        let path = root.join("loopback-fixture.json");
+        std::fs::write(&path, "{\"api_key\":\"fixture-key\"}").expect("write fixture key");
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert_eq!(
+            read_manual_fixture_key(&root).expect("private fixture key"),
+            b"fixture-key".to_vec()
+        );
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+            assert_eq!(
+                read_manual_fixture_key(&root)
+                    .expect_err("a group-readable fixture record is refused")
+                    .code,
+                ErrorCode::UnsafePath
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+            std::fs::remove_file(&path).expect("remove fixture");
+            let target = root.join("target.json");
+            std::fs::write(&target, "{\"api_key\":\"fixture-key\"}").expect("write target");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+            std::os::unix::fs::symlink(&target, &path).expect("symlink");
+            assert_eq!(
+                read_manual_fixture_key(&root)
+                    .expect_err("a symlinked fixture record is refused")
+                    .code,
+                ErrorCode::UnsafePath
+            );
+            std::fs::remove_file(&path).expect("remove symlink");
+        }
+        std::fs::write(&path, "{\"api_key\":\"\"}").expect("write empty key");
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(read_manual_fixture_key(&root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

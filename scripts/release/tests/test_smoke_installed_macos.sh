@@ -228,12 +228,7 @@ set -euo pipefail
 [ "$#" -eq 1 ] || exit 1
 cat "$1"
 FAKE_LOCAL_STRINGS
-cat >"$work/local-bin/pbcopy" <<'FAKE_LOCAL_PBCOPY'
-#!/usr/bin/env bash
-set -euo pipefail
-cat >/dev/null
-FAKE_LOCAL_PBCOPY
-chmod +x "$work/local-bin/strings" "$work/local-bin/pbcopy"
+chmod +x "$work/local-bin/strings"
 cp "$script" "$local_repo/scripts/release/smoke-installed-macos.sh"
 cp "$repo_root/scripts/client-verification/loopback_server.py" "$local_repo/scripts/client-verification/"
 printf '%s\n' 'pub const MANUAL_WINDOW_PORT: u16 = 47654;' \
@@ -249,7 +244,7 @@ chmod +x "$local_repo/target/debug/alloto-desktop"
 local_temp=$(cd "$work/local-temp" && pwd -P)
 if (
   unset GITHUB_ACTIONS
-  TMPDIR="$local_temp" STRINGS="$work/local-bin/strings" PBCOPY="$work/local-bin/pbcopy" \
+  TMPDIR="$local_temp" STRINGS="$work/local-bin/strings" \
     bash "$local_repo/scripts/release/smoke-installed-macos.sh" \
     --mode local-window-setup --manual-binary "$local_repo/target/debug/alloto-desktop"
 ) >"$work/manual-lane.txt" 2>&1; then
@@ -264,6 +259,20 @@ for candidate in "$local_temp"/alloto-installed-smoke-*; do
   manual_root=$candidate
 done
 [ -n "$manual_root" ] || fail "the manual lane left no synthetic root"
+lane_key=$(read_fixture_field "$manual_root/loopback-fixture.json" api_key)
+[ -n "$lane_key" ] || fail "the fixture did not publish a key for the manual lane"
+grep -qF 'Temporary fixture key (copy it before clicking Paste):' "$work/manual-lane.txt" ||
+  fail "the manual lane did not print the temporary fixture key instruction"
+grep -qF "$lane_key" "$work/manual-lane.txt" ||
+  fail "the manual lane did not print the temporary fixture key"
+[ "$(wc -l <"$manual_root/home/launch-argv.txt" | tr -d ' ')" = "2" ] ||
+  fail "the manual lane passed more than the opt-in and the root to the app"
+if grep -qF "$lane_key" "$manual_root/home/launch-argv.txt"; then
+  fail "the manual lane passed the fixture key in argv"
+fi
+if grep -qF "$lane_key" "$manual_root/home/launch-env.txt"; then
+  fail "the manual lane passed the fixture key in the app environment"
+fi
 grep -qx -- '--manual-synthetic-home' "$manual_root/home/launch-argv.txt" ||
   fail "the manual lane did not pass the manual opt-in"
 [ "$(sed -n '2p' "$manual_root/home/launch-argv.txt")" = "$manual_root" ] ||

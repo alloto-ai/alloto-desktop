@@ -44,15 +44,18 @@
 # there; they never carry the result.
 #
 # The `local-window-setup` mode is the manual, non-hosted acceptance lane for a
-# person at the keyboard. It builds the checked worktree with the explicit
-# `test-endpoint` feature, starts the same private #74 fixture on the fixed
-# literal loopback port, seeds one owned synthetic root under the system
+# person at the keyboard. It takes a checked-worktree executable built with the
+# explicit `test-endpoint` feature, starts the same private #74 fixture on the
+# fixed literal loopback port, seeds one owned synthetic root under the system
 # temporary directory, and launches the ordinary window with
-# `--manual-synthetic-home R`. The person clicks Paste -> Test key -> Clients ->
-# select Claude Code and Codex -> Configure selected -> Undo; this script only
-# waits for the authenticated Models request, the parsed managed fields, and
-# the restored bytes and modes. It reads no real home, Keychain, preference
-# store, or client file, and it refuses GitHub-hosted markers.
+# `--manual-synthetic-home R`. The person copies the printed temporary fixture
+# key and clicks Paste -> Test key -> Clients -> select Claude Code and Codex ->
+# Configure selected -> Undo (wait for the UI result) -> close the window
+# normally. The script never touches the clipboard or closes the window on
+# success; it waits for the authenticated Models request and the parsed managed
+# fields, then rechecks the restored bytes and modes after the normal exit. It
+# reads no real home, Keychain, preference store, or client file, and it refuses
+# GitHub-hosted markers.
 #
 # The run root stays under RUNNER_TEMP for inspection; it contains the installed
 # app, the isolated HOME/XDG/TMPDIR roots, and the probe logs. The screenshot is
@@ -77,6 +80,9 @@ TEST_ENDPOINT_MARKER=ALLOTO_TEST_ENDPOINT_PORT
 # lane reads that constant from the checked source before it starts the fixture.
 LOCAL_WINDOW_PORT=47654
 MANUAL_HOME_ARG=--manual-synthetic-home
+# After Configure is proven, the user clicks Undo and closes the window; the
+# lane waits this long for that normal exit before failing (cleanup only then).
+LOCAL_EXIT_TIMEOUT=900
 MOUNTED=0
 APP_PID=""
 MOUNT_POINT=""
@@ -133,20 +139,24 @@ Modes:
             the original bytes and mode. Screenshots and OCR only locate
             controls; the result rests on those file facts.
   local-window-setup
-            The manual, non-hosted lane. Builds the checked worktree with the
-            explicit test-endpoint feature, starts the private #74 fixture on
-            the fixed 127.0.0.1:47654 port, seeds one owned private synthetic
-            root (Claude settings, Codex config and auth, two discovery stubs),
-            and launches the ordinary window with --manual-synthetic-home.
-            It puts only the synthetic fixture key on the pasteboard, so
-            Paste cannot pick up a real key. You then click Paste ->
-            Test key -> Clients -> tick Claude Code and Codex ->
-            Configure selected -> wait for the check -> Undo. The
-            script waits for the authenticated Models request, the parsed
-            managed fields with unrelated values preserved and mode 600, then
-            the exact original bytes and modes. It refuses GitHub markers and
-            never touches the real home, Keychain, preferences, or client
-            files.
+            The manual, non-hosted lane. Takes a checked-worktree executable
+            built with the explicit test-endpoint feature, starts the private
+            #74 fixture on the fixed 127.0.0.1:47654 port, seeds one owned
+            private synthetic root (Claude settings, Codex config and auth,
+            two discovery stubs), and launches the ordinary window with
+            --manual-synthetic-home. It never touches the clipboard: it prints
+            only the temporary fixture key for you to copy. The window refuses
+            every key other than the exact fixture key recorded in the private
+            root before any request or store. You click Paste -> Test key ->
+            Clients -> tick Claude Code and Codex -> Configure selected ->
+            wait for the check -> Undo (wait for the UI Undo result) -> close
+            the window normally. The script waits for the authenticated Models
+            request, parses the managed files (Codex TOML with tomllib) with
+            unrelated values preserved and mode 600, then after the normal
+            exit rechecks the exact original bytes and modes and the restored
+            (or originally absent) auth file. It requires Python 3.11+ for
+            tomllib, refuses GitHub markers, and never touches the real home,
+            Keychain, preferences, or client files.
 
 Only the DMG variant a mode launches is accepted (the regular
 Alloto_<version>_aarch64.dmg or Alloto_<version>_aarch64-test-endpoint.dmg), and
@@ -1713,29 +1723,37 @@ TOML
   done
 }
 
-# Wait for the three phases in order. Success requires the fixture's
-# authenticated request, both parsed managed files, and then the exact original
-# bytes and modes; the process must stay alive throughout. A key value is never
-# printed, and a closure or timeout fails instead of claiming a pass.
-wait_for_local_phases() {
-  local home=$1 origin=$2 key=$3 model=$4 evidence=$5 originals=$6 pid=$7
-  "$PYTHON" -I -B - "$home" "$origin" "$key" "$model" "$evidence" "$originals" "$pid" <<'PY'
+# One embedded monitor drives the manual lane and its offline self-checks:
+#   phases (default)    wait for the authenticated Models request, then both
+#                       configured client files; the window must stay alive.
+#   check-restored      after the app exits normally, require the exact original
+#                       bytes and modes, the original absence/restoration of
+#                       Codex auth, and no leftover sibling in .codex.
+#   probe-configured / probe-restored are non-waiting modes for offline tests.
+# The Codex TOML is parsed with the standard tomllib, so a nested counterfeit
+# `openai_base_url`/`model` or a missing preserved `[model_providers.keep]` key
+# fails. The expected key is read from the private fixture record inside the
+# validated root, never from argv, and is never printed.
+local_monitor() {
+  local mode=$1 home=$2 origin=$3 model=$4 evidence=$5 originals=$6 pid=$7
+  "$PYTHON" -I -B - "$home" "$origin" "$model" "$evidence" "$originals" "$pid" "$mode" <<'PY'
 import json
 import os
 import stat
 import sys
 import time
+import tomllib
 
-home, origin, key, model, evidence_path, originals, pid = sys.argv[1:8]
+home, origin, model, evidence_path, originals, pid, mode = sys.argv[1:8]
 settings = os.path.join(home, ".claude", "settings.json")
 codex_config = os.path.join(home, ".codex", "config.toml")
 codex_auth = os.path.join(home, ".codex", "auth.json")
 original_settings = os.path.join(originals, "claude-settings.json")
 original_config = os.path.join(originals, "codex-config.toml")
 original_auth = os.path.join(originals, "codex-auth.json")
+fixture_config = os.path.join(os.path.dirname(evidence_path), "loopback-fixture.json")
 MODEL_TIMEOUT = 900
 CONFIGURE_TIMEOUT = 900
-UNDO_TIMEOUT = 900
 
 
 def alive():
@@ -1753,6 +1771,31 @@ def private(path):
         return stat.S_IMODE(os.stat(path).st_mode) == 0o600
     except OSError:
         return False
+
+
+def load_fixture_key():
+    try:
+        with open(fixture_config, encoding="utf-8") as stream:
+            key = json.load(stream)["api_key"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SystemExit("FAIL: the private fixture record has no usable key")
+    if not isinstance(key, str) or not key or len(key) > 512:
+        raise SystemExit("FAIL: the private fixture record has no usable key")
+    return key
+
+
+key = load_fixture_key()
+
+
+def same_bytes(current, original):
+    try:
+        with open(current, "rb") as stream:
+            now = stream.read()
+        with open(original, "rb") as stream:
+            before = stream.read()
+    except OSError:
+        return False
+    return now == before
 
 
 def models_requests():
@@ -1797,43 +1840,61 @@ def codex_configured():
     if not (private(codex_config) and private(codex_auth)):
         return False
     try:
+        with open(codex_config, "rb") as stream:
+            document = tomllib.load(stream)
+        # tomllib parses structure only, so the unrelated comment preservation
+        # is checked separately from the parsed top-level fields and table.
         with open(codex_config, encoding="utf-8") as stream:
-            lines = stream.read().splitlines()
+            comment = "# synthetic local acceptance fixture" in stream.read()
         with open(codex_auth, encoding="utf-8") as stream:
             auth = json.load(stream)
-    except (OSError, ValueError):
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
         return False
-
-    def top_level(name):
-        prefix = name + " = "
-        return [line[len(prefix):] for line in lines if line.startswith(prefix)]
-
     return (
-        top_level("openai_base_url") == [json.dumps(origin + "/v1")]
-        and top_level("model") == [json.dumps(model)]
-        and "# synthetic local acceptance fixture" in lines
-        and 'approval_policy = "on-request"' in lines
-        and "[model_providers.keep]" in lines
+        isinstance(document, dict)
+        and document.get("openai_base_url") == origin + "/v1"
+        and document.get("model") == model
+        and document.get("approval_policy") == "on-request"
+        and document.get("model_providers") == {
+            "keep": {"name": "Keep", "base_url": "https://keep.example/v1"}
+        }
+        and comment
         and auth == {"OPENAI_API_KEY": key}
     )
 
 
 def restored():
-    if not (private(settings) and private(codex_config) and private(codex_auth)):
+    if not (private(settings) and private(codex_config)):
         return False
     for current, original in ((settings, original_settings),
-                              (codex_config, original_config),
-                              (codex_auth, original_auth)):
-        try:
-            with open(current, "rb") as stream:
-                now = stream.read()
-            with open(original, "rb") as stream:
-                before = stream.read()
-        except OSError:
+                              (codex_config, original_config)):
+        if not same_bytes(current, original):
             return False
-        if now != before:
+    # The seeded auth file must be restored byte-for-byte; if a run had no
+    # original auth, undo must leave it absent instead.
+    auth_original = os.path.lexists(original_auth)
+    if auth_original:
+        if not (private(codex_auth) and same_bytes(codex_auth, original_auth)):
             return False
-    return True
+    elif os.path.lexists(codex_auth):
+        return False
+    try:
+        entries = set(os.listdir(os.path.dirname(codex_config)))
+    except OSError:
+        return False
+    expected = {"config.toml"} | ({"auth.json"} if auth_original else set())
+    return entries == expected
+
+
+if mode == "probe-configured":
+    raise SystemExit(0 if (claude_configured() and codex_configured()) else 1)
+if mode == "probe-restored":
+    raise SystemExit(0 if restored() else 1)
+if mode == "check-restored":
+    if not restored():
+        raise SystemExit("FAIL: the original bytes and modes were not restored after normal exit")
+    print("PHASE ok: both clients restored the exact original bytes and modes after normal exit", flush=True)
+    raise SystemExit(0)
 
 
 def wait(label, check, seconds):
@@ -1850,15 +1911,12 @@ def wait(label, check, seconds):
 
 if not alive():
     raise SystemExit("FAIL: the window closed before any phase ran")
-wait("authenticated Models request (Paste, then Test key)", lambda: models_requests() >= 1, MODEL_TIMEOUT)
+wait("authenticated Models request from the exact fixture key (Paste, then Test key)",
+     lambda: models_requests() >= 1, MODEL_TIMEOUT)
 print("PHASE ok: the fixture recorded an authenticated GET /v1/models for the synthetic key", flush=True)
 wait("configure (Clients, tick Claude Code and Codex, Configure selected)",
      lambda: claude_configured() and codex_configured(), CONFIGURE_TIMEOUT)
-print("PHASE ok: both managed files parsed with unrelated values preserved and mode 600", flush=True)
-wait("undo (Undo)", restored, UNDO_TIMEOUT)
-print("PHASE ok: both clients restored the exact original bytes and modes", flush=True)
-if not alive():
-    raise SystemExit("FAIL: the window closed before the run could be reported")
+print("PHASE ok: both managed files parsed (TOML via tomllib), unrelated values preserved, mode 600", flush=True)
 PY
 }
 
@@ -1871,6 +1929,8 @@ run_local_window_setup() {
   [ "${GITHUB_ACTIONS:-}" != "true" ] ||
     fail "local-window-setup refuses GitHub-hosted markers; it is not CI evidence"
   [ "$(uname -s)" = "Darwin" ] || fail "local-window-setup requires macOS"
+  "$PYTHON" -I -B -c 'import tomllib' >/dev/null 2>&1 ||
+    fail "local-window-setup requires python3 with the standard tomllib module (Python 3.11+)"
 
   local source_port
   source_port=$(sed -n 's/^pub const MANUAL_WINDOW_PORT: u16 = \([0-9][0-9]*\);$/\1/p' \
@@ -1935,11 +1995,10 @@ run_local_window_setup() {
     "RUNNER_TEMP=$parent"
   )
   echo "Launching the built ordinary window with the clean synthetic environment"
-  # The window's Paste button reads the general pasteboard. Put only the
-  # synthetic fixture key there so a real key on the pasteboard cannot be
-  # mistaken for this run's key. The value is the fixture's public constant.
-  printf '%s' "$key" | "$PBCOPY" ||
-    fail "could not place the synthetic fixture key on the pasteboard"
+  # The clipboard is never overwritten. Print only the fixture's temporary
+  # key; the manual validator accepts no other key, so a real key pasted by
+  # mistake is refused before any request or store and is never logged.
+  printf '\nTemporary fixture key (copy it before clicking Paste):\n%s\n\n' "$key"
   (
     exec env -i "${launch_env[@]}" "$binary" "$MANUAL_HOME_ARG" "$root"
   ) >"$out_log" 2>"$err_log" &
@@ -1951,37 +2010,56 @@ run_local_window_setup() {
   cat <<EOF
 
 The ordinary window is open. In this order, using the visible buttons:
-  1. Paste            (the synthetic fixture key is already on your clipboard)
+  1. Copy the temporary fixture key printed above, then click Paste
   2. Test key         (wait until the key is accepted)
   3. Clients
   4. tick Claude Code and Codex
   5. Configure selected (wait for both per-client checks to finish)
-  6. Undo
+  6. Undo             (wait for the UI Undo result)
+  7. Close the window normally (Command-Q or close the last window)
 
-This script waits for the authenticated Models request, then the managed
-settings, then the exact restored bytes and modes. Do not close the window
-before Undo completes. Synthetic root: $root
+This script waits for the authenticated Models request and the parsed managed
+settings while you configure. It never closes the window for you. After you
+click Undo and the window exits normally, it rechecks the original bytes and
+modes and the auth file. Synthetic root: $root
 EOF
 
-  wait_for_local_phases "$home" "$origin" "$key" "$model" "$evidence" "$originals" "$APP_PID" ||
+  local_monitor phases "$home" "$origin" "$model" "$evidence" "$originals" "$APP_PID" ||
     fail "the manual window phases did not complete; synthetic root retained at $root"
-  kill -0 "$APP_PID" 2>/dev/null ||
-    fail "the window closed before the run could be reported"
+  cat <<'EOF'
+
+Configure is verified. Click Undo now, wait for the UI to show the Undo result,
+then close the window normally (Command-Q, or close the last window).
+EOF
+
+  local waited=0 exit_status=0
+  while kill -0 "$APP_PID" 2>/dev/null; do
+    if [ "$waited" -ge "$LOCAL_EXIT_TIMEOUT" ]; then
+      fail "timed out waiting for the window to close after Undo; no success is claimed"
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  set +e
+  wait "$APP_PID"
+  exit_status=$?
+  set -e
+  APP_PID=""
+  [ "$exit_status" -eq 0 ] ||
+    fail "the window exited abnormally (status $exit_status); failed, no success is claimed"
+  local_monitor check-restored "$home" "$origin" "$model" "$evidence" "$originals" "" ||
+    fail "the window exited before Undo restored both original client files; not executed or failed, no success is claimed"
   echo "Observed manual window build sha256: $digest"
   echo "Observed fixture requests: $(read_fixture_evidence_count "$evidence") redacted row(s)"
-
-  kill "$APP_PID" 2>/dev/null || true
-  wait "$APP_PID" 2>/dev/null || true
-  APP_PID=""
   stop_loopback_fixture "$root"
   [ "$(digest_file "$binary")" = "$digest" ] ||
     fail "the built executable digest changed during the run"
 
   echo "ok    the manual window tested the synthetic key against the fixed loopback fixture,"
-  echo "      configured Claude Code and Codex under the synthetic root, and Undo restored"
-  echo "      the exact original bytes and modes; no real Keychain, preference store, client"
-  echo "      file, production endpoint, GitHub marker, upload, or publication was used"
-  echo "      synthetic root retained for inspection: $root"
+  echo "      configured Claude Code and Codex under the synthetic root, Undo restored the exact"
+  echo "      original bytes and modes after the window exited normally; no real Keychain,"
+  echo "      preference store, client file, production endpoint, GitHub marker, upload, or"
+  echo "      publication was used; synthetic root retained for inspection: $root"
 }
 
 write_summary() {

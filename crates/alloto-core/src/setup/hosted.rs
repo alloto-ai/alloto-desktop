@@ -83,12 +83,15 @@ impl HostedRoot {
     /// The manual `test-endpoint` window accepts `--manual-synthetic-home R`
     /// from the person running it. The argument must be the exact canonical
     /// root that the process environment and filesystem already prove, so a
-    /// second path cannot select a different home. Nothing is created, read
-    /// outside the proven layout, or mutated.
+    /// second path cannot select a different home. The comparison is on the
+    /// raw `OsStr` bytes: `Path` equality normalizes an interior `.` or a
+    /// repeated/trailing slash, so it would accept a spelling that is not the
+    /// canonical proof. Nothing is created, read outside the proven layout, or
+    /// mutated.
     pub fn validate_at(root: &Path) -> Result<Self, Issue> {
         let argument = exact_root_argument(root)?;
         let validated = Self::validate()?;
-        if validated.root != argument {
+        if validated.root.as_os_str() != argument.as_os_str() {
             return Err(refused(
                 "The manual synthetic home is not the validated hosted root.",
             ));
@@ -236,7 +239,10 @@ impl HostedRoot {
 
 /// Require the explicit root argument to be absolute, free of `.`/`..`, and
 /// already canonical (so no symlink component can stand in for the proven
-/// root). The argument itself is never echoed into an issue.
+/// root). The raw `OsStr` bytes must equal the canonical path's bytes: `Path`
+/// equality would normalize an interior `.`, a repeated slash, or a trailing
+/// slash and accept a different spelling of the root. The argument itself is
+/// never echoed into an issue.
 fn exact_root_argument(root: &Path) -> Result<PathBuf, Issue> {
     if !root.is_absolute() {
         return Err(refused(
@@ -254,7 +260,7 @@ fn exact_root_argument(root: &Path) -> Result<PathBuf, Issue> {
         }
     }
     let canonical = std::fs::canonicalize(root).map_err(|error| Issue::io(root, &error))?;
-    if canonical != root {
+    if canonical.as_os_str() != root.as_os_str() {
         return Err(refused(
             "The manual synthetic home must be its own canonical path.",
         ));
@@ -493,17 +499,38 @@ mod tests {
                 "{refused:?} must be refused"
             );
         }
-        assert!(
-            exact_root_argument(Path::new("/runner/./alloto-installed-smoke-Ab12cd")).is_err(),
-            "a non-canonical root argument must be refused"
-        );
-
         let canonical = std::fs::canonicalize(std::env::temp_dir())
             .expect("the system temporary directory is canonicalizable");
         assert_eq!(
             exact_root_argument(&canonical).expect("a canonical directory is accepted"),
             canonical
         );
+
+        // These spellings exist and canonicalize to `canonical`, but they are
+        // not the exact raw OsStr path. `Path` equality would treat them as
+        // equal (it normalizes `.` and repeated/trailing slashes), so the
+        // raw-byte comparison is what refuses them.
+        let dotted = canonical.join(".");
+        let mut trailing = canonical.as_os_str().to_os_string();
+        trailing.push("/");
+        #[cfg(unix)]
+        let repeated = {
+            let text = canonical.to_string_lossy();
+            let mut raw = OsString::from("/");
+            raw.push(text.trim_start_matches('/').replacen('/', "//", 1));
+            PathBuf::from(raw)
+        };
+        #[cfg(not(unix))]
+        let repeated = canonical.join(".");
+        for variant in [dotted, PathBuf::from(trailing), repeated] {
+            assert_eq!(
+                exact_root_argument(&variant)
+                    .expect_err("a non-raw-canonical spelling is refused")
+                    .code,
+                ErrorCode::UnsafePath,
+                "{variant:?} must be refused even though it resolves to the same directory"
+            );
+        }
     }
 
     #[test]

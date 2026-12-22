@@ -7,6 +7,7 @@ and only read repository text.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -289,7 +290,20 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
         self.assertIn("refuses GitHub-hosted markers", lane)
         self.assertIn("--manual-binary is required", text)
         self.assertIn('"$MANUAL_HOME_ARG" "$root"', lane)
-        self.assertIn('printf \'%s\' "$key" | "$PBCOPY"', lane)
+        self.assertIn("Temporary fixture key (copy it before clicking Paste):", lane)
+        self.assertNotIn("PBCOPY", lane, "the lane must not overwrite the clipboard")
+        self.assertNotIn("pbcopy", lane)
+        self.assertIn('local_monitor phases "$home" "$origin" "$model" "$evidence" "$originals" "$APP_PID"', lane)
+        self.assertIn("local_monitor check-restored", lane)
+        self.assertIn('local_monitor check-restored "$home" "$origin" "$model" "$evidence" "$originals" ""', lane)
+        self.assertNotIn('local_monitor phases "$home" "$origin" "$key"', lane)
+        # No kill of the app after Configure; the window must exit normally and
+        # only failure cleanup may stop the scoped PID.
+        self.assertNotIn('kill "$APP_PID"', lane)
+        self.assertIn('while kill -0 "$APP_PID" 2>/dev/null; do', lane)
+        self.assertIn("the window exited abnormally", lane)
+        self.assertIn("not executed or failed", lane)
+        self.assertIn('import tomllib', text)
         for label in ("Paste", "Test key", "Clients", "Configure selected", "Undo"):
             self.assertIn(label, lane)
         self.assertIn('"RUNNER_TEMP=$parent"', lane)
@@ -297,6 +311,121 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
         self.assertNotIn("GITHUB_ACTIONS=true", lane)
         self.assertNotIn("RUNNER_ENVIRONMENT=", lane)
         self.assertNotIn("RUNNER_ARCH=", lane)
+
+    def _local_monitor_source(self) -> str:
+        text = SMOKE.read_text(encoding="utf-8")
+        start = text.index("local_monitor()")
+        py_start = text.index("<<'PY'", start) + len("<<'PY'\n")
+        py_end = text.index("\nPY\n", py_start)
+        return text[py_start:py_end]
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib requires Python 3.11+")
+    def test_manual_monitor_parses_codex_toml_and_rejects_counterfeits(self) -> None:
+        source = self._local_monitor_source()
+        self.assertIn("tomllib.load", source)
+        key = "fixture-key-for-monitor-test"
+        origin = "http://127.0.0.1:47654"
+        model = "alloto-loopback-fixture-model"
+        originals = {
+            "claude-settings.json": '{"env":{"KEEP":"original"},"permissions":{"allow":["Read"]}}\n',
+            "codex-config.toml": (
+                "# synthetic local acceptance fixture\n"
+                'model = "gpt-5"\n'
+                'approval_policy = "on-request"\n\n'
+                "[model_providers.keep]\n"
+                'name = "Keep"\n'
+                'base_url = "https://keep.example/v1"\n'
+            ),
+            "codex-auth.json": '{"OPENAI_API_KEY":"placeholder"}\n',
+        }
+        good_config = (
+            "# synthetic local acceptance fixture\n"
+            f'model = "{model}"\n'
+            f'openai_base_url = "{origin}/v1"\n'
+            'approval_policy = "on-request"\n\n'
+            "[model_providers.keep]\n"
+            'name = "Keep"\n'
+            'base_url = "https://keep.example/v1"\n'
+        )
+        good_claude = json.dumps({
+            "env": {
+                "KEEP": "original",
+                "ANTHROPIC_BASE_URL": origin,
+                "ANTHROPIC_AUTH_TOKEN": key,
+                "ALLOTO_MANAGED": "1",
+            },
+            "permissions": {"allow": ["Read"]},
+        })
+        good_auth = json.dumps({"OPENAI_API_KEY": key}) + "\n"
+
+        def run_probe(mode: str, config: str, auth: str, claude=good_claude) -> subprocess.CompletedProcess:
+            with tempfile.TemporaryDirectory(prefix="alloto-manual-probe-") as temp:
+                root = Path(temp)
+                home = root / "home"
+                (home / ".claude").mkdir(parents=True)
+                (home / ".codex").mkdir()
+                original_dir = root / "originals"
+                original_dir.mkdir()
+                for name, content in originals.items():
+                    path = original_dir / name
+                    path.write_text(content, encoding="utf-8")
+                    os.chmod(path, 0o600)
+                safe = [
+                    (home / ".claude/settings.json", claude),
+                    (home / ".codex/config.toml", config),
+                    (home / ".codex/auth.json", auth),
+                ]
+                for path, content in safe:
+                    path.write_text(content, encoding="utf-8")
+                    os.chmod(path, 0o600)
+                (root / "loopback-fixture.json").write_text(
+                    json.dumps({"api_key": key, "model": model}), encoding="utf-8"
+                )
+                evidence = root / "loopback-evidence.json"
+                evidence.write_text('{"loopback_only": true, "requests": []}', encoding="utf-8")
+                return subprocess.run(
+                    [
+                        sys.executable, "-B", "-c", source,
+                        str(home), origin, model, str(evidence),
+                        str(original_dir), "1", mode,
+                    ],
+                    capture_output=True, text=True, timeout=30,
+                )
+
+        self.assertEqual(run_probe("probe-configured", good_config, good_auth).returncode, 0)
+        # A nested `openai_base_url` under the preserved table must not stand in
+        # for the true top-level managed field (the old line search accepted it).
+        nested = (
+            "# synthetic local acceptance fixture\n"
+            f'model = "{model}"\n'
+            'approval_policy = "on-request"\n\n'
+            "[model_providers.keep]\n"
+            'name = "Keep"\n'
+            'base_url = "https://keep.example/v1"\n'
+            f'openai_base_url = "{origin}/v1"\n'
+        )
+        self.assertEqual(run_probe("probe-configured", nested, good_auth).returncode, 1)
+        # Removed preserved key in model_providers.keep fails.
+        removed = good_config.replace('name = "Keep"\n', "")
+        self.assertEqual(run_probe("probe-configured", removed, good_auth).returncode, 1)
+        # Changed auth fixture semantics fails.
+        self.assertEqual(
+            run_probe("probe-configured", good_config, '{"OPENAI_API_KEY":"other"}\n').returncode,
+            1,
+        )
+        # Restored probe requires original bytes and modes (the synthetic good
+        # state is configured, not restored).
+        self.assertEqual(run_probe("probe-restored", good_config, good_auth).returncode, 1)
+        self.assertEqual(run_probe("probe-restored", originals["codex-config.toml"], good_auth, claude=originals["claude-settings.json"]).returncode, 1)
+        self.assertEqual(
+            run_probe(
+                "probe-restored",
+                originals["codex-config.toml"],
+                originals["codex-auth.json"],
+                claude=originals["claude-settings.json"],
+            ).returncode,
+            0,
+        )
 
     def test_packaging_switch_builds_only_the_feature_package(self) -> None:
         checker = CHECKER.read_text(encoding="utf-8")
