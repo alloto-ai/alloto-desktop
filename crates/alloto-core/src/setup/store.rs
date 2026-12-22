@@ -643,7 +643,10 @@ impl Store {
                 let name = backup.file_name().and_then(|n| n.to_str());
                 name.is_some_and(|name| name.strip_prefix("official-").is_some_and(valid_id))
                     && item.backup_parents.last().is_some_and(|last| {
-                        Path::new(&last.path) == backup.parent().unwrap_or(Path::new(""))
+                        fsops::same_path(
+                            Path::new(&last.path),
+                            backup.parent().unwrap_or(Path::new("")),
+                        )
                     })
                     && backup_components_valid(
                         &self.backups_dir(),
@@ -693,7 +696,7 @@ impl Store {
             || file
                 .displacement_parents
                 .last()
-                .is_none_or(|last| Path::new(&last.path) != directory)
+                .is_none_or(|last| !fsops::same_path(Path::new(&last.path), directory))
         {
             return Err(recovery());
         }
@@ -782,6 +785,11 @@ impl Store {
             super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
             fsops::ensure_private_dirs(&directory)?;
             fsops::protect_directory(&directory);
+            // Windows cannot chmod an existing directory. Prove that every
+            // state directory is owner-only before a record or journal byte is
+            // written; an inherited ACL is refused, never widened or relaxed.
+            #[cfg(windows)]
+            fsops::verify_private_directory(&directory)?;
         }
         Ok(())
     }
@@ -1117,6 +1125,8 @@ impl Store {
             .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
         bytes.push(b'\n');
         super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &self.journal_path())?;
+        #[cfg(windows)]
+        fsops::verify_private_directory(&self.root)?;
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -1124,9 +1134,27 @@ impl Store {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Inspect the final entry itself rather than following a swapped
+            // reparse point into another journal.
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
         let mut file = options
             .open(self.journal_path())
             .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+        #[cfg(windows)]
+        if super::paths::is_link(
+            &file
+                .metadata()
+                .map_err(|error| Issue::io(&self.journal_path(), &error))?,
+        ) {
+            return Err(Issue::code(ErrorCode::UnsafePath)
+                .at_path(self.journal_path().display().to_string()));
+        }
         file.write_all(&bytes)
             .map_err(|error| Issue::io(&self.journal_path(), &error))?;
         file.sync_all()
@@ -3405,7 +3433,7 @@ mod validation_tests {
     /// On a platform without the pinned-parent primitives, rollback must refuse
     /// before touching anything: a structured fail-closed error, the target
     /// bytes unchanged, and no displacement or restore sibling created.
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     #[test]
     fn rollback_refuses_before_modifying_files_on_an_unsupported_platform() {
         let temp = test_tempdir();
@@ -3777,5 +3805,32 @@ mod validation_tests {
 
         std::fs::write(&config, b"later user edit").unwrap();
         assert!(!client_files_terminal(&record, Some(auth.as_path())).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn state_directories_are_created_private_and_inherited_ones_are_refused() {
+        let temp = test_tempdir();
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", temp.path(), &state, Platform::Windows);
+        let store = Store::for_context(&context);
+        store.ensure_dirs().unwrap();
+        for directory in [
+            state.clone(),
+            state.join("targets"),
+            state.join("backups"),
+            state.join("history"),
+            state.join("locks"),
+        ] {
+            fsops::verify_private_directory(&directory).unwrap();
+        }
+
+        let inherited = temp.path().join("inherited-state");
+        std::fs::create_dir(&inherited).unwrap();
+        let code = Store::new(&inherited).ensure_dirs().unwrap_err().code;
+        assert!(matches!(
+            code,
+            ErrorCode::UnsafePath | ErrorCode::PermissionDenied
+        ));
     }
 }

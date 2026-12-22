@@ -1,36 +1,112 @@
+//! Windows transaction backend.
+//!
+//! Windows has no `openat`/`renameat`. This module opens the directory chain
+//! from the local volume device with `NtOpenFile` relative to the previous
+//! handle, refuses every reparse point, and then performs all creates, opens,
+//! deletes and renames relative to the retained directory handles. A rename is
+//! `SetFileInformationByHandle(FILE_RENAME_INFO)` on the opened source handle,
+//! with the destination directory supplied as the root, so neither the source
+//! nor the destination is re-resolved by path between the proof and the move.
+//!
+//! New stages and the private rollback directory carry a protected, single-ACE
+//! DACL for the current user. Every proof reads the owner and DACL from the
+//! same handle used for the operation, and refuses inherited or writable ACEs
+//! that would let another principal change the object.
+
+use std::ffi::{OsStr, c_void};
 use std::fs::File;
-use std::os::windows::{
-    ffi::OsStrExt,
-    io::{AsRawHandle, FromRawHandle},
+use std::io::{self, Read};
+use std::mem::{offset_of, size_of};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtFlushBuffersFile, NtOpenFile,
 };
-use std::path::{Component, Path, Prefix};
-use std::ptr::null_mut;
-
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
-    Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
-    },
-    Security::{
-        ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-        GetSecurityDescriptorControl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    },
-    Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, GetDriveTypeW,
-        GetVolumeInformationByHandleW, READ_CONTROL,
-    },
-    System::{
-        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, FILE_PERSISTENT_ACLS},
-        Threading::{GetCurrentProcess, OpenProcessToken},
-        WindowsProgramming::DRIVE_FIXED,
-    },
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED,
+    ERROR_SHARING_VIOLATION, GENERIC_ALL, GENERIC_WRITE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE,
+    OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_INVALID_DEVICE_REQUEST, STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY,
+    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SHARING_VIOLATION,
+    STATUS_SUCCESS, UNICODE_STRING,
 };
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+    GetSecurityDescriptorControl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+    TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinCreatorOwnerSid,
+    WinLocalSystemSid,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DELETE_CHILD, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_READ_EA, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileDispositionInfo,
+    FileDispositionInfoEx, FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle,
+    GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+    WRITE_DAC, WRITE_OWNER,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
-use super::{ErrorCode, Issue};
+use super::{CapturedRead, DirectoryIdentity, ErrorCode, FileIdentity, Issue, ObjectIdentity};
 
-struct Local(*mut std::ffi::c_void);
+// No public constant is exported by windows-sys for this access mask.
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const OBJECT_INHERIT_ACE: u8 = 0x01;
+const CONTAINER_INHERIT_ACE: u8 = 0x02;
+const INHERIT_ONLY_ACE: u8 = 0x08;
+const FILE_GENERIC_WRITE_MASK: u32 = 0x0012_0116;
+const WRITE_ACCESS_MASK: u32 = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_ADD_FILE
+    | FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_WRITE
+    | GENERIC_ALL
+    | FILE_GENERIC_WRITE_MASK;
+
+const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+const DIR_OPTIONS: u32 =
+    FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+const FILE_OPTIONS: u32 =
+    FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+const FILE_READ_WRITE: u32 = FILE_READ_DATA
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_READ_ATTRIBUTES
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_READ_EA
+    | FILE_WRITE_EA
+    | READ_CONTROL
+    | SYNCHRONIZE
+    | DELETE;
+const FILE_READ: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+const FILE_METADATA: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+
+struct Local(*mut c_void);
 impl Drop for Local {
     fn drop(&mut self) {
         unsafe {
@@ -39,34 +115,25 @@ impl Drop for Local {
     }
 }
 
-pub(super) fn create(path: &Path) -> Result<File, Issue> {
-    let denied = || {
-        Issue::new(
-            ErrorCode::PermissionDenied,
-            "Cannot prove owner-only ACLs on this filesystem.",
-        )
-        .at_path(path.display().to_string())
-    };
-    let mut components = path.components();
-    let root = match components.next() {
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
-        {
-            let mut root: Vec<_> = prefix.as_os_str().encode_wide().collect();
-            root.extend([b'\\' as u16, 0]);
-            root
-        }
-        _ => return Err(denied()),
-    };
-    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
-        return Err(denied());
-    }
+/// The current process user's SID. The SID points into `buffer`, so it is
+/// derived on demand rather than cached as a pointer across moves.
+struct UserSid {
+    buffer: [usize; 32],
+}
 
+impl UserSid {
+    fn sid(&self) -> PSID {
+        // SAFETY: `buffer` is pointer-aligned and was filled by
+        // GetTokenInformation(TokenUser) before this value was constructed.
+        unsafe { (*self.buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+}
+
+fn current_user_sid() -> Result<UserSid, Issue> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(denied());
+        return Err(denied("The process user could not be read."));
     }
-    // Pointer-aligned storage for TOKEN_USER and its maximum-size SID.
     let mut buffer = [0usize; 32];
     let mut needed = 0;
     let queried = unsafe {
@@ -82,19 +149,457 @@ pub(super) fn create(path: &Path) -> Result<File, Issue> {
         CloseHandle(token);
     }
     if queried == 0 {
-        return Err(denied());
+        return Err(denied("The process user could not be read."));
     }
-    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    Ok(UserSid { buffer })
+}
+
+fn denied(message: &str) -> Issue {
+    Issue::new(ErrorCode::PermissionDenied, message)
+}
+
+fn security_denied(path: &Path) -> Issue {
+    Issue::new(
+        ErrorCode::UnsafePath,
+        "The object is not provably private to its owner.",
+    )
+    .at_path(path.display().to_string())
+}
+
+fn unsafe_path(path: &Path) -> Issue {
+    Issue::new(
+        ErrorCode::UnsafePath,
+        "A link or non-directory is not allowed in a client path.",
+    )
+    .at_path(path.display().to_string())
+}
+
+fn status_issue(path: &Path, status: NTSTATUS) -> Issue {
+    let raw = unsafe { RtlNtStatusToDosError(status) };
+    let code = match status {
+        STATUS_FILE_IS_A_DIRECTORY | STATUS_NOT_A_DIRECTORY | STATUS_REPARSE_POINT_ENCOUNTERED => {
+            ErrorCode::UnsafePath
+        }
+        STATUS_SHARING_VIOLATION => ErrorCode::FileBusy,
+        _ => match raw {
+            ERROR_SHARING_VIOLATION => ErrorCode::FileBusy,
+            ERROR_ACCESS_DENIED => ErrorCode::PermissionDenied,
+            _ => ErrorCode::PermissionDenied,
+        },
+    };
+    Issue::new(code, io::Error::from_raw_os_error(raw as i32).to_string())
+        .at_path(path.display().to_string())
+}
+
+fn rename_issue(path: &Path, error: &io::Error) -> Issue {
+    let code = match error.raw_os_error() {
+        Some(raw) if raw == ERROR_ALREADY_EXISTS as i32 || raw == ERROR_FILE_EXISTS as i32 => {
+            ErrorCode::Conflict
+        }
+        Some(raw) if raw == ERROR_SHARING_VIOLATION as i32 => ErrorCode::FileBusy,
+        Some(raw) if raw == ERROR_ACCESS_DENIED as i32 => ErrorCode::PermissionDenied,
+        Some(raw) if raw == ERROR_NOT_SAME_DEVICE as i32 => ErrorCode::UnsupportedReplace,
+        _ => ErrorCode::UnsupportedReplace,
+    };
+    Issue::new(code, error.to_string()).at_path(path.display().to_string())
+}
+
+fn nt_name(name: &OsStr, path: &Path) -> Result<(Vec<u16>, u16), Issue> {
+    let units: Vec<u16> = name.encode_wide().collect();
+    if units.is_empty()
+        || units.iter().any(|unit| {
+            *unit == 0 || *unit == b'\\' as u16 || *unit == b'/' as u16 || *unit == b':' as u16
+        })
+        || matches!(units.last(), Some(32 | 46))
+    {
+        return Err(unsafe_path(path));
+    }
+    let bytes = u16::try_from(units.len().saturating_mul(2)).map_err(|_| unsafe_path(path))?;
+    Ok((units, bytes))
+}
+
+fn absolute_nt_name(name: &OsStr) -> Option<(Vec<u16>, u16)> {
+    let units: Vec<u16> = name.encode_wide().collect();
+    if units.is_empty() || units.contains(&0) {
+        return None;
+    }
+    let bytes = u16::try_from(units.len().checked_mul(2)?).ok()?;
+    Some((units, bytes))
+}
+
+fn nt_open(
+    parent: Option<&File>,
+    name: &OsStr,
+    access: u32,
+    options: u32,
+) -> Result<File, NTSTATUS> {
+    let (mut units, bytes) = match parent {
+        Some(_) => {
+            let Ok((units, bytes)) = nt_name(name, Path::new("")) else {
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            };
+            (units, bytes)
+        }
+        None => absolute_nt_name(name).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?,
+    };
+    let unicode = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: units.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.map_or(null_mut(), File::as_raw_handle),
+        ObjectName: &unicode,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: null(),
+        SecurityQualityOfService: null(),
+    };
+    let mut handle = null_mut();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut iosb,
+            SHARE_ALL,
+            options,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return Err(status);
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+fn nt_create(
+    parent: &File,
+    name: &OsStr,
+    path: &Path,
+    access: u32,
+    file_attributes: u32,
+    options: u32,
+    descriptor: *const windows_sys::Win32::Security::SECURITY_DESCRIPTOR,
+) -> Result<File, NTSTATUS> {
+    let Ok((mut units, bytes)) = nt_name(name, path) else {
+        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+    };
+    let unicode = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: units.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &unicode,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: descriptor,
+        SecurityQualityOfService: null(),
+    };
+    let mut handle = null_mut();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut iosb,
+            null(),
+            file_attributes,
+            SHARE_ALL,
+            FILE_CREATE,
+            options,
+            null(),
+            0,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return Err(status);
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+fn handle_info(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION, Issue> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(Issue::io(Path::new(""), &io::Error::last_os_error()));
+    }
+    Ok(info)
+}
+
+fn file_attributes_ok(info: &BY_HANDLE_FILE_INFORMATION, path: &Path) -> Result<(), Issue> {
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(unsafe_path(path));
+    }
+    Ok(())
+}
+
+fn directory_identity(path: &Path, file: &File) -> Result<ObjectIdentity, Issue> {
+    let info = handle_info(file).map_err(|issue| issue.at_path(path.display().to_string()))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(unsafe_path(path));
+    }
+    file_attributes_ok(&info, path)?;
+    Ok(ObjectIdentity {
+        device: info.dwVolumeSerialNumber as u64,
+        inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+    })
+}
+
+pub(super) fn identity_from_handle(file: &File, path: &Path) -> Result<FileIdentity, Issue> {
+    let info = handle_info(file).map_err(|issue| issue.at_path(path.display().to_string()))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(unsafe_path(path));
+    }
+    file_attributes_ok(&info, path)?;
+    let written = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
+        | info.ftLastWriteTime.dwLowDateTime as u64;
+    let identity = FileIdentity {
+        device: info.dwVolumeSerialNumber as u64,
+        inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+        size: ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64,
+        modified_nanos: (written as u128).saturating_mul(100),
+    };
+    if identity.device == 0 || identity.inode == 0 {
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "The file has no reliable identity on this filesystem.",
+        )
+        .at_path(path.display().to_string()));
+    }
+    Ok(identity)
+}
+
+pub(super) fn object_identity_from_handle(
+    file: &File,
+    path: &Path,
+) -> Result<ObjectIdentity, Issue> {
+    let identity = identity_from_handle(file, path)?;
+    Ok(ObjectIdentity {
+        device: identity.device,
+        inode: identity.inode,
+    })
+}
+
+fn single_link(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
+    info.nNumberOfLinks == 1
+}
+
+fn volume_has_persistent_acls(file: &File) -> bool {
+    let mut flags = 0;
+    unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        ) != 0
+            && flags & FILE_PERSISTENT_ACLS != 0
+    }
+}
+
+struct SecurityInfo {
+    _descriptor: Local,
+    owner: PSID,
+    dacl: *mut ACL,
+    control: u16,
+}
+
+fn security_info(file: &File) -> Option<SecurityInfo> {
+    let mut owner = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    let result = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if result != 0 || descriptor.is_null() || owner.is_null() {
+        return None;
+    }
+    let descriptor = Local(descriptor.cast());
+    let mut control = 0;
+    let mut revision = 0;
+    if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
+        return None;
+    }
+    Some(SecurityInfo {
+        _descriptor: descriptor,
+        owner,
+        dacl,
+        control,
+    })
+}
+
+fn is_privileged(sid: PSID) -> bool {
+    // SYSTEM and Administrators can already change any object. CREATOR OWNER
+    // and OWNER RIGHTS are evaluated against the owner, which was already
+    // proven to be the current user above.
+    for kind in [
+        WinLocalSystemSid,
+        WinBuiltinAdministratorsSid,
+        WinCreatorOwnerSid,
+        WinCreatorOwnerRightsSid,
+    ] {
+        // A SID is 4-byte aligned; keep the stack buffer aligned for ARM64.
+        let mut buffer = [0u32; SECURITY_MAX_SID_SIZE.div_ceil(4) as usize];
+        let mut length = SECURITY_MAX_SID_SIZE;
+        let created = unsafe {
+            CreateWellKnownSid(kind, null_mut(), buffer.as_mut_ptr().cast(), &mut length)
+        };
+        if created != 0 && unsafe { EqualSid(sid, buffer.as_mut_ptr().cast()) } != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ace_sid(ace: *mut c_void) -> PSID {
+    // SAFETY: `ace` was returned by GetAce for an ACCESS_ALLOWED or
+    // ACCESS_DENIED ACE, whose SID starts at SidStart.
+    unsafe {
+        (&raw const (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
+            .cast_mut()
+            .cast()
+    }
+}
+
+fn owner_is_current(owner: PSID, user: &UserSid) -> bool {
+    unsafe { EqualSid(owner, user.sid()) != 0 }
+}
+
+fn is_owner_only(security: &SecurityInfo, user: &UserSid) -> bool {
+    if !owner_is_current(security.owner, user)
+        || security.control & SE_DACL_PROTECTED == 0
+        || security.dacl.is_null()
+    {
+        return false;
+    }
+    let dacl = unsafe { &*security.dacl };
+    if dacl.AceCount != 1 {
+        return false;
+    }
+    let mut ace = null_mut();
+    if unsafe { GetAce(dacl, 0, &mut ace) } == 0 || ace.is_null() {
+        return false;
+    }
+    // SAFETY: GetAce returned an ACE; an allowed ACE has the layout below.
+    let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+    let inherit_flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    u32::from(allowed.Header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+        && (allowed.Header.AceFlags == 0 || allowed.Header.AceFlags == inherit_flags)
+        && allowed.Mask == FILE_ALL_ACCESS
+        && unsafe { EqualSid(ace_sid(ace), user.sid()) != 0 }
+}
+
+fn is_owner_controlled(security: &SecurityInfo, user: &UserSid) -> bool {
+    if !owner_is_current(security.owner, user) || security.dacl.is_null() {
+        return false;
+    }
+    let dacl = unsafe { &*security.dacl };
+    for index in 0..dacl.AceCount {
+        let mut ace = null_mut();
+        if unsafe { GetAce(dacl, index as u32, &mut ace) } == 0 || ace.is_null() {
+            return false;
+        }
+        // SAFETY: GetAce returned an ACE from the inspected DACL.
+        let header = unsafe { *ace.cast::<windows_sys::Win32::Security::ACE_HEADER>() };
+        if header.AceFlags & INHERIT_ONLY_ACE != 0 {
+            // An inherit-only entry grants nothing to this object.
+            continue;
+        }
+        let ace_type = u32::from(header.AceType);
+        if ace_type == ACCESS_DENIED_ACE_TYPE {
+            // Deny entries only restrict access.
+            continue;
+        }
+        if ace_type != ACCESS_ALLOWED_ACE_TYPE {
+            // Object, callback, audit and unknown ACEs are not interpreted.
+            return false;
+        }
+        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+        if allowed.Mask & WRITE_ACCESS_MASK == 0 {
+            continue;
+        }
+        let sid = ace_sid(ace);
+        if unsafe { EqualSid(sid, user.sid()) } == 0 && !is_privileged(sid) {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_handle_security(file: &File, path: &Path, owner_only: bool) -> Result<(), Issue> {
+    let info = handle_info(file).map_err(|issue| issue.at_path(path.display().to_string()))?;
+    file_attributes_ok(&info, path)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(unsafe_path(path));
+    }
+    if !single_link(&info) {
+        return Err(security_denied(path));
+    }
+    verify_security(file, path, owner_only)
+}
+
+fn verify_security(file: &File, path: &Path, owner_only: bool) -> Result<(), Issue> {
+    let info = handle_info(file).map_err(|issue| issue.at_path(path.display().to_string()))?;
+    file_attributes_ok(&info, path)?;
+    if !volume_has_persistent_acls(file) {
+        return Err(security_denied(path));
+    }
+    let user = current_user_sid().map_err(|_| security_denied(path))?;
+    let Some(security) = security_info(file) else {
+        return Err(security_denied(path));
+    };
+    let ok = if owner_only {
+        is_owner_only(&security, &user)
+    } else {
+        is_owner_controlled(&security, &user)
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(security_denied(path))
+    }
+}
+
+/// The same private proof used for a newly created or retained stage.
+pub(super) fn verify_private_file(file: &File, path: &Path) -> Result<(), Issue> {
+    verify_handle_security(file, path, true)
+}
+
+pub(super) fn retention_eligible(file: &File, path: &Path, private: bool) -> Result<(), Issue> {
+    verify_handle_security(file, path, private)
+}
+
+fn private_descriptor(user: &UserSid, inheritable: bool) -> Result<Local, Issue> {
     let mut sid_string = null_mut();
-    if unsafe { ConvertSidToStringSidW(sid, &mut sid_string) } == 0 {
-        return Err(denied());
+    if unsafe { ConvertSidToStringSidW(user.sid(), &mut sid_string) } == 0 {
+        return Err(denied("The process user could not be formatted."));
     }
     let _sid_string = Local(sid_string.cast());
     let len = (0..)
-        .find(|&i| unsafe { *sid_string.add(i) } == 0)
-        .expect("terminated SID");
-    let sid_text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_string, len) });
-    let sddl: Vec<_> = format!("O:{sid_text}D:P(A;;FA;;;{sid_text})")
+        .find(|&index| unsafe { *sid_string.add(index) } == 0)
+        .ok_or_else(|| denied("The process user could not be formatted."))?;
+    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_string, len) });
+    // A private directory must hand the same owner-only full-control ACE to
+    // children created without an explicit descriptor (the journal and lock
+    // files). Without inheritance those children would receive an empty DACL.
+    let flags = if inheritable { "OICI" } else { "" };
+    let sddl: Vec<u16> = format!("O:{sid}D:P(A;{flags};FA;;;{sid})")
         .encode_utf16()
         .chain([0])
         .collect();
@@ -108,78 +613,468 @@ pub(super) fn create(path: &Path) -> Result<File, Issue> {
         )
     } == 0
     {
-        return Err(denied());
+        return Err(denied(
+            "The private security descriptor could not be built.",
+        ));
     }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
+    Ok(descriptor)
+}
+
+/// Create a directory through its pinned parent with the owner-only protected
+/// DACL, then prove it through the returned handle.
+pub(super) fn create_private_directory(path: &Path) -> Result<(), Issue> {
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let parent = PinnedParent::open(parent_path)?;
+    let user = current_user_sid()?;
+    let descriptor = private_descriptor(&user, true)?;
+    let directory = nt_create(
+        &parent.dir,
+        name,
+        path,
+        MAXIMUM_ALLOWED | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        descriptor.0.cast(),
+    )
+    .map_err(|status| {
+        if status == STATUS_OBJECT_NAME_COLLISION {
+            Issue::code(ErrorCode::Conflict).at_path(path.display().to_string())
+        } else {
+            status_issue(path, status)
+        }
+    })?;
+    verify_security(&directory, path, true)
+}
+
+fn mark_delete(file: &File, path: &Path) -> Result<(), Issue> {
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_WRITE | READ_CONTROL,
-            0,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    } != 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    let retry = matches!(
+        error.raw_os_error(),
+        Some(raw)
+            if raw == ERROR_INVALID_PARAMETER as i32
+                || raw == ERROR_NOT_SUPPORTED as i32
+                || raw == ERROR_INVALID_FUNCTION as i32
+    );
+    if retry {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
+    }
+    Err(Issue::io(path, &io::Error::last_os_error()))
+}
+
+fn rename_handle(
+    file: &File,
+    source: &Path,
+    target: &PinnedParent,
+    to: &OsStr,
+    replace: bool,
+) -> Result<(), Issue> {
+    let info = handle_info(file).map_err(|issue| issue.at_path(source.display().to_string()))?;
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(unsafe_path(source));
+    }
+    let path = target.path.join(to);
+    let (mut units, bytes) = nt_name(to, &path)?;
+    let total = offset_of!(FILE_RENAME_INFO, FileName) + units.len() * size_of::<u16>();
+    let words = total.div_ceil(size_of::<usize>());
+    let mut buffer = vec![0usize; words];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `buffer` is pointer-aligned and large enough for the fixed
+    // header plus the name, which is copied into the FileName field below.
+    unsafe {
+        (*info).Anonymous = FILE_RENAME_INFO_0 {
+            ReplaceIfExists: replace,
+        };
+        (*info).RootDirectory = target.dir.as_raw_handle();
+        (*info).FileNameLength = bytes as u32;
+        let name = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
+        std::ptr::copy_nonoverlapping(units.as_mut_ptr(), name, units.len());
+    }
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            buffer.as_ptr().cast(),
+            u32::try_from(total).unwrap_or(u32::MAX),
         )
     };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(Issue::io(path, &std::io::Error::last_os_error()));
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(rename_issue(&path, &io::Error::last_os_error()))
     }
-    let file = unsafe { File::from_raw_handle(handle) };
+}
 
-    let mut flags = 0;
-    let mut owner = null_mut();
-    let mut dacl = null_mut();
-    let mut actual = Local(null_mut());
-    let mut control = 0;
-    let mut revision = 0;
-    let mut ace = null_mut();
-    let valid = unsafe {
-        GetVolumeInformationByHandleW(
-            file.as_raw_handle(),
-            null_mut(),
-            0,
-            null_mut(),
-            null_mut(),
-            &mut flags,
-            null_mut(),
-            0,
-        ) != 0
-            && flags & FILE_PERSISTENT_ACLS != 0
-            && GetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut dacl,
-                null_mut(),
-                &mut actual.0,
-            ) == 0
-            && !owner.is_null()
-            && EqualSid(owner, sid) != 0
-            && GetSecurityDescriptorControl(actual.0, &mut control, &mut revision) != 0
-            && control & SE_DACL_PROTECTED != 0
-            && !dacl.is_null()
-            && (*dacl).AceCount == 1
-            && GetAce(dacl, 0, &mut ace) != 0
-            && !ace.is_null()
-            && {
-                let ace: &ACCESS_ALLOWED_ACE = &*ace.cast();
-                u32::from(ace.Header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                    && ace.Header.AceFlags == 0
-                    && ace.Mask == FILE_ALL_ACCESS
-                    && EqualSid((&raw const ace.SidStart).cast_mut().cast(), sid) != 0
-            }
+fn normal_components(parts: std::path::Components<'_>) -> bool {
+    parts.into_iter().all(|part| match part {
+        Component::Normal(name) => {
+            !name.encode_wide().any(|unit| {
+                unit == 0 || unit == b':' as u16 || unit == b'/' as u16 || unit == b'\\' as u16
+            }) && !matches!(name.encode_wide().last(), Some(32 | 46))
+        }
+        _ => false,
+    })
+}
+
+fn disk_path(path: &Path) -> Option<(u8, PathBuf, PathBuf)> {
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
     };
-    if !valid {
-        // Closing the handle no longer proves the pathname still names this file.
-        return Err(denied());
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        _ => return None,
+    };
+    if parts.next()? != Component::RootDir || !normal_components(parts.clone()) {
+        return None;
     }
-    Ok(file)
+    let mut root = PathBuf::new();
+    root.push(prefix.as_os_str());
+    root.push(Component::RootDir.as_os_str());
+    Some((letter, root, parts.as_path().to_path_buf()))
+}
+
+fn local_volume(letter: u8) -> Option<String> {
+    let drive = [u16::from(letter), u16::from(b':'), 0];
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    let mut buffer = [0u16; 1024];
+    let length = unsafe {
+        windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW(
+            drive.as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+        )
+    };
+    let mapping = buffer.get(..length as usize)?;
+    let end = mapping.iter().position(|unit| *unit == 0)?;
+    let mapping = String::from_utf16(&mapping[..end]).ok()?;
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+        return None;
+    }
+    let number = mapping.strip_prefix(r"\Device\HarddiskVolume")?;
+    (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| format!("{mapping}\\"))
+}
+
+pub(super) struct PinnedParent {
+    dir: File,
+    path: PathBuf,
+    chain: Vec<DirectoryIdentity>,
+}
+
+impl PinnedParent {
+    pub(super) fn open(path: &Path) -> Result<Self, Issue> {
+        let Some((letter, root_path, relative)) = disk_path(path) else {
+            return Err(unsafe_path(path));
+        };
+        let device_root = local_volume(letter).ok_or_else(|| unsafe_path(path))?;
+        let mut dir = nt_open(
+            None,
+            OsStr::new(&device_root),
+            MAXIMUM_ALLOWED | SYNCHRONIZE,
+            DIR_OPTIONS,
+        )
+        .map_err(|status| status_issue(path, status))?;
+        let mut chain = Vec::new();
+        let mut current = root_path;
+        let root = directory_identity(path, &dir)?;
+        chain.push(DirectoryIdentity {
+            path: current.display().to_string(),
+            device: root.device,
+            inode: root.inode,
+        });
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(unsafe_path(path));
+            };
+            let next = nt_open(Some(&dir), name, MAXIMUM_ALLOWED | SYNCHRONIZE, DIR_OPTIONS)
+                .map_err(|status| status_issue(path, status))?;
+            let identity = directory_identity(path, &next)?;
+            current.push(name);
+            chain.push(DirectoryIdentity {
+                path: current.display().to_string(),
+                device: identity.device,
+                inode: identity.inode,
+            });
+            dir = next;
+        }
+        Ok(Self {
+            dir,
+            path: path.to_path_buf(),
+            chain,
+        })
+    }
+
+    pub(super) fn open_checked(chain: &[DirectoryIdentity]) -> Result<Self, Issue> {
+        let last = chain
+            .last()
+            .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+        let parent = Self::open(Path::new(&last.path))?;
+        if parent.chain != chain {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
+        Ok(parent)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn chain(&self) -> &[DirectoryIdentity] {
+        &self.chain
+    }
+
+    pub(super) fn same_device(&self, other: &Self) -> bool {
+        match (handle_info(&self.dir), handle_info(&other.dir)) {
+            (Ok(left), Ok(right)) => left.dwVolumeSerialNumber == right.dwVolumeSerialNumber,
+            _ => false,
+        }
+    }
+
+    pub(super) fn sync(&self) -> Result<(), Issue> {
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let status = unsafe { NtFlushBuffersFile(self.dir.as_raw_handle(), &mut iosb) };
+        match status {
+            STATUS_SUCCESS | STATUS_INVALID_DEVICE_REQUEST | STATUS_NOT_SUPPORTED => Ok(()),
+            _ => Err(status_issue(&self.path, status)),
+        }
+    }
+
+    pub(super) fn verify_private(&self) -> Result<(), Issue> {
+        verify_security(&self.dir, &self.path, true)
+    }
+
+    pub(super) fn verify_owned(&self) -> Result<(), Issue> {
+        verify_security(&self.dir, &self.path, false)
+    }
+
+    pub(super) fn create(&self, name: &OsStr, _mode: u32) -> Result<(File, ObjectIdentity), Issue> {
+        let path = self.path.join(name);
+        let user = current_user_sid()?;
+        let descriptor = private_descriptor(&user, false)?;
+        let file = match nt_create(
+            &self.dir,
+            name,
+            &path,
+            FILE_READ_WRITE,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_OPTIONS,
+            descriptor.0.cast(),
+        ) {
+            Ok(file) => file,
+            Err(STATUS_OBJECT_NAME_COLLISION) => return Err(Issue::code(ErrorCode::Conflict)),
+            Err(status) => return Err(status_issue(&path, status)),
+        };
+        if let Err(issue) = verify_private_file(&file, &path) {
+            let _ = mark_delete(&file, &path);
+            return Err(issue);
+        }
+        let identity = object_identity_from_handle(&file, &path)?;
+        Ok((file, identity))
+    }
+
+    pub(super) fn open_existing_rdwr(&self, name: &OsStr) -> Result<File, Issue> {
+        let path = self.path.join(name);
+        nt_open(Some(&self.dir), name, FILE_READ_WRITE, FILE_OPTIONS)
+            .map_err(|status| status_issue(&path, status))
+    }
+
+    pub(super) fn open_metadata(&self, name: &OsStr) -> Result<File, Issue> {
+        let path = self.path.join(name);
+        let file = nt_open(Some(&self.dir), name, FILE_METADATA, FILE_OPTIONS)
+            .map_err(|status| status_issue(&path, status))?;
+        let info = handle_info(&file).map_err(|issue| issue.at_path(path.display().to_string()))?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(unsafe_path(&path));
+        }
+        file_attributes_ok(&info, &path)?;
+        Ok(file)
+    }
+
+    pub(super) fn read_captured(&self, name: &OsStr) -> Result<Option<CapturedRead>, Issue> {
+        let path = self.path.join(name);
+        let mut file = match nt_open(Some(&self.dir), name, FILE_READ, FILE_OPTIONS) {
+            Ok(file) => file,
+            Err(
+                STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND,
+            ) => {
+                return Ok(None);
+            }
+            Err(status) => return Err(status_issue(&path, status)),
+        };
+        let metadata = file.metadata().map_err(|error| Issue::io(&path, &error))?;
+        let info = handle_info(&file).map_err(|issue| issue.at_path(path.display().to_string()))?;
+        if !metadata.is_file() || super::super::paths::is_link(&metadata) || !single_link(&info) {
+            return Err(unsafe_path(&path));
+        }
+        let identity = object_identity_from_handle(&file, &path)?;
+        let mode = super::mode_from_metadata(&metadata);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| Issue::io(&path, &error))?;
+        Ok(Some(CapturedRead {
+            file: Arc::new(file),
+            bytes,
+            identity,
+            mode,
+        }))
+    }
+
+    pub(super) fn set_mode(&self, _file: &File, mode: u32) -> io::Result<()> {
+        if mode & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a Windows stage cannot be made group or other accessible",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn object_identity(&self, name: &OsStr) -> Result<Option<ObjectIdentity>, Issue> {
+        let path = self.path.join(name);
+        let file = match nt_open(Some(&self.dir), name, FILE_METADATA, FILE_OPTIONS) {
+            Ok(file) => file,
+            Err(
+                STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND,
+            ) => {
+                return Ok(None);
+            }
+            Err(status) => return Err(status_issue(&path, status)),
+        };
+        Ok(Some(object_identity_from_handle(&file, &path)?))
+    }
+
+    pub(super) fn file_identity(&self, name: &OsStr) -> Result<Option<FileIdentity>, Issue> {
+        let path = self.path.join(name);
+        let file = match nt_open(Some(&self.dir), name, FILE_METADATA, FILE_OPTIONS) {
+            Ok(file) => file,
+            Err(
+                STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND,
+            ) => {
+                return Ok(None);
+            }
+            Err(status) => return Err(status_issue(&path, status)),
+        };
+        Ok(Some(identity_from_handle(&file, &path)?))
+    }
+
+    pub(super) fn unlink_if_object(
+        &self,
+        name: &OsStr,
+        expected: ObjectIdentity,
+    ) -> Result<bool, Issue> {
+        let path = self.path.join(name);
+        let file = match nt_open(
+            Some(&self.dir),
+            name,
+            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_OPTIONS,
+        ) {
+            Ok(file) => file,
+            Err(
+                STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND,
+            ) => {
+                return Ok(false);
+            }
+            Err(status) => return Err(status_issue(&path, status)),
+        };
+        let identity = object_identity_from_handle(&file, &path)?;
+        if identity != expected {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "A staged path no longer names the inode Alloto created; it was left in place.",
+            )
+            .at_path(path.display().to_string()));
+        }
+        mark_delete(&file, &path)?;
+        Ok(true)
+    }
+
+    pub(super) fn rename_noclobber_to(
+        &self,
+        from: &OsStr,
+        to_parent: &PinnedParent,
+        to: &OsStr,
+    ) -> Result<(), Issue> {
+        let path = self.path.join(from);
+        let file = nt_open(
+            Some(&self.dir),
+            from,
+            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_OPTIONS,
+        )
+        .map_err(|status| status_issue(&path, status))?;
+        rename_handle(&file, &path, to_parent, to, false)
+    }
+
+    pub(super) fn rename_replace_to(
+        &self,
+        from: &OsStr,
+        to_parent: &PinnedParent,
+        to: &OsStr,
+    ) -> Result<(), Issue> {
+        let path = self.path.join(from);
+        let file = nt_open(
+            Some(&self.dir),
+            from,
+            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_OPTIONS,
+        )
+        .map_err(|status| status_issue(&path, status))?;
+        rename_handle(&file, &path, to_parent, to, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_local_path_spellings() {
+        for path in [
+            r"\\server\share\file",
+            r"\\?\UNC\server\share",
+            r"\\.\C:\file",
+            r"C:file",
+            r"\file",
+            r"C:\dir\..\file",
+            r"C:\dir\file.",
+            r"C:\dir\file ",
+        ] {
+            assert!(disk_path(Path::new(path)).is_none(), "{path}");
+        }
+        assert_eq!(
+            disk_path(Path::new(r"C:\dir\file")),
+            Some((b'C', PathBuf::from(r"C:\"), PathBuf::from(r"dir\file")))
+        );
+    }
 }

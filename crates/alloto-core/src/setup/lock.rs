@@ -129,7 +129,10 @@ impl SetupLock {
     ) -> Result<Self, Issue> {
         let lock_dir = state_root.join("locks");
         super::paths::ensure_safe_path(&[state_root.to_owned()], &lock_dir)?;
-        std::fs::create_dir_all(&lock_dir).map_err(|error| Issue::io(&lock_dir, &error))?;
+        // Create a missing state/locks chain owner-only. Windows cannot prove
+        // an inherited ACL private, and the lock file must not be opened before
+        // the directory that holds it has passed that proof.
+        super::fsops::ensure_private_dirs(&lock_dir)?;
         let global = FileLock::try_acquire(&lock_dir.join("setup.lock"))?;
         let mut lock = Self {
             lock_dir,
