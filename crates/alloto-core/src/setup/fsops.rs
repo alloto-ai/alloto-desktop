@@ -1168,10 +1168,12 @@ fn commit_staged_in(staged: &StagedFile, path: &Path, private_parent: bool) -> R
             .verify_private()
             .map_err(|issue| discard_staged(staged, issue))?;
     }
-    if let Err(issue) = staged
-        .parent
-        .rename_noclobber_to(&staged.name, &staged.parent, to_name)
-    {
+    if let Err(issue) = staged.parent.rename_noclobber_to(
+        &staged.name,
+        &staged.parent,
+        to_name,
+        Some((staged.object, staged.private)),
+    ) {
         return Err(discard_staged(staged, issue));
     }
     staged.verify_retained()?;
@@ -1237,10 +1239,12 @@ pub fn commit_staged_identity_only(staged: &StagedFile, path: &Path) -> Result<(
             .at_path(path.display().to_string()),
         ));
     }
-    if let Err(issue) = staged
-        .parent
-        .rename_noclobber_to(&staged.name, &staged.parent, to_name)
-    {
+    if let Err(issue) = staged.parent.rename_noclobber_to(
+        &staged.name,
+        &staged.parent,
+        to_name,
+        Some((staged.object, staged.private)),
+    ) {
         return Err(discard_staged(staged, issue));
     }
     staged.verify_retained_identity()?;
@@ -1542,7 +1546,9 @@ impl PinnedParent {
         from: &std::ffi::OsStr,
         to_parent: &PinnedParent,
         to: &std::ffi::OsStr,
+        expected: Option<(ObjectIdentity, bool)>,
     ) -> Result<(), Issue> {
+        let _ = expected;
         rustix::fs::renameat_with(
             &self.dir,
             from,
@@ -1558,7 +1564,9 @@ impl PinnedParent {
         from: &std::ffi::OsStr,
         to_parent: &PinnedParent,
         to: &std::ffi::OsStr,
+        expected: Option<(ObjectIdentity, bool)>,
     ) -> Result<(), Issue> {
+        let _ = expected;
         rustix::fs::renameat(&self.dir, from, &to_parent.dir, to)
             .map_err(|error| rename_issue(&to_parent.path.join(to), error))
     }
@@ -1630,6 +1638,7 @@ impl PinnedParent {
         _from: &std::ffi::OsStr,
         _to_parent: &PinnedParent,
         _to: &std::ffi::OsStr,
+        _expected: Option<(ObjectIdentity, bool)>,
     ) -> Result<(), Issue> {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
@@ -1639,6 +1648,7 @@ impl PinnedParent {
         _from: &std::ffi::OsStr,
         _to_parent: &PinnedParent,
         _to: &std::ffi::OsStr,
+        _expected: Option<(ObjectIdentity, bool)>,
     ) -> Result<(), Issue> {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
@@ -1986,12 +1996,21 @@ impl Retention {
     }
 }
 
+fn retention_owner_only(retention: Retention) -> bool {
+    // A legacy sibling requires the file itself to be owner-only. A retained
+    // private source or destination is protected by its private directory; its
+    // file only needs the owner-controlled proof that the retention policy
+    // applies, because an opaque credential keeps its original file ACL.
+    matches!(retention, Retention::LegacySibling)
+}
+
 fn rename_retained(
     parent: &PinnedParent,
     from: &std::ffi::OsStr,
     target: &PinnedParent,
     to: &std::ffi::OsStr,
     retention: Retention,
+    expected: Option<ObjectIdentity>,
 ) -> Result<(), Issue> {
     // Check the exact descriptors handed to renameat below, not a
     // fresh lookup of either pathname. Move-back swaps the protected role.
@@ -2005,7 +2024,15 @@ fn rename_retained(
         Retention::PrivateSource => parent.verify_private()?,
         Retention::PrivateDestination => target.verify_private()?,
     }
-    parent.rename_noclobber_to(from, target, to)
+    // On Windows the rename handle is reopened relative to the pinned parent.
+    // Require that exact delete-capable handle to name the recorded object and
+    // carry the same ownership/DACL proof before it can be moved.
+    parent.rename_noclobber_to(
+        from,
+        target,
+        to,
+        expected.map(|identity| (identity, retention_owner_only(retention))),
+    )
 }
 
 fn verify_retained_entry(
@@ -2319,7 +2346,14 @@ pub fn move_verified_between(
             )
             .at_path(to.display().to_string()));
         }
-        rename_retained(&parent, from_name, &target, to_name, retention)?;
+        rename_retained(
+            &parent,
+            from_name,
+            &target,
+            to_name,
+            retention,
+            Some(expected_identity),
+        )?;
         let postcheck = (|| -> Result<bool, Issue> {
             let (moved_identity, moved_hash) = hash_descriptor(&captured.file, to)?;
             Ok(moved_identity == expected_identity
@@ -2404,7 +2438,17 @@ fn postrename_moveback_between(
             to_parent.object_identity(to),
             Ok(Some(current)) if current == expected
         );
-    if safe && rename_retained(to_parent, to, from_parent, from, retention.reversed()).is_ok() {
+    if safe
+        && rename_retained(
+            to_parent,
+            to,
+            from_parent,
+            from,
+            retention.reversed(),
+            Some(expected),
+        )
+        .is_ok()
+    {
         let _ = from_parent.sync();
         let _ = to_parent.sync();
         Issue::new(
@@ -2461,7 +2505,20 @@ fn opaque_postrename_moveback_between(
             to_parent.file_identity(to),
             Ok(Some(current)) if current == expected
         );
-    if safe && rename_retained(to_parent, to, from_parent, from, retention.reversed()).is_ok() {
+    if safe
+        && rename_retained(
+            to_parent,
+            to,
+            from_parent,
+            from,
+            retention.reversed(),
+            Some(ObjectIdentity {
+                device: expected.device,
+                inode: expected.inode,
+            }),
+        )
+        .is_ok()
+    {
         let _ = from_parent.sync();
         let _ = to_parent.sync();
         Issue::new(
@@ -2656,7 +2713,14 @@ fn displace_verified(
             Issue::code(ErrorCode::UnsupportedReplace).at_path(displaced.display().to_string())
         );
     }
-    rename_retained(parent, from_name, displaced_parent, to_name, retention)?;
+    rename_retained(
+        parent,
+        from_name,
+        displaced_parent,
+        to_name,
+        retention,
+        Some(captured_identity),
+    )?;
     let postcheck = (|| -> Result<bool, Issue> {
         let (moved_identity, moved_hash) = hash_descriptor(captured_file, displaced)?;
         Ok(moved_identity == captured_identity
@@ -2717,10 +2781,12 @@ pub fn replace_locked_state(
     if let Err(issue) = staged.verify_retained() {
         return Err(discard_staged(&staged, issue));
     }
-    if let Err(issue) = staged
-        .parent
-        .rename_replace_to(&staged.name, &staged.parent, name)
-    {
+    if let Err(issue) = staged.parent.rename_replace_to(
+        &staged.name,
+        &staged.parent,
+        name,
+        Some((staged.object, staged.private)),
+    ) {
         return Err(discard_staged(&staged, issue));
     }
     let Some(hash) = staged.hash else {
@@ -2996,7 +3062,18 @@ fn move_opaque_impl(
         } else {
             Retention::PrivateSource
         };
-        rename_retained(&parent, from_name, &target, to_name, retention).map_err(|mut issue| {
+        rename_retained(
+            &parent,
+            from_name,
+            &target,
+            to_name,
+            retention,
+            Some(ObjectIdentity {
+                device: expected.device,
+                inode: expected.inode,
+            }),
+        )
+        .map_err(|mut issue| {
             issue.message = format!(
                 "The opaque credential file could not be moved safely: {}",
                 issue.message
@@ -3654,7 +3731,7 @@ pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let from_pinned = PinnedParent::open(from_parent)?;
         let to_pinned = PinnedParent::open(to_parent)?;
-        from_pinned.rename_noclobber_to(from_name, &to_pinned, to_name)?;
+        from_pinned.rename_noclobber_to(from_name, &to_pinned, to_name, None)?;
         from_pinned.sync()?;
         if from_pinned.chain() != to_pinned.chain() {
             to_pinned.sync()?;
@@ -3695,6 +3772,7 @@ fn rename_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
         from_name,
         &PinnedParent::open(to_parent)?,
         to_name,
+        None,
     )
 }
 
@@ -3725,6 +3803,42 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), Issue> {
     fill_staged(&mut stage, bytes)?;
     stage.set_published_mode(0o400)?;
     commit_staged_in(&stage, path, true)
+}
+
+/// Open the existing private parent, prove it, then open or create one child
+/// through that retained directory handle. Windows never opens the child by an
+/// absolute path.
+#[cfg(windows)]
+fn private_child_parent(path: &Path) -> Result<(PinnedParent, &std::ffi::OsStr), Issue> {
+    check_path(path)?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    ensure_private_dirs(directory)?;
+    let parent = PinnedParent::open(directory)?;
+    parent.verify_private()?;
+    Ok((parent, name))
+}
+
+/// Open or create a lock file relative to its verified private directory. The
+/// returned handle is the exact one whose type, link count, owner and DACL were
+/// proven before LockFileEx is applied.
+#[cfg(windows)]
+pub(crate) fn open_private_lock_file(path: &Path) -> Result<File, Issue> {
+    let (parent, name) = private_child_parent(path)?;
+    parent.open_or_create_private_rdwr(name)
+}
+
+/// The same pinned open for the setup journal. Read/write access is required so
+/// FlushFileBuffers is permitted; the caller appends at end of file under the
+/// global setup lock.
+#[cfg(windows)]
+pub(crate) fn open_private_journal_rdwr(path: &Path) -> Result<File, Issue> {
+    let (parent, name) = private_child_parent(path)?;
+    parent.open_or_create_private_rdwr(name)
 }
 
 pub fn read_private(path: &Path) -> Result<Vec<u8>, Issue> {
@@ -4746,6 +4860,34 @@ mod tests {
         .unwrap();
         assert_eq!(read_optional(&target).unwrap().unwrap(), b"before");
         assert!(!displaced.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_and_journal_files_are_created_through_the_private_parent() {
+        let dir = super::super::execute::test_tempdir();
+        let state = dir.path().join("state");
+        ensure_private_dirs(&state).unwrap();
+
+        let journal = state.join("journal.jsonl");
+        {
+            let mut file = open_private_journal_rdwr(&journal).unwrap();
+            file.write_all(b"one\n").unwrap();
+            file.sync_all().unwrap();
+        }
+        {
+            let mut file = open_private_journal_rdwr(&journal).unwrap();
+            file.seek(SeekFrom::End(0)).unwrap();
+            file.write_all(b"two\n").unwrap();
+        }
+        assert_eq!(read_private(&journal).unwrap(), b"one\ntwo\n");
+
+        let lock = state.join("setup.lock");
+        let lock_file = open_private_lock_file(&lock).unwrap();
+        private_win32::verify_private_file(&lock_file, &lock).unwrap();
+        // The journal and lock descriptors name their exact entries; reopening
+        // through the pinned parent keeps both private and append/lock safe.
+        assert_eq!(read_private(&journal).unwrap(), b"one\ntwo\n");
     }
 
     #[cfg(windows)]

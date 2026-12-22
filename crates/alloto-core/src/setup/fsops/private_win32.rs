@@ -25,8 +25,9 @@ use std::sync::Arc;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtFlushBuffersFile, NtOpenFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_IF,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtFlushBuffersFile,
+    NtOpenFile,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS,
@@ -115,16 +116,19 @@ impl Drop for Local {
     }
 }
 
-/// The current process user's SID. The SID points into `buffer`, so it is
-/// derived on demand rather than cached as a pointer across moves.
+/// The current process user's SID. `TOKEN_USER` stores a SID pointer into the
+/// same allocation, so the buffer lives on the heap through an owning `Box`.
+/// Moving this value moves only the box pointer; the SID pointer remains valid
+/// for as long as the allocation is retained.
 struct UserSid {
-    buffer: [usize; 32],
+    buffer: Box<[usize; 32]>,
 }
 
 impl UserSid {
     fn sid(&self) -> PSID {
-        // SAFETY: `buffer` is pointer-aligned and was filled by
-        // GetTokenInformation(TokenUser) before this value was constructed.
+        // SAFETY: `buffer` is a stable heap allocation, pointer-aligned and
+        // filled by GetTokenInformation(TokenUser) before construction. The
+        // box owns it for the whole lifetime of `self`.
         unsafe { (*self.buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
 }
@@ -134,14 +138,16 @@ fn current_user_sid() -> Result<UserSid, Issue> {
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(denied("The process user could not be read."));
     }
-    let mut buffer = [0usize; 32];
+    // Allocate before the query so the SID pointer written by Windows points
+    // into this allocation, not a stack buffer that later moves.
+    let mut buffer = Box::new([0usize; 32]);
     let mut needed = 0;
     let queried = unsafe {
         GetTokenInformation(
             token,
             TokenUser,
             buffer.as_mut_ptr().cast(),
-            size_of_val(&buffer) as u32,
+            size_of_val(&*buffer) as u32,
             &mut needed,
         )
     };
@@ -273,6 +279,7 @@ fn nt_open(
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nt_create(
     parent: &File,
     name: &OsStr,
@@ -280,6 +287,7 @@ fn nt_create(
     access: u32,
     file_attributes: u32,
     options: u32,
+    disposition: u32,
     descriptor: *const windows_sys::Win32::Security::SECURITY_DESCRIPTOR,
 ) -> Result<File, NTSTATUS> {
     let Ok((mut units, bytes)) = nt_name(name, path) else {
@@ -309,7 +317,7 @@ fn nt_create(
             null(),
             file_attributes,
             SHARE_ALL,
-            FILE_CREATE,
+            disposition,
             options,
             null(),
             0,
@@ -639,6 +647,7 @@ pub(super) fn create_private_directory(path: &Path) -> Result<(), Issue> {
         MAXIMUM_ALLOWED | SYNCHRONIZE,
         FILE_ATTRIBUTE_NORMAL,
         FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        FILE_CREATE,
         descriptor.0.cast(),
     )
     .map_err(|status| {
@@ -888,6 +897,7 @@ impl PinnedParent {
             FILE_READ_WRITE,
             FILE_ATTRIBUTE_NORMAL,
             FILE_OPTIONS,
+            FILE_CREATE,
             descriptor.0.cast(),
         ) {
             Ok(file) => file,
@@ -906,6 +916,32 @@ impl PinnedParent {
         let path = self.path.join(name);
         nt_open(Some(&self.dir), name, FILE_READ_WRITE, FILE_OPTIONS)
             .map_err(|status| status_issue(&path, status))
+    }
+
+    /// Open an existing private file, or create it with the owner-only
+    /// protected descriptor. The returned handle is the one whose type, link
+    /// count, ownership and DACL were verified; callers never reopen by path.
+    pub(super) fn open_or_create_private_rdwr(&self, name: &OsStr) -> Result<File, Issue> {
+        self.open_or_create_private(name, FILE_READ_WRITE)
+    }
+
+    fn open_or_create_private(&self, name: &OsStr, access: u32) -> Result<File, Issue> {
+        let path = self.path.join(name);
+        let user = current_user_sid()?;
+        let descriptor = private_descriptor(&user, false)?;
+        let file = nt_create(
+            &self.dir,
+            name,
+            &path,
+            access,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_OPTIONS,
+            FILE_OPEN_IF,
+            descriptor.0.cast(),
+        )
+        .map_err(|status| status_issue(&path, status))?;
+        verify_private_file(&file, &path)?;
+        Ok(file)
     }
 
     pub(super) fn open_metadata(&self, name: &OsStr) -> Result<File, Issue> {
@@ -1019,20 +1055,47 @@ impl PinnedParent {
         Ok(true)
     }
 
+    fn open_delete(&self, name: &OsStr) -> Result<(File, PathBuf), Issue> {
+        let path = self.path.join(name);
+        let file = nt_open(
+            Some(&self.dir),
+            name,
+            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_OPTIONS,
+        )
+        .map_err(|status| status_issue(&path, status))?;
+        Ok((file, path))
+    }
+
+    fn verify_rename_source(
+        &self,
+        file: &File,
+        path: &Path,
+        expected: Option<(ObjectIdentity, bool)>,
+    ) -> Result<(), Issue> {
+        if let Some((expected, owner_only)) = expected {
+            let current = object_identity_from_handle(file, path)?;
+            if current != expected {
+                return Err(Issue::new(
+                    ErrorCode::Conflict,
+                    "The source path no longer names the captured object; nothing was moved.",
+                )
+                .at_path(path.display().to_string()));
+            }
+            verify_handle_security(file, path, owner_only)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn rename_noclobber_to(
         &self,
         from: &OsStr,
         to_parent: &PinnedParent,
         to: &OsStr,
+        expected: Option<(ObjectIdentity, bool)>,
     ) -> Result<(), Issue> {
-        let path = self.path.join(from);
-        let file = nt_open(
-            Some(&self.dir),
-            from,
-            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-            FILE_OPTIONS,
-        )
-        .map_err(|status| status_issue(&path, status))?;
+        let (file, path) = self.open_delete(from)?;
+        self.verify_rename_source(&file, &path, expected)?;
         rename_handle(&file, &path, to_parent, to, false)
     }
 
@@ -1041,15 +1104,10 @@ impl PinnedParent {
         from: &OsStr,
         to_parent: &PinnedParent,
         to: &OsStr,
+        expected: Option<(ObjectIdentity, bool)>,
     ) -> Result<(), Issue> {
-        let path = self.path.join(from);
-        let file = nt_open(
-            Some(&self.dir),
-            from,
-            DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-            FILE_OPTIONS,
-        )
-        .map_err(|status| status_issue(&path, status))?;
+        let (file, path) = self.open_delete(from)?;
+        self.verify_rename_source(&file, &path, expected)?;
         rename_handle(&file, &path, to_parent, to, true)
     }
 }
@@ -1075,6 +1133,25 @@ mod tests {
         assert_eq!(
             disk_path(Path::new(r"C:\dir\file")),
             Some((b'C', PathBuf::from(r"C:\"), PathBuf::from(r"dir\file")))
+        );
+    }
+
+    #[test]
+    fn user_sid_pointer_stays_inside_its_owned_buffer_after_a_move() {
+        let user = current_user_sid().unwrap();
+        // Moving out of an outer Box forces a real move of the value rather
+        // than an in-place return optimization. An inline buffer would leave
+        // TOKEN_USER.User.Sid pointing at the consumed outer allocation.
+        let boxed = Box::new(user);
+        let moved = *boxed;
+        let sid = moved.sid();
+        let start = moved.buffer.as_ptr() as usize;
+        let end = start + size_of_val(&*moved.buffer);
+        assert!(!sid.is_null(), "the token user SID is present");
+        let sid = sid as usize;
+        assert!(
+            (start..end).contains(&sid),
+            "the SID pointer must stay inside the owned allocation after a move"
         );
     }
 }

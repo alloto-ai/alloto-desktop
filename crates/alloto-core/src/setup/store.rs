@@ -7,8 +7,12 @@
 //! without ever storing the user's key. Baseline copies are kept read-only
 //! under the private state directory.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(windows)]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1127,34 +1131,28 @@ impl Store {
         super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &self.journal_path())?;
         #[cfg(windows)]
         fsops::verify_private_directory(&self.root)?;
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
+        #[cfg(not(windows))]
+        let mut file = {
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            options
+                .open(self.journal_path())
+                .map_err(|error| Issue::io(&self.journal_path(), &error))?
+        };
         #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Inspect the final entry itself rather than following a swapped
-            // reparse point into another journal.
-            options.custom_flags(
-                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-            );
-        }
-        let mut file = options
-            .open(self.journal_path())
-            .map_err(|error| Issue::io(&self.journal_path(), &error))?;
-        #[cfg(windows)]
-        if super::paths::is_link(
-            &file
-                .metadata()
-                .map_err(|error| Issue::io(&self.journal_path(), &error))?,
-        ) {
-            return Err(Issue::code(ErrorCode::UnsafePath)
-                .at_path(self.journal_path().display().to_string()));
-        }
+        let mut file = {
+            let mut file = fsops::open_private_journal_rdwr(&self.journal_path())?;
+            // Appending is serialized by the global setup lock. Seek explicitly
+            // so a read/write handle cannot overwrite an earlier record.
+            file.seek(SeekFrom::End(0))
+                .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+            file
+        };
         file.write_all(&bytes)
             .map_err(|error| Issue::io(&self.journal_path(), &error))?;
         file.sync_all()
