@@ -21,8 +21,9 @@ import upgrade_matrix as um  # noqa: E402
 
 OLD_REF = "a" * 40
 NEW_REF = "b" * 40
-TART_OLD_REF = "71d56f70f3f7b17c7ac297cdd3d62f0b9ded2d1f23dbdf96f9fd97851b9e40a0"
-TART_NEW_REF = "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f"
+HOSTED_50949185554_OLD = "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f"
+HOSTED_50949185554_NEW = "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+HOSTED_50949185554_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554"
 GATE_BASELINE_REF = "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0"
 CLOSED_GATE = {"post-upgrade-undo": {"gate": "setup-write-gate", "open": False}}
 
@@ -159,25 +160,34 @@ class MatrixValidationTests(unittest.TestCase):
         self.assertIs(baseline["desktop_cli_setup_writes_available"], True)
         self.assertTrue(um.MODE_GATES["post-upgrade-undo"]["open"])
 
-    def test_committed_matrix_records_tart_partial_evidence_without_whole_cell_passes(self) -> None:
+    def test_committed_matrix_records_hosted_macos_lane_evidence_without_whole_cell_passes(self) -> None:
         by_key = {
             (cell["target"], cell["mode"]): cell for cell in self.matrix["cells"]
         }
         settings = by_key[("macos-arm64", "manual-overlay")]["checks"]["settings"]
         self.assertEqual(settings["status"], "passed")
-        self.assertEqual(settings["evidence"]["kind"], "local-path")
-        self.assertIn("tart-trial/guest/macos-overlay-trial", settings["evidence"]["artifact"])
-        self.assertEqual(
-            by_key[("macos-arm64", "manual-overlay")]["checks"]["install-relaunch"]["status"], "passed"
-        )
-        self.assertEqual(
-            by_key[("macos-arm64", "auto-update-restart")]["checks"]["install-relaunch"]["status"],
-            "passed",
-        )
-        self.assertEqual(
-            by_key[("macos-arm64", "interrupted-recovery")]["checks"]["install-relaunch"]["status"],
-            "passed",
-        )
+        self.assertEqual(settings["evidence"]["kind"], "hosted-actions")
+        self.assertEqual(settings["evidence"]["run_url"], HOSTED_50949185554_URL)
+        self.assertEqual(settings["evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
+        self.assertEqual(settings["evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
+        self.assertIn("OCR", settings["reason"])
+        self.assertIn("连接你的 Alloto 账号", settings["reason"])
+        self.assertIn("71d56f7", settings["reason"])
+        for target in ("macos-arm64", "macos-x64"):
+            for mode in ("manual-overlay", "auto-update-restart", "interrupted-recovery"):
+                check = by_key[(target, mode)]["checks"]["install-relaunch"]
+                self.assertEqual(check["status"], "passed")
+                self.assertEqual(check["evidence"]["run_url"], HOSTED_50949185554_URL)
+                self.assertEqual(check["evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
+                self.assertEqual(check["evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
+        for mode in ("manual-overlay", "auto-update-restart", "interrupted-recovery"):
+            arm = by_key[("macos-arm64", mode)]["checks"]["settings"]
+            x64 = by_key[("macos-x64", mode)]["checks"]["settings"]
+            self.assertEqual(arm["status"], "passed")
+            self.assertEqual(x64["status"], "blocked")
+            self.assertIn("6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018", x64["reason"])
+            self.assertIn("OCR", x64["reason"])
+            self.assertIn("unproven", x64["reason"])
         for cell in self.matrix["cells"]:
             self.assertEqual(cell["checks"]["key"]["status"], "blocked")
             self.assertNotEqual(cell["status"], "passed-reauth")
@@ -680,8 +690,8 @@ class RecordAndRenderTests(unittest.TestCase):
             check="key",
             status="passed",
             run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
-            source_old_ref=TART_OLD_REF,
-            source_new_ref=TART_NEW_REF,
+            source_old_ref=HOSTED_50949185554_OLD,
+            source_new_ref=HOSTED_50949185554_NEW,
             prompt="none",
             old_item_present=True,
             key_probe_signed_old=True,
