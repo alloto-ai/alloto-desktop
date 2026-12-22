@@ -13,12 +13,15 @@
 # signed artifact at all. It never uses the `release` environment or any
 # publish secret.
 #
-# Four free hosted native builders use the existing packaging scripts:
-# macos-15 (arm64), macos-15-intel (x86_64), windows-2022 (x64),
-# windows-11-arm (ARM64). Their unsigned source artifacts are retained for the
-# same run only. This workflow adds no packaging, signing, updater, or publisher
-# logic of its own; the sibling `prepare-source.py --single-version`,
-# `seal.py --single-version`, and `publish-desktop.py` own those contracts.
+# Four free hosted builders use the existing packaging scripts. Both macOS
+# targets are built on the true X64 `macos-15-intel` host: the ARM target is a
+# regular thin cross build with an explicitly installed `aarch64-apple-darwin`
+# target, and the Intel target remains the default host build. The Windows jobs
+# stay on windows-2022 (x64) and windows-11-arm (ARM64). Their unsigned source
+# artifacts are retained for the same run only. This workflow adds no packaging,
+# signing, updater, or publisher logic of its own; the sibling
+# `prepare-source.py --single-version`, `seal.py --single-version`, and
+# `publish-desktop.py` own those contracts.
 #
 # Artifact resolution is by successful producer attempt from this same run. A
 # rerun of one failed job reuses an earlier successful attempt for every other
@@ -187,15 +190,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-15-intel
             target: macos-aarch64
             package_target: macos-arm64
             platform: macos
             wire_arch: aarch64
             package_arch: ""
             signing_arch: arm64
+            package_target_arch: arm64
             runner_os: macOS
-            runner_arch: ARM64
+            runner_arch: X64
           - os: macos-15-intel
             target: macos-x86_64
             package_target: macos-x64
@@ -315,6 +319,19 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain-unix.outputs.channel }}
 
+      - name: Add the aarch64 target for the Intel ARM cross build
+        if: matrix.target == 'macos-aarch64'
+        shell: bash
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain-unix.outputs.channel }}
+        run: |
+          set -euo pipefail
+          [ -n "$RUST_TOOLCHAIN_CHANNEL" ] || {
+            echo "FAIL: the pinned Rust toolchain channel is empty" >&2
+            exit 1
+          }
+          rustup target add aarch64-apple-darwin --toolchain "$RUST_TOOLCHAIN_CHANNEL"
+
       - name: Setup Rust (Windows, native rustup)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -386,7 +403,14 @@ jobs:
         shell: bash
         env:
           CARGO_HOME: ${{ runner.temp }}/cargo-home
-        run: bash scripts/release/package-macos.sh
+          PACKAGE_TARGET_ARCH: ${{ matrix.package_target_arch }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then
+            args+=(--target-arch "$PACKAGE_TARGET_ARCH")
+          fi
+          bash scripts/release/package-macos.sh "${args[@]}"
 
       - name: Build the guarded Windows package
         if: runner.os == 'Windows'
@@ -539,7 +563,7 @@ jobs:
     needs:
       - preflight
       - native
-    runs-on: macos-15
+    runs-on: macos-15-intel
     environment: macos-signing
     timeout-minutes: 180
     steps:
@@ -562,7 +586,7 @@ jobs:
           fail() { echo "FAIL: $*" >&2; exit 1; }
           [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] || fail "the sealer requires a github-hosted runner"
           [ "$RUNNER_OS_VALUE" = "macOS" ] || fail "the sealer requires macOS"
-          [ "$RUNNER_ARCH_VALUE" = "ARM64" ] || fail "the sealer requires an ARM64 hosted runner"
+          [ "$RUNNER_ARCH_VALUE" = "X64" ] || fail "the sealer requires an X64 hosted runner"
           [ "$REPOSITORY" = "alloto-ai/alloto-desktop" ] || fail "unexpected repository"
           case "$WORKFLOW_REF" in
             "alloto-ai/alloto-desktop/.github/workflows/desktop-release.yml@"*) ;;
@@ -791,7 +815,7 @@ jobs:
       - preflight
       - native
       - macos-seal
-    runs-on: macos-15
+    runs-on: macos-15-intel
     environment: release
     permissions:
       contents: write

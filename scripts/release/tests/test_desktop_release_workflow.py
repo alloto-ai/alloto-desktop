@@ -112,6 +112,42 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         publish = section(self.text, "publish")
         self.assertIn("--prefix desktop-release-stage", publish)
 
+    def test_both_macos_builders_and_the_sealer_use_the_intel_host(self):
+        native = section(self.text, "native")
+        self.assertEqual(native.count("os: macos-15-intel"), 2)
+        self.assertNotIn("os: macos-15\n", native)
+        self.assertIn("os: windows-2022", native)
+        self.assertIn("os: windows-11-arm", native)
+        arm = native.index("target: macos-aarch64")
+        arm_row = native[:arm]
+        self.assertIn("- os: macos-15-intel", arm_row)
+        self.assertIn("runner_arch: X64", native[arm:arm + 400])
+        self.assertIn("package_target_arch: arm64", native[arm:arm + 400])
+        self.assertEqual(native.count("package_target_arch: arm64"), 1)
+        seal = section(self.text, "macos-seal")
+        self.assertIn("\n    runs-on: macos-15-intel\n", seal)
+        self.assertIn('[ "$RUNNER_ARCH_VALUE" = "X64" ]', seal)
+        publish = section(self.text, "publish")
+        self.assertIn("\n    runs-on: macos-15-intel\n", publish)
+        self.assertNotIn("runs-on: macos-15\n", self.text)
+        # The artifact helper resolves these exact job names, including the ARM
+        # target whose job now runs on the Intel cross host.
+        self.assertIn("name: native (${{ matrix.target }})", native)
+        self.assertIn("name: seal, verify, and rehearse (macos-signing)", seal)
+
+    def test_only_the_arm_row_installs_and_passes_the_explicit_target(self):
+        native = section(self.text, "native")
+        add = native.split("Add the aarch64 target for the Intel ARM cross build", 1)[1]
+        add = add.split("\n      - name:", 1)[0]
+        self.assertIn("if: matrix.target == 'macos-aarch64'", add)
+        self.assertIn("rustup target add aarch64-apple-darwin", add)
+        self.assertNotIn("x86_64-apple-darwin", add)
+        build = native.split("Build the guarded macOS package", 1)[1]
+        build = build.split("\n      - name:", 1)[0]
+        self.assertIn("PACKAGE_TARGET_ARCH: ${{ matrix.package_target_arch }}", build)
+        self.assertIn('args+=(--target-arch "$PACKAGE_TARGET_ARCH")', build)
+        self.assertIn('bash scripts/release/package-macos.sh "${args[@]}"', build)
+
     def test_no_live_release_action_is_hidden_in_the_file(self):
         self.assertNotIn("gh release create", self.text)
         self.assertNotIn("git tag", self.text)

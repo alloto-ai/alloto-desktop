@@ -19,9 +19,15 @@ trial ceiling, and can append a configured-versus-observed evidence section to
 `GITHUB_STEP_SUMMARY`. It never installs, launches, signs, uploads, or publishes
 anything.
 
+A regular macOS package may pass `--target-arch arm64` to cross-build the thin
+ARM app on the X64 `macos-15-intel` host. That explicit target is rejected for
+Windows, for a test-endpoint build, and whenever `CARGO_BUILD_TARGET` is set;
+without it the host architecture still selects the target.
+
 Usage:
     python3 scripts/release/check-packaging-config.py
     python3 scripts/release/check-packaging-config.py --verify-payload macos-arm64
+    python3 scripts/release/check-packaging-config.py --package macos --target-arch arm64
     python3 scripts/release/check-packaging-config.py --verify-payload windows-x64 \
         --github-summary "$GITHUB_STEP_SUMMARY"
 
@@ -72,6 +78,10 @@ MATRIX_TARGETS = {
     "windows-x64": ("windows", "x64"),
     "windows-arm64": ("windows", "arm64"),
 }
+
+# The one explicit regular cross target: a thin ARM Mach-O on an Intel macOS
+# host. The mapped target triple is used for both cargo and cargo-packager.
+EXPLICIT_MACOS_TARGETS = {"arm64": ("aarch64-apple-darwin", "aarch64")}
 
 # Top-level fields of cargo_packager::config::Config in 0.11.8 (camelCase
 # serialization names; `$schema`, `name` and `enabled` are accepted too).
@@ -583,8 +593,19 @@ def stage_inputs(label: str, attempt: Path, built_exe: Path) -> tuple[Path, Path
     return config, out, exe
 
 
-def package(label: str, *, test_endpoint: bool = False) -> None:
+def package(label: str, *, test_endpoint: bool = False,
+            target_arch: str | None = None) -> None:
     mac = label == "macos"
+    if target_arch is not None:
+        if not mac:
+            raise ValueError("--target-arch is macOS-only")
+        if test_endpoint:
+            raise ValueError("--target-arch cannot be combined with --test-endpoint")
+        if target_arch not in EXPLICIT_MACOS_TARGETS:
+            raise ValueError(
+                f"--target-arch must be one of {sorted(EXPLICIT_MACOS_TARGETS)!r}, "
+                f"got {target_arch!r}"
+            )
     if sys.platform != ("darwin" if mac else "win32"):
         raise ValueError(f"{label} packaging requires its native OS; use dry run elsewhere")
     if test_endpoint and not mac:
@@ -593,13 +614,17 @@ def package(label: str, *, test_endpoint: bool = False) -> None:
         raise ValueError("Windows packaging requires Python 3.12.4+ for private directory ACLs")
     tool = packager_executable()
     if mac:
-        # hw.optional.arm64 tests the OS, not the architecture of a Rosetta process.
-        arm = subprocess.check_output(["/usr/sbin/sysctl", "-in", "hw.optional.arm64"], text=True).strip()
-        if arm not in ("", "0", "1"):
-            raise ValueError(f"unsupported macOS architecture probe result: {arm!r}")
-        machine = "arm64" if arm == "1" else "x86_64"
-        target = "aarch64-apple-darwin" if machine == "arm64" else "x86_64-apple-darwin"
-        arch = "aarch64" if machine == "arm64" else "x64"
+        if target_arch is not None:
+            machine = target_arch
+            target, arch = EXPLICIT_MACOS_TARGETS[target_arch]
+        else:
+            # hw.optional.arm64 tests the OS, not the architecture of a Rosetta process.
+            arm = subprocess.check_output(["/usr/sbin/sysctl", "-in", "hw.optional.arm64"], text=True).strip()
+            if arm not in ("", "0", "1"):
+                raise ValueError(f"unsupported macOS architecture probe result: {arm!r}")
+            machine = "arm64" if arm == "1" else "x86_64"
+            target = "aarch64-apple-darwin" if machine == "arm64" else "x86_64-apple-darwin"
+            arch = "aarch64" if machine == "arm64" else "x64"
     else:
         pwsh = executable("pwsh")
         windows_info = subprocess.check_output(
@@ -745,11 +770,17 @@ def main() -> int:
     parser.add_argument("--require-tool", action="store_true", help="probe only the standalone executable's version")
     parser.add_argument("--test-endpoint", action="store_true",
                         help="build the macOS package with the explicit alloto-desktop/test-endpoint feature; produces no updater archive or release artifact")
+    parser.add_argument("--target-arch", choices=tuple(EXPLICIT_MACOS_TARGETS),
+                        help="explicit regular macOS cross target (requires --package macos; never with --test-endpoint)")
     args = parser.parse_args()
     if args.github_summary is not None and args.verify_payload is None:
         parser.error("--github-summary requires --verify-payload")
     if args.test_endpoint and args.package != "macos":
         parser.error("--test-endpoint requires --package macos")
+    if args.target_arch is not None and args.package != "macos":
+        parser.error("--target-arch requires --package macos")
+    if args.target_arch is not None and args.test_endpoint:
+        parser.error("--target-arch cannot be combined with --test-endpoint")
     refuse_overrides()
     checked_path(STAGE_ROOT, directory=True, missing_ok=True)
     for label, path in CONFIGS.items():
@@ -758,7 +789,8 @@ def main() -> int:
     if args.require_tool:
         print(f"ok    cargo-packager {PACKAGER_VERSION}: {packager_executable()}")
     if args.package:
-        package(args.package, test_endpoint=args.test_endpoint)
+        package(args.package, test_endpoint=args.test_endpoint,
+                target_arch=args.target_arch)
     elif args.verify_payload:
         verify_payload(args.verify_payload, args.github_summary)
     elif args.dry_run:
