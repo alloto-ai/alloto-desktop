@@ -465,6 +465,47 @@ class LedgerTests(unittest.TestCase):
                 [rows[1]], "claude-code", "first", model="other-model"
             )
 
+    def test_final_ledger_refuses_uncredited_late_or_rejected_posts(self) -> None:
+        rows = self._rows()
+        verified = {2: "first", 3: "restarted"}
+        windows.assert_complete_prompt_ledger(rows, "claude-code", verified)
+
+        late = {
+            "request_id": 4,
+            "method": "POST",
+            "path": "/v1/messages",
+            "authenticated": True,
+            "model": windows.EXPECTED_MODEL,
+            "status": 200,
+            "rejected": None,
+            "phase": "first",
+        }
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_complete_prompt_ledger(
+                rows + [late], "claude-code", verified
+            )
+
+        rejected = {
+            **rows[1],
+            "authenticated": False,
+            "status": 401,
+            "rejected": "auth",
+        }
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_complete_prompt_ledger(
+                [rows[0], rejected, rows[2]], "claude-code", verified
+            )
+
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_complete_prompt_ledger(rows[:2], "claude-code", verified)
+
+        mismatched = [dict(row) for row in rows]
+        mismatched[2]["phase"] = "first"
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_complete_prompt_ledger(
+                mismatched, "claude-code", verified
+            )
+
     def test_missing_or_non_sequential_requests_are_refused(self) -> None:
         with self.assertRaises(windows.AcceptanceError):
             windows.validate_ledger(
@@ -869,6 +910,23 @@ _FAKE_FAILING_CLIENT = _FAKE_CLIENT.replace(
     'raise SystemExit(1)\nrequest = urllib.request.Request(',
 )
 
+_LATE_UNDO = '''elif command == "undo":
+    # Inert regression injection: this POST lands after every phase check.
+    import urllib.request
+    request = urllib.request.Request(
+        "http://127.0.0.1:%s/v1/messages" % os.environ["ALLOTO_TEST_ENDPOINT_PORT"],
+        data=b'{"model":"uncredited","messages":[]}',
+        headers={"Authorization": "Bearer uncredited"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            response.read()
+    except Exception:
+        pass
+'''
+_FAKE_LATE_CLI = _FAKE_CLI.replace('elif command == "undo":\n', _LATE_UNDO)
+
 
 @unittest.skipIf(os.name == "nt", "POSIX fake executables use a shebang")
 class AcceptanceOrchestrationTests(unittest.TestCase):
@@ -952,6 +1010,44 @@ class AcceptanceOrchestrationTests(unittest.TestCase):
                 for relative, expected in originals.items():
                     live = Path(result["root"]) / "home" / Path(relative)
                     self.assertEqual(live.read_bytes(), expected)
+
+    def test_acceptance_refuses_an_uncredited_post_after_the_last_check(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cli = self._write(root / "alloto-fake.exe", _FAKE_LATE_CLI)
+            binary = self._write(root / "client-fake.exe", _FAKE_CLIENT)
+            with self.assertRaises(windows.AcceptanceError) as caught:
+                windows.accept(
+                    client_id="claude-code",
+                    runner_temp=root,
+                    runner_env=self._env(root),
+                    alloto_binary=cli,
+                    client_binary=binary,
+                    version="2.1.355",
+                    arch="x64",
+                )
+            self.assertIn("prompt_request_unverified", str(caught.exception))
+            smoke = list(root.glob("alloto-installed-smoke-*"))
+            self.assertEqual(len(smoke), 1)
+            proof = smoke[0] / "proof"
+            self.assertFalse((proof / "summary.md").exists())
+            steps = (proof / "proof.steps").read_text(encoding="ascii")
+            for step in (
+                "run_version\t0",
+                "run_first\t0",
+                "run_restarted\t0",
+                "undo\t0",
+                "undo_verify\t0",
+            ):
+                self.assertIn(step, steps)
+            rows = json.loads((proof / "evidence.json").read_text(encoding="utf-8"))
+            late = [
+                row
+                for row in rows
+                if row["method"] == "POST" and row["phase"] is None
+            ]
+            self.assertEqual(len(late), 1)
+            self.assertIsNotNone(late[0]["rejected"])
 
     def test_failed_client_still_runs_undo_and_restores_exact_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
