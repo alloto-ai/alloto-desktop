@@ -245,7 +245,12 @@ def replace_top_level_version(text: str, version: str) -> tuple[str, bool]:
     return text, False
 
 
-def patch_local_lock_packages(text: str, old_version: str, new_version: str) -> tuple[str, int]:
+def patch_local_lock_packages(
+    text: str,
+    old_version: str,
+    new_version: str,
+    versioned_names: set[str] | None = None,
+) -> tuple[str, int]:
     blocks = re.split(r"(?m)(?=^\[\[package\]\]\s*$)", text)
     changed = 0
     result: list[str] = []
@@ -254,13 +259,41 @@ def patch_local_lock_packages(text: str, old_version: str, new_version: str) -> 
             result.append(block)
             continue
         has_source = re.search(r"(?m)^source\s*=", block) is not None
+        name = re.search(r'(?m)^name\s*=\s*"([^"]+)"\s*$', block)
         version = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', block)
-        if not has_source and version and version.group(1) == old_version:
+        follows_version = versioned_names is None or (
+            name is not None and name.group(1) in versioned_names
+        )
+        if not has_source and follows_version and version and version.group(1) == old_version:
             block, count = re.subn(r'(?m)^(version\s*=\s*)"[^"]+"\s*$',
                                    rf'\g<1>"{new_version}"', block, count=1)
             changed += count
         result.append(block)
     return "".join(result), changed
+
+
+def workspace_versioned_packages(source: Path) -> set[str] | None:
+    """Members whose package version inherits `[workspace.package].version`.
+
+    A path dependency in its own workspace (alloto-updater) adds a local root
+    lock entry but keeps an independent version, so it must not be stamped.
+    `None` keeps the historical lock-version match for older fixtures without a
+    usable member list.
+    """
+    manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
+    members = manifest.get("workspace", {}).get("members", [])
+    if not isinstance(members, list) or not members:
+        return None
+    names: set[str] = set()
+    for member in members:
+        member_manifest = source / str(member) / "Cargo.toml"
+        if not member_manifest.is_file():
+            continue
+        package = tomllib.loads(member_manifest.read_text(encoding="utf-8")).get("package", {})
+        version = package.get("version")
+        if isinstance(version, dict) and version.get("workspace") is True and isinstance(package.get("name"), str):
+            names.add(package["name"])
+    return names
 
 
 def inject_version(source: Path, version: str) -> dict[str, object]:
@@ -275,7 +308,12 @@ def inject_version(source: Path, version: str) -> dict[str, object]:
     cargo_toml.write_text(patched, encoding="utf-8")
 
     lock_path = source / "Cargo.lock"
-    lock, count = patch_local_lock_packages(lock_path.read_text(encoding="utf-8"), old_version, version)
+    lock, count = patch_local_lock_packages(
+        lock_path.read_text(encoding="utf-8"),
+        old_version,
+        version,
+        workspace_versioned_packages(source),
+    )
     if count == 0:
         fail(f"Cargo.lock has no local package at the tracked workspace version {old_version}")
     lock_path.write_text(lock, encoding="utf-8")

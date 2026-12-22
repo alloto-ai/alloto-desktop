@@ -1600,6 +1600,22 @@ impl UiSession {
         }
     }
 
+    /// Whether this session may run the saved launch-time update check and persist
+    /// the automatic-update switch.
+    ///
+    /// An attached backend must opt in explicitly. The product updater slice is
+    /// explicit-only, so it keeps the switch disabled and refuses an automatic
+    /// check even when a saved value is true. The preview fixture opts in.
+    fn automatic_update_supported(&self) -> bool {
+        match &self.update_backend {
+            Some(backend) => {
+                backend.availability() == UpdateAvailability::Supported
+                    && backend.automatic_checks_supported()
+            }
+            None => self.state.simulated && self.capabilities().check_updates,
+        }
+    }
+
     fn mark_update_unavailable(&mut self) {
         if let Some(gate) = self.restart_write_gate() {
             self.refuse_update_gate(gate);
@@ -1714,10 +1730,10 @@ impl UiSession {
     }
 
     /// Start one automatic check only when the saved opt-in is on, the
-    /// preferences were loaded from a durable store, and a supported backend
-    /// exists. This is the only automatic update action.
+    /// preferences were loaded from a durable store, and this backend explicitly
+    /// supports automatic checks. This is the only automatic update action.
     pub fn begin_automatic_update_check(&mut self) -> Option<UpdateCheckJob> {
-        if self.update_backend.is_none() || !self.auto_update_on() {
+        if !self.automatic_update_supported() || !self.auto_update_on() {
             return None;
         }
         self.begin_update_check()
@@ -2156,9 +2172,10 @@ impl UiSession {
     }
 
     /// Whether the automatic-update switch can be changed and persisted. A
-    /// store whose saved values could not be read does not qualify.
+    /// backend that only supports explicit actions keeps it off, and a store
+    /// whose saved values could not be read does not qualify.
     pub fn auto_update_toggle_available(&self) -> bool {
-        self.update_supported() && self.preferences_loaded
+        self.automatic_update_supported() && self.preferences_loaded
     }
 
     pub fn preferences_available(&self) -> bool {

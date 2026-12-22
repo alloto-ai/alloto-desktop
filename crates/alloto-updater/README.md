@@ -503,25 +503,30 @@ caller's responsibility.
 
 ## Workspace integration
 
-This crate is a member of the root Cargo workspace (`["crates/alloto-updater"]`)
-and the root `Cargo.lock` is authoritative; the crate-local lock file is gone.
-CI's existing `cargo fmt --all --check`, `cargo clippy --locked --workspace
---all-targets`, and `cargo nextest run --locked --workspace` cover this crate.
+This crate keeps its own workspace and `crates/alloto-updater/Cargo.lock`.
+The root workspace lists it under `exclude` and `alloto-desktop` depends on it
+by path, so ordinary desktop builds resolve the same reviewed sources while the
+updater acceptance workflows keep running this crate's own `--locked` manifest.
+The root `Cargo.lock` records only the path dependency's actual library edges;
+it does not replace this crate's pinned lock.
 
 The bounded macOS product slice lives in `alloto-desktop/src/updater.rs`. It
-attaches an `UpdateBackend` that:
+attaches an `UpdateBackend` only for the exact installed `Alloto.app` whose
+bundle version matches the running product, on the real macOS version and
+native hardware architecture. It:
 
-1. calls `check_update_persisted` with the native architecture, the real
-   running package version, and an updater-owned private state root, and retains
-   the exact immutable selected `UpdatePlan` and accepted catalog identity in
-   private backend state (a check never requests an artifact);
+1. calls `check_update_persisted_with_acceptance` with the real host and an
+   updater-owned private state root, and retains the exact immutable selected
+   `UpdatePlan` together with the acceptance identity recorded for that same
+   catalog (a check never requests an artifact);
 2. on the explicit download action, re-reads the durable accepted identity,
-   refuses a stale offer, fetches only the exact plan with bounded progress,
-   verifies size, SHA-256, and the detached signature, re-validates the accepted
-   identity, and stages the guarded `VerifiedUpdate` into a scoped owner-only
-   root;
+   refuses a stale or superseded offer, fetches only the exact plan with bounded
+   progress, verifies size, SHA-256, and the detached signature, then holds the
+   store's cross-process lock across the final identity check and the guarded
+   staging commit;
 3. reports a safe scoped staged state only. The restart action is refused and no
-   UI restart control is offered until a product-owned handoff exists.
+   UI restart control, launch-time check, or automatic-update write is offered
+   until a product-owned handoff exists.
 
 With no build-time production key the ordinary launch attaches no backend, so
 the formal build performs no update network request, state write, or staging.

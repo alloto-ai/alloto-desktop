@@ -79,6 +79,33 @@ class VersionPatchTests(unittest.TestCase):
         with self.assertRaises(um.HarnessError):
             builder.patch_versions(repo, "0.1.1")
 
+    def test_only_workspace_versioned_members_are_stamped(self) -> None:
+        repo = self._repo()
+        (repo / "crates" / "follows").mkdir(parents=True)
+        (repo / "crates" / "independent").mkdir(parents=True)
+        (repo / "crates" / "follows" / "Cargo.toml").write_text(
+            '[package]\nname = "follows"\nversion.workspace = true\n', encoding="utf-8"
+        )
+        (repo / "crates" / "independent" / "Cargo.toml").write_text(
+            '[package]\nname = "independent"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
+        (repo / "Cargo.toml").write_text(
+            '[workspace]\nresolver = "2"\nmembers = ["crates/follows", "crates/independent"]\n\n'
+            '[workspace.package]\nversion = "0.1.0"\nedition = "2024"\n',
+            encoding="utf-8",
+        )
+        lock = (repo / "Cargo.lock").read_text(encoding="utf-8")
+        lock += '[[package]]\nname = "follows"\nversion = "0.1.0"\n\n'
+        lock += '[[package]]\nname = "independent"\nversion = "0.1.0"\n\n'
+        (repo / "Cargo.lock").write_text(lock, encoding="utf-8")
+
+        builder.patch_versions(repo, "0.1.1")
+        patched = (repo / "Cargo.lock").read_text(encoding="utf-8")
+        self.assertIn('name = "follows"\nversion = "0.1.1"', patched)
+        self.assertIn('name = "independent"\nversion = "0.1.0"', patched)
+        # Members that are not declared in this fixture are left alone too.
+        self.assertIn('name = "alloto-core"\nversion = "0.1.0"', patched)
+
 
 class SafeExtractTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -30,11 +30,13 @@
 //!
 //! The repository ships no production public key yet, so
 //! [`alloto_updater::trusted_update_key`] reports updates as unavailable. In
-//! that case the ordinary launch attaches no backend at all, so no network
-//! request, state file, staging root, or settings write can happen. When the
-//! packaging slice provisions the key, this module uses the existing
-//! `dl.alloto.ai` primary and GitHub fallback sources and the effective
-//! account's private updater root under `Library/Application Support/Alloto`.
+//! that case the ordinary launch attaches no backend at all, so no OS probe,
+//! network request, state file, staging root, or settings write can happen.
+//! When the packaging slice provisions the key, this module uses the existing
+//! `dl.alloto.ai` primary and GitHub fallback sources, the real macOS version
+//! and native hardware architecture, the exact supported installed
+//! `Alloto.app`, and the effective account's private updater root under
+//! `Library/Application Support/Alloto`.
 //!
 //! # Hosted acceptance seam
 //!
@@ -44,35 +46,37 @@
 //! transport used only by the separate hosted observer. It fails closed with no
 //! backend (and therefore no production fallback) unless the process is a
 //! positively marked GitHub-hosted macOS ARM64 runner, the explicit port is
-//! nonzero, and the explicit scratch parent is an existing directory under a
-//! disposable temporary root. All writes go to a fresh owner-only child of that
-//! parent, and the loopback transport only ever maps the two trusted URL shapes
-//! to `127.0.0.1`; a GitHub fallback URL is refused rather than resolved.
+//! nonzero, and the explicit scratch parent is a canonical strict child of the
+//! runner's own `RUNNER_TEMP`. All writes go to a fresh atomically created
+//! owner-only child of that parent, and the loopback transport only ever maps
+//! the two trusted URL shapes to `127.0.0.1`; a GitHub fallback URL is refused
+//! rather than resolved. The observer is proof-only and never claims to be the
+//! installed application.
 //!
 //! # Known limits
 //!
-//! * The host target uses the compiled architecture, the real running package
-//!   version, and the platform floor (`macOS 12`) as the OS version. This slice
-//!   adds no native OS-version probe or architecturally inferred version.
+//! * The host target is the real `sw_vers` macOS version and the native
+//!   hardware architecture; an emulated or mismatched process is refused.
 //! * There is no scheduler, installer, replacement, rollback helper, or
 //!   restart. Catalog fetches and downloads happen only on explicit user
-//!   actions.
+//!   actions; the saved automatic-update opt-in is not honored by this backend.
 //! * The staged state is diagnostic; it is not an installer capability and it
 //!   is never activated here.
 
 use std::{
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 #[cfg(any(test, target_os = "macos", feature = "update-test"))]
-use alloto_updater::{Arch, MACOS_MINIMUM, Os, Target};
+use alloto_updater::{Arch, MACOS_MINIMUM, Os};
 use alloto_updater::{
-    ArtifactDownload, ArtifactProgress, ArtifactProgressObserver, CatalogState, CatalogStateStore,
-    CheckError, CheckStatus, DownloadError, HttpTransport, InstallTrial, ReleaseSources,
-    StageOutcome, StateError, TransportConfig, TrialError, UpdateKey, UpdatePlan, VerifiedUpdate,
-    check_update_persisted, fetch_verified_artifact_with_progress,
+    ArtifactDownload, ArtifactProgress, ArtifactProgressObserver, CatalogState, CatalogStateLock,
+    CatalogStateStore, CheckError, CheckStatus, DownloadError, HttpTransport, InstallTrial,
+    ReleaseSources, StageOutcome, StateError, Target, TransportConfig, TrialError, UpdateKey,
+    UpdatePlan, VerifiedUpdate, check_update_persisted_with_acceptance,
+    fetch_verified_artifact_with_progress,
 };
 
 use crate::ui::contract::{
@@ -115,6 +119,10 @@ pub struct MacUpdateBackend {
     transport: SharedTransport,
     config: TransportConfig,
     offer: Mutex<Option<UpdateOffer>>,
+    /// The exact installed executable this backend was attached from. `None`
+    /// marks the proof-only hosted seam, which never claims to be the installed
+    /// application. Every action re-checks this path when it is present.
+    installed_executable: Option<PathBuf>,
 }
 
 impl MacUpdateBackend {
@@ -125,6 +133,7 @@ impl MacUpdateBackend {
         target: Target,
         state_root: PathBuf,
         transport: SharedTransport,
+        installed_executable: Option<PathBuf>,
     ) -> Self {
         let store = CatalogStateStore::new(state_root.join(STATE_FILE));
         Self {
@@ -136,6 +145,7 @@ impl MacUpdateBackend {
             transport,
             config: TransportConfig::default(),
             offer: Mutex::new(None),
+            installed_executable,
         }
     }
 
@@ -160,46 +170,42 @@ impl MacUpdateBackend {
     }
 
     /// Create the private updater root if needed with owner-only permissions on
-    /// Unix. An existing path is left alone: the scoped storage backend refuses
-    /// a symlink or non-directory, so this helper never chmods a link target.
+    /// Unix. An existing path is never adopted: a symlink, a non-directory, a
+    /// foreign owner, or group/other access is refused instead of chmodded.
+    /// The scoped storage backend separately refuses a symlink or hard link in
+    /// every mutable child.
     fn ensure_root(&self) -> Result<(), Issue> {
-        match fs::symlink_metadata(&self.state_root) {
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_issue(error)),
-        }
-        if let Some(parent) = self.state_root.parent() {
-            fs::create_dir_all(parent).map_err(io_issue)?;
-        }
-        #[cfg(unix)]
+        ensure_private_root(&self.state_root)
+    }
+
+    /// Re-check that this process is still the exact supported installed
+    /// Alloto.app whose bundle metadata matches the running product version.
+    ///
+    /// The proof-only hosted seam has no installed path and skips this check;
+    /// it never labels itself the installed app.
+    fn verify_installed(&self) -> Result<(), Issue> {
+        let Some(expected) = self.installed_executable.as_deref() else {
+            return Ok(());
+        };
+        #[cfg(all(target_os = "macos", not(feature = "update-test")))]
         {
-            use std::os::unix::fs::DirBuilderExt as _;
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            match builder.create(&self.state_root) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                Err(error) => Err(io_issue(error)),
+            if !installed_app_matches(expected, env!("CARGO_PKG_VERSION")) {
+                return Err(Issue::new(ErrorCode::UnsafePath));
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(all(target_os = "macos", not(feature = "update-test"))))]
         {
-            fs::create_dir(&self.state_root).map_err(io_issue)
+            let _ = expected;
         }
+        Ok(())
     }
 
     /// Refuse an offer that is no longer the catalog identity the durable store
-    /// accepted. This runs under the store's existing advisory lock and never
-    /// fetches anything.
+    /// accepted. This runs without holding the store lock; the final staged
+    /// commit re-checks the same identity while holding it.
     fn validate_offer(&self, offer: &UpdateOffer) -> Result<(), Issue> {
         let accepted = self.store.load().map_err(map_state_error)?;
-        let current = matches!(
-            accepted,
-            Some(state)
-                if state.generation() == offer.acceptance.generation()
-                    && state.payload_sha256() == offer.acceptance.payload_sha256()
-        );
-        if !current {
+        if !acceptance_is_current(accepted, &offer.acceptance) {
             // A moved or missing acceptance record makes this offer permanently
             // stale. Drop it so a later retry cannot adopt it by accident.
             self.clear_offer();
@@ -218,6 +224,112 @@ impl MacUpdateBackend {
             other => other,
         }
     }
+
+    /// Perform the verified staging commit while the caller holds the store
+    /// lock. This acquires the install-trial lock second so the order is always
+    /// store then trial, never the reverse.
+    fn stage_locked(&self, verified: &VerifiedUpdate) -> Result<StageOutcome, Issue> {
+        let root = self.stage_root();
+        // A preexisting staging root is verified rather than adopted. The
+        // install trial then keeps every payload name and payload directory
+        // descriptor-relative under this owned root.
+        if let Ok(metadata) = fs::symlink_metadata(&root) {
+            verify_private_directory(&root, &metadata)?;
+        }
+        let mut trial = self.open_or_create_trial().map_err(map_trial_error)?;
+        trial.stage(verified).map_err(map_trial_error)
+    }
+}
+
+/// Load the accepted identity under the held store lock and compare it with the
+/// offer. A missing record is a stale offer.
+fn acceptance_matches_locked(
+    guard: &CatalogStateLock,
+    offer: &CatalogState,
+) -> Result<bool, Issue> {
+    let accepted = guard.load().map_err(map_state_error)?;
+    Ok(acceptance_is_current(accepted, offer))
+}
+
+/// Whether the durable record still names exactly the accepted identity.
+fn acceptance_is_current(accepted: Option<CatalogState>, offer: &CatalogState) -> bool {
+    accepted.is_some_and(|state| {
+        state.generation() == offer.generation() && state.payload_sha256() == offer.payload_sha256()
+    })
+}
+
+/// Create or verify the one private updater root.
+///
+/// Missing components are created with `0700`; existing components are only
+/// descended into when they are real directories (not symlinks). The updater
+/// root itself must be owned by the effective user and must not grant any
+/// group/other access. Nothing is chmodded: an unsafe preexisting root fails
+/// closed.
+fn ensure_private_root(root: &Path) -> Result<(), Issue> {
+    if !root.is_absolute() {
+        return Err(Issue::new(ErrorCode::UnsafePath));
+    }
+    let mut missing = Vec::new();
+    let mut current = root.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(Issue::new(ErrorCode::UnsafePath));
+                }
+                if current == root {
+                    verify_private_directory(&current, &metadata)?;
+                }
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(current.clone());
+                if !current.pop() {
+                    return Err(Issue::new(ErrorCode::UnsafePath));
+                }
+            }
+            Err(error) => return Err(io_issue(error)),
+        }
+    }
+
+    for path in missing.iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_issue(error)),
+        }
+        let metadata = fs::symlink_metadata(path).map_err(io_issue)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(Issue::new(ErrorCode::UnsafePath));
+        }
+        if path == root {
+            verify_private_directory(path, &metadata)?;
+        }
+    }
+    Ok(())
+}
+
+/// Owner-only directory guard for the mutable updater root.
+fn verify_private_directory(_path: &Path, metadata: &fs::Metadata) -> Result<(), Issue> {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(Issue::new(ErrorCode::UnsafePath));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        let effective_uid = unsafe { libc::geteuid() };
+        if metadata.uid() != effective_uid || metadata.mode() & 0o077 != 0 {
+            return Err(Issue::new(ErrorCode::UnsafePath));
+        }
+    }
+    Ok(())
 }
 
 impl UpdateBackend for MacUpdateBackend {
@@ -226,14 +338,16 @@ impl UpdateBackend for MacUpdateBackend {
     }
 
     fn check(&self) -> Result<UpdateCheck, Issue> {
+        self.verify_installed()?;
         self.ensure_root()?;
         let installed_version = env!("CARGO_PKG_VERSION")
             .parse()
             .expect("workspace package version is stable SemVer");
 
         // Check-only: verifies the catalog, advances the durable acceptance
-        // record, and requests no artifact.
-        let status = check_update_persisted(
+        // record, and requests no artifact. The returned acceptance is the
+        // exact identity written for this catalog, not a later store read.
+        let checked = check_update_persisted_with_acceptance(
             self.transport.as_ref(),
             &self.config,
             &self.key,
@@ -243,7 +357,7 @@ impl UpdateBackend for MacUpdateBackend {
         )
         .map_err(map_check_error)?;
 
-        match status {
+        match checked.status {
             CheckStatus::UpToDate => {
                 self.clear_offer();
                 Ok(UpdateCheck::UpToDate)
@@ -253,14 +367,9 @@ impl UpdateBackend for MacUpdateBackend {
                 Ok(UpdateCheck::NoCompatibleRelease)
             }
             CheckStatus::Available(plan) => {
-                let acceptance = self
-                    .store
-                    .load()
-                    .map_err(map_state_error)?
-                    .ok_or_else(|| Issue::new(ErrorCode::Conflict))?;
-                // A concurrent writer may have advanced the record after this
-                // catalog was recorded. Never pair a later accepted identity
-                // with an earlier plan.
+                let acceptance = checked.acceptance;
+                // The plan and the acceptance must describe the same verified
+                // catalog, and the plan's generation must match it.
                 if acceptance.generation() != plan.generation() {
                     self.clear_offer();
                     return Err(Issue::new(ErrorCode::Conflict));
@@ -280,6 +389,7 @@ impl UpdateBackend for MacUpdateBackend {
         update: &AvailableUpdate,
         progress: &mut dyn FnMut(UpdateProgress),
     ) -> Result<StagedUpdate, Issue> {
+        self.verify_installed()?;
         let offer = self.current_offer()?;
         if offer.plan.version().to_string() != update.version {
             self.clear_offer();
@@ -287,7 +397,8 @@ impl UpdateBackend for MacUpdateBackend {
         }
 
         self.ensure_root()?;
-        // Validate before any artifact request, then again before staging.
+        // Validate before any artifact request, then again while holding the
+        // store lock immediately before the commit.
         self.validate_offer(&offer)?;
 
         let mut sink = ProgressSink(progress);
@@ -315,11 +426,20 @@ impl UpdateBackend for MacUpdateBackend {
             }
         };
 
-        // A concurrent catalog evolution cannot make a stale plan stageable.
-        self.validate_offer(&offer)?;
+        self.verify_installed()?;
 
-        let mut trial = self.open_or_create_trial().map_err(map_trial_error)?;
-        match trial.stage(&verified).map_err(map_trial_error)? {
+        // Final identity check and the staging commit share the store's
+        // cross-process lock. The store lock is always acquired before the
+        // install-trial lock; the network work above is already complete.
+        let guard = self.store.lock().map_err(map_state_error)?;
+        if !acceptance_matches_locked(&guard, &offer.acceptance)? {
+            drop(guard);
+            self.clear_offer();
+            return Err(Issue::new(ErrorCode::Conflict));
+        }
+        let staged = self.stage_locked(&verified);
+        drop(guard);
+        match staged? {
             StageOutcome::Staged(staged) => {
                 self.clear_offer();
                 Ok(StagedUpdate {
@@ -424,7 +544,7 @@ fn map_trial_error(error: TrialError) -> Issue {
 }
 
 #[cfg(any(test, target_os = "macos", feature = "update-test"))]
-fn native_arch() -> Arch {
+fn compiled_arch() -> Arch {
     #[cfg(target_arch = "aarch64")]
     {
         Arch::Aarch64
@@ -435,24 +555,201 @@ fn native_arch() -> Arch {
     }
 }
 
-/// Compiled architecture, real running package version, and the platform floor.
-/// There is intentionally no native OS-version probe in this slice.
-#[cfg(any(test, target_os = "macos", feature = "update-test"))]
-fn native_target() -> Target {
-    Target::new(Os::Macos, native_arch(), MACOS_MINIMUM)
+/// The fixed fixture target used by tests and the proof-only hosted seam.
+///
+/// It is deliberately not the production host target: production probes the
+/// real macOS version, the real hardware architecture, and the installed app.
+#[cfg(any(test, feature = "update-test"))]
+fn fixture_target() -> Target {
+    Target::new(Os::Macos, compiled_arch(), MACOS_MINIMUM)
 }
 
-/// The effective account's private updater root. The formal build cannot reach
-/// this until a production key is provisioned.
-#[cfg(all(target_os = "macos", not(feature = "update-test")))]
-fn production_state_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    if home.is_empty() {
+/// Parse an ordinary `sw_vers -productVersion` value such as `14.5` or
+/// `14.5.1`.
+///
+/// One to three decimal components are accepted and assembled as
+/// `(major, minor, patch, 0)`. Empty, non-numeric, overlong, or below the
+/// supported macOS floor is refused; there is no guessed fallback.
+#[cfg(any(test, all(target_os = "macos", not(feature = "update-test"))))]
+fn parse_macos_product_version(raw: &str) -> Option<alloto_updater::OsVersion> {
+    let parts: Vec<&str> = raw.trim().split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
         return None;
     }
+    let mut components = [0_u32; 3];
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        components[index] = part.parse().ok()?;
+    }
+    if components[0] == 0 {
+        return None;
+    }
+    let version = alloto_updater::OsVersion::new(components[0], components[1], components[2], 0);
+    (version >= MACOS_MINIMUM).then_some(version)
+}
+
+/// Decide the native hardware architecture from the two established sysctl
+/// probes.
+///
+/// `hw.optional.arm64` describes the hardware, not the process: `1` is Apple
+/// Silicon, `0`/empty is Intel. `sysctl.proc_translated` is `1` only under
+/// Rosetta and is absent on Intel. An emulated process, a process/hardware
+/// mismatch, or any unknown probe value is refused instead of guessing.
+#[cfg(any(test, all(target_os = "macos", not(feature = "update-test"))))]
+fn parse_hardware_arch(
+    arm64: Option<&str>,
+    translated: Option<&str>,
+    process: Arch,
+) -> Option<Arch> {
+    let hardware = match arm64.map(str::trim) {
+        Some("1") => Arch::Aarch64,
+        Some("0") | Some("") => Arch::X86_64,
+        // Intel Macs do not expose the Apple Silicon feature OID at all. Treat
+        // that absence as Intel only for an x86_64 process; any other missing
+        // or unknown value is refused.
+        None if process == Arch::X86_64 => Arch::X86_64,
+        _ => return None,
+    };
+    let translated = match translated.map(str::trim) {
+        Some("1") => true,
+        Some("0") | Some("") => false,
+        // Intel has no translation sysctl at all.
+        None if hardware == Arch::X86_64 => false,
+        _ => return None,
+    };
+    (!translated && hardware == process).then_some(hardware)
+}
+
+/// The exact installed application bundle this product supports.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+const INSTALLED_APP_BUNDLE: &str = "/Applications/Alloto.app";
+/// The exact ordinary executable inside that bundle.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+const INSTALLED_EXECUTABLE: &str = "/Applications/Alloto.app/Contents/MacOS/alloto-desktop";
+/// The bundle metadata key that must equal the running product version.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+const BUNDLE_VERSION_KEY: &str = "CFBundleShortVersionString";
+
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// The real supported macOS version from `sw_vers`, or `None` when the probe is
+/// missing, unparseable, or below the platform floor.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn supported_macos_version() -> Option<alloto_updater::OsVersion> {
+    parse_macos_product_version(&command_stdout("/usr/bin/sw_vers", &["-productVersion"])?)
+}
+
+/// The native hardware architecture, refusing Rosetta and any mismatch with
+/// the compiled process architecture.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn native_hardware_arch() -> Option<Arch> {
+    let arm64 = command_stdout("/usr/sbin/sysctl", &["-in", "hw.optional.arm64"]);
+    let translated = command_stdout("/usr/sbin/sysctl", &["-in", "sysctl.proc_translated"]);
+    parse_hardware_arch(arm64.as_deref(), translated.as_deref(), compiled_arch())
+}
+
+/// The production host target: the real OS version and native hardware
+/// architecture. There is no floor-only fallback.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn production_target() -> Option<Target> {
+    Some(Target::new(
+        Os::Macos,
+        native_hardware_arch()?,
+        supported_macos_version()?,
+    ))
+}
+
+/// Whether `running` is exactly the expected regular executable, with no
+/// symlinked app bundle, executable, or mismatch.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn installed_executable_is_exact(running: &Path, expected: &Path) -> bool {
+    let (Ok(canonical_expected), Ok(canonical_running)) =
+        (fs::canonicalize(expected), fs::canonicalize(running))
+    else {
+        return false;
+    };
+    if canonical_running != canonical_expected {
+        return false;
+    }
+    match fs::symlink_metadata(expected) {
+        Ok(metadata) => metadata.file_type().is_file(),
+        Err(_) => false,
+    }
+}
+
+/// Whether the installed app bundle is the exact supported location and not a
+/// redirect.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn installed_bundle_is_exact() -> bool {
+    let bundle = Path::new(INSTALLED_APP_BUNDLE);
+    fs::canonicalize(bundle).is_ok_and(|canonical| canonical == bundle)
+}
+
+/// Compare the installed bundle metadata with the running product version.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn bundle_version_matches(metadata_version: Option<&str>, product_version: &str) -> bool {
+    metadata_version
+        .map(str::trim)
+        .is_some_and(|version| !version.is_empty() && version == product_version)
+}
+
+/// Read `CFBundleShortVersionString` from the installed bundle with the
+/// established `plutil` extractor. A missing, non-regular, or unreadable
+/// metadata file is `None`.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn installed_bundle_version() -> Option<String> {
+    let plist = Path::new(INSTALLED_APP_BUNDLE)
+        .join("Contents")
+        .join("Info.plist");
+    let metadata = fs::symlink_metadata(&plist).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return None;
+    }
+    let plist = plist.to_str()?;
+    let version = command_stdout(
+        "/usr/bin/plutil",
+        &["-extract", BUNDLE_VERSION_KEY, "raw", "-o", "-", plist],
+    )?;
+    let version = version.trim().to_owned();
+    (!version.is_empty()).then_some(version)
+}
+
+/// The full installed-application check used before attachment and every
+/// action.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn installed_app_matches(expected: &Path, product_version: &str) -> bool {
+    if !installed_bundle_is_exact() {
+        return false;
+    }
+    if !installed_executable_is_exact(&std::env::current_exe().unwrap_or_default(), expected) {
+        return false;
+    }
+    bundle_version_matches(installed_bundle_version().as_deref(), product_version)
+}
+
+/// The effective account's private updater root.
+///
+/// The home directory comes from Darwin's account database, exactly like the
+/// durable preferences path, so an inherited `HOME` or a launching wrapper
+/// cannot redirect update storage. The formal build cannot reach this until a
+/// production key is provisioned.
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn production_state_root() -> Option<PathBuf> {
+    let home = crate::ui::preferences::platform_path::current_account_home().ok()?;
     Some(
-        PathBuf::from(home)
-            .join("Library")
+        home.join("Library")
             .join("Application Support")
             .join("Alloto")
             .join("updater"),
@@ -461,21 +758,30 @@ fn production_state_root() -> Option<PathBuf> {
 
 #[cfg(all(target_os = "macos", not(feature = "update-test")))]
 fn production_backend() -> Option<Arc<dyn UpdateBackend>> {
-    // Trust first: with no build-time key this returns before reading the proxy
-    // environment, opening a socket, or touching the updater root.
+    // Trust first: with no build-time key this returns before probing the OS,
+    // reading the proxy environment, opening a socket, or touching the updater
+    // root.
     let alloto_updater::UpdateAvailability::Available(key) = alloto_updater::trusted_update_key()
     else {
         return None;
     };
+    // Then the exact installed app and the real native host, then the private
+    // storage root.
+    let target = production_target()?;
+    let executable = PathBuf::from(INSTALLED_EXECUTABLE);
+    if !installed_app_matches(&executable, env!("CARGO_PKG_VERSION")) {
+        return None;
+    }
     let state_root = production_state_root()?;
     let sources = ReleaseSources::new(PRODUCTION_GITHUB_OWNER, PRODUCTION_GITHUB_REPO).ok()?;
     let transport = alloto_updater::ReqwestTransport::new(&TransportConfig::default()).ok()?;
     Some(Arc::new(MacUpdateBackend::new_with(
         key,
         sources,
-        native_target(),
+        target,
         state_root,
         Arc::new(transport),
+        Some(executable),
     )))
 }
 
@@ -529,7 +835,7 @@ pub fn hosted_backend_from_env() -> Option<Arc<dyn UpdateBackend>> {
 /// | --- | --- |
 /// | `GITHUB_ACTIONS`, `RUNNER_ENVIRONMENT`, `RUNNER_OS`, `RUNNER_ARCH`, `GITHUB_REPOSITORY` | positive GitHub-hosted macOS ARM64 proof; all must match |
 /// | `ALLOTO_UPDATE_TEST_PORT` | nonzero loopback port |
-/// | `ALLOTO_UPDATE_TEST_ROOT` | existing approved scratch parent under a disposable temporary root; a fresh `0700` child is created |
+/// | `ALLOTO_UPDATE_TEST_ROOT` | existing owner-owned strict child of the canonical `RUNNER_TEMP`; a fresh atomically created `0700` child is used for storage |
 ///
 /// The observer serves the checked-in inert fixture envelope at
 /// `/desktop/latest.json` and the checked-in inert fixture artifact at
@@ -553,7 +859,7 @@ pub mod hosted {
         TransportFailure, UpdateKey,
     };
 
-    use super::{MacUpdateBackend, native_target};
+    use super::{MacUpdateBackend, fixture_target};
     use crate::ui::contract::UpdateBackend;
 
     /// The existing inert library fixture public key. Test-only.
@@ -597,11 +903,11 @@ pub mod hosted {
             .filter(|port| *port != 0)
     }
 
-    /// The scratch parent must already exist, be a directory, and canonicalize
-    /// under one of the allowed disposable roots. The seam never creates the
-    /// parent or writes to it directly; a fresh child is created instead.
-    fn scratch_parent(value: Option<&OsStr>, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
-        let path = PathBuf::from(value?);
+    /// The one trusted hosted scratch root: the canonical, existing
+    /// `RUNNER_TEMP` directory. There is deliberately no `TMPDIR`,
+    /// `env::temp_dir`, or other global temporary fallback.
+    fn runner_temp_root() -> Option<PathBuf> {
+        let path = PathBuf::from(env::var_os("RUNNER_TEMP")?);
         if !path.is_absolute() {
             return None;
         }
@@ -609,48 +915,76 @@ pub mod hosted {
         if !canonical.is_dir() {
             return None;
         }
-        let under_scratch = allowed_roots
-            .iter()
-            .filter_map(|root| fs::canonicalize(root).ok())
-            .any(|root| canonical.starts_with(root));
-        under_scratch.then_some(canonical)
+        let metadata = fs::symlink_metadata(&canonical).ok()?;
+        owned_by_current_user(&metadata).then_some(canonical)
     }
 
-    fn allowed_roots() -> Vec<PathBuf> {
-        let mut roots = Vec::new();
-        if let Some(path) = env::var_os("RUNNER_TEMP") {
-            roots.push(PathBuf::from(path));
+    fn owned_by_current_user(metadata: &fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // SAFETY: geteuid takes no arguments and has no preconditions.
+            metadata.uid() == unsafe { libc::geteuid() }
         }
-        if let Some(path) = env::var_os("TMPDIR") {
-            roots.push(PathBuf::from(path));
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            true
         }
-        roots.push(env::temp_dir());
-        roots
     }
 
+    /// The scratch parent must already exist, be a directory owned by the
+    /// effective user, and canonicalize to a strict child of the canonical
+    /// `RUNNER_TEMP` root. The seam never creates the parent or writes to it
+    /// directly; a fresh private child is created instead. The runner's own
+    /// parent mode is trusted as-is, but our subtree must be owner-only.
+    fn scratch_parent(value: Option<&OsStr>, runner_temp: &Path) -> Option<PathBuf> {
+        let path = PathBuf::from(value?);
+        if !path.is_absolute() {
+            return None;
+        }
+        let canonical = fs::canonicalize(path).ok()?;
+        if canonical == runner_temp || !canonical.starts_with(runner_temp) || !canonical.is_dir() {
+            return None;
+        }
+        let metadata = fs::symlink_metadata(&canonical).ok()?;
+        if metadata.file_type().is_symlink() || !owned_by_current_user(&metadata) {
+            return None;
+        }
+        Some(canonical)
+    }
+
+    /// Create the fixture subtree atomically owner-only and verify it was not
+    /// adopted from a preexisting unsafe entry.
     fn create_scratch_child(parent: &Path) -> Option<PathBuf> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = parent.join(format!("alloto-update-test-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path).ok()?;
+        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).ok()?;
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&path).ok()?;
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if super::verify_private_directory(&path, &metadata).is_err() {
+            let _ = fs::remove_dir(&path);
+            return None;
         }
         Some(path)
     }
 
     fn hosted_launch_from(
         mut value: impl FnMut(&str) -> Option<String>,
-        allowed_roots: &[PathBuf],
+        runner_temp: &Path,
     ) -> Option<HostedLaunch> {
         if !hosted_markers(&mut value) {
             return None;
         }
         let port = parse_port(value(PORT_ENV).as_deref().map(OsStr::new))?;
         let scratch_parent =
-            scratch_parent(value(ROOT_ENV).as_deref().map(OsStr::new), allowed_roots)?;
+            scratch_parent(value(ROOT_ENV).as_deref().map(OsStr::new), runner_temp)?;
         Some(HostedLaunch {
             port,
             scratch_parent,
@@ -663,7 +997,8 @@ pub mod hosted {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return None;
         }
-        let launch = hosted_launch_from(|name| env::var(name).ok(), &allowed_roots())?;
+        let runner_temp = runner_temp_root()?;
+        let launch = hosted_launch_from(|name| env::var(name).ok(), &runner_temp)?;
         let key = fixture_key()?;
         let sources = ReleaseSources::new("alloto-ai", "alloto-desktop").ok()?;
         let state_root = create_scratch_child(&launch.scratch_parent)?;
@@ -671,9 +1006,10 @@ pub mod hosted {
         Some(Arc::new(MacUpdateBackend::new_with(
             key,
             sources,
-            native_target(),
+            fixture_target(),
             state_root,
             transport,
+            None,
         )))
     }
 
@@ -909,9 +1245,9 @@ pub mod hosted {
         }
 
         #[test]
-        fn hosted_launch_requires_a_scratch_parent_and_nonzero_port() {
-            let scratch = temp_root("hosted-launch");
-            let allowed = [scratch.path().to_path_buf()];
+        fn hosted_launch_requires_a_scratch_parent_under_runner_temp() {
+            let runner_temp = temp_root("hosted-runner-temp");
+            let scratch = create_scratch_child(runner_temp.path()).expect("private scratch child");
             let env = |port: &str, root: &Path| {
                 let root = root.to_string_lossy().into_owned();
                 let port = port.to_owned();
@@ -927,23 +1263,25 @@ pub mod hosted {
                 }
             };
 
-            let launch = hosted_launch_from(env("8080", scratch.path()), &allowed)
+            let launch = hosted_launch_from(env("8080", &scratch), runner_temp.path())
                 .expect("valid hosted launch");
             assert_eq!(launch.port, 8080);
-            assert_eq!(
-                launch.scratch_parent,
-                fs::canonicalize(scratch.path()).unwrap()
-            );
+            assert_eq!(launch.scratch_parent, fs::canonicalize(&scratch).unwrap());
 
-            assert!(hosted_launch_from(env("0", scratch.path()), &allowed).is_none());
-            assert!(hosted_launch_from(env("not-a-port", scratch.path()), &allowed).is_none());
-            let file = scratch.path().join("not-a-directory");
+            assert!(hosted_launch_from(env("0", &scratch), runner_temp.path()).is_none());
+            assert!(hosted_launch_from(env("not-a-port", &scratch), runner_temp.path()).is_none());
+            let file = runner_temp.path().join("not-a-directory");
             fs::write(&file, b"x").unwrap();
-            assert!(hosted_launch_from(env("8080", &file), &allowed).is_none());
-            assert!(hosted_launch_from(env("8080", Path::new("/")), &allowed).is_none());
-            // A valid directory outside the approved roots is refused.
+            assert!(hosted_launch_from(env("8080", &file), runner_temp.path()).is_none());
+            assert!(hosted_launch_from(env("8080", Path::new("/")), runner_temp.path()).is_none());
+            // RUNNER_TEMP itself is not a child of itself.
+            assert!(
+                hosted_launch_from(env("8080", runner_temp.path()), runner_temp.path()).is_none()
+            );
+            // A valid private directory outside RUNNER_TEMP is refused, even if
+            // it is otherwise the same shape.
             let other = temp_root("hosted-other");
-            assert!(hosted_launch_from(env("8080", other.path()), &allowed).is_none());
+            assert!(hosted_launch_from(env("8080", other.path()), runner_temp.path()).is_none());
         }
     }
 }
@@ -1024,6 +1362,7 @@ pub(crate) mod tests {
         primary: Mutex<Option<Reply>>,
         fallback: Mutex<Option<Reply>>,
         requests: Mutex<Vec<String>>,
+        advance_before_artifact: Mutex<Option<CatalogStateStore>>,
     }
 
     impl ScriptedTransport {
@@ -1033,7 +1372,14 @@ pub(crate) mod tests {
                 primary: Mutex::new(None),
                 fallback: Mutex::new(None),
                 requests: Mutex::new(Vec::new()),
+                advance_before_artifact: Mutex::new(None),
             }
+        }
+
+        /// Simulate a legitimate concurrent acceptance write that lands after
+        /// the offer was made but before the artifact bytes are returned.
+        fn advance_acceptance_before_artifact(&self, store: CatalogStateStore) {
+            *self.advance_before_artifact.lock().unwrap() = Some(store);
         }
 
         fn set_catalog(&self, bytes: impl Into<Vec<u8>>) {
@@ -1073,6 +1419,15 @@ pub(crate) mod tests {
     impl HttpTransport for ScriptedTransport {
         fn get(&self, request: HttpRequest) -> Result<HttpResponse, TransportFailure> {
             self.requests.lock().unwrap().push(request.url.clone());
+            if request.url != CATALOG_URL
+                && let Some(store) = self.advance_before_artifact.lock().unwrap().take()
+            {
+                // A legitimate other process advances the accepted record while
+                // this one is fetching. The final locked check must see it.
+                store
+                    .record(CatalogState::new(4, Sha256Digest::of(b"concurrent")).into())
+                    .expect("concurrent acceptance advances the record");
+            }
             let (status, body) = if request.url == CATALOG_URL {
                 match self.catalog.lock().unwrap().clone() {
                     Some(body) => (200, body),
@@ -1115,9 +1470,10 @@ pub(crate) mod tests {
         let backend = MacUpdateBackend::new_with(
             fixture_key(),
             sources(),
-            native_target(),
+            fixture_target(),
             root.to_path_buf(),
             shared,
+            None,
         );
         (backend, transport)
     }
@@ -1240,6 +1596,27 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn superseded_offer_fails_closed_under_the_final_locked_check() {
+        let root = TempRoot::new("superseded-during-fetch");
+        let (backend, transport) = backend(root.path());
+        let update = available(&backend, &transport);
+        transport.set_primary(200, ARTIFACT.to_vec());
+
+        // The durable record legitimately advances while the exact artifact is
+        // being fetched. The final lock-held identity check must still refuse
+        // the older offer, and nothing may be staged.
+        let store = CatalogStateStore::new(root.path().join(STATE_FILE));
+        transport.advance_acceptance_before_artifact(store);
+        let error = backend
+            .download(&update, &mut no_progress)
+            .expect_err("a superseded offer must fail closed");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(transport.artifact_requests(), 1);
+        assert!(!root.path().join(STAGE_DIR).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn download_refuses_a_version_other_than_the_private_offer() {
         let root = TempRoot::new("wrong-offer");
         let (backend, transport) = backend(root.path());
@@ -1313,5 +1690,157 @@ pub(crate) mod tests {
             .join(FIXTURE_VERSION)
             .join(&pending.file_name);
         assert_eq!(fs::read(payload).expect("staged payload reads"), ARTIFACT);
+    }
+
+    #[test]
+    fn macos_product_version_parses_only_real_supported_values() {
+        assert_eq!(
+            parse_macos_product_version("14.5\n"),
+            Some(alloto_updater::OsVersion::new(14, 5, 0, 0))
+        );
+        assert_eq!(
+            parse_macos_product_version("14.5.1"),
+            Some(alloto_updater::OsVersion::new(14, 5, 1, 0))
+        );
+        assert_eq!(
+            parse_macos_product_version("12"),
+            Some(alloto_updater::OsVersion::new(12, 0, 0, 0))
+        );
+        for refused in [
+            "",
+            "11.7",
+            "14.5.1.2",
+            "14.x",
+            "14..1",
+            "not-a-version",
+            "0.9",
+        ] {
+            assert_eq!(
+                parse_macos_product_version(refused),
+                None,
+                "must refuse {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_arch_probe_refuses_emulation_and_unknowns() {
+        use alloto_updater::Arch;
+        assert_eq!(
+            parse_hardware_arch(Some("1"), Some("0"), Arch::Aarch64),
+            Some(Arch::Aarch64)
+        );
+        // Intel has no translation sysctl at all.
+        assert_eq!(
+            parse_hardware_arch(Some("0"), None, Arch::X86_64),
+            Some(Arch::X86_64)
+        );
+        // Intel Macs may also omit the Apple Silicon feature OID entirely.
+        assert_eq!(
+            parse_hardware_arch(None, None, Arch::X86_64),
+            Some(Arch::X86_64)
+        );
+        // Rosetta, a mismatch, or an unknown probe is refused.
+        assert_eq!(
+            parse_hardware_arch(Some("1"), Some("1"), Arch::X86_64),
+            None
+        );
+        assert_eq!(
+            parse_hardware_arch(Some("1"), Some("0"), Arch::X86_64),
+            None
+        );
+        assert_eq!(
+            parse_hardware_arch(Some("0"), Some("0"), Arch::Aarch64),
+            None
+        );
+        assert_eq!(
+            parse_hardware_arch(Some("2"), Some("0"), Arch::X86_64),
+            None
+        );
+        assert_eq!(
+            parse_hardware_arch(Some("1"), Some("2"), Arch::Aarch64),
+            None
+        );
+        assert_eq!(parse_hardware_arch(None, Some("0"), Arch::Aarch64), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_private_root_is_verified_not_adopted() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = TempRoot::new("private-root");
+        let safe = base.path().join("safe");
+        ensure_private_root(&safe).expect("a missing root is created owner-only");
+        let metadata = fs::symlink_metadata(&safe).expect("created root");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        ensure_private_root(&safe).expect("an already private root is accepted");
+
+        let loose = base.path().join("loose");
+        fs::create_dir(&loose).expect("loose root");
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).expect("loosen mode");
+        assert_eq!(
+            ensure_private_root(&loose).expect_err("group/other access is refused"),
+            Issue::new(ErrorCode::UnsafePath)
+        );
+
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&safe, &link).expect("root symlink");
+        assert_eq!(
+            ensure_private_root(&link).expect_err("a symlinked root is refused"),
+            Issue::new(ErrorCode::UnsafePath)
+        );
+
+        let file = base.path().join("file");
+        fs::write(&file, b"x").expect("root file");
+        assert_eq!(
+            ensure_private_root(&file).expect_err("a non-directory root is refused"),
+            Issue::new(ErrorCode::UnsafePath)
+        );
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "update-test")))]
+    #[test]
+    fn installed_executable_identity_rejects_links_and_version_mismatch() {
+        let base = TempRoot::new("installed-layout");
+        let bundle = base.path().join("Alloto.app");
+        let macos = bundle.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).expect("bundle tree");
+        let executable = macos.join("alloto-desktop");
+        fs::write(&executable, b"inert").expect("inert executable");
+
+        // The production constant points at /Applications; the pure helper only
+        // proves canonical equality, so canonicalize the temporary bundle as
+        // both sides.
+        let running = fs::canonicalize(&executable).expect("canonical executable");
+        assert!(installed_executable_is_exact(&running, &executable));
+        assert!(bundle_version_matches(Some("0.1.0"), "0.1.0"));
+        assert!(!bundle_version_matches(Some("0.1.0"), "0.1.1"));
+        assert!(!bundle_version_matches(None, "0.1.0"));
+
+        let link = macos.join("linked");
+        std::os::unix::fs::symlink(&executable, &link).expect("executable link");
+        assert!(!installed_executable_is_exact(&executable, &link));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_preexisting_stage_root_is_refused_not_adopted() {
+        let root = TempRoot::new("unsafe-stage");
+        let (backend, transport) = backend(root.path());
+        let update = available(&backend, &transport);
+        transport.set_primary(200, ARTIFACT.to_vec());
+
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).expect("outside directory");
+        std::os::unix::fs::symlink(&outside, root.path().join(STAGE_DIR)).expect("staging symlink");
+        let error = backend
+            .download(&update, &mut no_progress)
+            .expect_err("a symlinked staging root must fail closed");
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert!(
+            !outside.join("payloads").exists(),
+            "nothing may be written through the rejected root"
+        );
     }
 }

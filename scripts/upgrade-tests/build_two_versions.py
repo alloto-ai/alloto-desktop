@@ -158,7 +158,40 @@ def _replace_first_top_level_version(text: str, version: str) -> tuple[str, bool
     return text, False
 
 
-def _patch_lockfile(text: str, old_version: str, new_version: str) -> tuple[str, int]:
+def _workspace_versioned_packages(repo: Path) -> set[str] | None:
+    """Names of workspace members whose version follows the app version.
+
+    A path dependency can add its own local package to the root lock without
+    following `[workspace.package].version` (for example the standalone
+    alloto-updater workspace). Only members that explicitly inherit the
+    workspace version are stamped. `None` means the manifest has no usable
+    member list, so the historical lock-version match is retained for older
+    fixtures.
+    """
+    import tomllib
+
+    manifest = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))
+    members = manifest.get("workspace", {}).get("members", [])
+    if not isinstance(members, list) or not members:
+        return None
+    names: set[str] = set()
+    for member in members:
+        member_manifest = repo / str(member) / "Cargo.toml"
+        if not member_manifest.is_file():
+            continue
+        package = tomllib.loads(member_manifest.read_text(encoding="utf-8")).get("package", {})
+        version = package.get("version")
+        if isinstance(version, dict) and version.get("workspace") is True and isinstance(package.get("name"), str):
+            names.add(package["name"])
+    return names
+
+
+def _patch_lockfile(
+    text: str,
+    old_version: str,
+    new_version: str,
+    versioned_names: set[str] | None,
+) -> tuple[str, int]:
     blocks = re.split(r"(?m)(?=^\[\[package\]\]\s*$)", text)
     changed = 0
     patched: list[str] = []
@@ -167,8 +200,12 @@ def _patch_lockfile(text: str, old_version: str, new_version: str) -> tuple[str,
             patched.append(block)
             continue
         has_source = re.search(r"(?m)^source\s*=", block) is not None
+        name = re.search(r'(?m)^name\s*=\s*"([^"]+)"\s*$', block)
         old = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', block)
-        if not has_source and old and old.group(1) == old_version:
+        follows_version = versioned_names is None or (
+            name is not None and name.group(1) in versioned_names
+        )
+        if not has_source and follows_version and old and old.group(1) == old_version:
             block, count = re.subn(
                 r'(?m)^(version\s*=\s*)"[^"]+"\s*$',
                 rf'\g<1>"{new_version}"',
@@ -195,7 +232,9 @@ def patch_versions(repo: Path, new_version: str) -> None:
     lockfile = repo / "Cargo.lock"
     lock_text = lockfile.read_text(encoding="utf-8")
     if old_version:
-        patched_lock, count = _patch_lockfile(lock_text, old_version, new_version)
+        patched_lock, count = _patch_lockfile(
+            lock_text, old_version, new_version, _workspace_versioned_packages(repo)
+        )
         if count == 0:
             raise um.HarnessError(f"Cargo.lock has no local package at the workspace version {old_version}")
         lockfile.write_text(patched_lock, encoding="utf-8")

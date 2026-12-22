@@ -64,11 +64,14 @@
 //!
 //! # Integration status
 //!
-//! This crate is a member of the root Cargo workspace and the root `Cargo.lock`
-//! is authoritative. The bounded macOS product slice in
-//! `alloto-desktop/src/updater.rs` attaches an `UpdateBackend` that uses
-//! [`check_update_persisted`] with the native architecture, the real running
-//! package version, and an updater-owned private state root, then
+//! This crate keeps its own standalone workspace and `Cargo.lock`; the root
+//! workspace lists it under `exclude` and the desktop crate depends on it by
+//! path. Root desktop builds therefore resolve the reviewed crate through the
+//! pinned `crates/alloto-updater/Cargo.lock`, while the updater acceptance
+//! workflows keep running its own `--locked` manifest. The bounded macOS
+//! product slice in `alloto-desktop/src/updater.rs` attaches an `UpdateBackend`
+//! that uses [`check_update_persisted_with_acceptance`] with the real native
+//! host and an updater-owned private state root, then
 //! [`fetch_verified_artifact_with_progress`] for the exact offered
 //! [`UpdatePlan`] and the install-trial staging seam. It reports a safe scoped
 //! staged state only: product-owned install, restart, rollback, and activation
@@ -119,15 +122,17 @@ pub use sources::{
     CATALOG_URL, DownloadSource, DownloadTarget, GITHUB_BASE, PRIMARY_BASE, ReleaseSources,
 };
 pub use state::{
-    CatalogState, CatalogStateStore, MAX_STATE_BYTES, RecordedState, STATE_SCHEMA, StateError,
+    CatalogState, CatalogStateLock, CatalogStateStore, MAX_STATE_BYTES, RecordedState,
+    STATE_SCHEMA, StateError,
 };
 pub use transport::{
     AcceptanceError, ArtifactDownload, ArtifactProgress, ArtifactProgressObserver, CheckError,
     CheckOutcome, CheckStatus, DownloadError, HttpRequest, HttpResponse, HttpTransport,
-    MAX_REDIRECTS, ReqwestTransport, TRIAL_MAX_IN_MEMORY_BYTES, TransportConfig, TransportFailure,
-    TransportSetupError, check_and_download_update, check_and_download_update_persisted,
-    check_and_download_update_persisted_with_progress, check_and_download_update_with_progress,
-    check_update_persisted, download_catalog_bytes, fetch_verified_artifact,
+    MAX_REDIRECTS, PersistedCheck, ReqwestTransport, TRIAL_MAX_IN_MEMORY_BYTES, TransportConfig,
+    TransportFailure, TransportSetupError, check_and_download_update,
+    check_and_download_update_persisted, check_and_download_update_persisted_with_progress,
+    check_and_download_update_with_progress, check_update_persisted,
+    check_update_persisted_with_acceptance, download_catalog_bytes, fetch_verified_artifact,
     fetch_verified_artifact_with_progress, fetch_verified_catalog,
 };
 pub use trust::{

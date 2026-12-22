@@ -33,7 +33,7 @@
 //! records the caller's accepted identity.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
     thread,
@@ -247,7 +247,7 @@ impl CatalogStateStore {
         let name = state_name(&path)?;
         let directory = ScopedDir::open(fsutil::parent_directory(&path)).map_err(StateError::Io)?;
         let lock_path = self.lock_path();
-        let _guard = Self::lock(&directory, state_name(&lock_path)?)?;
+        let _guard = Self::acquire(&directory, state_name(&lock_path)?)?;
 
         let outcome = match Self::load_in(&directory, name)? {
             Some(current) => match current.generation.cmp(&acceptance.generation) {
@@ -284,9 +284,33 @@ impl CatalogStateStore {
         Ok(outcome)
     }
 
-    fn lock(directory: &ScopedDir, name: &OsStr) -> Result<StateLock, StateError> {
-        let file = directory.open_regular(name, true).map_err(StateError::Io)?;
+    /// Acquire the store's exclusive cross-process lock without writing the
+    /// record.
+    ///
+    /// Use this to keep the accepted identity stable across a read and a
+    /// subsequent commit that must be conditioned on that identity. The lock
+    /// is the same advisory file lock used by [`Self::record`], so an updater
+    /// process cannot advance the record while the guard is alive. It is a
+    /// blocking filesystem lock: never hold it across a network request, and
+    /// always acquire it before any other updater lock.
+    pub fn lock(&self) -> Result<CatalogStateLock, StateError> {
+        let path = std::path::absolute(&self.path).map_err(StateError::Io)?;
+        let name = state_name(&path)?.to_os_string();
+        let directory = ScopedDir::open(fsutil::parent_directory(&path)).map_err(StateError::Io)?;
+        let _lock = Self::acquire(&directory, state_name(&self.lock_path())?)?;
+        Ok(CatalogStateLock {
+            directory,
+            name,
+            _lock,
+        })
+    }
 
+    fn acquire(directory: &ScopedDir, name: &OsStr) -> Result<StateLock, StateError> {
+        let file = directory.open_regular(name, true).map_err(StateError::Io)?;
+        Self::acquire_lock(file)
+    }
+
+    fn acquire_lock(file: fs::File) -> Result<StateLock, StateError> {
         let deadline = Instant::now() + LOCK_WAIT;
         loop {
             match file.try_lock() {
@@ -319,5 +343,24 @@ struct StateLock {
 impl Drop for StateLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
+    }
+}
+
+/// An acquired [`CatalogStateStore`] lock.
+///
+/// The guard keeps the same cross-process advisory lock that [`CatalogStateStore::record`]
+/// uses. While it is alive the accepted identity cannot be advanced by another
+/// updater process, so a caller can condition a commit on [`Self::load`] and
+/// only then perform that commit. Drop it before any blocking network work.
+pub struct CatalogStateLock {
+    directory: ScopedDir,
+    name: OsString,
+    _lock: StateLock,
+}
+
+impl CatalogStateLock {
+    /// Load the accepted identity under this guard.
+    pub fn load(&self) -> Result<Option<CatalogState>, StateError> {
+        CatalogStateStore::load_in(&self.directory, &self.name)
     }
 }

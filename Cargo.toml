@@ -4,8 +4,11 @@ members = [
     "crates/alloto-core",
     "crates/alloto-credentials",
     "crates/alloto-desktop",
-    "crates/alloto-updater",
 ]
+# alloto-updater remains its own workspace with its own lockfile. The desktop
+# crate depends on it by path; excluding it here keeps that reviewed acceptance
+# contract separate and prevents dual membership inference.
+exclude = ["crates/alloto-updater"]
 
 [workspace.package]
 version = "0.1.0"
