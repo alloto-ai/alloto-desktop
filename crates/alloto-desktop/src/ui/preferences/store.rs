@@ -3,7 +3,9 @@
 //! The file lives outside the installation directory so an automatic update or
 //! an installer overwrite never touches it. The ordinary macOS launch injects
 //! the effective account's `Library/Application Support/Alloto/desktop` path;
-//! tests inject a temporary path instead. #17 remains the single owner of its
+//! the ordinary Windows launch injects the current user's
+//! `LocalAppData\AllotoData\desktop` path, outside the NSIS install root; tests
+//! inject a temporary path instead. #17 remains the single owner of its
 //! backup/state paths.
 //!
 //! The format is a small, versioned `key = value` document:
@@ -41,18 +43,24 @@
 //! concurrent writer cannot have its newer model, scope, or unknown entries
 //! overwritten by a stale snapshot.
 //!
-//! Writes are atomic and private: the directory chain and the fresh `0600`
-//! temporary descriptor are checked for ownership, mode and ACL grants before
-//! record bytes are written. Missing directories are created with `0700`;
-//! every writer syncs their ancestors, even if the directories already exist.
-//! The temporary file is synced before it replaces the destination. A failed write
-//! before the rename leaves the previous file untouched and removes the
-//! temporary file. A failed sync after the rename is reported as an uncertain
-//! commit, never as success. A read never writes.
+//! Writes are atomic and private: the directory chain and the fresh private
+//! temporary descriptor are checked before record bytes are written. On macOS
+//! the checks are ownership, mode and ACL grants, missing directories are
+//! created with `0700`, and every writer syncs their ancestors. On Windows the
+//! checks reject symlinks/reparse points and non-regular files; the record
+//! inherits the current user's profile ACLs. The temporary file is synced
+//! before it replaces the destination. A failed write before the rename leaves
+//! the previous file untouched and removes the temporary file. A failed macOS
+//! directory sync after the rename is reported as an uncertain commit, never
+//! as success. A read never writes.
 //!
 //! The backend supports absolute, symlink-free paths on local macOS APFS with
-//! ownership enforced. Other platforms return [`StoreError::UnsupportedPlatform`]
-//! without touching a file or directory.
+//! ownership enforced, and absolute, reparse-point-free paths in the
+//! current-user Windows profile. Windows has no portable way to sync a
+//! directory entry through `std`, so there the atomic rename is the publication
+//! guarantee and no `WriteUncertain` is reported after a successful rename.
+//! Other platforms return [`StoreError::UnsupportedPlatform`] without touching
+//! a file or directory.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -60,13 +68,15 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::io::Write;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use super::super::contract::Scope;
 use super::super::copy::LanguageSetting;
@@ -300,9 +310,12 @@ impl StoredPreferences {
 ///
 /// The path is injected so callers (and tests) choose the directory. The
 /// ordinary macOS launch passes the effective account's shared
-/// `Alloto/desktop` path; test builders pass an explicit temporary file. The
-/// chosen directory must be owned by the current user. No ancestor may grant
-/// other users write access, and symlinks and ACL grants are not supported.
+/// `Alloto/desktop` path; the ordinary Windows launch passes
+/// `LocalAppData\AllotoData\desktop`, outside the NSIS install root. Test
+/// builders pass an explicit temporary file. On macOS the chosen directory
+/// must be owned by the current user, no ancestor may grant other users write
+/// access, and symlinks and ACL grants are not supported. On Windows reparse
+/// points and non-regular files are refused.
 #[derive(Clone, Debug)]
 pub struct FilePreferences {
     path: PathBuf,
@@ -321,10 +334,10 @@ impl FilePreferences {
     /// Read the full record. A missing file is a first launch and yields
     /// defaults; it is not created by this call.
     ///
-    /// Non-macOS targets report [`StoreError::UnsupportedPlatform`] and touch
-    /// nothing, because no durable replacement path has been tested there.
+    /// Targets other than macOS and Windows report
+    /// [`StoreError::UnsupportedPlatform`] and touch nothing.
     pub fn load_record(&self) -> Result<StoredPreferences, StoreError> {
-        if !cfg!(target_os = "macos") {
+        if !cfg!(any(target_os = "macos", windows)) {
             return Err(StoreError::UnsupportedPlatform);
         }
         if checked_parent(&self.path, false, |_, _| Ok(()))
@@ -354,7 +367,7 @@ impl FilePreferences {
         &self,
         changes: PreferenceChanges,
     ) -> Result<bool, StoreError> {
-        self.update_with(changes, |_, directory| directory.sync_all(), || {})
+        self.update_with(changes, sync_parent_directory, || {})
     }
 
     fn update_with(
@@ -363,7 +376,7 @@ impl FilePreferences {
         sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
         after_read: impl FnOnce(),
     ) -> Result<bool, StoreError> {
-        if !cfg!(target_os = "macos") {
+        if !cfg!(any(target_os = "macos", windows)) {
             return Err(StoreError::UnsupportedPlatform);
         }
         changes.validate_submitted()?;
@@ -429,7 +442,34 @@ impl FilePreferences {
             .map_err(|_| StoreError::Unreadable)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    fn read_existing(&self) -> Result<Option<String>, StoreError> {
+        use std::io::Read;
+        let file = match windows::open_file_read(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(StoreError::Unreadable),
+        };
+        if windows::check_file(&file)
+            .map_err(|_| StoreError::Unreadable)?
+            .len()
+            > MAX_FILE_BYTES as u64
+        {
+            return Err(StoreError::TooLarge);
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| StoreError::Unreadable)?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(StoreError::TooLarge);
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| StoreError::Unreadable)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn read_existing(&self) -> Result<Option<String>, StoreError> {
         Err(StoreError::UnsupportedPlatform)
     }
@@ -446,7 +486,7 @@ impl PreferenceApi for FilePreferences {
 
     fn load_full(&self) -> Result<LoadedPreferences, PreferenceError> {
         let history = (|| -> Result<LoadedPreferences, StoreError> {
-            if !cfg!(target_os = "macos") {
+            if !cfg!(any(target_os = "macos", windows)) {
                 return Err(StoreError::UnsupportedPlatform);
             }
             if checked_parent(&self.path, false, |_, _| Ok(()))
@@ -531,6 +571,24 @@ fn preference_error(error: StoreError) -> PreferenceError {
         StoreError::UnsupportedPlatform => PreferenceError::Unavailable,
         StoreError::WriteUncertain => PreferenceError::WriteUncertain,
         _ => PreferenceError::WriteFailed,
+    }
+}
+
+/// Sync the directory entry after the atomic rename.
+///
+/// macOS can flush the directory descriptor. Windows has no portable
+/// directory sync through `std`, and `FlushFileBuffers` on a directory handle
+/// is not the same guarantee, so the atomic rename is the publication point
+/// there and this is a deliberate no-op.
+fn sync_parent_directory(_parent: &Path, directory: &File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        directory.sync_all()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = directory;
+        Ok(())
     }
 }
 
@@ -826,7 +884,7 @@ fn bool_name(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn lock_path(parent: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
     let mut name = OsString::from(".");
     name.push(file_name);
@@ -861,7 +919,18 @@ impl ParentLock {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+impl ParentLock {
+    fn acquire(parent: &Path, file_name: &std::ffi::OsStr) -> Result<Self, StoreError> {
+        let path = lock_path(parent, file_name);
+        let file = windows::open_lock_file(&path).map_err(|_| StoreError::WriteFailed)?;
+        windows::check_file(&file)?;
+        file.lock().map_err(|_| StoreError::WriteFailed)?;
+        Ok(Self { file })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl ParentLock {
     fn acquire(_parent: &Path, _file_name: &std::ffi::OsStr) -> Result<Self, StoreError> {
         Err(StoreError::UnsupportedPlatform)
@@ -955,7 +1024,72 @@ fn checked_parent(
     Ok(Some(opened))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn checked_parent(
+    path: &Path,
+    write: bool,
+    _sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
+) -> Result<Option<File>, StoreError> {
+    use std::path::Component;
+
+    let parent = path.parent().ok_or(StoreError::WriteFailed)?;
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || parent
+            .components()
+            .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return Err(StoreError::WriteFailed);
+    }
+
+    // A normal absolute Windows path has a prefix and a root. Refuse anything
+    // else instead of falling back to a path transformation.
+    let mut leading = parent.components();
+    if !matches!(leading.next(), Some(Component::Prefix(_)))
+        || !matches!(leading.next(), Some(Component::RootDir))
+    {
+        return Err(StoreError::WriteFailed);
+    }
+
+    let mut current = PathBuf::new();
+    for component in parent.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                current.push(component.as_os_str());
+                continue;
+            }
+            Component::Normal(_) => current.push(component.as_os_str()),
+            _ => return Err(StoreError::WriteFailed),
+        }
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !write {
+                    return Ok(None);
+                }
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err(StoreError::WriteFailed),
+                }
+                fs::symlink_metadata(&current).map_err(|_| StoreError::WriteFailed)?
+            }
+            Err(_) => return Err(StoreError::WriteFailed),
+        };
+        if !metadata.is_dir() || windows::is_reparse_point(&metadata) {
+            return Err(StoreError::WriteFailed);
+        }
+    }
+
+    // Keep one handle on the final parent so the directory cannot be removed
+    // while the lock and temporary file are in use. The check opens the
+    // reparse point itself and rejects it rather than following it.
+    let directory = windows::open_directory(parent).map_err(|_| StoreError::WriteFailed)?;
+    windows::check_directory(&directory)?;
+    Ok(Some(directory))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn checked_parent(
     _path: &Path,
     _write: bool,
@@ -974,7 +1108,15 @@ fn write_temporary(file: &mut File, contents: &str) -> Result<(), StoreError> {
     file.sync_all().map_err(|_| StoreError::WriteFailed)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn write_temporary(file: &mut File, contents: &str) -> Result<(), StoreError> {
+    windows::check_file(file)?;
+    file.write_all(contents.as_bytes())
+        .map_err(|_| StoreError::WriteFailed)?;
+    file.sync_all().map_err(|_| StoreError::WriteFailed)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn write_temporary(_file: &mut File, _contents: &str) -> Result<(), StoreError> {
     Err(StoreError::UnsupportedPlatform)
 }

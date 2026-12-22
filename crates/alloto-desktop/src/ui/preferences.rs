@@ -11,15 +11,20 @@
 //! Writes are field-level and serialized by a same-directory cross-process
 //! lock: callers submit only what changed, and the store applies it to the
 //! latest on-disk record without overwriting other safe fields. The file
-//! backend is limited to trusted local macOS APFS paths; on other targets it
-//! is explicitly unavailable.
+//! backend is limited to trusted local macOS APFS paths and the current-user
+//! Windows local profile; on other targets it is explicitly unavailable.
 //!
 //! The ordinary macOS launch binds [`FilePreferences`] to the effective
 //! account's `Library/Application Support/Alloto/desktop/preferences`, resolved
-//! without `HOME` or `CFFIXED_USER_HOME` (see [`platform_path`]). Test builders
-//! never attach that path; they either leave the store unattached or inject an
-//! explicit temporary file. Other targets keep the switches off and disabled
-//! instead of pretending an in-memory value was saved.
+//! without `HOME` or `CFFIXED_USER_HOME` (see [`platform_path`]). The ordinary
+//! Windows launch binds it to the current user's
+//! `LocalAppData\AllotoData\desktop\preferences`, outside the NSIS install
+//! root and resolved through the shell known-folder API instead of an
+//! inherited `LOCALAPPDATA` variable. Test
+//! builders never attach a platform path; they either leave the store
+//! unattached or inject an explicit temporary file. Other targets keep the
+//! switches off and disabled instead of pretending an in-memory value was
+//! saved.
 
 pub mod platform_path;
 mod store;
@@ -140,18 +145,22 @@ pub trait PreferenceApi: Send + Sync {
 ///
 /// On macOS the record lives in the effective account's
 /// `Library/Application Support/Alloto/desktop` root, so an application update
-/// or installer overwrite never removes it. The path is resolved from Darwin's
-/// account database, not `HOME`, and no directory is created until the first
-/// write. Any resolution failure leaves the store unattached so the switches
-/// stay off and disabled instead of guessing a path. Other targets have no
-/// tested durable replacement path and return `None`.
+/// or installer overwrite never removes it. On Windows it lives in the
+/// current user's `LocalAppData\AllotoData\desktop` root, outside the default
+/// `%LOCALAPPDATA%\Alloto` NSIS install root. Each path is resolved from the
+/// platform (Darwin's account database or
+/// the Windows shell known-folder API), not from `HOME`/`LOCALAPPDATA`, and no
+/// directory is created until the first write. Any resolution failure leaves
+/// the store unattached so the switches stay off and disabled instead of
+/// guessing a path. Other targets have no tested durable replacement path and
+/// return `None`.
 pub fn platform_preferences() -> Option<Arc<dyn PreferenceApi>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         let path = platform_path::current_account_preferences_path().ok()?;
         Some(Arc::new(FilePreferences::new(path)))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         None
     }

@@ -202,6 +202,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "png",
  "serde_json",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

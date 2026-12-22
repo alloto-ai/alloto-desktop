@@ -3392,6 +3392,17 @@ fn apply_load(session: &mut UiSession, api: &SyntheticCredentials) -> bool {
     })
 }
 
+fn apply_remove(session: &mut UiSession, api: &SyntheticCredentials) -> bool {
+    let job = session.begin_key_remove().expect("remove starts");
+    let CredentialJob::Remove { generation, .. } = job else {
+        panic!("expected a remove job");
+    };
+    session.apply_key_outcome(CredentialOutcome::Remove {
+        generation,
+        result: api.remove(),
+    })
+}
+
 fn accept_key_draft(session: &mut UiSession) -> bool {
     let job = session.begin_key_test().expect("Test starts");
     session.apply_key_test(job.execute())
@@ -3610,6 +3621,34 @@ fn key_entry_starts_without_store_access_and_never_snapshots_plaintext() {
     assert!(
         session.key_for_copy().is_none(),
         "a credential-store key must never be copyable from Steps"
+    );
+}
+
+#[test]
+fn ordinary_settings_removes_the_saved_key_and_clears_the_active_copy() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone());
+    assert!(
+        !session.can_remove_saved_key(),
+        "there is no active key before an explicit load or save"
+    );
+    assert!(apply_load(&mut session, &api));
+    assert!(session.can_remove_saved_key());
+
+    session.set_screen(Screen::Settings);
+    assert!(apply_remove(&mut session, &api));
+
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Missing));
+    assert_eq!(session.masked_key(), None);
+    assert!(!api.stored_is_some(), "the fixed stored item was removed");
+    assert_eq!(
+        session.settings_notice(),
+        Some(session.copy().settings_key_removed())
+    );
+    let lines = session.text_snapshot();
+    assert!(
+        !lines.iter().any(|line| line.contains("stored-secret-old")),
+        "removal never renders the secret"
     );
 }
 
@@ -5632,7 +5671,7 @@ fn native_windows_settings_shows_manual_load_note_not_a_disabled_remember_switch
         );
         assert!(
             !session.remember_key_available(),
-            "native Windows still has no preference provider"
+            "this test builder deliberately did not bind a preference provider"
         );
         assert!(session.native_windows_manual_load());
         session.set_screen(Screen::Settings);
@@ -5665,6 +5704,44 @@ fn native_windows_settings_shows_manual_load_note_not_a_disabled_remember_switch
             "Settings must not read the store"
         );
     }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn native_windows_settings_uses_the_durable_remember_choice_when_bound() {
+    let credentials = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::English)
+        .with_preferences(Arc::new(SyntheticPreferences::default()))
+        .with_key_entry(credentials.clone());
+    assert!(session.preferences_available());
+    assert!(!session.native_windows_manual_load());
+    assert!(
+        session.remember_key_available(),
+        "a bound Windows preference store offers the same remember choice as macOS"
+    );
+    session.set_screen(Screen::Settings);
+    let copy = session.copy();
+    let lines = session.text_snapshot();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == copy.settings_remember_heading())
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == copy.settings_remember_note())
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line == copy.settings_native_windows_load_note()),
+        "the manual Load fallback must not replace a bound remember choice"
+    );
+    assert!(
+        credentials.calls().is_empty(),
+        "Settings must not read the credential store"
+    );
 }
 
 #[cfg(not(target_os = "windows"))]

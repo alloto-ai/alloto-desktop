@@ -1223,10 +1223,12 @@ fn production_session(core: Box<dyn CoreApi>) -> UiSession {
 ///
 /// This zero-argument start is the only caller that binds the platform
 /// preferences store: on macOS it resolves the effective account's
-/// `Library/Application Support/Alloto/desktop/preferences`. The builders below
-/// are explicit test/acceptance entry points and never resolve that path; a
-/// caller that needs persisted values injects its own temporary store with
-/// [`UiSession::with_preferences`].
+/// `Library/Application Support/Alloto/desktop/preferences`; on Windows it
+/// resolves the current user's `LocalAppData\AllotoData\desktop\preferences`,
+/// outside the NSIS install root. The
+/// builders below are explicit test/acceptance entry points and never resolve
+/// that path; a caller that needs persisted values injects its own temporary
+/// store with [`UiSession::with_preferences`].
 ///
 /// An installed build compiled with the explicit `test-endpoint` feature instead
 /// reads only `ALLOTO_TEST_ENDPOINT_PORT` and the four hosted runner markers. A

@@ -4,22 +4,28 @@
 //! core owns:
 //!
 //! ```text
-//! <account home>/Library/Application Support/Alloto/desktop/preferences
+//! macOS:   <account home>/Library/Application Support/Alloto/desktop/preferences
+//! Windows: <FOLDERID_LocalAppData>\AllotoData\desktop\preferences
 //! ```
 //!
-//! Keeping it below `Application Support` means an application update or an
-//! installer overwrite of `Alloto.app` never removes the user's settings.
-//! Keeping it in the same `Alloto/desktop` root as the setup state keeps the
-//! preferences beside the target records, backup index, journal and undo data;
-//! this module adds no second data root and does not take ownership of the
-//! existing one.
+//! On Windows `AllotoData` is deliberately not `Alloto`: the pinned per-user
+//! NSIS template installs the application under `%LOCALAPPDATA%\Alloto`, and
+//! user preferences must stay outside that installer-owned directory.
+//!
+//! Keeping it below `Application Support` or the per-user `LocalAppData`
+//! profile means an application update or an installer overwrite of
+//! `Alloto.app` or the NSIS install root never removes the user's settings.
+//! On macOS the record stays in the same `Alloto/desktop` root as the setup
+//! state, beside the target records, backup index, journal and undo data. On
+//! Windows it uses the documented `AllotoData/desktop` private-data root, which
+//! is outside the installer-owned `%LOCALAPPDATA%\Alloto` directory; this
+//! module adds no data root inside the installer.
 //!
 //! This module only resolves the path. It does not create a directory, read or
 //! write a file, inspect a credential, or decide whether persistence is
 //! available. The durable file store takes this exact file path: on a write it
-//! creates missing parent directories with `0700`, refuses symlinks, foreign
-//! owners and ACL grants, and keeps its sibling `.preferences.lock` in the
-//! `desktop` directory.
+//! creates missing parent directories, refuses symlinks and reparse points,
+//! and keeps its sibling `.preferences.lock` in the `desktop` directory.
 //!
 //! The account home comes from Darwin's account database for the effective
 //! user (`geteuid` plus `getpwuid_r`). It deliberately does not use `HOME` or
@@ -33,16 +39,24 @@
 //!   agreement, instead of accepting a `HOME` inherited across a privilege
 //!   change.
 //!
-//! Non-macOS targets return [`PathResolveError::UnsupportedPlatform`]; no
-//! guessed path or fallback is substituted.
+//! On Windows the local app data directory comes from the shell known-folder
+//! API (`FOLDERID_LocalAppData`), not the inherited `LOCALAPPDATA` variable, so
+//! a redirected or stale environment variable cannot move the settings file.
+//! Other targets return [`PathResolveError::UnsupportedPlatform`]; no guessed
+//! path or fallback is substituted.
 
 use std::path::{Component, Path, PathBuf};
 
-/// The preferences record's file name inside the shared `Alloto/desktop` root.
+/// The preferences record's file name inside the platform desktop data root.
 pub const PREFERENCES_FILE_NAME: &str = "preferences";
 
-/// The directories between the account home and [`PREFERENCES_FILE_NAME`].
+/// The directories between the macOS account home and
+/// [`PREFERENCES_FILE_NAME`].
 const DATA_ROOT_COMPONENTS: [&str; 4] = ["Library", "Application Support", "Alloto", "desktop"];
+
+/// The directories between the Windows local app data profile and
+/// [`PREFERENCES_FILE_NAME`].
+const WINDOWS_DATA_ROOT_COMPONENTS: [&str; 2] = ["AllotoData", "desktop"];
 
 /// A path could not be resolved without guessing.
 ///
@@ -50,16 +64,19 @@ const DATA_ROOT_COMPONENTS: [&str; 4] = ["Library", "Application Support", "Allo
 /// diagnostic cannot echo the account it was resolving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathResolveError {
-    /// This target has no native current-account Application Support lookup.
+    /// This target or this lookup has no native current-account preferences
+    /// location.
     ///
-    /// It is only constructed on non-macOS builds; the variant stays in the
-    /// target-independent API so callers need no target-specific match.
+    /// The variant stays in the target-independent API so callers need no
+    /// target-specific match; for example, the Windows LocalAppData lookup
+    /// returns it on macOS.
     #[allow(dead_code)]
     UnsupportedPlatform,
-    /// Darwin's account database did not return a usable home directory for
-    /// the effective user.
+    /// The native account database or known-folder API did not return a usable
+    /// location for the effective user.
     AccountUnavailable,
-    /// The supplied account home is not a usable absolute path without `..`.
+    /// The supplied account home or local app data directory is not a usable
+    /// absolute path without `..`.
     InvalidHome,
 }
 
@@ -67,48 +84,86 @@ impl std::fmt::Display for PathResolveError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnsupportedPlatform => formatter.write_str(
-                "the native current-account preferences path is only available on macOS",
+                "the native current-account preferences path is not available on this platform",
             ),
-            Self::AccountUnavailable => {
-                formatter.write_str("the effective account's home directory could not be resolved")
-            }
-            Self::InvalidHome => formatter
-                .write_str("the account home directory is not an absolute path without '..'"),
+            Self::AccountUnavailable => formatter
+                .write_str("the effective account's preferences location could not be resolved"),
+            Self::InvalidHome => formatter.write_str(
+                "the account home or local app data directory is not an absolute path without '..'",
+            ),
         }
     }
 }
 
 impl std::error::Error for PathResolveError {}
 
-/// Resolve the effective account's home directory through Darwin, without
-/// reading `HOME` or any other environment variable.
+/// Resolve the effective account's home directory through the native account
+/// database, without reading `HOME` or any other environment variable.
 ///
-/// This is a read-only account-database lookup. It does not check that the
+/// macOS uses Darwin's account database and Windows uses the `Profile` shell
+/// known folder. This is a read-only lookup. It does not check that the
 /// directory exists, is on APFS, or has safe ownership and ACLs; the durable
 /// store performs those checks when it reads or writes the record.
 pub fn current_account_home() -> Result<PathBuf, PathResolveError> {
     #[cfg(target_os = "macos")]
     {
         let home = native::account_home()?;
-        validate_home(&home)?;
+        validate_base(&home)?;
         Ok(home)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let home = native::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Profile)?;
+        validate_base(&home)?;
+        Ok(home)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         Err(PathResolveError::UnsupportedPlatform)
     }
 }
 
-/// Resolve the exact preferences file for the effective macOS account.
+/// Resolve the effective account's local app data directory on Windows.
 ///
-/// The result is the file path, not a directory, and is intended for the
-/// durable preferences store. The file need not exist yet.
-pub fn current_account_preferences_path() -> Result<PathBuf, PathResolveError> {
-    preferences_path_in_home(&current_account_home()?)
+/// The directory comes from the shell known-folder API, not the inherited
+/// `LOCALAPPDATA` environment variable. It does not create or inspect a
+/// directory.
+pub fn current_account_local_app_data() -> Result<PathBuf, PathResolveError> {
+    #[cfg(windows)]
+    {
+        let local_app_data =
+            native::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)?;
+        validate_base(&local_app_data)?;
+        Ok(local_app_data)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(PathResolveError::UnsupportedPlatform)
+    }
 }
 
-/// Build the exact preferences file path below an already resolved account
-/// home.
+/// Resolve the exact preferences file for the effective account.
+///
+/// macOS uses the account home; Windows uses the current-user LocalAppData
+/// profile. The result is the file path, not a directory, and is intended for
+/// the durable preferences store. The file need not exist yet.
+pub fn current_account_preferences_path() -> Result<PathBuf, PathResolveError> {
+    #[cfg(target_os = "macos")]
+    {
+        preferences_path_in_home(&current_account_home()?)
+    }
+    #[cfg(windows)]
+    {
+        preferences_path_in_local_app_data(&current_account_local_app_data()?)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Err(PathResolveError::UnsupportedPlatform)
+    }
+}
+
+/// Build the exact preferences file path below an already resolved macOS
+/// account home.
 ///
 /// This helper is available on every target so the path contract can be tested
 /// without the native lookup, but only macOS has a production caller. It does
@@ -116,7 +171,7 @@ pub fn current_account_preferences_path() -> Result<PathBuf, PathResolveError> {
 /// be absolute, must not be the root directory, and must not contain `..`
 /// components.
 pub fn preferences_path_in_home(home: &Path) -> Result<PathBuf, PathResolveError> {
-    validate_home(home)?;
+    validate_base(home)?;
     let mut path = home.to_path_buf();
     for component in DATA_ROOT_COMPONENTS {
         path.push(component);
@@ -125,7 +180,25 @@ pub fn preferences_path_in_home(home: &Path) -> Result<PathBuf, PathResolveError
     Ok(path)
 }
 
-fn validate_home(home: &Path) -> Result<(), PathResolveError> {
+/// Build the exact preferences file path below an already resolved Windows
+/// local app data directory.
+///
+/// The result stays outside the per-user NSIS install root and survives an
+/// installer overwrite. This helper does not canonicalize, create, read, or
+/// otherwise touch the path.
+pub fn preferences_path_in_local_app_data(
+    local_app_data: &Path,
+) -> Result<PathBuf, PathResolveError> {
+    validate_base(local_app_data)?;
+    let mut path = local_app_data.to_path_buf();
+    for component in WINDOWS_DATA_ROOT_COMPONENTS {
+        path.push(component);
+    }
+    path.push(PREFERENCES_FILE_NAME);
+    Ok(path)
+}
+
+fn validate_base(home: &Path) -> Result<(), PathResolveError> {
     if !home.is_absolute() || home.parent().is_none() {
         return Err(PathResolveError::InvalidHome);
     }
@@ -139,6 +212,13 @@ fn validate_home(home: &Path) -> Result<(), PathResolveError> {
     {
         use std::os::unix::ffi::OsStrExt;
         if home.as_os_str().as_bytes().contains(&0) {
+            return Err(PathResolveError::InvalidHome);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if home.as_os_str().encode_wide().any(|unit| unit == 0) {
             return Err(PathResolveError::InvalidHome);
         }
     }
@@ -232,5 +312,57 @@ mod native {
             }
             return Ok(PathBuf::from(OsStr::from_bytes(bytes)));
         }
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    use super::PathResolveError;
+
+    /// Read one shell known folder for the current user.
+    ///
+    /// The lookup is read-only and never falls back to an environment
+    /// variable. `SHGetKnownFolderPath` returns a `CoTaskMemAlloc` string that
+    /// must be freed with `CoTaskMemFree`, including when it is empty.
+    pub(super) fn known_folder(
+        guid: &windows_sys::core::GUID,
+    ) -> Result<PathBuf, PathResolveError> {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        // SAFETY: guid is a valid known-folder identifier constant, the token
+        // is the current user (null), and raw is a valid out-pointer.
+        let result = unsafe { SHGetKnownFolderPath(guid, 0, std::ptr::null_mut(), &mut raw) };
+        if result < 0 || raw.is_null() {
+            if !raw.is_null() {
+                // SAFETY: a non-null out value is CoTaskMemAlloc-owned even if
+                // the call reported a failure.
+                unsafe { CoTaskMemFree(raw.cast()) };
+            }
+            return Err(PathResolveError::AccountUnavailable);
+        }
+
+        // SAFETY: a successful call returns a non-null NUL-terminated UTF-16
+        // string allocated with CoTaskMemAlloc. It is read once and freed
+        // exactly once below.
+        let value = unsafe {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw, len);
+            let value = OsString::from_wide(slice);
+            CoTaskMemFree(raw.cast());
+            value
+        };
+        if value.is_empty() {
+            return Err(PathResolveError::AccountUnavailable);
+        }
+        Ok(PathBuf::from(value))
     }
 }

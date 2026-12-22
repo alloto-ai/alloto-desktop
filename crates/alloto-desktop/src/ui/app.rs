@@ -544,6 +544,13 @@ impl AllotoApp {
         cx.notify();
     }
 
+    fn start_key_remove(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_key_remove() {
+            self.run_key_job(job, cx);
+        }
+        cx.notify();
+    }
+
     /// Reading the clipboard only happens from this explicit action or the
     /// explicit paste shortcut. GPUI's converted clipboard item is not proof
     /// of what was on the native clipboard.
@@ -991,7 +998,7 @@ impl AllotoApp {
                 availability,
             );
             match &key_status {
-                KeyEntryStatus::Loading | KeyEntryStatus::Saving => (
+                KeyEntryStatus::Loading | KeyEntryStatus::Saving | KeyEntryStatus::Removing => (
                     theme.input_line,
                     Some(assets::ICON_SPINNER),
                     text,
@@ -2800,6 +2807,22 @@ impl AllotoApp {
                 cx.notify();
             }),
         );
+        let mut key_actions = div().flex().items_center().gap(px(12.)).child(change_key);
+        if self.session.can_remove_saved_key() {
+            key_actions = key_actions.child(link_button(
+                "btn-remove-key".to_owned(),
+                self.focus_for("btn-remove-key", cx),
+                self.focus_probe("btn-remove-key"),
+                ButtonLabel::RemoveKey.text(copy.language),
+                Some(assets::ICON_X_CIRCLE),
+                theme.danger,
+                theme,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.start_key_remove(cx);
+                }),
+            ));
+        }
+        let key_actions = key_actions.into_any_element();
         let key_subtitle = self
             .session
             .masked_key()
@@ -2860,8 +2883,8 @@ impl AllotoApp {
                 })
             },
         );
-        // Native Windows saves the key in Credential Manager but has no
-        // preference provider, so a disabled remember switch would wrongly
+        // Native Windows saves the key in Credential Manager. If its preference
+        // provider could not be bound, a disabled remember switch would wrongly
         // imply the key is not saved. Show the manual Load note instead.
         let remember_row = if self.session.native_windows_manual_load() {
             settings_row(
@@ -2913,7 +2936,7 @@ impl AllotoApp {
                 assets::ICON_KEY,
                 copy.settings_key_heading(),
                 key_subtitle,
-                Some(change_key),
+                Some(key_actions),
             ))
             .child(divider(theme))
             .child(remember_row)
