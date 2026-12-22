@@ -1006,6 +1006,7 @@ impl AllotoApp {
                 KeyEntryStatus::Denied
                 | KeyEntryStatus::Unsaved(_)
                 | KeyEntryStatus::Failed(_)
+                | KeyEntryStatus::ManualFixtureOnly
                 | KeyEntryStatus::Invalid(_) => (
                     theme.danger,
                     Some(assets::ICON_X_CIRCLE),

@@ -7,8 +7,10 @@ Codex install at a known local endpoint without touching a real service.
 
 Boundaries:
 
-* it binds only the literal ``127.0.0.1`` on an ephemeral port (``:0``); there
-  is no host or port argument, no environment override, and no wildcard bind;
+* it binds only the literal ``127.0.0.1``; the command line has no host or port
+  override and defaults to an ephemeral port (``:0``). A caller that constructs
+  the server in-process may pin one nonzero literal loopback port (the manual
+  window lane does this so the app's fixed endpoint matches);
 * it serves exactly ``GET /v1/models``, ``POST /v1/messages``, and
   ``POST /v1/responses``; every other request is rejected;
 * every request needs the fixed local bearer key and, for the two POST routes,
@@ -483,7 +485,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         return (
             separator == " "
             and scheme.lower() == "bearer"
-            and hmac.compare_digest(token, TEST_API_KEY)
+            and hmac.compare_digest(token, self.server.api_key)
         )
 
     def _read_body(self, method: str, path: str) -> bytes | None:
@@ -656,6 +658,7 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
     """A loopback-only fixture server with in-memory, input-free evidence."""
 
     daemon_threads = True
+    api_key = TEST_API_KEY
 
     def server_bind(self) -> None:
         # `http.server.HTTPServer.server_bind` resolves the bound address with
@@ -667,13 +670,18 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 
-    def __init__(self) -> None:
+    def __init__(self, port: int = 0) -> None:
         self.evidence: list[dict[str, Any]] = []
         self._evidence_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._evidence_file: Path | None = None
         self._prompts: dict[str, str] = {}
-        super().__init__((HOST, 0), _LoopbackHandler)
+        # The host is always the literal loopback address. Only an in-process
+        # caller may pin the port; the CLI never exposes one and the default is
+        # still an ephemeral port.
+        if not isinstance(port, int) or isinstance(port, bool) or not 0 <= port <= 65535:
+            raise ValueError("the fixture port must be an integer from 0 to 65535")
+        super().__init__((HOST, port), _LoopbackHandler)
 
     def publish_evidence_to(self, path: Path) -> None:
         self._evidence_file = path
@@ -696,7 +704,7 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
             "url": self.origin,
             "anthropic_base_url": self.origin,
             "openai_base_url": self.origin + "/v1",
-            "api_key": TEST_API_KEY,
+            "api_key": self.api_key,
             "model": TEST_MODEL,
             "output": TEST_OUTPUT_TEXT,
             "loopback_only": True,
@@ -760,6 +768,12 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
         self._thread.join(timeout=5)
         self.server_close()
         self._thread = None
+
+
+class ManualWindowServer(LoopbackServer):
+    """The manual window fixture only; this public input is not a credential."""
+
+    api_key = "alloto-public-manual-window-fixture-not-a-credential"
 
 
 def main() -> int:
