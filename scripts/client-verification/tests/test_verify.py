@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import ast
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -541,6 +544,317 @@ class OfficialClientAcceptanceLedgerTests(unittest.TestCase):
         block = block.split("- name: Undo and verify the synthetic configuration", 1)[0]
         self.assertIn('client="$CLIENT"', block)
         self.assertIn('configure --client "$client"', block)
+
+
+def _official_proof_script() -> str:
+    workflow = (
+        REPO_ROOT / ".github" / "workflows" / "desktop-official-client-acceptance.yml"
+    ).read_text(encoding="utf-8")
+    block = workflow.split("- name: Run the official client proof", 1)[1]
+    block = block.split("- name: Undo and verify the synthetic configuration", 1)[0]
+    code = block.split("\"$log\" <<'PY'\n", 1)[1].split("\n          PY\n", 1)[0]
+    return textwrap.dedent(code)
+
+
+def _parse_claude_argv(argv: list[str]) -> dict:
+    """Model a commander-style parser where --mcp-config is a greedy option."""
+    single_value = {"--output-format", "--tools", "--permission-mode"}
+    flags = {"--strict-mcp-config"}
+    parsed: dict = {"prompt": None, "mcp_configs": [], "options": {}}
+    positionals: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--mcp-config":
+            index += 1
+            while index < len(argv) and not argv[index].startswith("-"):
+                parsed["mcp_configs"].append(argv[index])
+                index += 1
+            continue
+        if token in ("-p", "--print"):
+            index += 1
+            if index < len(argv) and not argv[index].startswith("-"):
+                parsed["prompt"] = argv[index]
+                index += 1
+            continue
+        if token in single_value:
+            parsed["options"][token] = argv[index + 1]
+            index += 2
+            continue
+        if token in flags:
+            parsed["options"][token] = True
+            index += 1
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        positionals.append(token)
+        index += 1
+    if parsed["prompt"] is None and positionals:
+        parsed["prompt"] = positionals[0]
+    return parsed
+
+
+class OfficialClientAcceptanceProofTests(unittest.TestCase):
+    @staticmethod
+    def _helpers(*names: str) -> dict:
+        tree = ast.parse(_official_proof_script())
+        selected = []
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in names:
+                selected.append(node)
+            elif isinstance(node, ast.Assign) and all(
+                isinstance(target, ast.Name) and target.id.isupper()
+                for target in node.targets
+            ):
+                selected.append(node)
+        namespace: dict = {}
+        module = ast.Module(body=selected, type_ignores=[])
+        exec(compile(module, "<official-proof>", "exec"), namespace)
+        return namespace
+
+    def _run_proof(
+        self,
+        root: Path,
+        kind: str,
+        binary: Path,
+        *,
+        version: str = "2.1.355",
+        key: str = "alloto-synthetic-fixture-key-not-a-credential",
+        timeout: float | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, Path]]:
+        script_text = _official_proof_script() + "\n"
+        if timeout is not None:
+            self.assertIn("timeout=180", script_text)
+            script_text = script_text.replace("timeout=180", f"timeout={timeout}")
+        state = root / "state"
+        for name in ("home", "tmp", "xdg"):
+            (state / name).mkdir(parents=True)
+        work = root / "work"
+        work.mkdir()
+        outdir = root / "out"
+        outdir.mkdir()
+        (outdir / "loopback.json").write_text(
+            json.dumps(
+                {
+                    "api_key": key,
+                    "prompts": {
+                        "first": "Return the fixed local acknowledgment. first.",
+                        "restarted": "Return the fixed local acknowledgment. restarted.",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (outdir / "evidence.json").write_text("[]\n", encoding="utf-8")
+        empty_mcp = root / "empty-mcp.json"
+        empty_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")
+        log = root / "proof.steps"
+        script = root / "proof.py"
+        script.write_text(script_text, encoding="utf-8")
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                kind,
+                str(binary),
+                str(state),
+                str(work),
+                str(empty_mcp),
+                str(outdir),
+                version,
+                str(log),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return completed, {
+            "work": work,
+            "log": log,
+            "empty_mcp": empty_mcp,
+            "outdir": outdir,
+        }
+
+    def test_claude_prompt_follows_print_ahead_of_greedy_mcp_config(self) -> None:
+        helpers = self._helpers("client_args")
+        prompt = "Return the fixed local acknowledgment. Do not use tools."
+        empty_mcp = "/private/synthetic/empty-mcp.json"
+        work = "/private/synthetic/work"
+        # The greedy model reproduces the old regression: a trailing prompt
+        # after --mcp-config was consumed as another config path, leaving no
+        # prompt for -p, so the client exited 1 before any authenticated request.
+        old = [
+            "-p", "--output-format", "text", "--tools", "", "--permission-mode",
+            "dontAsk", "--strict-mcp-config", "--mcp-config", empty_mcp, prompt,
+        ]
+        old_parsed = _parse_claude_argv(old)
+        self.assertIsNone(old_parsed["prompt"])
+        self.assertEqual(old_parsed["mcp_configs"], [empty_mcp, prompt])
+        args = helpers["client_args"]("claude-code", prompt, empty_mcp, work)
+        parsed = _parse_claude_argv(args)
+        self.assertEqual(args[:2], ["-p", prompt])
+        self.assertEqual(parsed["prompt"], prompt)
+        self.assertEqual(parsed["mcp_configs"], [empty_mcp])
+        self.assertEqual(args.count(prompt), 1)
+        self.assertEqual(args[-2:], ["--mcp-config", empty_mcp])
+        for token in (
+            "--output-format", "text", "--tools", "", "--permission-mode",
+            "dontAsk", "--strict-mcp-config",
+        ):
+            self.assertIn(token, args)
+
+    def test_codex_flags_are_unchanged(self) -> None:
+        helpers = self._helpers("client_args")
+        prompt = "Return the fixed local acknowledgment. Do not use tools."
+        empty_mcp = "/private/synthetic/empty-mcp.json"
+        work = "/private/synthetic/work"
+        self.assertEqual(
+            helpers["client_args"]("codex", prompt, empty_mcp, work),
+            [
+                "exec", "--json", "--skip-git-repo-check", "--strict-config",
+                "--sandbox", "read-only", "-C", work, prompt,
+            ],
+        )
+
+    def test_failure_diagnostic_is_labelled_bounded_redacted_and_neutralized(self) -> None:
+        helpers = self._helpers("emit_failure_diagnostic", "safe_output_lines")
+        key = b"alloto-synthetic-fixture-key-not-a-credential"
+        stdout = (
+            b"stdout-first\n::error::injected::bad\n::add-mask::injected\n"
+            + key + b"\n" + b"A" * 10000 + b"\nSTDOUT_TAIL_MARKER\n"
+        )
+        stderr = b"stderr-first\n\x1b[31m::warning::colored\x07\x00\n" + key
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            helpers["emit_failure_diagnostic"](
+                "claude-code", "first", 1, False, stdout, stderr, key
+            )
+        text = capture.getvalue()
+        self.assertIn(
+            "[claude-code first] official client process unsuccessful: timed_out=false exit=1",
+            text,
+        )
+        self.assertIn("[claude-code first] stdout (first 4096 of", text)
+        self.assertIn("[claude-code first] stderr (", text)
+        self.assertIn("| stdout-first", text)
+        self.assertIn("| stderr-first", text)
+        self.assertIn("[redacted]", text)
+        self.assertNotIn(key.decode(), text)
+        self.assertNotIn("STDOUT_TAIL_MARKER", text)
+        self.assertNotIn("::", text)
+        for control in ("\x1b", "\x07", "\x00"):
+            self.assertNotIn(control, text)
+        self.assertLess(len(text.encode("utf-8")), 2 * 4096 + 512)
+
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            helpers["emit_failure_diagnostic"]("codex", "restarted", -9, True, b"", b"", key)
+        timeout_text = capture.getvalue()
+        self.assertIn(
+            "[codex restarted] official client process unsuccessful: timed_out=true exit=-9",
+            timeout_text,
+        )
+        self.assertIn("[codex restarted] stdout (0 bytes):", timeout_text)
+        self.assertIn("[codex restarted] stderr (0 bytes):", timeout_text)
+
+    def test_failed_client_process_emits_safe_diagnostic_and_positional_argv(self) -> None:
+        key = "alloto-synthetic-fixture-key-not-a-credential"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "claude"
+            binary.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "--version" ]; then\n'
+                '  printf "%s\\n" "2.1.355 (Claude Code)"\n'
+                "  exit 0\n"
+                "fi\n"
+                'printf "%s\\n" "$@" > argv.txt\n'
+                "printf 'client stdout\\n'\n"
+                "printf '::error::client-injected::bad\\n'\n"
+                "printf '::add-mask::client-injected\\n'\n"
+                f"printf 'key={key}\\n'\n"
+                "printf '%05000d\\n' 0\n"
+                "printf 'STDOUT_TAIL_MARKER\\n'\n"
+                "printf 'client stderr\\n' >&2\n"
+                "printf '::warning::client-stderr\\n' >&2\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            completed, paths = self._run_proof(root, "claude-code", binary, key=key)
+            argv = (paths["work"] / "argv.txt").read_text(encoding="utf-8").splitlines()
+            log = paths["log"].read_text(encoding="ascii")
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("::error::first process failed", completed.stderr)
+        stdout = completed.stdout
+        self.assertIn(
+            "[claude-code first] official client process unsuccessful: timed_out=false exit=1",
+            stdout,
+        )
+        self.assertIn("[claude-code first] stdout (first 4096 of", stdout)
+        self.assertIn("[claude-code first] stderr (", stdout)
+        self.assertIn("| client stdout", stdout)
+        self.assertIn("| client stderr", stdout)
+        self.assertIn("[redacted]", stdout)
+        self.assertNotIn(key, stdout)
+        self.assertNotIn("STDOUT_TAIL_MARKER", stdout)
+        self.assertNotIn("::", stdout)
+        self.assertNotIn("[claude-code version]", stdout)
+        self.assertEqual(
+            argv,
+            [
+                "-p", "Return the fixed local acknowledgment. first.",
+                "--output-format", "text", "--tools", "", "--permission-mode",
+                "dontAsk", "--strict-mcp-config", "--mcp-config", str(paths["empty_mcp"]),
+            ],
+        )
+        self.assertIn("run_version\t0\t", log)
+        self.assertIn("run_first\t1\t", log)
+        self.assertNotIn("first_verify\t", log)
+
+    def test_timeout_emits_bounded_diagnostic_with_partial_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "claude"
+            binary.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "--version" ]; then\n'
+                '  printf "%s\\n" "2.1.355 (Claude Code)"\n'
+                "  exit 0\n"
+                "fi\n"
+                "printf 'client hanging\\n'\n"
+                "while true; do sleep 1; done\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            completed, paths = self._run_proof(root, "claude-code", binary, timeout=0.2)
+            log = paths["log"].read_text(encoding="ascii")
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn(
+            "[claude-code first] official client process unsuccessful: timed_out=true",
+            completed.stdout,
+        )
+        self.assertIn("| client hanging", completed.stdout)
+        self.assertIn("[claude-code first] stderr (0 bytes):", completed.stdout)
+        self.assertNotIn("::", completed.stdout)
+        self.assertIn("run_first_timeout\t124\n", log)
+
+    def test_launch_failure_emits_labelled_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "missing-claude"
+            completed, paths = self._run_proof(root, "claude-code", binary)
+            log = paths["log"].read_text(encoding="ascii")
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn(
+            "[claude-code version] launch failed: FileNotFoundError:",
+            completed.stdout,
+        )
+        self.assertNotIn("\n", completed.stdout.strip())
+        self.assertNotIn("::", completed.stdout)
+        self.assertIn("run_version_launch\t1\n", log)
+        self.assertNotIn("run_version\t", log)
 
 
 class ManualMatrixTests(unittest.TestCase):
