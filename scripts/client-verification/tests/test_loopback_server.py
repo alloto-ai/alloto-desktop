@@ -5,8 +5,11 @@ import http.client
 import inspect
 import io
 import json
+import os
 import socket
+import stat
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -510,6 +513,82 @@ class SafetyTests(unittest.TestCase):
             "create_connection(",
         ):
             self.assertNotIn(forbidden, source, forbidden)
+
+
+class EvidencePublishingTests(unittest.TestCase):
+    def _server(self, path: Path) -> loopback.LoopbackServer:
+        server = loopback.LoopbackServer()
+        self.addCleanup(server.server_close)
+        server.publish_evidence_to(path)
+        return server
+
+    def _row(self) -> dict:
+        return {
+            "method": "GET",
+            "path": "/v1/models",
+            "authenticated": True,
+            "model": None,
+            "status": 200,
+            "rejected": None,
+        }
+
+    def test_publishes_private_evidence_and_keeps_the_replaced_name_regular(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            server = self._server(path)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [])
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            server.record(self._row())
+            rows = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["request_id"], 1)
+            self.assertFalse(path.is_symlink())
+
+    def test_windows_fallback_uses_a_unique_exclusive_pending_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            fixed_pending = path.with_suffix(".pending")
+            fixed_pending.write_text("pre-existing sentinel", encoding="utf-8")
+            with mock.patch.object(loopback, "HAS_O_NOFOLLOW", False):
+                server = self._server(path)
+                server.record(self._row())
+            self.assertEqual(
+                fixed_pending.read_text(encoding="utf-8"), "pre-existing sentinel"
+            )
+            rows = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["request_id"], 1)
+            self.assertEqual(
+                [item.name for item in Path(directory).iterdir() if ".pending." in item.name],
+                [],
+            )
+
+    @unittest.skipIf(os.name == "nt", "symlink creation needs a Windows privilege")
+    def test_windows_fallback_does_not_follow_a_final_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.write_text("target sentinel", encoding="utf-8")
+            path = Path(directory) / "evidence.json"
+            path.symlink_to(target)
+            with mock.patch.object(loopback, "HAS_O_NOFOLLOW", False):
+                server = self._server(path)
+                server.record(self._row())
+            self.assertEqual(target.read_text(encoding="utf-8"), "target sentinel")
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(len(json.loads(path.read_text(encoding="utf-8"))), 1)
+
+    @unittest.skipUnless(loopback.HAS_O_NOFOLLOW, "POSIX O_NOFOLLOW path only")
+    def test_posix_keeps_no_follow_for_the_fixed_pending_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.write_text("target sentinel", encoding="utf-8")
+            path = Path(directory) / "evidence.json"
+            path.with_suffix(".pending").symlink_to(target)
+            with self.assertRaises(OSError):
+                self._server(path)
+            self.assertEqual(target.read_text(encoding="utf-8"), "target sentinel")
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":

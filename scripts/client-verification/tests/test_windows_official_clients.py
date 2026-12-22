@@ -225,6 +225,40 @@ class HostedRootTests(unittest.TestCase):
                 "X64",
             )
 
+    def test_uppercase_native_environment_is_matched_without_widening(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = windows.HostedRoot.create(base)
+            source = {
+                "SYSTEMROOT": r"C:\Windows",
+                "SYSTEMDRIVE": "C:",
+                "WINDIR": r"C:\Windows",
+                "COMSPEC": r"C:\Windows\System32\cmd.exe",
+                "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+                "PROCESSOR_ARCHITECTURE": "AMD64",
+                "NUMBER_OF_PROCESSORS": "4",
+                "OS": "Windows_NT",
+                "PATH": r"C:\Windows\System32",
+                "GITHUB_ACTIONS": "true",
+                "RUNNER_ENVIRONMENT": "github-hosted",
+                "RUNNER_OS": "Windows",
+                "RUNNER_ARCH": "X64",
+                "RUNNER_TEMP": str(base),
+                "OPENAI_API_KEY": "ambient-must-not-forward",
+                "CLAUDE_CONFIG_DIR": r"C:\real\.claude",
+            }
+            env = root.client_environment(
+                arch="x64", endpoint_port=43123, source=source
+            )
+            for name in windows.SYSTEM_ENV:
+                if name.upper() in source:
+                    self.assertEqual(env[name], source[name.upper()])
+            self.assertEqual(env["SystemRoot"], r"C:\Windows")
+            self.assertEqual(env["SystemDrive"], "C:")
+            self.assertEqual(env["RUNNER_ARCH"], "X64")
+            self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertNotIn("CLAUDE_CONFIG_DIR", env)
+
     def test_hosted_markers_require_windows_and_a_known_arch(self) -> None:
         valid = {
             "GITHUB_ACTIONS": "true",
@@ -409,6 +443,28 @@ class LedgerTests(unittest.TestCase):
                 with self.assertRaises(windows.AcceptanceError):
                     windows.assert_phase_requests(rows[1:2], "claude-code", "first")
 
+    def test_rejected_prompt_posts_cannot_hide_behind_a_right_request(self) -> None:
+        rows = self._rows()
+        rejected = {
+            "request_id": 2,
+            "method": "POST",
+            "path": "/v1/messages",
+            "authenticated": False,
+            "model": None,
+            "status": 401,
+            "rejected": "auth",
+            "phase": None,
+        }
+        self.assertEqual(windows.prompt_rows([rejected]), [rejected])
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_no_prompt_requests([rejected])
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_phase_requests([rejected, rows[1]], "claude-code", "first")
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_phase_requests(
+                [rows[1]], "claude-code", "first", model="other-model"
+            )
+
     def test_missing_or_non_sequential_requests_are_refused(self) -> None:
         with self.assertRaises(windows.AcceptanceError):
             windows.validate_ledger(
@@ -428,6 +484,31 @@ class LedgerTests(unittest.TestCase):
         rows[1]["path"] = "/v1/messages"
         with self.assertRaises(windows.AcceptanceError):
             windows.assert_phase_requests(rows[1:2], "codex", "first")
+
+
+class CodexEventPolicyTests(unittest.TestCase):
+    def test_compact_and_spaced_tool_web_and_file_events_are_refused(self) -> None:
+        for event in (
+            b"command_execution",
+            b"mcp_tool_call",
+            b"file_change",
+            b"web_search",
+        ):
+            for payload in (
+                b'{"type":"' + event + b'"}',
+                b'{"type": "' + event + b'"}',
+                b'{"item":{"type":"' + event + b'"}}',
+                b'{"type":\n"' + event + b'"}',
+            ):
+                with self.subTest(event=event, payload=payload):
+                    with self.assertRaises(windows.AcceptanceError):
+                        windows.assert_codex_event_policy(payload)
+
+    def test_ordinary_message_events_still_pass(self) -> None:
+        windows.assert_codex_event_policy(
+            b'{"type":"item.completed","item":{"type":"message","text":"ok"}}\n'
+        )
+        windows.assert_codex_event_policy(b'{"type":"turn.completed"}\n')
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -458,6 +539,11 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("reviewed_sha:", workflow)
         self.assertIn("desktop-official-windows-client-acceptance.yml@refs/heads/main", workflow)
         self.assertIn("windows_official_clients.py accept", workflow)
+        self.assertIn("id: profile-after", workflow)
+        self.assertIn(
+            "PROFILE_OUTCOME: ${{ steps.profile-after.outcome }}", workflow
+        )
+        self.assertIn("$env:PROFILE_OUTCOME -eq 'success'", workflow)
 
 
 class ReportTests(unittest.TestCase):

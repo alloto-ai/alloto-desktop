@@ -307,7 +307,14 @@ real profile. It supplies the pieces the workflow calls:
   ledger (`request_id`, method/path, authenticated, model, status, rejected,
   phase) and requires fresh exact authenticated requests for the `first` and
   `restarted` processes; `assert_no_prompt_requests` proves the `--version`
-  process sent none.
+  process sent none. Rejected prompt-route POSTs fail too, so a wrong request
+  plus a right one cannot pass.
+- The evidence publisher keeps the POSIX `O_NOFOLLOW` path; on Windows it
+  publishes through a unique `O_EXCL` pending file, so an existing link or file
+  is never followed or clobbered. The capability summary requires the
+  hosted-profile verification step to pass.
+- Codex output uses the exact Mac event policy, including compact JSON and
+  `file_change`/tool/web events.
 - `client_argv` keeps the Claude Code prompt immediately after `-p` and before
   the greedy `--mcp-config`, and keeps Codex's ordinary read-only, no-tools,
   non-interactive flags.

@@ -62,6 +62,7 @@ TEST_OUTPUT_TEXT = "Alloto loopback fixture response."
 MAX_HEADER_BYTES = 8192
 MAX_BODY_BYTES = 2 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 2.0
+HAS_O_NOFOLLOW = os.name != "nt" and hasattr(os, "O_NOFOLLOW")
 
 MODELS_PATH = "/v1/models"
 MESSAGES_PATH = "/v1/messages"
@@ -736,8 +737,20 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
 
     def _publish(self, rows: list[dict[str, Any]]) -> None:
         if self._evidence_file is not None:
-            pending = self._evidence_file.with_suffix(".pending")
-            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            if HAS_O_NOFOLLOW:
+                pending = self._evidence_file.with_suffix(".pending")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+            else:
+                # Windows has no O_NOFOLLOW. A unique O_EXCL pending file in
+                # the same protected fixture directory never opens an existing
+                # file or link, so the final replace cannot clobber a followed
+                # target. POSIX keeps its reviewed O_NOFOLLOW path unchanged.
+                pending = self._evidence_file.with_name(
+                    self._evidence_file.name + ".pending." + secrets.token_hex(8)
+                )
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+            fd = os.open(pending, flags, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as target:
                 json.dump(rows, target, separators=(",", ":"))
                 target.flush()

@@ -34,6 +34,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import string
@@ -84,6 +85,11 @@ CREDENTIAL_ENV = frozenset(
 CLIENT_OVERRIDES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
 PRODUCTION_ORIGIN = "api.alloto.ai"
 EXPECTED_MODEL = "alloto-loopback-fixture-model"
+# Exact Mac official-client event policy: tool/network actions and any file
+# change are prohibited, including compact `{"type":"file_change"}` JSON.
+CODEX_EVENT_POLICY = re.compile(
+    rb'"type":\s*"(?:command_execution|mcp_tool_call|file_change|web_search)"'
+)
 
 
 @dataclass(frozen=True)
@@ -178,7 +184,9 @@ def _windows_user_sid() -> str:
     """Return the current Windows user SID for the fixture DACL."""
 
     whoami = os.path.join(
-        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "whoami.exe"
+        _env_lookup(os.environ, "SystemRoot") or r"C:\Windows",
+        "System32",
+        "whoami.exe",
     )
     if not os.path.exists(whoami):
         whoami = shutil.which("whoami") or "whoami"
@@ -209,7 +217,9 @@ def _private_windows_directory(path: Path) -> None:
         return
     sid = _windows_user_sid()
     icacls = os.path.join(
-        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe"
+        _env_lookup(os.environ, "SystemRoot") or r"C:\Windows",
+        "System32",
+        "icacls.exe",
     )
     if not os.path.exists(icacls):
         icacls = shutil.which("icacls") or "icacls"
@@ -340,11 +350,16 @@ class HostedRoot:
         )
         _require(0 < endpoint_port <= 65535, "endpoint_port_invalid")
         inherited = dict(os.environ if source is None else source)
+        folded = _folded_env(inherited)
         home_path = self.home if home is None else Path(home)
         temp_path = self.temp if temp_dir is None else Path(temp_dir)
         roaming = home_path / "AppData" / "Roaming"
         local = home_path / "AppData" / "Local"
-        env = {name: inherited[name] for name in SYSTEM_ENV if name in inherited}
+        env = {
+            name: folded[name.upper()]
+            for name in SYSTEM_ENV
+            if name.upper() in folded
+        }
         env.update(
             {
                 "HOME": str(home_path),
@@ -354,7 +369,7 @@ class HostedRoot:
                 "TEMP": str(temp_path),
                 "TMP": str(temp_path),
                 "TMPDIR": str(temp_path),
-                "PATH": inherited.get(
+                "PATH": folded.get(
                     "PATH",
                     r"C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem",
                 ),
@@ -371,24 +386,49 @@ class HostedRoot:
             }
         )
         for name in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH", "RUNNER_TEMP"):
-            if name in inherited:
-                env[name] = inherited[name]
-        _require(not (CREDENTIAL_ENV & env.keys()), "ambient_credential_environment")
-        _require(not (set(CLIENT_OVERRIDES) & env.keys()), "client_override_present")
+            if name in folded:
+                env[name] = folded[name]
+        _require(
+            not (CREDENTIAL_ENV & _folded_env(env).keys()),
+            "ambient_credential_environment",
+        )
+        _require(
+            not (set(CLIENT_OVERRIDES) & _folded_env(env).keys()),
+            "client_override_present",
+        )
         return env
+
+
+def _env_lookup(source: Mapping[str, str], name: str) -> str | None:
+    """Case-insensitive native environment lookup; never widens the allowlist."""
+
+    if name in source:
+        return source[name]
+    folded = name.upper()
+    for key, value in source.items():
+        if key.upper() == folded:
+            return value
+    return None
+
+
+def _folded_env(source: Mapping[str, str]) -> dict[str, str]:
+    return {key.upper(): value for key, value in source.items()}
 
 
 def require_hosted_windows(source: Mapping[str, str] | None = None) -> str:
     """Return the mapped architecture for an exact hosted Windows job."""
 
     env = os.environ if source is None else source
-    _require(env.get("GITHUB_ACTIONS") == "true", "not_github_actions")
-    _require(env.get("RUNNER_ENVIRONMENT") == "github-hosted", "not_hosted_runner")
-    _require(env.get("RUNNER_OS") == "Windows", "not_windows_runner")
-    arch = env.get("RUNNER_ARCH")
+    _require(_env_lookup(env, "GITHUB_ACTIONS") == "true", "not_github_actions")
+    _require(_env_lookup(env, "RUNNER_ENVIRONMENT") == "github-hosted", "not_hosted_runner")
+    _require(_env_lookup(env, "RUNNER_OS") == "Windows", "not_windows_runner")
+    arch = _env_lookup(env, "RUNNER_ARCH")
     _require(arch in RUNNER_ARCHES, "runner_arch_invalid")
-    _require(bool(env.get("RUNNER_TEMP")), "runner_temp_missing")
-    _require(not (CREDENTIAL_ENV & set(env)), "ambient_credential_environment")
+    _require(bool(_env_lookup(env, "RUNNER_TEMP")), "runner_temp_missing")
+    _require(
+        not (CREDENTIAL_ENV & _folded_env(env).keys()),
+        "ambient_credential_environment",
+    )
     return RUNNER_ARCHES[arch]
 
 
@@ -443,6 +483,12 @@ def client_prompt(phase: str) -> str:
         "Return the fixed local acknowledgment. Do not use tools. "
         f"Local ID: {phase}-{secrets.token_hex(16)}"
     )
+
+
+def assert_codex_event_policy(stdout: bytes) -> None:
+    """Apply the exact Mac event policy, including compact JSON and file_change."""
+
+    _require(not CODEX_EVENT_POLICY.search(stdout), "codex_tool_or_file_action")
 
 
 def cli_configure_argv(client_id: str) -> list[str]:
@@ -600,7 +646,14 @@ def validate_ledger(rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 def prompt_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    return [row for row in rows if row.get("method") == "POST" and row.get("status") == 200]
+    """Return every prompt-route POST, accepted or rejected.
+
+    A rejected wrong-key/wrong-model request is still client traffic and must
+    fail the lane; looking only at status 200 would let a wrong request plus a
+    right request pass.
+    """
+
+    return [row for row in rows if row.get("method") == "POST"]
 
 
 def assert_no_prompt_requests(rows: Sequence[Mapping[str, Any]]) -> None:
@@ -624,6 +677,7 @@ def assert_phase_requests(
     _require(fresh, f"{phase}_missing_request")
     expected_path = CLIENTS[client_id].request_path
     for row in fresh:
+        _require(row.get("status") == 200, "unexpected_request_status")
         _require(row.get("path") == expected_path, "unexpected_request_path")
         _require(row.get("authenticated") is True, "request_not_authenticated")
         _require(row.get("model") == model, "unexpected_request_model")
@@ -911,9 +965,7 @@ def accept(
             pids.add(pid)
             _require(key.encode("utf-8") not in stdout + stderr, "key_in_client_output")
             if client_id == "codex":
-                _require(b'"type": "command_execution"' not in stdout, "codex_tool_action")
-                _require(b'"type": "mcp_tool_call"' not in stdout, "codex_tool_action")
-                _require(b'"type": "web_search"' not in stdout, "codex_network_action")
+                assert_codex_event_policy(stdout)
             ids = assert_phase_requests(
                 server.evidence[before:], client_id, phase
             )

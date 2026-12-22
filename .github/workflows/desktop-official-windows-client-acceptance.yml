@@ -319,6 +319,7 @@ jobs:
           if ($code -ne 0) { throw "official-client acceptance failed with $code" }
 
       - name: Verify the real hosted profile is unchanged
+        id: profile-after
         if: always()
         shell: pwsh
         run: |
@@ -348,13 +349,14 @@ jobs:
           BUILD_OUTCOME: ${{ steps.build.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           ACCEPT_OUTCOME: ${{ steps.accept.outcome }}
+          PROFILE_OUTCOME: ${{ steps.profile-after.outcome }}
         run: |
           $ErrorActionPreference = "Stop"
           $lines = @("", "### Windows official-client acceptance capability record", "")
-          if ($env:PREPARE_OUTCOME -eq 'success' -and $env:BUILD_OUTCOME -eq 'success' -and $env:INSTALL_OUTCOME -eq 'success' -and $env:ACCEPT_OUTCOME -eq 'success') {
+          if ($env:PREPARE_OUTCOME -eq 'success' -and $env:BUILD_OUTCOME -eq 'success' -and $env:INSTALL_OUTCOME -eq 'success' -and $env:ACCEPT_OUTCOME -eq 'success' -and $env:PROFILE_OUTCOME -eq 'success') {
             $lines += "Observed on this fresh hosted $($env:IMAGE) runner for $($env:CLIENT): the compiled test-endpoint CLI configured the client, the native official executable sent authenticated expected-model requests from a first and a fresh restarted process to the #74 loopback fixture, and Undo restored the exact original settings/TOML/auth bytes."
           } else {
-            $lines += "No Windows official-client acceptance is claimed: prepare, build, install, or the configure/prove/undo step did not pass. Compilation or installation alone is never an acceptance result."
+            $lines += "No Windows official-client acceptance is claimed: prepare, build, install, configure/prove/undo, or the hosted-profile verification did not pass. Compilation or installation alone is never an acceptance result."
           }
           $lines += "Not claimed: production endpoint or traffic, real credentials, login, telemetry absence, updater behavior, signing, notarization, packaging, release, publication, upload, or Windows runtime behavior outside this synthetic loopback root."
           $lines += "Both official clients run independently on $($env:IMAGE). windows-2022 (x64) is the first supported image; windows-11-arm is a separate explicit dispatch and is never added automatically, and x64 must pass both clients first."
