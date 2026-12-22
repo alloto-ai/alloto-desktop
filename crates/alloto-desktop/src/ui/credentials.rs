@@ -31,17 +31,21 @@
 //! platform accessibility tree never receives the plaintext. Pasting is a
 //! single explicit action that accepts one plain-text line.
 //!
-//! macOS uses the fixed Alloto item from `alloto-credentials`; Windows is
-//! deliberately session-only and never substitutes a file or another store.
+//! macOS uses the fixed Alloto Keychain item and Windows uses the fixed
+//! current-user Credential Manager generic target from `alloto-credentials`.
+//! Neither substitutes a file or another store. Windows persistence is scoped
+//! to the Windows account, not to the app, so it is not an isolation guarantee.
+//! A reopened window still reads the saved key only after explicit Load, because
+//! this build has no Windows preference store to remember an automatic choice.
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use zeroize::Zeroize;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use alloto_credentials::CredentialStore;
 use alloto_credentials::{ApiKey, CredentialError, KeyIssue, MAX_SECRET_BYTES};
 
@@ -58,9 +62,12 @@ pub const KEY_MASK: &str = "••••••••";
 /// or has no usable credential service.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CredentialAvailability {
-    /// A native, app-bound credential store is available (macOS).
+    /// A native credential store is available: the macOS Keychain item or the
+    /// Windows current-user Credential Manager generic target. Windows is
+    /// per-user persistence, not app-bound isolation.
     Persistent,
-    /// The key is kept for this process only and is not persisted (Windows).
+    /// The key is kept for this process only and is not persisted. This is the
+    /// explicit test-endpoint/synthetic fallback, not the Windows product path.
     SessionOnly,
     /// No credential path exists in this build. Nothing is substituted.
     #[default]
@@ -136,15 +143,10 @@ pub trait CredentialApi: Send + Sync {
 }
 
 /// Production credentials. Construction is cheap and does not touch the native
-/// store: macOS creates and keeps one store on the first explicit operation.
-/// Each target compiles only its own backend; Windows has no native store path
-/// at all in this build.
+/// store: macOS and Windows create and keep one store on the first explicit
+/// operation. Each target compiles only its own backend.
 pub fn platform_credentials() -> Arc<dyn CredentialApi> {
-    #[cfg(target_os = "windows")]
-    {
-        Arc::new(SessionOnlyCredentials)
-    }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         Arc::new(NativeCredentials::default())
     }
@@ -159,7 +161,7 @@ pub fn platform_credentials() -> Arc<dyn CredentialApi> {
 /// Native store construction can fail for a transient reason. Caching that
 /// failure would make every later user-triggered retry fail without touching
 /// the platform. Only a constructed value is stored here.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn cache_only_success<T, E>(
     slot: &OnceLock<T>,
     init: impl FnOnce() -> Result<T, E>,
@@ -174,20 +176,20 @@ fn cache_only_success<T, E>(
     Ok(slot.get().expect("a successful value was just initialized"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Default)]
 struct NativeCredentials {
     store: OnceLock<CredentialStore>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl NativeCredentials {
     fn store(&self) -> Result<&CredentialStore, CredentialError> {
         cache_only_success(&self.store, CredentialStore::native)
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl CredentialApi for NativeCredentials {
     fn availability(&self) -> CredentialAvailability {
         CredentialAvailability::Persistent
@@ -206,7 +208,7 @@ impl CredentialApi for NativeCredentials {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn read_outcome(
     outcome: alloto_credentials::ReadOutcome,
 ) -> Result<Option<ApiKey>, CredentialError> {
@@ -216,10 +218,10 @@ fn read_outcome(
     }
 }
 
-#[cfg(any(target_os = "windows", test, feature = "test-endpoint"))]
+#[cfg(any(test, feature = "test-endpoint"))]
 pub(super) struct SessionOnlyCredentials;
 
-#[cfg(any(target_os = "windows", test, feature = "test-endpoint"))]
+#[cfg(any(test, feature = "test-endpoint"))]
 impl CredentialApi for SessionOnlyCredentials {
     fn availability(&self) -> CredentialAvailability {
         CredentialAvailability::SessionOnly
@@ -934,8 +936,9 @@ pub enum CredentialOutcome {
 ///
 /// It never touches the native keychain, the user's home, the network, or the
 /// clipboard. Tests use it to prove the startup non-interactive read, explicit
-/// lifecycle, failure retention, Windows session-only behavior, and that a
-/// launch without an allowed remember preference never calls the store.
+/// lifecycle, failure retention, the synthetic session-only fallback used by
+/// test-endpoint builds, and that a launch without an allowed remember
+/// preference never calls the store.
 #[derive(Default)]
 pub struct SyntheticCredentials {
     state: Mutex<SyntheticState>,
@@ -1123,12 +1126,12 @@ mod tests {
     #[test]
     fn platform_credentials_follow_the_compiled_target_policy() {
         let api = platform_credentials();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert_eq!(api.availability(), CredentialAvailability::Persistent);
-        #[cfg(target_os = "windows")]
-        assert_eq!(api.availability(), CredentialAvailability::SessionOnly);
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         assert_eq!(api.availability(), CredentialAvailability::Unavailable);
+        // Selecting the platform backend is inert; the test performs no read or
+        // write here.
     }
 
     #[test]
@@ -1401,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_session_only_never_calls_a_store() {
+    fn synthetic_session_only_never_calls_a_store() {
         let api = Arc::new(SyntheticCredentials::session_only());
         let mut entry = KeyEntry::new(api.clone());
         assert!(entry.begin_startup_load().is_none());
@@ -1415,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn session_only_test_failure_keeps_the_run_key_available_without_store_access() {
+    fn synthetic_session_only_test_failure_keeps_the_run_key_without_store_access() {
         let api = Arc::new(SyntheticCredentials::session_only());
         let mut entry = KeyEntry::new(api.clone());
         entry.paste_text("session-key").expect("draft");

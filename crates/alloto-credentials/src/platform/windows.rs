@@ -1,16 +1,19 @@
-//! Windows Credential Manager backend (disabled by default).
+//! Windows Credential Manager backend.
 //!
-//! A Windows generic credential is scoped to the logged-in user, not to an
-//! application. Without a packaged/signed Alloto identity there is no
-//! app-bound protection to prove, so persistent storage is disabled by
-//! default: [`NativeBackend::new`] fails closed and
-//! [`crate::CredentialStore::native`] returns
-//! [`CredentialError::Unavailable`]. The fixed-target code is kept for a
-//! future explicit opt-in once an app identity exists; it is not reachable by
-//! default. If enabled, `CredReadW` is called for that target only; this module
-//! never calls `CredEnumerateW` and never reads another application's
-//! credential. Any credential blob returned by `CredReadW` is scrubbed with
-//! `zeroize` when its pointer and length are bounded and valid, then freed.
+//! The backend uses one fixed generic target, `ai.alloto.desktop/api-key`,
+//! with `CRED_PERSIST_LOCAL_MACHINE` for the current machine and user. It
+//! calls `CredReadW`, `CredWriteW`, and `CredDeleteW` for that target only in
+//! the product; an ignored unit-test fixture uses a disjoint target instead.
+//! This module never calls `CredEnumerateW` and never reads or deletes another
+//! application's credential.
+//!
+//! A generic credential is scoped to the logged-in Windows user, not to an
+//! application. Any process running as the same user could read or replace the
+//! target, so this backend provides persistence, not app-bound isolation. There
+//! is no migration from another store and no fallback.
+//!
+//! Any credential blob returned by `CredReadW` is scrubbed with `zeroize` when
+//! its pointer and length are bounded and valid, then freed.
 
 #![allow(unsafe_code)]
 
@@ -32,19 +35,36 @@ use crate::error::{CredentialError, KeyIssue};
 use crate::secret::{ApiKey, MAX_SECRET_BYTES};
 use crate::{ACCOUNT, WINDOWS_TARGET};
 
-pub(crate) struct NativeBackend;
+#[cfg(test)]
+mod native_test;
+
+pub(crate) struct NativeBackend {
+    #[cfg(test)]
+    test_target: Option<String>,
+}
 
 impl NativeBackend {
     pub(crate) fn new() -> Result<Self, CredentialError> {
-        // Per-user generic credentials are not app-isolated. Do not persist a
-        // key until Alloto has an app identity that can be proven to protect it.
-        Err(CredentialError::Unavailable)
+        // Construction is inert. The fixed target is opened only by an
+        // explicit read, status, save, or remove call.
+        Ok(Self {
+            #[cfg(test)]
+            test_target: None,
+        })
+    }
+
+    fn target(&self) -> &str {
+        #[cfg(test)]
+        if let Some(target) = &self.test_target {
+            return target;
+        }
+        WINDOWS_TARGET
     }
 }
 
 impl Backend for NativeBackend {
     fn read(&self) -> Result<ReadOutcome, CredentialError> {
-        let target = wide(WINDOWS_TARGET);
+        let target = wide(self.target());
         let mut raw: *mut CREDENTIALW = ptr::null_mut();
         let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) };
         if ok == 0 {
@@ -85,7 +105,7 @@ impl Backend for NativeBackend {
     }
 
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
-        let mut target = wide(WINDOWS_TARGET);
+        let mut target = wide(self.target());
         let mut user = wide(ACCOUNT);
         let size = u32::try_from(key.expose().len())
             .map_err(|_| CredentialError::InvalidKey(KeyIssue::TooLong))?;
@@ -109,7 +129,7 @@ impl Backend for NativeBackend {
     }
 
     fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
-        let target = wide(WINDOWS_TARGET);
+        let target = wide(self.target());
         let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
         if ok != 0 {
             return Ok(RemoveOutcome::Removed);
@@ -125,9 +145,9 @@ impl Backend for NativeBackend {
 
     fn status(&self) -> Result<CredentialStatus, CredentialError> {
         // Credential Manager has no metadata-only presence call. Read the
-        // fixed target and let the guard free the blob; never parse or expose
+        // target and let the guard free the blob; never parse or expose
         // it here, so presence does not depend on the stored bytes being valid.
-        let target = wide(WINDOWS_TARGET);
+        let target = wide(self.target());
         let mut raw: *mut CREDENTIALW = ptr::null_mut();
         let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) };
         if ok == 0 {
@@ -212,6 +232,12 @@ fn map_win32_error(code: u32) -> CredentialError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn construction_is_available_without_touching_credential_manager() {
+        let backend = NativeBackend::new().expect("inert native backend");
+        assert_eq!(backend.target(), "ai.alloto.desktop/api-key");
+    }
 
     #[test]
     fn identity_is_null_terminated_utf16() {

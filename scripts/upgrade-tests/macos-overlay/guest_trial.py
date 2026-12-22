@@ -275,11 +275,21 @@ def lsof_text_path(pid: int) -> str | None:
     return None
 
 
-def tree_fingerprint(base: Path, *, max_depth: int = 3) -> dict:
+def tree_fingerprint(base: Path, *, max_depth: int = 3,
+                     content: bool = False) -> dict:
+    """Fingerprint a tree; ``content=True`` hashes every regular file too.
+
+    The historical metadata-only view is kept for #63/#90/#105 evidence. A
+    signed-bundle integrity decision must opt in to content so a same-size,
+    same-mtime rewrite cannot pass unnoticed.
+    """
+    base = Path(base)
     if not base.exists():
-        return {"exists": False, "count": 0, "sha256": None, "entries": []}
+        return {"exists": False, "count": 0, "sha256": None, "entries": [],
+                "root": None}
     if base.is_symlink() or not base.is_dir():
         fail(f"fingerprint root is not a real directory: {base}")
+    root_info = base.stat()
     entries: list[str] = []
     for current, dirs, files in os.walk(base, followlinks=False):
         current_path = Path(current)
@@ -295,9 +305,19 @@ def tree_fingerprint(base: Path, *, max_depth: int = 3) -> dict:
         for name in [*dirs, *files]:
             path = current_path / name
             info = path.lstat()
+            detail = ""
+            if content:
+                if stat.S_ISREG(info.st_mode):
+                    detail = "|" + sha256_file(path)
+                elif stat.S_ISLNK(info.st_mode):
+                    target = os.readlink(path).encode("utf-8", "surrogateescape")
+                    detail = "|" + hashlib.sha256(target).hexdigest()
+                else:
+                    detail = "|-"
             entries.append(
                 f"{path.relative_to(base)}|{stat.S_IFMT(info.st_mode):o}|"
                 f"{info.st_mode & 0o777:o}|{info.st_size}|{info.st_mtime_ns}"
+                f"{detail}"
             )
     encoded = json.dumps(entries, separators=(",", ":")).encode()
     return {
@@ -305,6 +325,7 @@ def tree_fingerprint(base: Path, *, max_depth: int = 3) -> dict:
         "count": len(entries),
         "sha256": hashlib.sha256(encoded).hexdigest(),
         "entries": entries[:300],
+        "root": {"device": root_info.st_dev, "inode": root_info.st_ino},
     }
 
 
@@ -930,8 +951,12 @@ class Trial:
         env["CLANG_MODULE_CACHE_PATH"] = str(self.swift_cache)
         return env
 
+    def swift_command(self, helper: Path) -> list[str]:
+        """The historical interpreter command; hosted prebuilt mode overrides it."""
+        return [str(XCRUN), "swift", str(helper)]
+
     def gui_swift(self, helper: Path, *arguments: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-        return result([str(XCRUN), "swift", str(helper), *arguments],
+        return result([*self.swift_command(helper), *arguments],
                       env=self.gui_env(), timeout=timeout)
 
     def assert_normal_quit(self, label: str, record: dict) -> None:
@@ -1990,7 +2015,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         return observed
 
     def window_line(self, helper: Path, pid: int, label: str) -> tuple[str | None, str]:
-        completed = result([str(XCRUN), "swift", str(helper), str(pid)],
+        completed = result([*self.swift_command(helper), str(pid)],
                            env=self.swift_env(), timeout=60)
         if completed.returncode != 0:
             return None, (completed.stderr.strip() or f"exit {completed.returncode}")[-500:]
@@ -2017,7 +2042,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         A helper crash or an unexpected candidate set is an error, not evidence
         that the window is gone.
         """
-        completed = result([str(XCRUN), "swift", str(self.window_helper), str(pid)],
+        completed = result([*self.swift_command(self.window_helper), str(pid)],
                            env=self.swift_env(), timeout=60)
         message = completed.stderr.strip()
         expected = f"no on-screen layer-0 window owned by pid {pid}"
