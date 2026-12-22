@@ -95,14 +95,21 @@ impl TargetContext {
     /// rooted state directory; the process environment is not read again, so a
     /// client-directory override cannot redirect a write and no native Known
     /// Folder can stand in for the synthetic layout.
+    ///
+    /// A WSL scope is refused before any store, lock, journal, or recovery path
+    /// is resolved, so a pending `undo --all` record can never make the hosted
+    /// route touch a distribution interior. Native remains supported.
     #[cfg(any(test, feature = "test-endpoint"))]
     pub(crate) fn resolve_hosted(
         target: &Target,
         home: &Path,
         state_root: PathBuf,
         platform: Platform,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, Issue> {
+        if matches!(target.scope, Scope::Wsl { .. }) {
+            return Err(unsupported_wsl());
+        }
+        Ok(Self {
             client: target.client.clone(),
             scope: target.scope.clone(),
             home: home.to_path_buf(),
@@ -110,7 +117,7 @@ impl TargetContext {
             platform,
             dirs: BTreeMap::new(),
             hosted: true,
-        }
+        })
     }
 
     pub fn key(&self) -> String {
@@ -412,7 +419,8 @@ mod tests {
 
         let target = Target::native("claude-code").expect("registered client");
         let context =
-            TargetContext::resolve_hosted(&target, &home, state.clone(), Platform::Windows);
+            TargetContext::resolve_hosted(&target, &home, state.clone(), Platform::Windows)
+                .expect("a native hosted context");
         assert_eq!(context.home, home);
         assert_eq!(context.state_root, state);
         assert!(context.hosted);
@@ -426,6 +434,16 @@ mod tests {
             home.join(".claude"),
             "no ambient client-directory override is consulted"
         );
+
+        // A WSL scope is refused before any hosted store or recovery path.
+        let error = TargetContext::resolve_hosted(
+            &Target::wsl("codex", "Ubuntu").expect("registered client"),
+            &home,
+            context.state_root.clone(),
+            Platform::Windows,
+        )
+        .expect_err("WSL has no hosted resolution");
+        assert_eq!(error.code, ErrorCode::UnsupportedReplace);
 
         // The production resolver keeps the native Windows app-data roots.
         let native = TargetContext {

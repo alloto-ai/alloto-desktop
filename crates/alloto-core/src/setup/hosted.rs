@@ -176,11 +176,11 @@ impl HostedRoot {
             return Err(refused("The hosted test build requires macOS or Windows."));
         }
 
-        let runner_temp = absolute_env(env, RUNNER_TEMP)?;
+        let runner_temp = absolute_env(env, platform, RUNNER_TEMP)?;
         let home = match platform {
             Platform::MacOs => {
-                let home = absolute_env(env, HOME)?;
-                let fixed_home = absolute_env(env, CFFIXED_USER_HOME)?;
+                let home = absolute_env(env, platform, HOME)?;
+                let fixed_home = absolute_env(env, platform, CFFIXED_USER_HOME)?;
                 if home != fixed_home {
                     return Err(refused(
                         "HOME and CFFIXED_USER_HOME must name the same hosted root home.",
@@ -190,11 +190,12 @@ impl HostedRoot {
             }
             Platform::Windows => {
                 // The native process profile marker and, when present, `HOME`
-                // must name the synthetic home. Nothing may point a child
-                // process or a known-folder fallback at the real profile.
-                let home = absolute_env(env, USERPROFILE)?;
+                // must name the synthetic home. Both are validated as local
+                // absolute paths before any comparison. Nothing may point a
+                // child process or a known-folder fallback at the real profile.
+                let home = absolute_env(env, platform, USERPROFILE)?;
                 if let Some(raw) = env(HOME)
-                    && Path::new(&raw) != home.as_path()
+                    && checked_env_path(platform, raw)? != home
                 {
                     return Err(refused(
                         "HOME and USERPROFILE must name the same hosted root home.",
@@ -227,7 +228,7 @@ impl HostedRoot {
 
         let temp = match platform {
             Platform::MacOs => {
-                let temp = absolute_env(env, TMPDIR)?;
+                let temp = absolute_env(env, platform, TMPDIR)?;
                 if temp != root.join("tmp") {
                     return Err(refused(
                         "TMPDIR must be $RUNNER_TEMP/alloto-installed-smoke-XXXXXX/tmp.",
@@ -236,14 +237,14 @@ impl HostedRoot {
                 temp
             }
             Platform::Windows => {
-                let temp = absolute_env(env, TEMP)?;
+                let temp = absolute_env(env, platform, TEMP)?;
                 if temp != root.join("tmp") {
                     return Err(refused(
                         "TEMP must be $RUNNER_TEMP/alloto-installed-smoke-XXXXXX/tmp.",
                     ));
                 }
                 if let Some(raw) = env(TMP)
-                    && Path::new(&raw) != temp.as_path()
+                    && checked_env_path(platform, raw)? != temp
                 {
                     return Err(refused(
                         "TMP and TEMP must name the same hosted temporary directory.",
@@ -258,7 +259,7 @@ impl HostedRoot {
             Platform::MacOs => {
                 let app_state = root.join("app-state");
                 for (variable, child) in XDG {
-                    let value = absolute_env(env, variable)?;
+                    let value = absolute_env(env, platform, variable)?;
                     if value != app_state.join(child) {
                         return Err(refused(
                             "An XDG directory is not the hosted app-state path.",
@@ -274,12 +275,12 @@ impl HostedRoot {
         };
 
         if platform == Platform::Windows {
-            if absolute_env(env, LOCALAPPDATA)? != home.join("AppData").join("Local") {
+            if absolute_env(env, platform, LOCALAPPDATA)? != home.join("AppData").join("Local") {
                 return Err(refused(
                     "LOCALAPPDATA must be the synthetic home's AppData/Local directory.",
                 ));
             }
-            if absolute_env(env, APPDATA)? != home.join("AppData").join("Roaming") {
+            if absolute_env(env, platform, APPDATA)? != home.join("AppData").join("Roaming") {
                 return Err(refused(
                     "APPDATA must be the synthetic home's AppData/Roaming directory.",
                 ));
@@ -341,7 +342,12 @@ fn exact_root_argument(root: &Path) -> Result<PathBuf, Issue> {
     }
     for component in root.components() {
         match component {
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {}
+            Component::Prefix(prefix) => {
+                if !is_local_disk_prefix(prefix.kind()) {
+                    return Err(refused("The manual synthetic home must be a local path."));
+                }
+            }
+            Component::RootDir | Component::Normal(_) => {}
             Component::CurDir | Component::ParentDir => {
                 return Err(refused(
                     "The manual synthetic home must not contain '.' or '..'.",
@@ -358,21 +364,37 @@ fn exact_root_argument(root: &Path) -> Result<PathBuf, Issue> {
     Ok(canonical)
 }
 
-/// Read one required environment path. It must be absolute and contain no
-/// parent traversal. The value itself is never echoed into an issue.
+/// Read one required environment path.
 fn absolute_env(
     env: &mut impl FnMut(&str) -> Option<OsString>,
+    platform: Platform,
     name: &'static str,
 ) -> Result<PathBuf, Issue> {
     let raw =
         env(name).ok_or_else(|| refused("A required hosted environment value is missing."))?;
+    checked_env_path(platform, raw)
+}
+
+/// Validate one supplied environment path without touching the filesystem. It
+/// must be absolute, free of `.`/`..`, and on Windows use only a local drive
+/// prefix. UNC shares, DOS device namespaces and verbatim caller spellings are
+/// refused here, before any normalize, canonicalize or `open`, so a marker
+/// cannot reach a remote share or a device. The OS may still return a verbatim
+/// `\\?\C:\...` path from `canonicalize`; only that derived output is allowed
+/// later. The value itself is never echoed into an issue.
+fn checked_env_path(platform: Platform, raw: OsString) -> Result<PathBuf, Issue> {
     let path = PathBuf::from(raw);
     if !path.is_absolute() {
         return Err(refused("A hosted environment path must be absolute."));
     }
     for component in path.components() {
         match component {
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {}
+            Component::Prefix(prefix) => {
+                if platform != Platform::Windows || !is_local_disk_prefix(prefix.kind()) {
+                    return Err(refused("A hosted environment path must be a local path."));
+                }
+            }
+            Component::RootDir | Component::Normal(_) => {}
             Component::CurDir | Component::ParentDir => {
                 return Err(refused(
                     "A hosted environment path must not contain '.' or '..'.",
@@ -381,6 +403,13 @@ fn absolute_env(
         }
     }
     Ok(path)
+}
+
+/// Only a local drive prefix is a hosted path. UNC shares (`\\server\share`),
+/// verbatim (`\\?\...`), device (`\\.\...`) and DOS-device namespaces are not
+/// the local synthetic profile and are refused as caller input.
+fn is_local_disk_prefix(prefix: std::path::Prefix<'_>) -> bool {
+    matches!(prefix, std::path::Prefix::Disk(_))
 }
 
 /// Compare a canonical path with the spelling the process supplied.
@@ -709,6 +738,36 @@ mod tests {
         // TMP is optional but must match TEMP when present.
         let without_tmp = without(&windows_valid(), "TMP");
         assert!(windows_layout(&without_tmp).is_ok());
+    }
+
+    #[test]
+    fn only_a_local_drive_prefix_is_accepted_as_caller_input() {
+        use std::path::Prefix;
+        assert!(is_local_disk_prefix(Prefix::Disk(b'C')));
+        for prefix in [
+            Prefix::UNC(OsStr::new("server"), OsStr::new("share")),
+            Prefix::Verbatim(OsStr::new(r"\\?\C:\x")),
+            Prefix::VerbatimDisk(b'C'),
+            Prefix::DeviceNS(OsStr::new(r".\DISK")),
+        ] {
+            assert!(!is_local_disk_prefix(prefix), "{prefix:?} is not local");
+        }
+    }
+
+    #[test]
+    fn refuses_nonlocal_runner_and_marker_spellings_before_any_io() {
+        // These are inert strings: `from_env` rejects them before any
+        // canonicalize, open, or network lookup. On Windows a UNC share or a
+        // device namespace is absolute but must still be refused.
+        for value in [r"\\server\share", r"\\?\C:\runner", r"\\.\DISK"] {
+            for name in ["RUNNER_TEMP", "USERPROFILE", "LOCALAPPDATA", "TEMP"] {
+                let map = with(&windows_valid(), name, value);
+                assert!(
+                    windows_layout(&map).is_err(),
+                    "{name}={value:?} must be refused"
+                );
+            }
+        }
     }
 
     #[test]

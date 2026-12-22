@@ -308,12 +308,7 @@ pub fn configure_hosted(
     let state = root.core_state().to_path_buf();
     let platform = root.platform();
     configure_internal_at(key, catalog, targets, |target| {
-        Ok(TargetContext::resolve_hosted(
-            target,
-            home,
-            state.clone(),
-            platform,
-        ))
+        TargetContext::resolve_hosted(target, home, state.clone(), platform)
     })
 }
 
@@ -1102,14 +1097,8 @@ pub fn undo_hosted(root: &super::hosted::HostedRoot, selection: Selection) -> Re
     let home = root.home();
     let state = root.core_state().to_path_buf();
     let platform = root.platform();
-    let resolve = |target: &Target| {
-        Ok(TargetContext::resolve_hosted(
-            target,
-            home,
-            state.clone(),
-            platform,
-        ))
-    };
+    let resolve =
+        |target: &Target| TargetContext::resolve_hosted(target, home, state.clone(), platform);
     undo_internal_at(selection, state.clone(), &resolve)
 }
 
@@ -2126,12 +2115,7 @@ mod tests {
             &[Target::native("cursor").expect("registered client")],
             |target| {
                 calls.set(calls.get() + 1);
-                Ok(TargetContext::resolve_hosted(
-                    target,
-                    &home,
-                    state.clone(),
-                    Platform::MacOs,
-                ))
+                TargetContext::resolve_hosted(target, &home, state.clone(), Platform::MacOs)
             },
         );
         assert_eq!(calls.get(), 1, "the supplied resolution ran exactly once");
@@ -2161,12 +2145,7 @@ mod tests {
             ]),
             state.clone(),
             &|target| {
-                Ok(TargetContext::resolve_hosted(
-                    target,
-                    &home,
-                    resolve_state.clone(),
-                    Platform::MacOs,
-                ))
+                TargetContext::resolve_hosted(target, &home, resolve_state.clone(), Platform::MacOs)
             },
         );
         assert_eq!(report.command, "undo");
@@ -2176,6 +2155,35 @@ mod tests {
             state.join("locks").join("setup.lock").exists(),
             "the setup lock is created under the supplied state root"
         );
+    }
+
+    #[test]
+    fn hosted_recovery_refuses_a_pending_wsl_record_before_any_path() {
+        // `undo --all` recovery resolves each record before it touches the
+        // store. A WSL record must fail that resolution, not inherit the
+        // synthetic native home.
+        let home = PathBuf::from("/runner/alloto-installed-smoke-Ab12cd/home");
+        let state = paths::hosted_state_root(&home, Platform::MacOs);
+        let record = Record {
+            schema_version: 2,
+            target_key: "codex@wsl:Ubuntu".to_owned(),
+            client_id: "codex".to_owned(),
+            scope: "wsl:Ubuntu".to_owned(),
+            mutation_id: "0".repeat(32),
+            undo_of: None,
+            operation: "configure".to_owned(),
+            status: "applied".to_owned(),
+            phase: "applied".to_owned(),
+            created_at: 0,
+            rollback_dir: None,
+            files: Vec::new(),
+            opaque: Vec::new(),
+        };
+        let error = context_for_record_with(&record, &|target| {
+            TargetContext::resolve_hosted(target, &home, state.clone(), Platform::MacOs)
+        })
+        .expect_err("a WSL record has no hosted resolution");
+        assert_eq!(error.code, ErrorCode::UnsupportedReplace);
     }
 
     #[test]

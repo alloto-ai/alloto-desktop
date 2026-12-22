@@ -1082,18 +1082,22 @@ fn hosted_runner_markers_from(mut value: impl FnMut(&str) -> Option<String>) -> 
         && value("RUNNER_ENVIRONMENT").as_deref() == Some("github-hosted")
 }
 
-/// The ordinary window accepts only the hosted macOS ARM64 image.
+/// The ordinary window accepts only the hosted macOS ARM64 image. The OS marker
+/// must agree with the compiled binary, so a Windows or Linux build cannot open
+/// the window route.
 #[cfg(any(test, feature = "test-endpoint"))]
 fn hosted_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
     hosted_runner_markers_from(&mut value)
+        && cfg!(target_os = "macos")
         && value("RUNNER_OS").as_deref() == Some("macOS")
         && value("RUNNER_ARCH").as_deref() == Some("ARM64")
 }
 
 /// The test-feature setup CLI also runs on the hosted macOS X64 image and on the
 /// native Windows X64/ARM64 images, which have no ordinary-window acceptance
-/// lane. The ordinary window above stays macOS ARM64-only, and each
-/// architecture token must still be exact.
+/// lane. The `RUNNER_OS` marker must agree with the compiled binary, and a
+/// Windows `RUNNER_ARCH` must match the native architecture. The ordinary
+/// window above stays macOS ARM64-only.
 #[cfg(any(test, feature = "test-endpoint"))]
 fn hosted_cli_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
     if !hosted_runner_markers_from(&mut value) {
@@ -1101,8 +1105,19 @@ fn hosted_cli_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> 
     }
     let arch = value("RUNNER_ARCH");
     match value("RUNNER_OS").as_deref() {
-        Some("macOS") => matches!(arch.as_deref(), Some("ARM64" | "X64")),
-        Some("Windows") => matches!(arch.as_deref(), Some("X64" | "ARM64")),
+        Some("macOS") => {
+            cfg!(target_os = "macos") && matches!(arch.as_deref(), Some("ARM64" | "X64"))
+        }
+        Some("Windows") => {
+            if !cfg!(windows) {
+                return false;
+            }
+            match arch.as_deref() {
+                Some("X64") => cfg!(target_arch = "x86_64"),
+                Some("ARM64") => cfg!(target_arch = "aarch64"),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -2296,7 +2311,11 @@ mod tests {
                     .map(|(_, value)| value.clone())
             }
         };
-        assert!(hosted_acceptance_from(lookup(&complete)));
+        assert_eq!(
+            hosted_acceptance_from(lookup(&complete)),
+            cfg!(target_os = "macos"),
+            "the macOS ARM64 window marker must agree with the compiled OS"
+        );
         for index in 0..complete.len() {
             let mut missing = complete.to_vec();
             missing.remove(index);
@@ -2358,17 +2377,24 @@ mod tests {
         for arch in ["ARM64", "X64"] {
             let mut values = macos.to_vec();
             values[3].1 = arch;
-            assert!(
+            assert_eq!(
                 hosted_cli_acceptance_from(lookup(&values)),
-                "the setup CLI must accept hosted macOS {arch}"
+                cfg!(target_os = "macos"),
+                "hosted macOS {arch} is accepted only by a macOS binary"
             );
         }
         for arch in ["X64", "ARM64"] {
             let mut values = windows.to_vec();
             values[3].1 = arch;
-            assert!(
+            let native = match arch {
+                "X64" => cfg!(target_arch = "x86_64"),
+                "ARM64" => cfg!(target_arch = "aarch64"),
+                _ => false,
+            };
+            assert_eq!(
                 hosted_cli_acceptance_from(lookup(&values)),
-                "the setup CLI must accept hosted Windows {arch}"
+                cfg!(windows) && native,
+                "hosted Windows {arch} needs the matching native Windows binary"
             );
             assert!(
                 !hosted_acceptance_from(lookup(&values)),
@@ -2510,7 +2536,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn forged_hosted_markers_with_a_valid_port_cannot_bind_default_stores() {
         use crate::ui::credentials::CredentialAvailability;
