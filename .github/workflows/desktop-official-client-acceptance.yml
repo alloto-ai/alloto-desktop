@@ -264,7 +264,8 @@ jobs:
       # under the same private launch root. No package lifecycle hook runs
       # (`--ignore-scripts`), and no client is launched here: the genuine
       # darwin-x64 platform binary is resolved from the published optional
-      # package. npm ignores user/global config and ambient proxies, and both
+      # package. npm reads only empty private user/global config files created
+      # in the synthetic root, no ambient proxy environment is forwarded, and
       # HOME and the cache are the synthetic root, never the runner home. The
       # bounded `--version` probe runs later inside the proven client sandbox.
       - name: Select and install the latest official darwin-x64 client
@@ -325,6 +326,29 @@ jobs:
           mkdir -m 700 "$clients"
           npm_cache="$ALLOTO_CLI_SMOKE_ROOT/npm-cache"
           mkdir -m 700 "$npm_cache"
+          # npm aborts before any command when the user and global config roles
+          # resolve to the same file ("double-loading config"). Give each role
+          # its own empty private file under the synthetic root instead of
+          # pointing both at /dev/null.
+          npm_config_root="$ALLOTO_CLI_SMOKE_ROOT/npm-config"
+          mkdir -m 700 "$npm_config_root"
+          test ! -L "$npm_config_root"
+          test -d "$npm_config_root"
+          test "$(stat -f '%u' "$npm_config_root")" = "$(id -u)"
+          test "$(stat -f '%Lp' "$npm_config_root")" = "700"
+          npm_userconfig="$npm_config_root/user.npmrc"
+          npm_globalconfig="$npm_config_root/global.npmrc"
+          : >"$npm_userconfig"
+          : >"$npm_globalconfig"
+          chmod 600 "$npm_userconfig" "$npm_globalconfig"
+          test "$npm_userconfig" != "$npm_globalconfig"
+          for path in "$npm_userconfig" "$npm_globalconfig"; do
+            test ! -L "$path"
+            test -f "$path"
+            test ! -s "$path"
+            test "$(stat -f '%u' "$path")" = "$(id -u)"
+            test "$(stat -f '%Lp' "$path")" = "600"
+          done
           cd "$ALLOTO_CLI_SMOKE_ROOT"
           printf '%s\t0\n' "$phase" >>"$install_log"
           phase=install_verify
@@ -344,8 +368,8 @@ jobs:
             "CFPREFERENCES_AVOID_DAEMON=1"
             "npm_config_cache=$npm_cache"
             "npm_config_registry=https://registry.npmjs.org/"
-            "npm_config_userconfig=/dev/null"
-            "npm_config_globalconfig=/dev/null"
+            "npm_config_userconfig=$npm_userconfig"
+            "npm_config_globalconfig=$npm_globalconfig"
             "npm_config_fund=false"
             "npm_config_audit=false"
             "npm_config_update_notifier=false"
@@ -516,8 +540,10 @@ jobs:
             echo "Installed with \`--ignore-scripts\`; no package hook ran. The genuine"
             echo "darwin-x64 Mach-O platform binary was resolved under the synthetic clients"
             echo "root. No client was launched in this step; the confined \`--version\` probe"
-            echo "runs in the client proof lane. npm user/global config and proxy environment"
-            echo "were not read, and the real runner HOME was not used for install."
+            echo "runs in the client proof lane. npm read only empty private"
+            echo "user/global config files in the synthetic root, no ambient"
+            echo "proxy environment was forwarded, and the real runner HOME"
+            echo "was not used for install."
           } >>"$GITHUB_STEP_SUMMARY"
           echo "official darwin-x64 client resolved without hooks; version probe deferred to confinement"
 
