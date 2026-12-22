@@ -68,6 +68,9 @@ CREATE_DMG_SHA256 = "d4be62531a0d4d4524d34fe0599b4ebdddd6f664931b4e0832536d1f0fd
 CREATE_DMG_COMMIT = "28867ba3563ddef62f55dcf130677103b4296c42"
 SEMVER = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
 FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# The trusted main ref is always the exact remote-tracking ref. A short
+# "origin/main" is ambiguous: git prefers refs/tags/origin/main over it.
+MAIN_REFNAME = "refs/remotes/origin/main"
 CHUNK = 1024 * 1024
 # The build host's native architecture, the Mach-O slice name `lipo` prints,
 # and the artifact suffix cargo-packager writes. Only a single native slice is
@@ -175,13 +178,39 @@ def git(repo: Path, *args: str) -> str:
     return run(["git", "-C", str(repo), *args], stdout=subprocess.PIPE).strip()
 
 
+def main_commit(repo: Path) -> str:
+    """Resolve the exact remote-tracking main ref, never a tag or short name."""
+    result = subprocess.run(
+        ["git", "-C", str(repo), "show-ref", "--verify", "--hash", MAIN_REFNAME],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        fail(f"could not resolve the exact {MAIN_REFNAME} ref: "
+             + (detail[-1] if detail else f"git exit {result.returncode}"))
+    value = result.stdout.strip()
+    if not FULL_SHA.fullmatch(value):
+        fail(f"{MAIN_REFNAME} did not resolve to a full commit: {value!r}")
+    peeled = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{value}^{{commit}}"],
+        capture_output=True, text=True, check=False,
+    )
+    if peeled.returncode != 0:
+        fail(f"{MAIN_REFNAME} does not point at a commit")
+    if peeled.stdout.strip() != value:
+        fail(f"{MAIN_REFNAME} does not point directly at a commit")
+    return value
+
+
 def resolve_main_commit(repo: Path, ref: str) -> tuple[str, str]:
     commit = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
     if not FULL_SHA.fullmatch(commit):
         fail(f"git did not resolve {ref!r} to a full commit: {commit!r}")
-    if subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, "origin/main"],
+    main = main_commit(repo)
+    if subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, main],
                       check=False).returncode != 0:
-        fail(f"{commit} is not an ancestor of origin/main; refusing an untrusted build source")
+        fail(f"{commit} is not an ancestor of {MAIN_REFNAME} ({main}); "
+             "refusing an untrusted build source")
     subject = git(repo, "show", "-s", "--format=%s", commit)
     return commit, subject
 
@@ -565,7 +594,7 @@ def main() -> int:
         "kind": "alloto-macos-overlay-inputs",
         "created_at": started,
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "origin_main": git(REPO_ROOT, "rev-parse", "origin/main"),
+        "origin_main": main_commit(REPO_ROOT),
         "build_pair_sha256": digest_file(Path(__file__).resolve()),
         "preferences": preferences_plan,
         "preferences_plan_sha256": preferences_plan_sha256,

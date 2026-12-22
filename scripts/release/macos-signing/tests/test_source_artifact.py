@@ -314,5 +314,66 @@ class VerifyHandoffTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
 
 
+class SingleVersionTransferTests(unittest.TestCase):
+    """The opt-in DIR/{arm64,x86_64}/ handoff packs and extracts mode-preserving."""
+
+    def test_round_trip_preserves_both_targets_and_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            support.make_single(root)
+            archive = Path(tmp) / "source.tar"
+            ARTIFACT_MODULE.pack(root, archive)
+            destination = Path(tmp) / "relocated"
+            ARTIFACT_MODULE.extract(archive, destination)
+            for arch in contract.SINGLE_TARGETS:
+                for relative in (
+                    "source-manifest.json",
+                    "Alloto.app/Contents/Info.plist",
+                    "Alloto.app/Contents/MacOS/alloto-desktop",
+                ):
+                    self.assertEqual(
+                        (root / arch / relative).read_bytes(),
+                        (destination / arch / relative).read_bytes(),
+                        f"{arch}/{relative}",
+                    )
+                executable = destination / arch / "Alloto.app" / "Contents" / "MacOS" / \
+                    contract.EXECUTABLE_NAME
+                self.assertEqual(stat.S_IMODE(executable.stat().st_mode), 0o755)
+
+    def test_pack_validates_both_target_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            support.make_single(root)
+            manifest = root / "arm64" / contract.SINGLE_MANIFEST_NAME
+            document = json.loads(manifest.read_text(encoding="utf-8"))
+            document["version"] = "0.1.2"
+            manifest.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n",
+                                encoding="utf-8")
+            archive = Path(tmp) / "source.tar"
+            with self.assertRaises(contract.GuardError):
+                ARTIFACT_MODULE.pack(root, archive)
+            self.assertFalse(archive.exists())
+
+    def test_round_trip_accepts_zero_byte_single_bundle_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            support.make_single(root)
+            empty = root / "arm64" / "Alloto.app" / "Contents" / "Resources" / "empty"
+            empty.parent.mkdir(parents=True)
+            empty.write_bytes(b"")
+            record = support.single_record(root / "arm64", "arm64", "0.1.1")
+            (root / "arm64" / contract.SINGLE_MANIFEST_NAME).write_text(
+                json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            archive = Path(tmp) / "source.tar"
+            ARTIFACT_MODULE.pack(root, archive)
+            destination = Path(tmp) / "relocated"
+            ARTIFACT_MODULE.extract(archive, destination)
+            self.assertEqual(
+                (destination / "arm64" / "Alloto.app" / "Contents" / "Resources" /
+                 "empty").read_bytes(),
+                b"",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

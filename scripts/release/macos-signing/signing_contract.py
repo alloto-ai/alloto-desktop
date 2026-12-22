@@ -29,6 +29,28 @@ handoff: fixed file names beside the manifest, plus each tool's build-time
 digest, byte count, mode, and source commit. A sign job carries that same
 directory and never trusts a build-VM absolute path or regenerates trust from
 its downloaded bytes.
+
+The opt-in single-version contract (``schema``
+``alloto-macos-signing-source-single/v1``) is one directory per target::
+
+    <source>/
+      arm64/Alloto.app/...
+      arm64/source-manifest.json
+      x86_64/Alloto.app/...
+      x86_64/source-manifest.json
+
+Each ``<arch>/source-manifest.json`` records ``repository``, a tag-or-main
+``ref`` (``refs/heads/main`` or ``refs/tags/...``), the dispatched ``sha``,
+the reviewed ``version``, the target ``arch``, the native producer ``run``
+(``id``/``attempt``/``arch``), the producer's own hosted native facts
+(``hosted``/``native``/``arch``), the secret-free ``build`` provenance
+(``origin_main``/``secret_free``), and the ``app`` executable/tree digests.
+There is no pair digest on this contract: a first release has no old version.
+Both target records must agree on repository, ref, SHA, origin main and
+version; each app executable is a thin Mach-O for its own target and its
+digest, size and tree are re-checked here. Whether the producer job and its
+uploaded artifact actually succeeded is not self-asserted here; the workflow
+proves that downstream through its job/artifact API.
 """
 
 from __future__ import annotations
@@ -45,6 +67,10 @@ SCHEMA = "alloto-macos-signing-source/v1"
 KIND = "alloto-macos-signing-source"
 SEALED_SCHEMA = "alloto-macos-signing-sealed/v1"
 SEALED_KIND = "alloto-macos-signing-sealed"
+SINGLE_SCHEMA = "alloto-macos-signing-source-single/v1"
+SINGLE_KIND = "alloto-macos-signing-source-single"
+SINGLE_SEALED_SCHEMA = "alloto-macos-signing-sealed-single/v1"
+SINGLE_SEALED_KIND = "alloto-macos-signing-sealed-single"
 PREBUILT_SCHEMA = "alloto-macos-prebuilt-tools/v2"
 PREBUILT_KIND = "alloto-macos-prebuilt-tools"
 
@@ -63,6 +89,24 @@ EXECUTABLE_NAME = "alloto-desktop"
 EXECUTABLE_REL = "Contents/MacOS/alloto-desktop"
 INFO_PLIST_REL = "Contents/Info.plist"
 APP_REL = "{side}/Alloto.app"
+# The opt-in single-version handoff carries one directory per target arch, each
+# holding exactly the unsigned ``Alloto.app`` and its ``source-manifest.json``.
+SINGLE_TARGETS = ("arm64", "x86_64")
+SINGLE_MANIFEST_NAME = "source-manifest.json"
+SINGLE_APP_NAME = "Alloto.app"
+SINGLE_REF_MAIN = "refs/heads/main"
+SINGLE_REF_TAG = re.compile(r"refs/tags/[A-Za-z0-9_][A-Za-z0-9._/+-]{0,127}")
+SINGLE_PRODUCER_KEYS = frozenset({"hosted", "native", "arch"})
+SINGLE_BUILD_KEYS = frozenset({"origin_main", "secret_free"})
+SINGLE_APP_KEYS = frozenset({
+    "bundle_identifier",
+    "executable",
+    "architectures",
+    "executable_sha256",
+    "executable_bytes",
+    "tree_sha256",
+    "tree_bytes",
+})
 BIN_NAMES = (
     "probe-old",
     "probe-new",
@@ -403,6 +447,154 @@ def load_source_with_digest(root: Path) -> tuple[dict, str]:
         require_directory(root / name, f"source {name} directory")
     manifest, payload = _read_json(root / "manifest.json", "source manifest")
     return validate_source_manifest(manifest, root), digest_bytes(payload)
+
+
+# --------------------------------------------------------------------------- #
+# Single-version, two-target source handoff
+# --------------------------------------------------------------------------- #
+def _verify_single_app(root: Path, record: dict, version: str) -> None:
+    app = require_directory(root / SINGLE_APP_NAME, "single app bundle")
+    contents = require_directory(app / "Contents", "single app Contents")
+    macos = require_directory(contents / "MacOS", "single app MacOS")
+    executable = require_regular_file(macos / EXECUTABLE_NAME, "single app executable")
+    if not os.access(executable, os.X_OK) or executable.stat().st_size == 0:
+        fail("single app executable is empty or not owner-executable")
+    if digest_file(executable) != digest_value(record, "executable_sha256", "single app"):
+        fail("single app executable digest does not match the manifest")
+    if executable.stat().st_size != size_value(record, "executable_bytes", "single app"):
+        fail("single app executable size does not match the manifest")
+    tree = tree_digest(app)
+    if tree["sha256"] != digest_value(record, "tree_sha256", "single app"):
+        fail("single app tree digest does not match the manifest")
+    if tree["bytes"] != size_value(record, "tree_bytes", "single app"):
+        fail("single app tree size does not match the manifest")
+    info_path = require_regular_file(contents / "Info.plist", "single app Info.plist")
+    try:
+        with info_path.open("rb") as stream:
+            info = plistlib.load(stream)
+    except (OSError, plistlib.InvalidFileException) as exc:
+        fail(f"single app Info.plist is unreadable: {exc}")
+    if info.get("CFBundleIdentifier") != APP_IDENTIFIER:
+        fail(f"single app CFBundleIdentifier is not {APP_IDENTIFIER!r}")
+    if info.get("CFBundleExecutable") != EXECUTABLE_NAME:
+        fail(f"single app CFBundleExecutable is not {EXECUTABLE_NAME!r}")
+    if info.get("CFBundleShortVersionString") != version:
+        fail(f"single app CFBundleShortVersionString is not {version!r}")
+
+
+def validate_single_source_manifest(data: dict, app_root: Path, *,
+                                    verify_files: bool = True) -> dict:
+    """Validate one ``<arch>/source-manifest.json`` and optionally its app."""
+    data = mapping(data, "single source manifest")
+    if data.get("schema") != SINGLE_SCHEMA:
+        fail(f"single source schema must be {SINGLE_SCHEMA!r}")
+    if data.get("kind") != SINGLE_KIND:
+        fail(f"single source kind must be {SINGLE_KIND!r}")
+    if data.get("regular") is not True:
+        fail("the single source artifact is not a regular build; refusing")
+    if data.get("test_endpoint") is not False:
+        fail("the single source artifact is a test-endpoint build; refusing")
+    if text_value(data, "repository", "single source") != REPOSITORY:
+        fail(f"single source repository must be {REPOSITORY!r}")
+    ref = text_value(data, "ref", "single source")
+    if ref != SINGLE_REF_MAIN and SINGLE_REF_TAG.fullmatch(ref) is None:
+        fail("single source ref must be refs/heads/main or a refs/tags/ tag ref")
+    commit_value(data, "sha", "single source")
+    version = version_value(data, "version", "single source")
+    arch = text_value(data, "arch", "single source")
+    if arch not in SINGLE_TARGETS:
+        fail(f"single source arch must be one of {sorted(SINGLE_TARGETS)!r}, got {arch!r}")
+
+    run = mapping(data.get("run"), "single source run")
+    if text_value(run, "arch", "single source run") != arch:
+        fail("single source run.arch must match the target arch")
+    run_marker(run, "id", "single source run")
+    run_marker(run, "attempt", "single source run")
+
+    producer = mapping(data.get("producer"), "single source producer")
+    if set(producer) != SINGLE_PRODUCER_KEYS:
+        fail(f"single source producer must name exactly {sorted(SINGLE_PRODUCER_KEYS)!r}")
+    for key in ("hosted", "native"):
+        if producer.get(key) is not True:
+            fail(f"the native producer attempt does not prove {key}")
+    if producer.get("arch") != arch:
+        fail("the native producer architecture does not match the target arch")
+
+    build = mapping(data.get("build"), "single source build")
+    if set(build) != SINGLE_BUILD_KEYS:
+        fail(f"single source build must name exactly {sorted(SINGLE_BUILD_KEYS)!r}")
+    if build.get("secret_free") is not True:
+        fail("the single source build is not proven secret-free")
+    commit_value(build, "origin_main", "single source build")
+
+    app = mapping(data.get("app"), "single source app")
+    if set(app) != SINGLE_APP_KEYS:
+        fail(f"single source app must name exactly {sorted(SINGLE_APP_KEYS)!r}")
+    if text_value(app, "bundle_identifier", "single source app") != APP_IDENTIFIER:
+        fail(f"single source app bundle identifier must be {APP_IDENTIFIER!r}")
+    if text_value(app, "executable", "single source app") != f"{SINGLE_APP_NAME}/{EXECUTABLE_REL}":
+        fail(f"single source app executable must be {SINGLE_APP_NAME}/{EXECUTABLE_REL}")
+    if text_value(app, "architectures", "single source app") != arch:
+        fail("single source app architectures must match the target arch")
+    digest_value(app, "executable_sha256", "single source app")
+    size_value(app, "executable_bytes", "single source app")
+    digest_value(app, "tree_sha256", "single source app")
+    size_value(app, "tree_bytes", "single source app")
+    if verify_files:
+        _verify_single_app(Path(app_root), app, version)
+    return data
+
+
+def load_single_version(root: Path, version: str | None = None) -> dict:
+    """Load and cross-check ``DIR/{arm64,x86_64}/source-manifest.json``.
+
+    Both target records are verified (including both app trees and the
+    executable digests) before any caller reads a secret. The records must
+    agree on repository, tag-or-main ref, dispatched SHA, origin main and
+    version; ``version`` pins the reviewed release when supplied.
+    """
+    root = require_directory(Path(root), "single-version source root")
+    observed = {entry.name for entry in os.scandir(root)}
+    if observed != set(SINGLE_TARGETS):
+        fail(f"the single-version source root must contain exactly "
+             f"{sorted(SINGLE_TARGETS)!r}, got {sorted(observed)!r}")
+    if version is not None:
+        semver_key(version)
+    targets: dict[str, dict] = {}
+    for arch in SINGLE_TARGETS:
+        target = require_directory(root / arch, f"{arch} source directory")
+        entries = {entry.name for entry in os.scandir(target)}
+        expected = {SINGLE_APP_NAME, SINGLE_MANIFEST_NAME}
+        if entries != expected:
+            fail(f"the {arch} source directory must contain exactly "
+                 f"{sorted(expected)!r}, got {sorted(entries)!r}")
+        manifest, payload = _read_json(target / SINGLE_MANIFEST_NAME,
+                                       f"{arch} source manifest")
+        validate_single_source_manifest(manifest, target)
+        if manifest["arch"] != arch:
+            fail(f"the {arch} source manifest records arch {manifest['arch']!r}")
+        targets[arch] = {"manifest": manifest, "sha256": digest_bytes(payload)}
+
+    for key in ("version", "repository", "ref", "sha"):
+        values = {record["manifest"][key] for record in targets.values()}
+        if len(values) != 1:
+            fail(f"the two target manifests must agree on {key}")
+    origin_mains = {record["manifest"]["build"]["origin_main"]
+                    for record in targets.values()}
+    if len(origin_mains) != 1:
+        fail("the two target manifests must agree on build.origin_main")
+    recorded_version = next(iter(targets.values()))["manifest"]["version"]
+    if version is not None and version != recorded_version:
+        fail(f"the requested version {version!r} does not match the source "
+             f"manifest version {recorded_version!r}")
+    manifest = next(iter(targets.values()))["manifest"]
+    return {
+        "version": recorded_version,
+        "repository": manifest["repository"],
+        "ref": manifest["ref"],
+        "sha": manifest["sha"],
+        "targets": targets,
+    }
 
 
 # --------------------------------------------------------------------------- #

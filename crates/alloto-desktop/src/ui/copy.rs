@@ -578,6 +578,12 @@ impl Copy {
                     .text("Key 太长。", "The key is too long.")
                     .to_owned(),
             },
+            KeyEntryStatus::ManualFixtureOnly => self
+                .text(
+                    "此手动测试窗口仅接受公开的测试 Key。",
+                    "This manual test window accepts only its public fixture key.",
+                )
+                .to_owned(),
             KeyEntryStatus::Unsaved(error) => {
                 let reason = match error {
                     CredentialError::AccessDenied => self.text(
