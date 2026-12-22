@@ -21,10 +21,14 @@
 //!   into a dedicated owner-only updater root. A 404 from both trusted hosts,
 //!   altered bytes, a stale offer, or missing trust fails closed; nothing is
 //!   staged and the installed application is never touched.
-//! * `restart` is deliberately refused. This slice makes no install, restart,
-//!   activation, or "applies later" claim: product-owned handoff is a later
-//!   slice. A successfully staged update is reported only as a safe scoped
-//!   staged state.
+//! * `restart` is the explicit app-owned in-place trial for a staged
+//!   `.app.tar.gz` candidate. It re-verifies the staged bytes, extracts beside
+//!   the exact installed bundle, runs the strict candidate preflight, copies
+//!   the helper out of the current signed bundle, and arms one helper under a
+//!   per-install lock. The helper owns the atomic swap, child launch, 30-second
+//!   first-window acknowledgment, and verified rollback; uncertain states keep
+//!   both bundles and a durable manual-recovery record. Production builds still
+//!   ship no trusted update key, so this path stays disabled there.
 //!
 //! # Production behavior
 //!
@@ -57,15 +61,17 @@
 //!
 //! * The host target is the real `sw_vers` macOS version and the native
 //!   hardware architecture; an emulated or mismatched process is refused.
-//! * There is no scheduler, installer, replacement, rollback helper, or
-//!   restart. Catalog fetches and downloads happen only on explicit user
-//!   actions; the saved automatic-update opt-in is not honored by this backend.
-//! * The staged state is diagnostic; it is not an installer capability and it
-//!   is never activated here.
+//! * There is no scheduler, elevation, DMG handling, or copy/delete fallback.
+//!   Catalog fetches and downloads happen only on explicit user actions; the
+//!   saved automatic-update opt-in is not honored by this backend.
+//! * The nondefault `inplace-update-test` feature adds the hosted Intel
+//!   fixture route (strict ad-hoc fixture bundles, inert local trust, literal
+//!   loopback, in-memory ordinary session, no preferences/credentials/Keychain).
+//!   `update-test` keeps the earlier proof-only ABI.
 
-#[cfg(all(target_os = "macos", any(test, not(feature = "update-test"))))]
+#[cfg(target_os = "macos")]
 use std::fs;
-#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::{
     ffi::OsStr,
@@ -81,9 +87,36 @@ use alloto_updater::{Arch, MACOS_MINIMUM};
 use alloto_updater::{
     ArtifactDownload, ArtifactProgress, ArtifactProgressObserver, CatalogState, CatalogStateLock,
     CatalogStateStore, CheckError, CheckStatus, DownloadError, HttpTransport, ReleaseSources,
-    StageOutcome, StateError, Target, TransportConfig, TrialError, UpdateKey, UpdatePlan,
-    VerifiedUpdate, check_update_persisted_with_acceptance, fetch_verified_artifact_with_progress,
+    StageOutcome, StagedInstall, StateError, Target, TransportConfig, TrialError, UpdateKey,
+    UpdatePlan, VerifiedUpdate, check_update_persisted_with_acceptance,
+    fetch_verified_artifact_with_progress,
 };
+
+#[cfg(target_os = "macos")]
+mod inplace;
+mod mac_candidate_preflight;
+
+#[cfg(target_os = "macos")]
+pub use inplace::helper_main;
+
+#[cfg(not(target_os = "macos"))]
+pub fn helper_main() -> i32 {
+    2
+}
+
+#[cfg(not(feature = "inplace-update-test"))]
+use mac_candidate_preflight::ApplePlatformVerifier;
+#[cfg(target_os = "macos")]
+use mac_candidate_preflight::{Architecture, OfferedRelease, Platform};
+
+/// The exact staged install retained for the explicit restart action. It is
+/// rebuilt from the ordinary download path only; the UI never sees its paths.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+struct StagedActivation {
+    install: StagedInstall,
+    architecture: Architecture,
+}
 
 use crate::ui::contract::{
     AvailableUpdate, ErrorCode, Issue, StagedUpdate, UpdateAvailability as UiUpdateAvailability,
@@ -122,9 +155,18 @@ pub struct MacUpdateBackend {
     sources: ReleaseSources,
     target: Target,
     store: CatalogStateStore,
+    state_root: PathBuf,
     transport: SharedTransport,
     config: TransportConfig,
     offer: Mutex<Option<UpdateOffer>>,
+    /// The exact verified staged install this process may activate. Set only by
+    /// a successful ordinary download and consumed by an explicit restart.
+    #[cfg(target_os = "macos")]
+    staged: Mutex<Option<StagedActivation>>,
+    /// The live control socket and per-install lock that must survive after the
+    /// restart request returns and the app exits.
+    #[cfg(target_os = "macos")]
+    activation: Mutex<Option<inplace::ActivationGuard>>,
     /// The exact installed executable this backend was attached from. `None`
     /// marks the proof-only hosted seam, which never claims to be the installed
     /// application. Every action re-checks this path when it is present.
@@ -147,9 +189,14 @@ impl MacUpdateBackend {
             sources,
             target,
             store,
+            state_root,
             transport,
             config: TransportConfig::default(),
             offer: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            staged: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            activation: Mutex::new(None),
             installed_executable,
         }
     }
@@ -168,6 +215,32 @@ impl MacUpdateBackend {
 
     fn clear_offer(&self) {
         *self.lock_offer() = None;
+    }
+
+    #[cfg(target_os = "macos")]
+    fn lock_staged(&self) -> std::sync::MutexGuard<'_, Option<StagedActivation>> {
+        self.staged
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn lock_activation(&self) -> std::sync::MutexGuard<'_, Option<inplace::ActivationGuard>> {
+        self.activation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether a previous in-place attempt left a durable uncertain record. The
+    /// session shows this as manual recovery; it never starts another swap.
+    #[cfg(target_os = "macos")]
+    fn recovery_pending_inner(&self) -> bool {
+        inplace::recovery_required_at(&self.state_root)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn recovery_pending_inner(&self) -> bool {
+        false
     }
 
     /// Prepare the private updater root before the catalog request. The store
@@ -191,7 +264,13 @@ impl MacUpdateBackend {
                 return Err(Issue::new(ErrorCode::UnsafePath));
             }
         }
-        #[cfg(not(all(target_os = "macos", not(feature = "update-test"))))]
+        #[cfg(all(target_os = "macos", feature = "inplace-update-test"))]
+        {
+            if !fixture_installed_app_matches(expected) {
+                return Err(Issue::new(ErrorCode::UnsafePath));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         {
             let _ = expected;
         }
@@ -233,6 +312,10 @@ fn acceptance_is_current(accepted: Option<CatalogState>, offer: &CatalogState) -
 impl UpdateBackend for MacUpdateBackend {
     fn availability(&self) -> UiUpdateAvailability {
         UiUpdateAvailability::Supported
+    }
+
+    fn recovery_pending(&self) -> bool {
+        self.recovery_pending_inner()
     }
 
     fn check(&self) -> Result<UpdateCheck, Issue> {
@@ -340,6 +423,14 @@ impl UpdateBackend for MacUpdateBackend {
         drop(guard);
         match staged? {
             StageOutcome::Staged(staged) => {
+                #[cfg(target_os = "macos")]
+                {
+                    let architecture = preflight_arch(offer.plan.artifact().arch);
+                    *self.lock_staged() = Some(StagedActivation {
+                        install: staged.clone(),
+                        architecture,
+                    });
+                }
                 self.clear_offer();
                 Ok(StagedUpdate {
                     version: staged.version.to_string(),
@@ -354,11 +445,102 @@ impl UpdateBackend for MacUpdateBackend {
         }
     }
 
-    fn restart(&self, _staged: &StagedUpdate) -> Result<(), Issue> {
-        // Product-owned handoff is not implemented in this slice. Never launch
-        // a process, replace the bundle, or claim the update will apply.
-        Err(Issue::new(ErrorCode::UnsupportedReplace))
+    fn restart(&self, staged: &StagedUpdate) -> Result<(), Issue> {
+        #[cfg(target_os = "macos")]
+        {
+            self.restart_in_place(staged)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = staged;
+            Err(Issue::new(ErrorCode::UnsupportedReplace))
+        }
     }
+}
+
+#[cfg(target_os = "macos")]
+impl MacUpdateBackend {
+    fn restart_in_place(&self, staged: &StagedUpdate) -> Result<(), Issue> {
+        self.verify_installed()?;
+        if self.lock_activation().is_some() {
+            return Err(Issue::new(ErrorCode::FileBusy));
+        }
+        let activation = {
+            let guard = self.lock_staged();
+            let Some(activation) = guard.as_ref() else {
+                return Err(Issue::new(ErrorCode::Conflict));
+            };
+            if activation.install.version.to_string() != staged.version {
+                return Err(Issue::new(ErrorCode::Conflict));
+            }
+            activation.clone()
+        };
+        let installed_executable = self
+            .installed_executable
+            .as_deref()
+            .ok_or_else(|| Issue::new(ErrorCode::UnsupportedReplace))?;
+        let installed_app = installed_app_from_executable(installed_executable)
+            .ok_or_else(|| Issue::new(ErrorCode::UnsafePath))?;
+        let offered = OfferedRelease {
+            version: staged.version.clone(),
+            architecture: activation.architecture,
+            platform: Platform::Macos,
+        };
+        #[cfg(feature = "inplace-update-test")]
+        let verifier = inplace::FixturePlatformVerifier;
+        #[cfg(not(feature = "inplace-update-test"))]
+        let verifier = ApplePlatformVerifier::new();
+        let guard = inplace::begin_activation(inplace::ActivationRequest {
+            state_root: &self.state_root,
+            installed_app: &installed_app,
+            staged: &activation.install,
+            offered: &offered,
+            verifier: &verifier,
+        })
+        .map_err(map_activation_error)?;
+        *self.lock_activation() = Some(guard);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn installed_app_from_executable(executable: &Path) -> Option<PathBuf> {
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && app.file_name()? == "Alloto.app")
+        .then(|| app.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn preflight_arch(arch: Arch) -> Architecture {
+    match arch {
+        Arch::Aarch64 => Architecture::Aarch64,
+        Arch::X86_64 => Architecture::X86_64,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn map_activation_error(error: inplace::ActivationError) -> Issue {
+    use inplace::ActivationError;
+    let code = match error {
+        ActivationError::Unsupported(_) => ErrorCode::UnsupportedReplace,
+        ActivationError::UnsafePath => ErrorCode::UnsafePath,
+        ActivationError::PermissionDenied => ErrorCode::PermissionDenied,
+        ActivationError::Locked => ErrorCode::FileBusy,
+        ActivationError::RecoveryRequired => ErrorCode::RecoveryRequired,
+        ActivationError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            ErrorCode::PermissionDenied
+        }
+        ActivationError::Preflight(_)
+        | ActivationError::StagedMismatch
+        | ActivationError::Archive(_) => ErrorCode::Conflict,
+        ActivationError::Helper(_) => ErrorCode::UnsupportedReplace,
+        ActivationError::Io(_) => ErrorCode::Unknown,
+    };
+    Issue::new(code)
 }
 
 /// Convert the transport's bounded artifact progress into the UI's clamped
@@ -523,7 +705,7 @@ const INSTALLED_APP_BUNDLE: &str = "/Applications/Alloto.app";
 #[cfg(all(target_os = "macos", not(feature = "update-test")))]
 const INSTALLED_EXECUTABLE: &str = "/Applications/Alloto.app/Contents/MacOS/alloto-desktop";
 /// The bundle metadata key that must equal the running product version.
-#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+#[cfg(target_os = "macos")]
 const BUNDLE_VERSION_KEY: &str = "CFBundleShortVersionString";
 
 #[cfg(all(target_os = "macos", not(feature = "update-test")))]
@@ -628,6 +810,39 @@ fn installed_app_matches(expected: &Path, product_version: &str) -> bool {
     bundle_version_matches(installed_bundle_version().as_deref(), product_version)
 }
 
+/// The explicit hosted fixture variant: the running executable must be the
+/// canonical executable below the owner-only RUNNER_TEMP case root, and its
+/// bundle version must equal this binary's version. It never reads a home
+/// directory, preference, credential, or Keychain item.
+#[cfg(all(target_os = "macos", feature = "inplace-update-test"))]
+fn fixture_installed_app_matches(expected: &Path) -> bool {
+    if !hosted::fixture_installed_matches(expected) {
+        return false;
+    }
+    let Some(app) = installed_app_from_executable(expected) else {
+        return false;
+    };
+    let plist = app.join("Contents").join("Info.plist");
+    let canonical = fs::canonicalize(&plist).ok();
+    if canonical.as_deref() != Some(plist.as_path()) {
+        return false;
+    }
+    let Some(plist) = plist.to_str() else {
+        return false;
+    };
+    let output = mac_candidate_preflight::fixed_command(Path::new("/usr/bin/plutil"))
+        .args(["-extract", BUNDLE_VERSION_KEY, "raw", "-o", "-", plist])
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    version == env!("CARGO_PKG_VERSION")
+}
+
 /// The effective account's private updater root.
 ///
 /// The home directory comes from Darwin's account database, exactly like the
@@ -693,14 +908,26 @@ fn backend_for_build() -> Option<Arc<dyn UpdateBackend>> {
 /// has one. With no trusted key (the formal build) the session is returned
 /// unchanged, so every update control stays unavailable.
 ///
-/// The restart action is deferred until the product-owned handoff exists. A
-/// successfully verified and staged download therefore reports only a scoped
-/// staged state; it never offers or claims a restart.
+/// Production without a trusted key attaches nothing. The explicit hosted
+/// fixture route may attach the loopback backend and its ordinary restart.
 pub fn attach_ordinary(session: UiSession) -> UiSession {
     match backend_for_build() {
-        Some(backend) => session
-            .with_update_backend(backend)
-            .with_update_restart_deferred(),
+        Some(backend) => {
+            // The freshly spawned child is still inside its supervised attempt
+            // (phase `spawned`); its inherited ready descriptor marks that case,
+            // so it must not paint a manual-recovery notice before the helper's
+            // terminal phase is written.
+            let recovery =
+                backend.recovery_pending() && std::env::var_os("ALLOTO_UPDATE_READY_FD").is_none();
+            let mut session = session.with_update_backend(backend);
+            if recovery {
+                session = session.with_update_recovery_notice();
+            }
+            if std::env::var_os("ALLOTO_UPDATE_FAILED").is_some() {
+                session = session.with_update_failure_notice();
+            }
+            session
+        }
         None => session,
     }
 }
@@ -714,6 +941,23 @@ pub fn attach_ordinary(session: UiSession) -> UiSession {
 #[cfg(feature = "update-test")]
 pub fn hosted_backend_from_env() -> Option<Arc<dyn UpdateBackend>> {
     hosted::backend_from_env()
+}
+
+/// Run the ordinary local update trial from the hosted env. Compiled only for
+/// the explicit `inplace-update-test` feature and gated by the same fail-closed
+/// markers as [`hosted_backend_from_env`].
+#[cfg(feature = "inplace-update-test")]
+pub fn run_update_trial_from_env() -> i32 {
+    hosted::run_trial_from_env()
+}
+
+/// True only when this `inplace-update-test` build is in the positively marked
+/// GitHub-hosted native Intel fixture route and the running executable is the
+/// exact fixture install under the owner-only RUNNER_TEMP case root. The
+/// ordinary window and `--inplace-test` refuse to start without this proof.
+#[cfg(feature = "inplace-update-test")]
+pub fn update_test_route_available() -> bool {
+    hosted::route_guard_ok()
 }
 
 /// Explicitly compile-gated hosted acceptance seam.
@@ -753,34 +997,49 @@ pub mod hosted {
 
     /// The existing inert library fixture public key. Test-only.
     pub const FIXTURE_PUBLIC_KEY: &str =
-        include_str!("../../alloto-updater/fixtures/test-public-key.txt");
+        include_str!("../../../alloto-updater/fixtures/test-public-key.txt");
     /// The only loopback host this seam ever connects to.
     pub const LOOPBACK_HOST: &str = "127.0.0.1";
     pub const PORT_ENV: &str = "ALLOTO_UPDATE_TEST_PORT";
     pub const ROOT_ENV: &str = "ALLOTO_UPDATE_TEST_ROOT";
+    pub const CASE_ENV: &str = "ALLOTO_UPDATE_TEST_CASE";
     const HOSTED_REPOSITORY: &str = "alloto-ai/alloto-desktop";
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
     const IO_TIMEOUT: Duration = Duration::from_secs(20);
     const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FixtureCase {
+        Ready,
+        NoReady,
+        Tampered,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct HostedLaunch {
         port: u16,
-        scratch_parent: PathBuf,
+        case_root: PathBuf,
+        case: Option<FixtureCase>,
     }
 
     fn fixture_key() -> Option<UpdateKey> {
         UpdateKey::from_base64(FIXTURE_PUBLIC_KEY.trim()).ok()
     }
 
-    /// All five hosted markers must match exactly. These are environment
-    /// values, not proof that the process is disposable; they only gate the
-    /// test seam and never enable production trust.
+    /// All five hosted markers must match exactly. The in-place trial is
+    /// native Intel only; the older `update-test` proof keeps its ARM64 marker
+    /// so the #118 stage smoke ABI still resolves. Any other process fails
+    /// closed.
     fn hosted_markers(mut value: impl FnMut(&str) -> Option<String>) -> bool {
+        let expected_arch = if cfg!(feature = "inplace-update-test") {
+            "X64"
+        } else {
+            "ARM64"
+        };
         value("GITHUB_ACTIONS").as_deref() == Some("true")
             && value("RUNNER_ENVIRONMENT").as_deref() == Some("github-hosted")
             && value("RUNNER_OS").as_deref() == Some("macOS")
-            && value("RUNNER_ARCH").as_deref() == Some("ARM64")
+            && value("RUNNER_ARCH").as_deref() == Some(expected_arch)
             && value("GITHUB_REPOSITORY").as_deref() == Some(HOSTED_REPOSITORY)
     }
 
@@ -790,6 +1049,16 @@ pub mod hosted {
             .parse::<u16>()
             .ok()
             .filter(|port| *port != 0)
+    }
+
+    #[cfg(feature = "inplace-update-test")]
+    fn parse_case(value: Option<&OsStr>) -> Option<FixtureCase> {
+        match value?.to_str()? {
+            "ready" => Some(FixtureCase::Ready),
+            "no-ready" => Some(FixtureCase::NoReady),
+            "tampered" => Some(FixtureCase::Tampered),
+            _ => None,
+        }
     }
 
     /// The one trusted hosted scratch root: the canonical, existing
@@ -824,10 +1093,10 @@ pub mod hosted {
 
     /// The scratch parent must already exist, be a directory owned by the
     /// effective user, and canonicalize to a strict child of the canonical
-    /// `RUNNER_TEMP` root. The seam never creates the parent or writes to it
-    /// directly; a fresh private child is created instead. The runner's own
-    /// parent mode is trusted as-is, but our subtree must be owner-only.
-    fn scratch_parent(value: Option<&OsStr>, runner_temp: &Path) -> Option<PathBuf> {
+    /// `RUNNER_TEMP` root. The in-place trial additionally requires the case
+    /// root to have no group/world access. The seam never creates the parent or
+    /// writes to it directly.
+    fn scratch_parent(value: Option<&OsStr>, runner_temp: &Path, private: bool) -> Option<PathBuf> {
         let path = PathBuf::from(value?);
         if !path.is_absolute() {
             return None;
@@ -837,7 +1106,11 @@ pub mod hosted {
             return None;
         }
         let metadata = fs::symlink_metadata(&canonical).ok()?;
+        use std::os::unix::fs::MetadataExt as _;
         if metadata.file_type().is_symlink() || !owned_by_current_user(&metadata) {
+            return None;
+        }
+        if private && metadata.mode() & 0o077 != 0 {
             return None;
         }
         Some(canonical)
@@ -863,34 +1136,186 @@ pub mod hosted {
             return None;
         }
         let port = parse_port(value(PORT_ENV).as_deref().map(OsStr::new))?;
-        let scratch_parent =
-            scratch_parent(value(ROOT_ENV).as_deref().map(OsStr::new), runner_temp)?;
+        #[cfg(feature = "inplace-update-test")]
+        let case = Some(parse_case(value(CASE_ENV).as_deref().map(OsStr::new))?);
+        #[cfg(not(feature = "inplace-update-test"))]
+        let case = None;
+        let case_root = scratch_parent(
+            value(ROOT_ENV).as_deref().map(OsStr::new),
+            runner_temp,
+            cfg!(feature = "inplace-update-test"),
+        )?;
         Some(HostedLaunch {
             port,
-            scratch_parent,
+            case_root,
+            case,
         })
+    }
+
+    /// The exact fixture-installed executable. The case root is an
+    /// owner-only directory under RUNNER_TEMP; the running executable must be
+    /// the canonical `.../Alloto.app/Contents/MacOS/alloto-desktop` below it.
+    #[cfg(feature = "inplace-update-test")]
+    fn fixture_installed_executable(case_root: &Path) -> Option<PathBuf> {
+        let executable = fs::canonicalize(env::current_exe().ok()?).ok()?;
+        if !executable.starts_with(case_root)
+            || executable.file_name()?.to_str()? != "alloto-desktop"
+        {
+            return None;
+        }
+        let app = executable.parent()?.parent()?.parent()?;
+        (app.file_name()?.to_str()? == "Alloto.app").then_some(executable)
+    }
+
+    /// Re-check the running fixture install before every ordinary update action.
+    #[cfg(feature = "inplace-update-test")]
+    pub(super) fn fixture_installed_matches(expected: &Path) -> bool {
+        let Some(root) =
+            env::var_os(ROOT_ENV).and_then(|value| fs::canonicalize(PathBuf::from(value)).ok())
+        else {
+            return false;
+        };
+        let Some(executable) = fixture_installed_executable(&root) else {
+            return false;
+        };
+        executable == expected
+    }
+
+    /// Read-only confinement proof used before any ordinary proof entry point.
+    #[cfg(feature = "inplace-update-test")]
+    pub(super) fn route_guard_ok() -> bool {
+        if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            return false;
+        }
+        let Some(runner_temp) = runner_temp_root() else {
+            return false;
+        };
+        let Some(launch) = hosted_launch_from(|name| env::var(name).ok(), &runner_temp) else {
+            return false;
+        };
+        fixture_installed_executable(&launch.case_root).is_some()
     }
 
     /// Optional loopback-only backend for the hosted observer. The feature never
     /// falls back to production trust or source, on any input.
     pub(super) fn backend_from_env() -> Option<Arc<dyn UpdateBackend>> {
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            return None;
-        }
         let runner_temp = runner_temp_root()?;
         let launch = hosted_launch_from(|name| env::var(name).ok(), &runner_temp)?;
         let key = fixture_key()?;
         let sources = ReleaseSources::new("alloto-ai", "alloto-desktop").ok()?;
-        let state_root = create_scratch_child(&launch.scratch_parent)?;
         let transport = Arc::new(LoopbackTransport::new(launch.port));
-        Some(Arc::new(MacUpdateBackend::new_with(
-            key,
-            sources,
-            fixture_target(),
-            state_root,
-            transport,
-            None,
-        )))
+        #[cfg(feature = "inplace-update-test")]
+        {
+            if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+                return None;
+            }
+            let _ = launch.case;
+            let state_root = launch.case_root.join("updater");
+            super::CatalogStateStore::new_private(state_root.join(super::STATE_FILE))
+                .prepare_private_root()
+                .ok()?;
+            let installed = fixture_installed_executable(&launch.case_root)?;
+            Some(Arc::new(MacUpdateBackend::new_with(
+                key,
+                sources,
+                fixture_target(),
+                state_root,
+                transport,
+                Some(installed),
+            )))
+        }
+        #[cfg(not(feature = "inplace-update-test"))]
+        {
+            if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                return None;
+            }
+            let _ = launch.case;
+            // The #118 proof-only seam keeps its fresh scratch child and never
+            // claims to be the installed application.
+            let state_root = create_scratch_child(&launch.case_root)?;
+            Some(Arc::new(MacUpdateBackend::new_with(
+                key,
+                sources,
+                fixture_target(),
+                state_root,
+                transport,
+                None,
+            )))
+        }
+    }
+
+    /// Drive the same ordinary check → download → restart sequence from the
+    /// hosted fixture env. It returns fixed, sanitized marks only; it never
+    /// names a path, key, signature, process or raw tool output and it never
+    /// swaps a bundle or starts the helper by itself. The restart path is the
+    /// ordinary product backend.
+    #[cfg(feature = "inplace-update-test")]
+    pub(super) fn run_trial_from_env() -> i32 {
+        use crate::ui::contract::{UpdateCheck, UpdateProgress};
+        let Some(backend) = backend_from_env() else {
+            eprintln!("ALLOTO_UPDATE_TEST_REFUSED stage=guard reason=Guard");
+            return 2;
+        };
+        let available = match backend.check() {
+            Ok(UpdateCheck::Available(available)) => {
+                eprintln!(
+                    "ALLOTO_UPDATE_TEST_CHECK available version={}",
+                    available.version
+                );
+                available
+            }
+            Ok(UpdateCheck::UpToDate) => {
+                eprintln!("ALLOTO_UPDATE_TEST_CHECK current");
+                return 0;
+            }
+            Ok(UpdateCheck::NoCompatibleRelease) => {
+                eprintln!("ALLOTO_UPDATE_TEST_CHECK no-compatible");
+                return 0;
+            }
+            Err(issue) => {
+                if issue.code == crate::ui::contract::ErrorCode::Conflict {
+                    eprintln!("ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=check");
+                }
+                eprintln!(
+                    "ALLOTO_UPDATE_TEST_REFUSED stage=check reason={:?}",
+                    issue.code
+                );
+                return 1;
+            }
+        };
+        let mut progress = |_: UpdateProgress| {};
+        let staged = match backend.download(&available, &mut progress) {
+            Ok(staged) => {
+                eprintln!("ALLOTO_UPDATE_TEST_STAGED version={}", staged.version);
+                staged
+            }
+            Err(issue) => {
+                if issue.code == crate::ui::contract::ErrorCode::Conflict {
+                    eprintln!("ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download");
+                }
+                eprintln!(
+                    "ALLOTO_UPDATE_TEST_REFUSED stage=download reason={:?}",
+                    issue.code
+                );
+                return 1;
+            }
+        };
+        match backend.restart(&staged) {
+            Ok(()) => {
+                eprintln!(
+                    "ALLOTO_UPDATE_TEST_RESTART_ARMED version={}",
+                    staged.version
+                );
+                0
+            }
+            Err(issue) => {
+                eprintln!(
+                    "ALLOTO_UPDATE_TEST_REFUSED stage=restart reason={:?}",
+                    issue.code
+                );
+                1
+            }
+        }
     }
 
     fn loopback_destination(port: u16) -> SocketAddr {
@@ -1056,7 +1481,7 @@ pub mod hosted {
             let key = fixture_key().expect("fixture public key decodes");
             assert_eq!(
                 key.to_base64(),
-                include_str!("../../alloto-updater/fixtures/test-public-key.txt").trim()
+                include_str!("../../../alloto-updater/fixtures/test-public-key.txt").trim()
             );
         }
 
@@ -1103,7 +1528,14 @@ pub mod hosted {
                 "GITHUB_ACTIONS" => Some("true".to_owned()),
                 "RUNNER_ENVIRONMENT" => Some("github-hosted".to_owned()),
                 "RUNNER_OS" => Some("macOS".to_owned()),
-                "RUNNER_ARCH" => Some("ARM64".to_owned()),
+                "RUNNER_ARCH" => Some(
+                    if cfg!(feature = "inplace-update-test") {
+                        "X64"
+                    } else {
+                        "ARM64"
+                    }
+                    .to_owned(),
+                ),
                 "GITHUB_REPOSITORY" => Some("alloto-ai/alloto-desktop".to_owned()),
                 _ => None,
             };
@@ -1111,7 +1543,14 @@ pub mod hosted {
             assert!(!hosted_markers(|_| None));
             assert!(!hosted_markers(|name| {
                 if name == "RUNNER_ARCH" {
-                    Some("X64".to_owned())
+                    Some(
+                        if cfg!(feature = "inplace-update-test") {
+                            "ARM64"
+                        } else {
+                            "X64"
+                        }
+                        .to_owned(),
+                    )
                 } else {
                     valid(name)
                 }
@@ -1137,10 +1576,18 @@ pub mod hosted {
                     "GITHUB_ACTIONS" => Some("true".to_owned()),
                     "RUNNER_ENVIRONMENT" => Some("github-hosted".to_owned()),
                     "RUNNER_OS" => Some("macOS".to_owned()),
-                    "RUNNER_ARCH" => Some("ARM64".to_owned()),
+                    "RUNNER_ARCH" => Some(
+                        if cfg!(feature = "inplace-update-test") {
+                            "X64"
+                        } else {
+                            "ARM64"
+                        }
+                        .to_owned(),
+                    ),
                     "GITHUB_REPOSITORY" => Some("alloto-ai/alloto-desktop".to_owned()),
                     PORT_ENV => Some(port.clone()),
                     ROOT_ENV => Some(root.clone()),
+                    CASE_ENV => Some("ready".to_owned()),
                     _ => None,
                 }
             };
@@ -1148,7 +1595,11 @@ pub mod hosted {
             let launch = hosted_launch_from(env("8080", &scratch), runner_temp.path())
                 .expect("valid hosted launch");
             assert_eq!(launch.port, 8080);
-            assert_eq!(launch.scratch_parent, fs::canonicalize(&scratch).unwrap());
+            assert_eq!(launch.case_root, fs::canonicalize(&scratch).unwrap());
+            #[cfg(feature = "inplace-update-test")]
+            assert_eq!(launch.case, Some(FixtureCase::Ready));
+            #[cfg(not(feature = "inplace-update-test"))]
+            assert_eq!(launch.case, None);
 
             assert!(hosted_launch_from(env("0", &scratch), runner_temp.path()).is_none());
             assert!(hosted_launch_from(env("not-a-port", &scratch), runner_temp.path()).is_none());
@@ -1189,11 +1640,11 @@ pub(crate) mod tests {
     };
 
     #[cfg(target_os = "macos")]
-    const ENVELOPE: &[u8] = include_bytes!("../../alloto-updater/fixtures/sample-envelope.json");
+    const ENVELOPE: &[u8] = include_bytes!("../../../alloto-updater/fixtures/sample-envelope.json");
     #[cfg(target_os = "macos")]
-    const ARTIFACT: &[u8] = include_bytes!("../../alloto-updater/fixtures/sample-artifact.bin");
+    const ARTIFACT: &[u8] = include_bytes!("../../../alloto-updater/fixtures/sample-artifact.bin");
     #[cfg(target_os = "macos")]
-    const FIXTURE_KEY: &str = include_str!("../../alloto-updater/fixtures/test-public-key.txt");
+    const FIXTURE_KEY: &str = include_str!("../../../alloto-updater/fixtures/test-public-key.txt");
     #[cfg(target_os = "macos")]
     const FIXTURE_VERSION: &str = "0.3.0";
 

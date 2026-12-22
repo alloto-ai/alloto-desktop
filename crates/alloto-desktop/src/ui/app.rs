@@ -475,6 +475,12 @@ impl AllotoApp {
                         if this.session.apply_update_outcome(outcome) {
                             cx.notify();
                         }
+                        // The helper is armed and owns the per-install lock; the
+                        // only safe product next step is the app's normal quit,
+                        // which the helper observes as the exact parent exit.
+                        if this.session.update_restart_requested() {
+                            cx.quit();
+                        }
                     });
                 })
                 .detach();

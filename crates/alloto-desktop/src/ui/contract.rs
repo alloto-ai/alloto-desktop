@@ -513,6 +513,13 @@ pub trait UpdateBackend: Send + Sync {
     fn automatic_checks_supported(&self) -> bool {
         false
     }
+
+    /// Whether a prior in-place activation left an uncertain durable record
+    /// that needs manual recovery. The ordinary UI paints this state and never
+    /// starts another swap.
+    fn recovery_pending(&self) -> bool {
+        false
+    }
 }
 
 /// Whether the report could consult the supported install evidence sources.

@@ -11,6 +11,13 @@ default-run = "alloto-desktop"
 name = "alloto-desktop"
 path = "src/main.rs"
 
+# The separate in-place update helper. It is packaged inside the signed app
+# bundle next to the main executable, copied out to the owner-only transaction
+# root only for one activation, and never used from a staged bundle.
+[[bin]]
+name = "alloto-update-helper"
+path = "src/bin/update_helper.rs"
+
 [dependencies]
 alloto-core.workspace = true
 alloto-credentials = { path = "../alloto-credentials" }
@@ -26,6 +33,18 @@ png = "0.18.1"
 # The setup CLI prints the same schema-v1 report envelopes as the setup core;
 # serde_json is already in the workspace lockfile through that crate.
 serde_json = "1"
+# Documented Mach-O header and load-command reader/definitions for the macOS
+# candidate preflight. object is already in the workspace lockfile through the
+# backtrace dependency; only the Mach-O reader and Apple format definitions are
+# enabled.
+object = { version = "0.40.0", default-features = false, features = ["macho", "read_core"] }
+# Bounded, no-follow update archive reading. The gzip and tar readers are
+# already in the workspace lockfile; xattr handling stays off.
+flate2 = "1.1.11"
+tar = { version = "0.4.46", default-features = false }
+# The durable in-place trial record is a strict, unknown-field-rejecting JSON
+# object, like the existing updater state records.
+serde = { version = "1.0.230", features = ["derive"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
@@ -62,3 +81,7 @@ test-endpoint = ["alloto-core/test-endpoint"]
 # `updater::hosted_backend_from_env` directly
 # so it never constructs an ordinary session or attaches settings/credentials.
 update-test = []
+# Observer-facing alias for the hosted Intel in-place trial. It enables the
+# same compiled-out fixture seam, adds the `--inplace-test` entry point, and
+# keeps the #118 `update-test` smoke ABI intact.
+inplace-update-test = ["update-test"]

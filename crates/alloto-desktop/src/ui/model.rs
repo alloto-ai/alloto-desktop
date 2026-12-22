@@ -572,6 +572,24 @@ impl UiSession {
         self
     }
 
+    /// Paint the fixed manual-recovery state left by an uncertain in-place
+    /// attempt. It never offers another restart and never touches a bundle.
+    pub fn with_update_recovery_notice(mut self) -> Self {
+        self.state.settings.update =
+            UpdateState::Failed(Issue::new(super::contract::ErrorCode::RecoveryRequired));
+        self.state.settings.notice = Some(self.copy().update_recovery_required().to_owned());
+        self
+    }
+
+    /// Paint the fixed visible failure after the helper restored the previous
+    /// bundle. The next explicit check/download may retry; nothing starts now.
+    pub fn with_update_failure_notice(mut self) -> Self {
+        self.state.settings.update =
+            UpdateState::Failed(Issue::new(super::contract::ErrorCode::Unknown));
+        self.state.settings.notice = Some(self.copy().update_rolled_back().to_owned());
+        self
+    }
+
     /// Whether this session may offer the explicit restart action.
     pub fn update_restart_supported(&self) -> bool {
         self.update_restart_supported

@@ -303,12 +303,14 @@ class RunnerTests(unittest.TestCase):
                     exe = build / "aarch64-apple-darwin/release/alloto-desktop"
                     exe.parent.mkdir(parents=True)
                     exe.write_bytes(b"fresh build")
+                    (exe.parent / "alloto-update-helper").write_bytes(b"fresh helper")
                 elif argv[0] == packager:
                     base = kwargs["cwd"]
                     self.assertEqual(argv, [packager, "--config", base / "Packager.toml",
                                             "--formats", "app,dmg", "--target", "aarch64-apple-darwin"])
                     self.assertEqual(base.parent, stage)
                     self.assertEqual((base / "bin/alloto-desktop").read_bytes(), b"fresh build")
+                    self.assertEqual((base / "bin/alloto-update-helper").read_bytes(), b"fresh helper")
                     self.assertEqual(list((base / "out").iterdir()), [])
                 else:
                     self.fail(f"unexpected command: {argv}")
@@ -321,8 +323,10 @@ class RunnerTests(unittest.TestCase):
                   patch.object(runner, "verify_macos_binary") as verify):
                 with self.assertRaisesRegex(ValueError, "expected DMG was not produced"):
                     runner.package("macos")
-                exe, machine, _ = verify.call_args.args
+                exe, machine, _ = verify.call_args_list[0].args
                 self.assertEqual((exe.read_bytes(), machine), (b"fresh build", "arm64"))
+                helper, helper_machine, _ = verify.call_args_list[1].args
+                self.assertEqual((helper.read_bytes(), helper_machine), (b"fresh helper", "arm64"))
                 # Even a link to an empty directory installed after the build/D0 check is unsafe.
                 outside = Path(tmp).resolve() / "outside"
                 outside.mkdir()
@@ -353,11 +357,13 @@ class RunnerTests(unittest.TestCase):
                     exe = build / "aarch64-apple-darwin/release/alloto-desktop"
                     exe.parent.mkdir(parents=True)
                     exe.write_bytes(b"fresh build")
+                    (exe.parent / "alloto-update-helper").write_bytes(b"fresh helper")
                 elif argv[0] == packager:
                     out = kwargs["cwd"] / "out"
                     app = out / "Alloto.app/Contents/MacOS"
                     app.mkdir(parents=True)
                     (app / "alloto-desktop").write_bytes(b"fresh build")
+                    (app / "alloto-update-helper").write_bytes(b"fresh helper")
                     (out / "Alloto_0.1.0_aarch64.dmg").write_bytes(b"dmg")
                 elif argv[0] == "/usr/bin/tar":
                     kwargs["stdout"].write(b"archive")
@@ -396,11 +402,13 @@ class RunnerTests(unittest.TestCase):
                     exe = build / "aarch64-apple-darwin/release/alloto-desktop"
                     exe.parent.mkdir(parents=True)
                     exe.write_bytes(b"fresh build")
+                    (exe.parent / "alloto-update-helper").write_bytes(b"fresh helper")
                 elif argv[0] == packager:
                     out = kwargs["cwd"] / "out"
                     app = out / "Alloto.app/Contents/MacOS"
                     app.mkdir(parents=True)
                     (app / "alloto-desktop").write_bytes(b"fresh build")
+                    (app / "alloto-update-helper").write_bytes(b"fresh helper")
                     (out / "Alloto_0.1.0_aarch64.dmg").write_bytes(b"dmg")
                 else:
                     self.fail(f"unexpected command: {argv}")
