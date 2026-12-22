@@ -504,6 +504,15 @@ pub trait UpdateBackend: Send + Sync {
         progress: &mut dyn FnMut(UpdateProgress),
     ) -> Result<StagedUpdate, Issue>;
     fn restart(&self, staged: &StagedUpdate) -> Result<(), Issue>;
+
+    /// Whether this backend may be driven by the saved launch-time opt-in.
+    ///
+    /// The default is `false`: an explicit-only backend must not start a check
+    /// or write an automatic-update preference merely because a stored value
+    /// says so. The preview/test fixture opts in explicitly.
+    fn automatic_checks_supported(&self) -> bool {
+        false
+    }
 }
 
 /// Whether the report could consult the supported install evidence sources.

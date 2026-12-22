@@ -14,6 +14,9 @@ path = "src/main.rs"
 [dependencies]
 alloto-core.workspace = true
 alloto-credentials = { path = "../alloto-credentials" }
+# The product updater slice. This crate owns catalog verification, the bounded
+# transport, the durable accepted-catalog record, and the scoped staging seam.
+alloto-updater = { path = "../alloto-updater" }
 gpui.workspace = true
 gpui_platform.workspace = true
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
@@ -27,6 +30,11 @@ serde_json = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSPasteboard", "NSPasteboardItem"] }
+
+# The updater's private-storage guard reads the effective uid on Unix. It is a
+# direct dependency only for that check; no platform policy is added here.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
 # The current-user LocalAppData known folder and the reparse-point flags used
@@ -57,3 +65,15 @@ alloto-core = { workspace = true, features = ["test-endpoint"] }
 # synthetic root and the fixed 127.0.0.1:47654 loopback fixture. Neither route
 # attaches a persistent store.
 test-endpoint = ["alloto-core/test-endpoint"]
+
+# Explicit opt-in for the hosted macOS updater acceptance observer. This is a
+# distinct, nondefault feature: it is independent of `test-endpoint` and does
+# not enable or reuse the model loopback, settings, or credential test paths.
+# It compiles the test-only fixture public key and the literal loopback
+# transport, and it fails closed (no backend, no production fallback) unless the
+# process is a positively marked GitHub-hosted macOS ARM64 runner with an
+# explicit port and an owner-owned scratch parent under RUNNER_TEMP. Production
+# builds compile none of it. The observer should call
+# `updater::hosted_backend_from_env` directly
+# so it never constructs an ordinary session or attaches settings/credentials.
+update-test = []

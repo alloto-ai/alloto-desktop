@@ -2951,6 +2951,7 @@ impl AllotoApp {
 
         let auto_update_toggle_available = self.session.auto_update_toggle_available();
         let update_supported = self.session.update_supported();
+        let update_restart_supported = self.session.update_restart_supported();
         let update_restart_requested = self.session.update_restart_requested();
         let update_busy =
             self.session.update_pending() || state.settings.update == UpdateState::Restarting;
@@ -3012,7 +3013,7 @@ impl AllotoApp {
                         }),
                     ));
                 }
-                UpdateState::Staged(_) if !update_locked => {
+                UpdateState::Staged(_) if !update_locked && update_restart_supported => {
                     trailing = trailing.child(primary_button(
                         "btn-restart-update".to_owned(),
                         self.focus_for("btn-restart-update", cx),
@@ -3067,6 +3068,9 @@ impl AllotoApp {
                     .update_handoff_version()
                     .map(|version| copy.update_restart_requested_for(version))
                     .unwrap_or_else(|| copy.update_state(&state.settings.update)),
+                UpdateState::Staged(_) if !update_restart_supported => {
+                    copy.update_staged_handoff_pending().to_owned()
+                }
                 _ => copy.update_state(&state.settings.update),
             }
         } else {

@@ -46,9 +46,9 @@ use thiserror::Error;
 use url::Url;
 
 use crate::{
-    CATALOG_URL, CatalogStateStore, Error as VerifyError, LastAcceptedCatalog, MAX_ENVELOPE_BYTES,
-    ReleaseSources, StateError, Target, UpdateKey, UpdatePlan, UpdateTrust, VerifiedCatalog,
-    select_update, sources::DownloadSource, verify_artifact, verify_catalog,
+    CATALOG_URL, CatalogState, CatalogStateStore, Error as VerifyError, LastAcceptedCatalog,
+    MAX_ENVELOPE_BYTES, ReleaseSources, StateError, Target, UpdateKey, UpdatePlan, UpdateTrust,
+    VerifiedCatalog, select_update, sources::DownloadSource, verify_artifact, verify_catalog,
 };
 
 /// Maximum redirects per download for both the primary and the GitHub fallback.
@@ -703,6 +703,22 @@ pub enum CheckStatus {
     Available(Box<UpdatePlan>),
 }
 
+/// A check result paired with the exact catalog identity that was recorded for
+/// that same verified catalog.
+///
+/// The acceptance is taken from the catalog that produced [`Self::status`], not
+/// re-loaded from the store afterwards. A caller can therefore keep the exact
+/// immutable plan together with the identity it must re-check before staging,
+/// without a second unrelated read that a concurrent writer could advance.
+#[derive(Debug)]
+pub struct PersistedCheck {
+    /// The selection outcome of this catalog.
+    pub status: CheckStatus,
+    /// The `(generation, authenticated payload SHA-256)` recorded for the same
+    /// catalog.
+    pub acceptance: CatalogState,
+}
+
 /// A completed update check that may have requested an artifact.
 ///
 /// Every non-product outcome is distinct: the installed version is current
@@ -1023,6 +1039,27 @@ pub fn check_update_persisted<T: HttpTransport + ?Sized>(
     installed_version: Version,
     store: &CatalogStateStore,
 ) -> Result<CheckStatus, CheckError> {
+    check_update_persisted_with_acceptance(transport, config, key, target, installed_version, store)
+        .map(|check| check.status)
+}
+
+/// [`check_update_persisted`] that also returns the exact accepted catalog
+/// identity that was recorded for the verified catalog.
+///
+/// The acceptance is derived from the same verified catalog that produced the
+/// selection and is written by the same durable record operation. It is never a
+/// later, unrelated store read: a concurrent writer may already have advanced
+/// the durable generation by the time the caller continues, and pairing that
+/// later identity with this plan would be wrong. Use this when the caller keeps
+/// an immutable plan and must re-check the exact identity before using it.
+pub fn check_update_persisted_with_acceptance<T: HttpTransport + ?Sized>(
+    transport: &T,
+    config: &TransportConfig,
+    key: &UpdateKey,
+    target: Target,
+    installed_version: Version,
+    store: &CatalogStateStore,
+) -> Result<PersistedCheck, CheckError> {
     let last_accepted = store.load()?.map(LastAcceptedCatalog::from);
     let trust = UpdateTrust::new(installed_version.clone(), last_accepted);
 
@@ -1030,8 +1067,12 @@ pub fn check_update_persisted<T: HttpTransport + ?Sized>(
     // Replay and compatibility are decided before the record is advanced.
     let selection = select_update(&catalog, target, &trust)?;
 
-    store.record(catalog.acceptance())?;
-    Ok(classify_selection(&catalog, &installed_version, selection))
+    let recorded = catalog.acceptance();
+    store.record(recorded)?;
+    Ok(PersistedCheck {
+        status: classify_selection(&catalog, &installed_version, selection),
+        acceptance: recorded.into(),
+    })
 }
 
 /// Check for an update, persist the accepted catalog identity, then download
@@ -1391,7 +1432,8 @@ mod tests {
 
             let error = read_capped(&mut reader, limit, Some(&mut attempt))
                 .expect_err("a body one byte over the cap must be rejected");
-            drop(attempt);
+            // End the mutable borrow of `sink` before reading its observations.
+            let _ = attempt;
 
             assert!(
                 matches!(

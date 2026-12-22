@@ -171,6 +171,7 @@ impl CoreApi for WiredCore {
 #[derive(Default)]
 struct SyntheticUpdateBackend {
     availability: UpdateAvailability,
+    automatic_checks: bool,
     checks: Mutex<VecDeque<Result<UpdateCheck, Issue>>>,
     downloads: Mutex<VecDeque<Result<StagedUpdate, Issue>>>,
     restarts: Mutex<VecDeque<Result<(), Issue>>>,
@@ -184,6 +185,17 @@ impl SyntheticUpdateBackend {
     fn supported() -> Self {
         Self {
             availability: UpdateAvailability::Supported,
+            automatic_checks: true,
+            ..Self::default()
+        }
+    }
+
+    /// A supported backend that refuses the saved launch-time opt-in, like the
+    /// explicit-only product updater.
+    fn explicit_only() -> Self {
+        Self {
+            availability: UpdateAvailability::Supported,
+            automatic_checks: false,
             ..Self::default()
         }
     }
@@ -233,6 +245,10 @@ impl SyntheticUpdateBackend {
 impl UpdateBackend for SyntheticUpdateBackend {
     fn availability(&self) -> UpdateAvailability {
         self.availability
+    }
+
+    fn automatic_checks_supported(&self) -> bool {
+        self.automatic_checks
     }
 
     fn check(&self) -> Result<UpdateCheck, Issue> {
@@ -5853,4 +5869,79 @@ fn non_windows_settings_keeps_the_remember_row_without_a_preference_store() {
             .iter()
             .any(|line| line == copy.settings_native_windows_load_note())
     );
+}
+
+#[test]
+fn deferred_restart_reports_the_staged_state_without_offering_restart() {
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.4.0".to_owned(),
+            })))
+            .with_download(Ok(StagedUpdate {
+                version: "1.4.0".to_owned(),
+            })),
+    );
+    let mut session = update_session(Arc::clone(&backend)).with_update_restart_deferred();
+    session.set_screen(Screen::Settings);
+    assert!(!session.update_restart_supported());
+
+    let check = session.begin_update_check().expect("check starts");
+    assert!(session.apply_update_outcome(check.execute()));
+    let download = session.begin_update_download().expect("download starts");
+    assert!(session.apply_update_outcome(download.execute()));
+
+    // The verified download is reported as safely staged, but the restart
+    // action is not offered and the backend is never asked to restart.
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Staged("1.4.0".to_owned())
+    );
+    assert!(session.begin_update_restart().is_none());
+    assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Staged("1.4.0".to_owned())
+    );
+    let notice = session.state.settings.notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("暂存") || notice.contains("staged"),
+        "staged copy must not promise a restart: {notice}"
+    );
+}
+
+#[test]
+fn explicit_only_backend_blocks_launch_check_and_auto_update_writes() {
+    let preferences = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
+        sync_new_models: false,
+        auto_update: true,
+    }));
+    let backend = Arc::new(SyntheticUpdateBackend::explicit_only());
+    let preferences_api: Arc<dyn PreferenceApi> = preferences.clone();
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_preferences(preferences_api)
+        .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
+
+    // The saved opt-in is visible but cannot enable either the switch or an
+    // automatic check for this explicit-only backend.
+    assert!(session.state.settings.auto_update);
+    assert!(!session.auto_update_toggle_available());
+    assert!(!session.auto_update_on());
+    assert!(session.begin_automatic_update_check().is_none());
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), 0);
+
+    // The setter and its indirect dispatch path must not persist a preference.
+    let before = preferences.calls();
+    session.toggle_auto_update();
+    assert_eq!(preferences.calls(), before, "no automatic-update write");
+    assert!(
+        preferences.current().auto_update,
+        "stored value is unchanged"
+    );
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), 0);
+
+    // The explicit manual check still works.
+    let check = session.begin_update_check().expect("manual check starts");
+    assert!(session.apply_update_outcome(check.execute()));
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
 }

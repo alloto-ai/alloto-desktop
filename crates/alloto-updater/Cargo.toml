@@ -5,12 +5,11 @@ edition = "2024"
 publish = false
 description = "Signed update-catalog verification and artifact selection for Alloto Desktop"
 
-# Trial manifest for the D3 updater slice.
-#
-# This crate deliberately declares its own (empty) workspace so that it can be
-# developed beside the in-flight D1/D2 work without editing the repository
-# root Cargo.toml, Cargo.lock, or alloto-desktop/src/main.rs. Integration into
-# the root workspace is a separate, ordered step after D1; see README.md.
+# This crate intentionally keeps its own workspace and lockfile. The root
+# workspace depends on it by path, so ordinary desktop builds resolve the same
+# reviewed sources, while the D3 acceptance workflows continue to run its own
+# `--locked` manifest and never consume the root lock. It is listed in the root
+# `exclude` so Cargo does not infer dual membership.
 [workspace]
 
 [dependencies]

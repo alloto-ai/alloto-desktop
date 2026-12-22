@@ -410,5 +410,38 @@ class RetainArchiveTests(unittest.TestCase):
         )
 
 
+class VersionStampTests(unittest.TestCase):
+    def test_only_workspace_versioned_members_are_stamped(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            (source / "crates" / "follows").mkdir(parents=True)
+            (source / "crates" / "updater").mkdir(parents=True)
+            (source / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\n'
+                'members = ["crates/follows"]\nexclude = ["crates/updater"]\n\n'
+                '[workspace.package]\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (source / "crates" / "follows" / "Cargo.toml").write_text(
+                '[package]\nname = "follows"\nversion.workspace = true\n',
+                encoding="utf-8",
+            )
+            (source / "crates" / "updater" / "Cargo.toml").write_text(
+                '[package]\nname = "alloto-updater"\nversion = "0.1.0"\n[workspace]\n',
+                encoding="utf-8",
+            )
+            lock = (
+                'version = 4\n\n'
+                '[[package]]\nname = "follows"\nversion = "0.1.0"\n\n'
+                '[[package]]\nname = "alloto-updater"\nversion = "0.1.0"\n'
+            )
+            patched, count = build_pair.patch_local_lock_packages(
+                lock, "0.1.0", "0.1.1", build_pair.workspace_versioned_packages(source)
+            )
+            self.assertEqual(count, 1)
+            self.assertIn('name = "follows"\nversion = "0.1.1"', patched)
+            self.assertIn('name = "alloto-updater"\nversion = "0.1.0"', patched)
+
+
 if __name__ == "__main__":
     unittest.main()

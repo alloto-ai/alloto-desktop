@@ -2,9 +2,11 @@
 
 Deterministic, signed update-catalog verification, bounded read-only transport,
 and artifact selection for Alloto Desktop. This is the D3 updater logic and
-transport slice; it is **not** yet wired into the app, packaging, or release
-workflow, though the desktop workflow runs its locked tests in the standalone
-workspace. It never installs or activates a release.
+transport slice. It never installs or activates a release. The bounded macOS
+product slice in `alloto-desktop/src/updater.rs` wires check, verified download,
+and scoped staging into the ordinary session; product-owned install, restart,
+rollback, and activation remain unimplemented and no restart action is offered.
+Packaging and the release workflow are unchanged.
 
 ## What is implemented
 
@@ -499,28 +501,41 @@ per-request headers. That endpoint is not implemented by this slice; D1 owns
 its request and response contract, and any request-specific credential is its
 caller's responsibility.
 
-## Trial workspace and integration after D1
+## Workspace integration
 
-This crate declares its own empty `[workspace]` in `Cargo.toml` so parallel
-D1/D2 work does not need to touch the repository root `Cargo.toml`,
-`Cargo.lock`, or `alloto-desktop/src/main.rs`.
+This crate keeps its own workspace and `crates/alloto-updater/Cargo.lock`.
+The root workspace lists it under `exclude` and `alloto-desktop` depends on it
+by path, so ordinary desktop builds resolve the same reviewed sources while the
+updater acceptance workflows keep running this crate's own `--locked` manifest.
+The root `Cargo.lock` records only the path dependency's actual library edges;
+it does not replace this crate's pinned lock.
 
-To integrate after D1:
+The bounded macOS product slice lives in `alloto-desktop/src/updater.rs`. It
+attaches an `UpdateBackend` only for the exact installed `Alloto.app` whose
+bundle version matches the running product, on the real macOS version and
+native hardware architecture. It:
 
-1. Delete the `[workspace]` table from `crates/alloto-updater/Cargo.toml`.
-2. Add `"crates/alloto-updater"` to the root `[workspace] members`.
-3. Move the dependencies to `[workspace.dependencies]` if the rest of the
-   workspace adopts that convention, then regenerate and commit the root
-   `Cargo.lock`.
-4. Remove the crate-local `Cargo.lock`; the root lock becomes authoritative.
-5. CI's existing `cargo fmt --all --check`, `cargo clippy --locked --workspace
-   --all-targets`, and `cargo nextest run --locked --workspace` then cover this
-   crate automatically.
-6. Wire the app: load the public key from trusted configuration, construct a
-   `ReqwestTransport`, call `check_and_download_update` with the trust inputs
-   and a real acceptance callback that writes the record durably, then hand only
-   the returned verified bytes to the installer and relaunch. The callback runs
-   before any artifact request; a write failure aborts the check.
+1. calls `check_update_persisted_with_acceptance` with the real host and an
+   updater-owned private state root, and retains the exact immutable selected
+   `UpdatePlan` together with the acceptance identity recorded for that same
+   catalog (a check never requests an artifact);
+2. on the explicit download action, re-reads the durable accepted identity,
+   refuses a stale or superseded offer, fetches only the exact plan with bounded
+   progress, verifies size, SHA-256, and the detached signature, then holds the
+   store's cross-process lock across the final identity check and the guarded
+   staging commit;
+3. reports a safe scoped staged state only. The restart action is refused and no
+   UI restart control, launch-time check, or automatic-update write is offered
+   until a product-owned handoff exists.
+
+With no build-time production key the ordinary launch attaches no backend, so
+the formal build performs no update network request, state write, or staging.
+The nondefault `update-test` feature is a separate hosted acceptance seam with
+the inert library fixture public key and a literal `127.0.0.1` transport; it
+never enables production trust or source.
+
+Still unimplemented here: installer invocation, replacement, restart, rollback
+helper, release activation, and scheduling.
 
 Do not load a public key or download URL from the catalog itself.
 

@@ -17,14 +17,17 @@ use std::{
 
 use alloto_updater::{
     AcceptanceError, Arch, Artifact, ArtifactProgress, ArtifactProgressObserver, CATALOG_URL,
-    CatalogStateStore, CheckError, CheckOutcome, CheckStatus, DownloadError, DownloadSource,
+    CatalogStateStore, CheckError, CheckOutcome, DownloadError, DownloadSource,
     Error as VerifyError, HttpRequest, HttpResponse, HttpTransport, LastAcceptedCatalog,
     MACOS_MINIMUM, MAX_ENVELOPE_BYTES, MAX_REDIRECTS, Os, OsVersion, Release, ReleaseSources,
     Sha256Digest, StateError, TRIAL_MAX_IN_MEMORY_BYTES, Target, TransportConfig, TransportFailure,
     UpdatePlan, UpdateTrust, check_and_download_update, check_and_download_update_persisted,
-    check_and_download_update_persisted_with_progress, check_and_download_update_with_progress,
-    check_update_persisted, fetch_verified_artifact_with_progress, fetch_verified_catalog,
-    select_update, verify_catalog,
+    check_and_download_update_with_progress, fetch_verified_artifact_with_progress,
+    fetch_verified_catalog, select_update, verify_catalog,
+};
+#[cfg(unix)]
+use alloto_updater::{
+    CheckStatus, check_and_download_update_persisted_with_progress, check_update_persisted,
 };
 use support::{
     ARTIFACT_BYTES, TempRoot, artifact_signed_with, envelope, other_signing_key, payload, release,

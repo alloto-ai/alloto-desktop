@@ -2,3 +2,4 @@
 
 pub mod probe_image;
 pub mod ui;
+pub mod updater;

@@ -446,6 +446,11 @@ pub struct UiSession {
     /// none, so no update action is reachable and no network or disk work can
     /// start.
     update_backend: Option<std::sync::Arc<dyn UpdateBackend>>,
+    /// Whether an accepted restart action exists. The product updater slice
+    /// stages verified bytes but has no product-owned handoff yet, so it sets
+    /// this to false: the staged state is reported honestly and no restart
+    /// control is offered.
+    update_restart_supported: bool,
     /// The selected release an explicit download may consume.
     update_available: Option<AvailableUpdate>,
     /// The verified staged release an explicit restart may consume.
@@ -531,6 +536,7 @@ impl UiSession {
             preferences_write_uncertain: false,
             remember_key_recorded: false,
             update_backend,
+            update_restart_supported: true,
             update_available: None,
             update_staged: None,
             update_retry: None,
@@ -555,6 +561,22 @@ impl UiSession {
         }
         self.update_backend = Some(backend);
         self
+    }
+
+    /// Report a verified staged download without offering a restart.
+    ///
+    /// The product updater slice stages into a scoped private root but has no
+    /// product-owned handoff to activate it. Keeping the staged state honest
+    /// and leaving the restart action off avoids claiming an install that does
+    /// not exist yet.
+    pub fn with_update_restart_deferred(mut self) -> Self {
+        self.update_restart_supported = false;
+        self
+    }
+
+    /// Whether this session may offer the explicit restart action.
+    pub fn update_restart_supported(&self) -> bool {
+        self.update_restart_supported
     }
 
     /// Attach the explicit Key entry lifecycle. The ordinary launch uses this
@@ -1842,6 +1864,24 @@ impl UiSession {
         }
     }
 
+    /// Whether this session may persist the automatic-update switch and count
+    /// as supporting automatic checks.
+    ///
+    /// An attached backend must opt in explicitly. The product updater slice is
+    /// explicit-only, so it keeps the switch disabled and refuses an automatic
+    /// check even when a saved value is true. A preview keeps its switch tied
+    /// to the loaded store, but its fixed inline check has no attached backend
+    /// and stays manual-only at startup.
+    fn automatic_update_supported(&self) -> bool {
+        match &self.update_backend {
+            Some(backend) => {
+                backend.availability() == UpdateAvailability::Supported
+                    && backend.automatic_checks_supported()
+            }
+            None => self.state.simulated && self.capabilities().check_updates,
+        }
+    }
+
     fn mark_update_unavailable(&mut self) {
         if let Some(gate) = self.restart_write_gate() {
             self.refuse_update_gate(gate);
@@ -1955,11 +1995,15 @@ impl UiSession {
         Some(UpdateCheckJob { backend, attempt })
     }
 
-    /// Start one automatic check only when the saved opt-in is on, the
-    /// preferences were loaded from a durable store, and a supported backend
-    /// exists. This is the only automatic update action.
+    /// Start one automatic check only when an attached backend exists, the
+    /// saved opt-in is on, the preferences were loaded from a durable store,
+    /// and that backend explicitly supports automatic checks. This is the only
+    /// automatic update action; the preview's inline check stays manual-only.
     pub fn begin_automatic_update_check(&mut self) -> Option<UpdateCheckJob> {
-        if self.update_backend.is_none() || !self.auto_update_on() {
+        if self.update_backend.is_none()
+            || !self.automatic_update_supported()
+            || !self.auto_update_on()
+        {
             return None;
         }
         self.begin_update_check()
@@ -2069,6 +2113,11 @@ impl UiSession {
     pub fn begin_update_restart(&mut self) -> Option<UpdateRestartJob> {
         if !self.update_supported() {
             self.mark_update_unavailable();
+            return None;
+        }
+        if !self.update_restart_supported {
+            self.state.settings.notice =
+                Some(self.copy().update_staged_handoff_pending().to_owned());
             return None;
         }
         if self.update_busy() {
@@ -2222,7 +2271,13 @@ impl UiSession {
                 self.state.settings.update = UpdateState::Failed(issue);
             }
         }
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
+        let staged_without_restart = !self.update_restart_supported
+            && matches!(self.state.settings.update, UpdateState::Staged(_));
+        self.state.settings.notice = Some(if staged_without_restart {
+            self.copy().update_staged_handoff_pending().to_owned()
+        } else {
+            self.copy().update_state(&self.state.settings.update)
+        });
         true
     }
 
@@ -2387,9 +2442,10 @@ impl UiSession {
     }
 
     /// Whether the automatic-update switch can be changed and persisted. A
-    /// store whose saved values could not be read does not qualify.
+    /// backend that only supports explicit actions keeps it off, and a store
+    /// whose saved values could not be read does not qualify.
     pub fn auto_update_toggle_available(&self) -> bool {
-        self.update_supported() && self.preferences_loaded
+        self.automatic_update_supported() && self.preferences_loaded
     }
 
     pub fn preferences_available(&self) -> bool {
