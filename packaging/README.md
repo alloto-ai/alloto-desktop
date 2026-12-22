@@ -202,8 +202,9 @@ artifact 上传、没有 Release 或 R2 步骤，也不改任何机器级设置�
 
 ## 离线发布演练（rehearsal，不是发布 workflow）
 
-`scripts/release/rehearse-release.py` 是不联网、不读密钥、不写文件的状态机，用于在
-写正式 workflow 前演练上面的第一版 D3 顺序。它只接受 `mode = "rehearsal"` 的计划，
+`scripts/release/rehearse-release.py` 是不联网、不读密钥的状态机，用于在写正式
+workflow 前演练上面的第一版 D3 顺序。默认不写文件；只有显式传入
+`--downloads-out` 时才写一份下载清单样例。它只接受 `mode = "rehearsal"` 的计划，
 并检查：
 
 - 只接受 `v<稳定 SemVer>` 的 tag 触发；SemVer 只允许 ASCII 数字，tag 必须精确等于
@@ -215,22 +216,42 @@ artifact 上传、没有 Release 或 R2 步骤，也不改任何机器级设置�
 - 每个平台目标必须记录一个独立的、以 `v<version>/` 开头的上传路径；四个平台产物
   （macOS arm64/x64、Windows x64/arm64）全部上传后才允许发布 `latest.json`，清单
   必须逐字重复这些路径，且发布后不能再上传产物；
+- 计划带 `downloads` 段时，用四个版本化上传路径对应的本机暂存文件生成一份
+  `downloads.json` 样例：固定 `macos/aarch64`、`macos/x86_64`、`windows/x86_64`、
+  `windows/aarch64` 四行和顺序，URL 固定为 `https://dl.alloto.ai/desktop/v<version>/…`，
+  `size`/`sha256` 取最终暂存字节，`published_at` 必须是带 `Z` 的 UTC 秒，只接受稳定
+  SemVer。它不签名、不替代 `latest.json`，也不依赖更新签名私钥；
 - 拒绝过期版本、乱序或重复的 `latest.json`、缺少产物或清单不完整；
 - 拒绝 `mode = "live"`、非 tag 触发，以及结束前没有完成或没有发布 `latest.json` 的运行。
 
 计划是只读 JSON：`mode` 为 `rehearsal`，`concurrency` 声明不取消的并发组，`events`
 按顺序列出 `run-start`、`approval`、四个带版本化 `path` 的 `artifact-upload`、
 `publish-latest` 和 `run-complete`；活动运行期间的新 tag 用 `tag-arrival` 排队，
-用 `tag-yank` 演练撤回。
+用 `tag-yank` 演练撤回。可选的 `downloads` 段提供 `published_at` 和相对计划文件的
+`artifact_dir`，演练用其中的四个本机文件计算样例。
+
+提交的样例在
+`scripts/release/tests/fixtures/downloads-manifest/downloads.json`，配套计划和小文件在
+同目录；官网可以直接拿它当测试数据。`--downloads-check` 只读比较已提交样例，
+`--downloads-out` 才显式重写：
 
 ```sh
-python3 scripts/release/rehearse-release.py --plan /path/to/rehearsal-plan.json
+# 只读比较：生成字节必须和已提交样例逐字节一致
+python3 scripts/release/rehearse-release.py \
+  --plan scripts/release/tests/fixtures/downloads-manifest/plan.json \
+  --downloads-check scripts/release/tests/fixtures/downloads-manifest/downloads.json
+
+# 显式重新生成样例（不会上传，也不会自动覆盖测试快照）
+python3 scripts/release/rehearse-release.py \
+  --plan scripts/release/tests/fixtures/downloads-manifest/plan.json \
+  --downloads-out scripts/release/tests/fixtures/downloads-manifest/downloads.json
 ```
 
-它只校验计划，不会打 tag、创建 Release、激活 workflow、访问网络、上传、读取 secret
-或做任何签名。成功和拒绝的输出都会明确写着 “nothing was tagged, released,
-published, or downloaded”。正式的 tag-only 发布 workflow 仍不在本切片中创建；
-演练通过只代表顺序自洽，不代表已经发布。
+输出不会打 tag、创建 Release、激活 workflow、访问网络、上传、读取 secret 或做任何
+签名。成功和拒绝的输出都会明确写着 “nothing was tagged, released, published, or
+downloaded”。正式的 tag-only 发布 workflow 仍不在本切片中创建；演练通过只代表顺序
+和样例自洽，不代表已经发布。正式的发布 workflow 若在别的仓库，仍需在四个安装包
+都上传后调用同一个生成函数并上传 `downloads.json`；那部分接线不在本仓库。
 
 ## 不做代码签名时的首次打开
 

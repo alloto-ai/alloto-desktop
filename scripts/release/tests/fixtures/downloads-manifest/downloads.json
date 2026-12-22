@@ -1,0 +1,36 @@
+{
+  "schema": "alloto-desktop-downloads/v1",
+  "version": "0.1.0",
+  "published_at": "2026-12-28T03:00:00Z",
+  "notes_url": "https://github.com/alloto-ai/alloto-desktop/releases/tag/v0.1.0",
+  "downloads": [
+    {
+      "os": "macos",
+      "arch": "aarch64",
+      "url": "https://dl.alloto.ai/desktop/v0.1.0/macos/aarch64/Alloto-0.1.0-aarch64.dmg",
+      "size": 29,
+      "sha256": "c2dda79d1ffe45dae28d841b0511d8f358517c8d323f2cd9aedf8d3cc89e2d9e"
+    },
+    {
+      "os": "macos",
+      "arch": "x86_64",
+      "url": "https://dl.alloto.ai/desktop/v0.1.0/macos/x86_64/Alloto-0.1.0-x86_64.dmg",
+      "size": 28,
+      "sha256": "ee93877d7611ea41a48046add7407f529a1308ea719b566a0c714be998fba68a"
+    },
+    {
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://dl.alloto.ai/desktop/v0.1.0/windows/x86_64/Alloto-0.1.0-x86_64-setup.exe",
+      "size": 29,
+      "sha256": "08bb1b1f859fecc0d9ba15d91cc40254edcf43e315863722e1a886c7b6629bb4"
+    },
+    {
+      "os": "windows",
+      "arch": "aarch64",
+      "url": "https://dl.alloto.ai/desktop/v0.1.0/windows/aarch64/Alloto-0.1.0-aarch64-setup.exe",
+      "size": 30,
+      "sha256": "79506842d2bca3559790742ef2a04b09b30e82e2fac7bf1cdbb27bade3c4b20e"
+    }
+  ]
+}

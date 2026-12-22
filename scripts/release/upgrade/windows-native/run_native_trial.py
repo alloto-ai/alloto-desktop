@@ -10,8 +10,17 @@ synthetic witness digest, then emits the PASS/FAIL verdict.
 Safety rules enforced before any write:
 
 * only a native Windows process runs it (``sys.platform == "win32"``);
-* the trial must have a reviewed, provisioned NSIS plugin chain and its
-  declared inputs must match before either output or install is attempted;
+* only the approved disposable hosted lane runs it: ``GITHUB_ACTIONS=true``,
+  ``RUNNER_ENVIRONMENT=github-hosted`` and a non-empty ``RUNNER_TEMP`` are
+  required before any account state is looked up or any install runs, so an
+  ordinary Windows account or self-hosted machine is refused even though the
+  NSIS provenance gate is gone;
+* the superseded hosted-acceptance policy no longer refuses on NSIS provenance:
+  it prefers the image's NSIS (else a pinned Chocolatey package), but
+  cargo-packager 0.11.8 has no supported external-NSIS input and uses its own
+  downloaded toolchain for its own build; the trial installs only the
+  external-compiler rebuild recorded by ``external_nsis.py``, and the observed
+  plugin digests are recorded as trial-only, never as a reviewed pin;
 * the observation output is confined to a fresh, empty directory below the
   runner-owned temp root and is created exclusively; a caller-supplied path can
   never overwrite an existing file or follow a symlink/reparse point, including
@@ -28,8 +37,9 @@ Safety rules enforced before any write:
 * never launch the packaged app. Only silent install/overwrite steps run
   (``/S /NS``; ``/R`` is never passed);
 * only the one fresh ``target/packager/windows-*/out`` attempt produced by the
-  guarded ``scripts/release/package-windows.ps1`` is installed; no arbitrary
-  installer argument exists.
+  guarded ``scripts/release/package-windows.ps1`` is used, and only after
+  ``external_nsis.py`` recorded a witnessed external-compiler rebuild of the
+  pinned rendered template; no arbitrary installer or compiler argument exists.
 
 The trial installs the same unsigned package four times on one fresh runner:
 
@@ -89,6 +99,32 @@ class TrialRefused(RuntimeError):
     """A precondition failed; nothing may be changed on this host."""
 
 
+def is_windows_host() -> bool:
+    """The native known-folder and installer lane is only valid on Windows."""
+    return os.name == "nt" and sys.platform == "win32"
+
+
+def hosted_runner_errors() -> list[str]:
+    """Return why this process is not the approved hosted lane, if anything.
+
+    Shared by the install, NSIS rebuild and read-only preflight entry points.
+    """
+    errors = []
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        errors.append(
+            "this lane must run on a disposable GitHub Actions runner; "
+            "set GITHUB_ACTIONS=true only on that runner"
+        )
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        errors.append(
+            "this lane requires RUNNER_ENVIRONMENT=github-hosted; "
+            "self-hosted runners are not the approved disposable lane"
+        )
+    if not os.environ.get("RUNNER_TEMP"):
+        errors.append("RUNNER_TEMP is required for trial scratch")
+    return errors
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -121,57 +157,69 @@ def _is_strictly_inside(child: str | Path, parent: str | Path) -> bool:
         return False
 
 
-def prepare_observation_path(path: Path, temp_root: Path | None = None) -> Path:
-    """Confine and exclusively prepare the observation output before any write.
+def _is_redirected(info: os.stat_result) -> bool:
+    return bool(
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & REPARSE_POINT_FLAG
+        or getattr(info, "st_reparse_tag", 0)
+    )
 
-    A caller-supplied path must stay under the runner-owned temp root, in a fresh
-    directory, and must not already exist. Every component is canonicalized so a
-    symlink or junction cannot redirect the write, including on a refusal path.
-    """
-    candidate = Path(path)
-    if not candidate.is_absolute():
-        raise TrialRefused(f"observation path must be absolute: {candidate}")
-    lexical_root = Path(os.path.abspath(temp_root or _observation_temp_root()))
+
+def confined_scratch_path(path: Path, temp_root: Path) -> tuple[Path, Path]:
+    """Return (canonical temp root, canonical descendant) without creating either."""
+    if not path.is_absolute():
+        raise TrialRefused(f"scratch path must be absolute: {path}")
+    if not temp_root.is_absolute():
+        raise TrialRefused(f"runner temp root must be absolute: {temp_root}")
+    lexical_root = Path(os.path.abspath(temp_root))
+    try:
+        info = lexical_root.lstat()
+    except OSError as exc:
+        raise TrialRefused(f"cannot inspect runner temp root {lexical_root}: {exc}") from exc
+    if not stat.S_ISDIR(info.st_mode) or _is_redirected(info):
+        raise TrialRefused(f"runner temp root must be a non-redirected directory: {lexical_root}")
     root = Path(os.path.realpath(lexical_root))
-    if not root.is_dir():
-        raise TrialRefused(f"observation temp root is not a directory: {root}")
-    lexical_parent = Path(os.path.abspath(candidate.parent))
-    real_parent = Path(os.path.realpath(lexical_parent))
-    if not _is_strictly_inside(real_parent, root):
+    lexical_path = Path(os.path.abspath(path))
+    real_path = Path(os.path.realpath(lexical_path))
+    if not _is_strictly_inside(real_path, root):
         raise TrialRefused(
-            "observation path must be inside the fresh runner-owned temp directory "
-            f"{root}: {candidate}"
+            f"scratch path must be inside the runner-owned temp directory {root}: {path}"
         )
 
     # Reject a redirected component on the caller's lexical path as well, even
     # when it resolves to another directory below the same temp root.
     for anchor in dict.fromkeys((lexical_root, root)):
-        if not _is_strictly_inside(lexical_parent, anchor):
+        if not _is_strictly_inside(lexical_path, anchor):
             continue
         current = anchor
-        for part in Path(os.path.relpath(lexical_parent, anchor)).parts:
+        for part in Path(os.path.relpath(lexical_path, anchor)).parts:
             current = current / part
             try:
                 info = current.lstat()
             except FileNotFoundError:
                 break
             except OSError as exc:
+                raise TrialRefused(f"cannot inspect scratch path {current}: {exc}") from exc
+            if _is_redirected(info):
                 raise TrialRefused(
-                    f"cannot inspect observation directory {current}: {exc}"
-                ) from exc
-            if (
-                stat.S_ISLNK(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & REPARSE_POINT_FLAG
-                or getattr(info, "st_reparse_tag", 0)
-            ):
-                raise TrialRefused(
-                    f"observation directory must not be a symlink or reparse point: {current}"
+                    f"scratch path must not be a symlink or reparse point: {current}"
                 )
-        break
-    else:
-        raise TrialRefused(
-            f"observation path is not relative to the runner temp root: {candidate}"
-        )
+        return root, real_path
+    raise TrialRefused(f"scratch path is not relative to the runner temp root: {path}")
+
+
+def prepare_observation_path(
+    path: Path, temp_root: Path | None = None, *, create: bool = True
+) -> Path:
+    """Confine the observation output to a fresh directory before any write.
+
+    With ``create=False`` the same checks run without creating the directory, so a
+    refusal can still precede every filesystem change.
+    """
+    candidate = Path(path)
+    root, real_parent = confined_scratch_path(
+        candidate.parent, temp_root or _observation_temp_root()
+    )
 
     current = root
     for part in real_parent.relative_to(root).parts:
@@ -179,6 +227,8 @@ def prepare_observation_path(path: Path, temp_root: Path | None = None) -> Path:
         try:
             info = current.lstat()
         except FileNotFoundError:
+            if not create:
+                continue
             try:
                 os.mkdir(current, 0o700)
             except OSError as exc:
@@ -190,11 +240,7 @@ def prepare_observation_path(path: Path, temp_root: Path | None = None) -> Path:
             raise TrialRefused(
                 f"cannot inspect observation directory {current}: {exc}"
             ) from exc
-        if (
-            stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & REPARSE_POINT_FLAG
-            or getattr(info, "st_reparse_tag", 0)
-        ):
+        if _is_redirected(info):
             raise TrialRefused(
                 f"observation directory must not be a symlink or reparse point: {current}"
             )
@@ -202,6 +248,10 @@ def prepare_observation_path(path: Path, temp_root: Path | None = None) -> Path:
             raise TrialRefused(f"observation directory is not a directory: {current}")
     try:
         fresh = not any(real_parent.iterdir())
+    except FileNotFoundError:
+        if create:
+            raise TrialRefused(f"observation directory disappeared: {real_parent}")
+        fresh = True
     except OSError as exc:
         raise TrialRefused(
             f"cannot read observation directory {real_parent}: {exc}"
@@ -312,6 +362,44 @@ class WindowsBackend:
         staged = attempt / "bin" / "alloto-desktop.exe"
         if not staged.is_file():
             raise TrialRefused(f"staged packaged binary is missing: {staged}")
+        intermediates = attempt.joinpath(*contract.PACKAGER_INTERMEDIATES_PARTS)
+        evidence_path = intermediates / contract.EXTERNAL_BUILD_EVIDENCE_NAME
+        try:
+            external_build = json.loads(evidence_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise TrialRefused(
+                f"cannot read the external-NSIS rebuild evidence {evidence_path}: {exc}; "
+                "run external_nsis.py after the guarded package step"
+            ) from exc
+        build_errors = contract.external_build_errors(external_build, expected_name)
+        if build_errors:
+            raise TrialRefused("; ".join(build_errors))
+        installer_sha256 = sha256_file(installer)
+        if external_build["rebuilt"]["sha256"] != installer_sha256:
+            raise TrialRefused(
+                "the packaged installer is not the external-compiler rebuild recorded in "
+                f"{evidence_path}"
+            )
+        quarantined = (
+            intermediates
+            / "nsis"
+            / arch
+            / contract.CARGO_PACKAGER_BUILT_DIR
+            / expected_name
+        )
+        if not quarantined.is_file() or sha256_file(quarantined) != external_build[
+            "cargo_packager_built"
+        ]["sha256"]:
+            raise TrialRefused(
+                f"cargo-packager's own build was not quarantined intact at {quarantined}"
+            )
+        rendered = intermediates / "nsis" / arch / contract.RENDERED_TEMPLATE_NAME
+        if not rendered.is_file() or sha256_file(rendered) != external_build[
+            "rendered_template"
+        ]["sha256"]:
+            raise TrialRefused(
+                f"the rendered pinned template does not match the rebuild evidence: {rendered}"
+            )
         crate_archives = sorted(
             (self.cargo_home / "registry" / "cache").glob(
                 f"*/cargo-packager-{contract.PINNED_PACKAGER_VERSION}.crate"
@@ -339,25 +427,46 @@ class WindowsBackend:
                 "path": str(installer),
                 "name": installer.name,
                 "bytes": installer.stat().st_size,
-                "sha256": sha256_file(installer),
+                "sha256": installer_sha256,
                 "staged_binary_path": str(staged),
                 "staged_binary_sha256": sha256_file(staged),
             },
+            "external_build": external_build,
             "crate_archive_path": str(crate_archives[0]),
             "crate_archive_sha256": sha256_file(crate_archives[0]),
             "template_path": str(templates[0]),
             "template_sha256": sha256_file(templates[0]),
         }
 
-    def nsis_plugin_digests(self, local_app_data: str) -> dict[str, str]:
+    def nsis_plugin_digests(self, local_app_data: str) -> dict[str, str | None]:
+        """Record the observed plugin bytes; never a readiness or match gate.
+
+        The external compiler still needs the files to exist, and that is checked
+        by the rebuild. Here a missing or redirected plugin is recorded as None
+        instead of refusing, because no reviewed SHA-256 pin exists.
+        """
         cache = Path(local_app_data) / ".cargo-packager"
-        digests = {}
+        digests: dict[str, str | None] = {}
         for relative in contract.NSIS_PLUGIN_PINS:
             plugin = cache / relative
             if self.redirected_component(str(plugin)) is not None or not plugin.is_file():
-                raise TrialRefused(f"NSIS plugin must be a regular, non-redirected file: {plugin}")
+                digests[relative] = None
+                continue
             digests[relative] = sha256_file(plugin)
         return digests
+
+    def nsis_preference(self) -> dict[str, Any]:
+        """Record the trial-only external compiler policy, never a provenance claim."""
+        image = Path(contract.NSIS_IMAGE_MAKENSIS)
+        return {
+            "preferred_order": ["image", "choco"],
+            "image_makensis": contract.NSIS_IMAGE_MAKENSIS,
+            "image_present": image.is_file(),
+            "choco_package": contract.PINNED_CHOCO_NSIS_PACKAGE,
+            "choco_version": contract.PINNED_CHOCO_NSIS_VERSION,
+            "cargo_packager_external_input": contract.CARGO_PACKAGER_EXTERNAL_NSIS_SUPPORTED,
+            "compiler_selection": contract.EXTERNAL_NSIS_MODE,
+        }
 
     def resolve_known_folder(
         self, folder_id: str = FOLDERID_LOCAL_APPDATA
@@ -626,26 +735,33 @@ def run_trial(
     """Perform the four silent installs and return (observation, runtime errors)."""
     if target not in TARGETS:
         raise TrialRefused(f"target must be one of {TARGETS}, got {target!r}")
+    runner_errors = hosted_runner_errors()
+    if runner_errors:
+        raise TrialRefused("; ".join(runner_errors))
+    observation_path = prepare_observation_path(Path(observation_path), create=False)
     try:
-        contract.require_trial_ready()
         config = read_config(repo_root)
         known_raw = backend.resolve_known_folder()
         known = contract.parse_windows_path(known_raw, "native FOLDERID_LocalAppData")
         inputs = backend.packaging_inputs(repo_root, target)
         plugin_digests = backend.nsis_plugin_digests(str(known))
+        nsis_preference = backend.nsis_preference()
     except (contract.ContractError, OSError) as exc:
         raise TrialRefused(str(exc)) from exc
     digest_errors = contract.packager_digest_errors({**inputs, "nsis_plugin_sha256": plugin_digests})
     if digest_errors:
         raise TrialRefused("; ".join(digest_errors))
+    # Plugin digests are observed and logged only. There is no reviewed upstream
+    # SHA-256 pin, so the rebuild evidence and the live cache are not required to
+    # match; a difference is a logged observation, not a refusal.
     probe = backend.packager_probe()
     probe_errors = contract.packager_probe_errors(probe)
     if probe_errors:
         raise TrialRefused("; ".join(probe_errors))
 
-    observation_path = prepare_observation_path(Path(observation_path))
     env_raw = backend.env_local_appdata()
     custom_raw = backend.custom_target()
+    observation_path = prepare_observation_path(Path(observation_path))
     default_root, data_root = contract.derive_roots(known, config["productName"])
     data_parent = data_root.parent
     witness = contract.join_windows(data_root, WITNESS_FILENAME)
@@ -707,6 +823,11 @@ def run_trial(
         "installer": inputs.get("installer"),
         "known_folder": {"folder_id": FOLDERID_LOCAL_APPDATA, "path": known_raw},
         "env_local_appdata": env_raw,
+        "nsis_provisioning": {
+            **nsis_preference,
+            "external_build": inputs.get("external_build"),
+            "residual_plugin_gap": contract.NSIS_EXTERNAL_NSIS_BLOCKER,
+        },
         "data_root": {"path": str(data_root), "existed_before": False, "created": False},
         "witness": {"path": str(witness), "nonce": None, "initial_sha256": None, "initial_bytes": None},
         "custom_target": custom_raw,
@@ -826,7 +947,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    if os.name != "nt" or sys.platform != "win32":
+    if not is_windows_host():
         print(
             "FAIL  this trial performs native Windows installs and must run on a fresh "
             "Windows host; refusing on this platform",

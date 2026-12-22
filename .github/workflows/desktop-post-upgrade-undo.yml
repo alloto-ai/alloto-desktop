@@ -1,0 +1,275 @@
+# Manual native post-upgrade undo trial on a disposable GitHub-hosted runner.
+#
+# One arch is selected per dispatch: Intel `macos-15-intel` (native x86_64) is
+# the default and first choice, and ARM64 `macos-15` (native arm64) remains
+# available through the same workflow and harness. The selected label drives
+# `runs-on`, and the guard plus the harness independently require that label's
+# exact native host and machine architecture, so a mislabelled or emulated
+# runner fails closed.
+#
+# Both runner selections use the same reviewed #108 baseline, whose hosted
+# test-endpoint setup CLI accepts RUNNER_ARCH=ARM64 or X64.
+#
+# This workflow proves one CLI-only cell: an installed old test-endpoint build
+# configures both Claude Code and Codex, a reviewed successor is installed over
+# the same scratch Alloto.app path, and that successor's installed CLI restores
+# both clients with `undo --all` from the old writer's journal and backups.
+#
+# It reuses the #98 fixture conventions: the selected hosted runner is the
+# isolation boundary, HOME/CFFIXED_USER_HOME, TMPDIR, and the four XDG roots
+# live under one canonical private RUNNER_TEMP child, native .claude/.codex
+# fixtures hold synthetic bytes only, and the #74 loopback server is the only
+# model endpoint. Both packages are real unsigned
+# `package-macos.sh --test-endpoint` DMGs built from temporary `git archive`
+# snapshots: old stays 0.1.0, new is patched to 0.1.1 in its snapshot only.
+# Each snapshot is packaged independently on the selected runner, so the two
+# DMGs are native to that runner's architecture (x86_64 or arm64) and carry the
+# matching packager arch suffix. Each DMG is mounted, its bundle version,
+# native Mach-O architecture, and executable digest are checked, and its
+# Alloto.app is copied without cloning to the same scratch install path before
+# only the installed executable is executed.
+#
+# The old CLI must leave a v2 configure journal, private baselines, and the
+# original Codex auth bytes. Later non-managed edits are appended before the
+# new bundle is installed. The trial then re-checks the old journal and backup
+# identity, runs the installed new `undo --all`, and requires two successful
+# not_configured rows, the old configure records archived in history, every
+# old journal line retained, managed fields removed from both configs, later
+# user edits preserved, and the original auth bytes restored at 0600.
+#
+# `status` is never used as proof: it cannot show that the successor recognized
+# the old journal. Only commands that actually ran are reported. This is not a
+# GUI, Settings, Key, Windows, signed-build, release, or updater result.
+#
+# workflow_dispatch only; contents: read; standard hosted macos-15-intel or
+# macos-15; no secrets, no environment approval, no write token, no self-hosted
+# or paid runner, no upload, no signing, and no release or publication.
+
+name: desktop-post-upgrade-undo
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Exact GitHub-hosted macOS image; Intel x86_64 is first, ARM64 is retained.
+        required: true
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+      reviewed_old_sha:
+        description: Reviewed old lowercase 64-hex commit SHA (must be the pinned #108 trial baseline).
+        required: true
+        type: string
+      reviewed_new_sha:
+        description: Reviewed successor lowercase 64-hex commit SHA (must equal the main dispatch SHA).
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+concurrency:
+  group: desktop-post-upgrade-undo-${{ inputs.runner }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  post-upgrade-undo:
+    name: post-upgrade undo (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
+    steps:
+      - name: Guard exact workflow, repository, main dispatch, runner host/arch, and both reviewed SHAs
+        id: guard
+        shell: bash
+        env:
+          LC_ALL: C
+          REVIEWED_OLD_SHA: ${{ inputs.reviewed_old_sha }}
+          REVIEWED_NEW_SHA: ${{ inputs.reviewed_new_sha }}
+          RUNNER_LABEL: ${{ inputs.runner }}
+          PINNED_OLD_SHA: b95fb552cdc50f322dd0f8ab4e269a0570579d06e6929d087ea4f6404e9840f1
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_WORKFLOW:-}" = "desktop-post-upgrade-undo" ] ||
+            fail "unexpected workflow name: ${GITHUB_WORKFLOW:-unset}"
+          [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-post-upgrade-undo.yml@refs/heads/main" ] ||
+            fail "workflow ref is not the exact protected main workflow: ${GITHUB_WORKFLOW_REF:-unset}"
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository: ${GITHUB_REPOSITORY:-unset}"
+          [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] ||
+            fail "this trial requires a manual workflow_dispatch: ${GITHUB_EVENT_NAME:-unset}"
+          [ "${GITHUB_REF:-}" = "refs/heads/main" ] ||
+            fail "this trial must be dispatched from main: ${GITHUB_REF:-unset}"
+          case "${RUNNER_LABEL:-}" in
+            macos-15-intel)
+              expected_runner_arch=X64
+              expected_machine=x86_64
+              ;;
+            macos-15)
+              expected_runner_arch=ARM64
+              expected_machine=arm64
+              ;;
+            *)
+              fail "runner must be exactly macos-15-intel (Intel first) or macos-15: ${RUNNER_LABEL:-unset}"
+              ;;
+          esac
+          [ "${GITHUB_ACTIONS:-}" = "true" ] ||
+            fail "this trial requires GITHUB_ACTIONS=true: ${GITHUB_ACTIONS:-unset}"
+          [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] ||
+            fail "this trial requires a GitHub-hosted runner: ${RUNNER_ENVIRONMENT:-unset}"
+          [ "${RUNNER_OS:-}" = "macOS" ] ||
+            fail "this trial requires macOS: ${RUNNER_OS:-unset}"
+          [ "${RUNNER_ARCH:-}" = "$expected_runner_arch" ] ||
+            fail "runner $RUNNER_LABEL requires native RUNNER_ARCH=$expected_runner_arch, got ${RUNNER_ARCH:-unset}"
+          actual_machine=$(uname -m)
+          [ "$actual_machine" = "$expected_machine" ] ||
+            fail "runner $RUNNER_LABEL requires native $expected_machine, got $actual_machine"
+          actual_arm64_probe=$(/usr/sbin/sysctl -in hw.optional.arm64 2>/dev/null || true)
+          actual_arm64_probe=${actual_arm64_probe//[[:space:]]/}
+          if [ "$expected_machine" = "arm64" ]; then
+            [ "$actual_arm64_probe" = "1" ] ||
+              fail "runner $RUNNER_LABEL requires hw.optional.arm64=1, got ${actual_arm64_probe:-unset}"
+          else
+            case "$actual_arm64_probe" in
+              '' | 0) ;;
+              *)
+                fail "runner $RUNNER_LABEL requires hw.optional.arm64=0 or empty, got $actual_arm64_probe"
+                ;;
+            esac
+          fi
+          for value in "${REVIEWED_OLD_SHA:-}" "${REVIEWED_NEW_SHA:-}"; do
+            case "$value" in
+              '' | *[!0-9a-f]*)
+                fail "both reviewed SHAs must be full lowercase 64-hex commit SHA-256 values"
+                ;;
+            esac
+            [ "${#value}" -eq 64 ] ||
+              fail "both reviewed SHAs must be exactly 64 characters, got ${#value}"
+          done
+          [ "$REVIEWED_OLD_SHA" = "$PINNED_OLD_SHA" ] ||
+            fail "reviewed_old_sha must be the pinned #108 trial baseline ($PINNED_OLD_SHA)"
+          [ "$REVIEWED_NEW_SHA" = "${GITHUB_SHA:-}" ] ||
+            fail "reviewed_new_sha must equal the main dispatch GITHUB_SHA"
+          [ "$REVIEWED_OLD_SHA" != "$REVIEWED_NEW_SHA" ] ||
+            fail "old and new reviewed commitments must be distinct"
+          echo "guard=passed workflow=$GITHUB_WORKFLOW ref=$GITHUB_WORKFLOW_REF"
+          echo "guard=passed runner=$RUNNER_LABEL arch=$RUNNER_ARCH machine=$actual_machine"
+          echo "guard=passed old=$REVIEWED_OLD_SHA new=$REVIEWED_NEW_SHA"
+
+      - name: Checkout the reviewed successor with full history
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify checked-out HEAD, clean tree, and the old ancestor commit
+        id: verify
+        shell: bash
+        env:
+          REVIEWED_OLD_SHA: ${{ inputs.reviewed_old_sha }}
+          REVIEWED_NEW_SHA: ${{ inputs.reviewed_new_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$REVIEWED_NEW_SHA" ||
+            { echo "FAIL: checked-out HEAD is not the reviewed successor" >&2; exit 1; }
+          test -z "$(git status --porcelain)" ||
+            { echo "FAIL: the reviewed successor checkout is dirty" >&2; exit 1; }
+          test "$(git rev-parse --verify "$REVIEWED_OLD_SHA^{commit}")" = "$REVIEWED_OLD_SHA" ||
+            { echo "FAIL: the reviewed old commit is not present" >&2; exit 1; }
+          git merge-base --is-ancestor "$REVIEWED_OLD_SHA" "$REVIEWED_NEW_SHA" ||
+            { echo "FAIL: the old commit is not an ancestor of the successor" >&2; exit 1; }
+          echo "verified HEAD=$REVIEWED_NEW_SHA old=$REVIEWED_OLD_SHA"
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Pin the macOS deployment target
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-post-upgrade-undo-${{ inputs.runner }}
+          save-if: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run the offline post-upgrade undo contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/tests/test_post_upgrade_undo_trial.py
+
+      - name: Install the pinned packager
+        shell: bash
+        run: cargo install cargo-packager --version =0.11.8 --locked
+
+      - name: Run the installed post-upgrade undo trial (observed CLI witness only)
+        id: trial
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/tests/post_upgrade_undo_trial.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --runner-temp "$RUNNER_TEMP" \
+            --runner "${{ inputs.runner }}" \
+            --old-sha "${{ inputs.reviewed_old_sha }}" \
+            --new-sha "${{ inputs.reviewed_new_sha }}" \
+            --old-version 0.1.0 \
+            --new-version 0.1.1 \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Report the observed outcome and non-claims
+        if: always()
+        shell: bash
+        env:
+          TRIAL_OUTCOME: ${{ steps.trial.outcome }}
+          RUNNER_LABEL: ${{ inputs.runner }}
+        run: |
+          set -euo pipefail
+          case "${RUNNER_LABEL:-}" in
+            macos-15-intel) trial_arch="Intel x86_64"; other_arch="ARM64" ;;
+            macos-15) trial_arch="ARM64"; other_arch="Intel x86_64" ;;
+            *)
+              echo "FAIL: unexpected runner label: ${RUNNER_LABEL:-unset}" >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo ""
+            echo "### $trial_arch post-upgrade undo trial result ($RUNNER_LABEL)"
+            echo ""
+            if [ "$TRIAL_OUTCOME" = "success" ]; then
+              echo "Observed executed CLI witness is recorded above."
+              echo ""
+              echo "Not claimed: GUI or Settings behavior, Key/Settings retention, $other_arch,"
+              echo "Windows, signing, notarization, release, deployment, or a live updater."
+              echo "The read-only \`status\` command was not used as journal proof."
+            else
+              echo "Trial outcome: ${TRIAL_OUTCOME:-not-run}; no post-upgrade undo witness is claimed."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

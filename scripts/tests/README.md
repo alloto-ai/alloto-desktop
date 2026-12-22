@@ -94,6 +94,69 @@ workflow or verification script is added. A compile is not a result: only the
 executed commands and their exit statuses are recorded. The smoke fails closed
 when the reviewed B write gates are not open in the built revision.
 
+## Manual native post-upgrade undo trial
+
+`.github/workflows/desktop-post-upgrade-undo.yml` is a separate manual-only
+`workflow_dispatch` on a standard hosted macOS runner. One arch is selected per
+dispatch through the required `runner` choice: `macos-15-intel` (native
+x86_64) is the default and first option, and `macos-15` (native arm64) remains
+available through the same workflow and harness. The selection drives
+`runs-on`. Both the guard and the harness require the matching `RUNNER_ARCH`
+(`X64` or `ARM64`) and machine (`x86_64` or `arm64`); the workflow guard also
+checks `hw.optional.arm64` to reject emulation. This workflow is not part of
+`ci.yml`, `ci-gate`, or any automatic trigger.
+Dispatch it from `main` with two distinct full lowercase 64-hex reviewed SHAs:
+`reviewed_old_sha` must be the pinned #108 baseline
+`b95fb552cdc50f322dd0f8ab4e269a0570579d06e6929d087ea4f6404e9840f1` on both
+runners. `reviewed_new_sha` must be a reviewed successor and equal the exact
+`GITHUB_SHA` of the `main` dispatch. The old commit must be its ancestor.
+Before building each snapshot, the harness checks that the Core and desktop
+CLI setup write gates are open and that the test-endpoint setup CLI accepts the
+selected architecture. #108 accepts hosted `ARM64` and `X64` for the CLI; the
+retired `e1c2f25` trial pin rejected Intel before I/O.
+
+`scripts/tests/post_upgrade_undo_trial.py` snapshots both commits with
+`git archive` under one private, canonical `RUNNER_TEMP/alloto-installed-smoke-`
+child. The old snapshot stays version `0.1.0`; the new snapshot is patched to
+`0.1.1` only inside its temporary copy. It then builds two independent real
+unsigned `scripts/release/package-macos.sh --test-endpoint` DMGs, one per
+snapshot, on the selected runner. Each DMG carries the selected packager arch
+suffix (`x64` on Intel, `aarch64` on ARM64), and each staged executable must
+lipo-report that single native architecture. Each DMG is rehashed before
+mount; the mounted and installed executables must match the digest of the
+adjacent staged `Alloto.app` and the selected native architecture, and the
+installed digest is rechecked before every CLI launch. `Alloto.app` is copied
+with `ditto --noclone` to the same scratch install path. Only the installed
+executable is run.
+
+The fixture reuses the #98 layout: synthetic `HOME`/`CFFIXED_USER_HOME`,
+`TMPDIR`, and the four XDG roots under the private root, native `.claude` and
+`.codex` files, a controlled `PATH`, and the #74 loopback server. The old
+installed CLI configures both Claude Code and Codex. The trial requires a v2
+configure journal (staged and written begins plus commit), one applied record
+per client, private baselines, and the original Codex auth bytes in a `0600`
+backup. Backup reads and inventories require owned, owner-private, single-link
+regular files beneath real `0700` directories inside the scratch root.
+The trial appends non-managed Claude editor/note and Codex sandbox edits,
+installs the successor over the same `Alloto.app` path, re-checks the journal
+and backup identity, and runs the successor's installed `undo --all`.
+
+Success requires two `not_configured` rows, byte-identical old configure records
+in `history`, the exact pre-undo journal bytes retained as a prefix (with old and
+final line counts reported separately), no appended begins for old configure
+mutations, no active records,
+both managed fields removed, the later user edits preserved, and the original
+Codex auth bytes restored at `0600`. The read-only `status` command is not used:
+it cannot prove that the successor recognized the old journal. The trial reports
+only the commands that actually ran for the selected arch and claims no GUI,
+Settings, Key, Windows, signed-build, release, or updater behavior. No real
+client configuration, credential, keychain item, production endpoint, signing
+identity, environment approval, upload, or deployment is used. Local
+verification is inert:
+`python3 -B scripts/tests/test_post_upgrade_undo_trial.py`,
+`actionlint .github/workflows/desktop-post-upgrade-undo.yml`, and
+`git diff --check`.
+
 ## Obsolete and dormant paths (retained, not run)
 
 These belong to the withdrawn offline/Tart/trusted-pins line. They are kept in
