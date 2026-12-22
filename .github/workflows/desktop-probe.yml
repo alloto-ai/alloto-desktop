@@ -13,10 +13,11 @@
 # macos-26-intel and windows-11-arm, where the hosted desktop never produced a
 # valid capture; every other check stays strict there.
 #
-# `macos_suites` (default false) adds the two suites that only run once, on
-# macos-15: the headless UI harness and the 25 config-write cases. They share
-# this machine because hosted macOS runners are the scarce resource. The
-# config-write steps come last: they redirect HOME for the rest of the job.
+# `macos_suites` (default false) adds the two suites that run once, on the
+# required `macos-15-intel` lane: the headless UI harness and the 25 config-write
+# cases. They share this machine because hosted macOS runners are the scarce
+# resource. The config-write steps come last: they redirect HOME for the rest of
+# the job.
 #
 # `xcode-27` is the exact standard public hosted label for macOS 27 ARM64 (it
 # does not begin with `macos-`). Replace it with `macos-27` once GitHub provides
@@ -53,7 +54,7 @@ on:
         type: boolean
         default: false
       macos_suites:
-        description: Also run the headless UI harness and the 25 config-write cases (macos-15 only).
+        description: Also run the headless UI harness and the 25 config-write cases (required macos-15-intel lane).
         required: false
         type: boolean
         default: false
@@ -93,7 +94,7 @@ on:
         type: boolean
         default: false
       macos_suites:
-        description: Also run the headless UI harness and the 25 config-write cases (macos-15 only).
+        description: Also run the headless UI harness and the 25 config-write cases (required macos-15-intel lane).
         required: false
         type: boolean
         default: false
@@ -214,7 +215,7 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           # The UI harness needs its own GPUI build, so the image that runs it
-          # keeps a separate cache instead of racing the other macOS ARM image.
+          # keeps a separate cache instead of racing the other macOS image.
           workspaces: |
             . -> target
             ${{ inputs.macos_suites && 'crates/alloto-desktop-ui-harness -> target' || '' }}
@@ -491,7 +492,7 @@ jobs:
       #
       # Windows is intentionally not added yet: seven of the 25 cases are
       # `#[cfg(unix)]`, so a Windows job would only compile and run 18. macOS 15
-      # is the complete suite and the required run for this standard.
+      # Intel is the complete suite and the required run for this standard.
       - name: Verify the hosted runner and isolate every synthetic root
         id: isolate-writes
         if: inputs.macos_suites
@@ -754,7 +755,7 @@ jobs:
 
           summary="$work/summary.md"
           {
-            echo "### Hosted config-write suite (macos-15)"
+            echo "### Hosted config-write suite (macos-15-intel)"
             echo ""
             echo "Runner markers required: \`GITHUB_ACTIONS=true\`, \`RUNNER_ENVIRONMENT=github-hosted\`."
             echo ""

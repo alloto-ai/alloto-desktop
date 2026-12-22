@@ -95,10 +95,11 @@ GPUI 来自 `zed-industries/gpui`，固定在完整 commit
   `macos-26-intel`（macOS 26，Intel）、`windows-2025`、`windows-11-arm`。标签写死具体版本，
   不用 `*-latest`；GitHub 下线最老镜像时，换成下一个最老的托管镜像。`xcode-27` 是当前
   GitHub 公开托管提供的 macOS 27（Apple 芯片）镜像标签，所以不以 `macos-` 开头。
-- `macos-15`、`macos-15-intel`、`xcode-27`、`windows-2022`、`windows-2025` 的截图抓取、
-  PNG 校验和上传是必需检查。`macos-26-intel`、`windows-11-arm` 不截图（试运行两百多次
-  没有一次成功），它们的 fmt、clippy、nextest、构建和实际可执行文件最低系统检查同样
-  严格必需。
+- `macos-15-intel`、`windows-2022`、`windows-2025` 的截图抓取、PNG 校验和上传是必需
+  检查；`macos-15`、`xcode-27` 仍是真实托管镜像，但只在每天 `main` 的定时运行里各跑一次，
+  不参与 PR 或合并队列，也不计入必需结果。`macos-26-intel`、`windows-11-arm` 不截图
+  （试运行两百多次没有一次成功），它们的 fmt、clippy、nextest、构建和实际可执行文件
+  最低系统检查同样严格必需。
 - 维护者注意：等 GitHub 提供 `macos-27` 标签后，把 `xcode-27` 换成 `macos-27`。后续 D4
   里程碑使用同一个 `xcode-27` 标签；D4 受依赖门控，本次不创建。
 - macOS 12 和 Windows 10 1903 本身没有在 CI 里启动测试；上面的实测范围是当前能拿到的
@@ -135,10 +136,10 @@ GitHub 托管的 macOS 机器整个组织同时最多用五台，还经常缺货
 
 | 改动 | PR | 合并队列的候选 |
 | --- | --- | --- |
-| 产品代码 | Linux + 3 个 Windows job | Linux + 3 个 Windows job + 4 个 macOS job |
+| 产品代码 | Linux + 3 个 Windows job | Linux + 3 个 Windows job + 2 个 macOS job |
 | 只改 `scripts/`、`packaging/`、其他 workflow | 只有 Linux | 只有 Linux |
 
-每周定时和手动运行总是跑全套。
+每天定时运行跑全套（含只在定时运行里跑的 `macos-15`、`xcode-27`）；手动运行只跑必需矩阵。
 
 - `changes`：判断改动范围。候选和 PR 的检出都是以 `main` 为第一父提交的合并提交，所以
   直接看它相对第一父提交改了哪些文件。只有全部文件都在豁免名单里才跳过七个平台 job；
@@ -155,17 +156,18 @@ GitHub 托管的 macOS 机器整个组织同时最多用五台，还经常缺货
   `cargo clippy --locked --workspace --all-targets -- -D warnings`、
   `cargo nextest run --locked --workspace --profile ci`、构建真实可执行文件、检查
   可执行文件里写死的最低系统，再抓屏、校验 PNG 并上传（`macos-26-intel`、
-  `windows-11-arm` 除外）。`screenshots-macos-15` 另外跑无窗口的 UI harness 和 25 项
-  写配置测试，省下两台 macOS 机器；
-- `ci-gate`：`always()` 汇总全部上游结果。它按事件和改动范围算出每个 job 应该是
-  `success` 还是 `skipped`，不符就失败；五个截图镜像跑了就必须带有以 `https://` 开头的
-  非空 artifact URL，`macos-15` 跑了就必须两组附加测试都通过；
+  `windows-11-arm` 除外）。`screenshots-macos-15-intel` 是必需的 macOS job，另外跑无窗口的
+  UI harness 和 25 项写配置测试；`screenshots-macos-15`、`screenshots-xcode-27` 只在每天
+  `main` 的定时运行里各跑一次，不在 `ci-gate.needs` 里，不能阻塞或满足合并；
+- `ci-gate`：`always()` 汇总全部必需上游结果。它按事件和改动范围算出每个必需 job 应该是
+  `success` 还是 `skipped`，不符就失败；三个必需截图镜像跑了就必须带有以 `https://` 开头的
+  非空 artifact URL，`macos-15-intel` 跑了就必须 UI harness 和 25 项写配置测试都通过；
 - `ci`：复核 `ci-gate.result == success`，是 `main` 的 ruleset 对 PR 要求的必需状态；
 - `ci-full`：同样复核 `ci-gate`，但只在候选上产生，是 MergeSpan 要求的检查。PR 上没有
   成功的 `ci-full`，所以 MergeSpan 不会拿没跑过 macOS 的 PR 结果直接合并。
 
 Windows 上只把编译目录 `target` 排除出 Defender 实时扫描，不改用户级
-`~/.cargo`。每周一定时全量跑一次。PR 使用 `pull_request`（不是
+`~/.cargo`。每天 UTC 03:41 定时全量跑一次。PR 使用 `pull_request`（不是
 `pull_request_target`），权限只有 `contents: read`，不读取任何 secret，只使用
 GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 的
 “Approve and run workflows”流程决定是否执行。
@@ -174,7 +176,8 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
 
 `.github/workflows/desktop-probe.yml` 是可复用工作流，`ci.yml` 用七个具名 job 各调用
 一次，分别对应 `macos-15`、`macos-15-intel`、`windows-2022`、`xcode-27`、
-`macos-26-intel`、`windows-2025`、`windows-11-arm`。可复用调用的布尔输入
+`macos-26-intel`、`windows-2025`、`windows-11-arm`（其中 `macos-15`、`xcode-27` 只在
+每天定时运行里调用）。可复用调用的布尔输入
 `screenshot` 默认 `true`；`ci.yml` 只对 `macos-26-intel`、`windows-11-arm` 传 `false`。
 它：
 
@@ -198,7 +201,7 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
   step 的 outcome 是 success，校验失败不会发布失败或可疑的截图。上传不到文件或拿不到
   artifact URL 都会让 job 失败。失败时另传一个只含探针 stdout/stderr 日志的 diagnostics
   artifact，不包含 PNG、进程列表、命令行、环境变量或任何凭据。summary 只在截图真正上传
-  成功后给出链接，绝不链接不存在的图片；`ci-gate` 再独立确认五个截图镜像的非空
+  成功后给出链接，绝不链接不存在的图片；`ci-gate` 再独立确认三个必需截图镜像的非空
   `https://` 链接；
 - 不修改任何客户端或用户配置，不读 secret，只有 `contents: read`，没有
   `pull_request_target`，只使用 GitHub 托管 runner；
