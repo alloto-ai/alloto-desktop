@@ -22,7 +22,7 @@ def section(text: str, name: str) -> str:
     start = text.index(marker) + len(marker)
     candidates = [
         text.index(f"\n  {other}:\n", start)
-        for other in ("preflight", "native", "macos-seal", "publish")
+        for other in ("preflight", "native", "macos-arm-smoke", "macos-seal", "publish")
         if f"\n  {other}:\n" in text[start:] and text.index(f"\n  {other}:\n", start) > start
     ]
     end = min(candidates) if candidates else len(text)
@@ -90,9 +90,9 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
     def test_publish_secrets_are_only_in_the_publish_job(self):
         jobs = {
             name: section(self.text, name)
-            for name in ("preflight", "native", "macos-seal", "publish")
+            for name in ("preflight", "native", "macos-arm-smoke", "macos-seal", "publish")
         }
-        for name in ("preflight", "native", "macos-seal"):
+        for name in ("preflight", "native", "macos-arm-smoke", "macos-seal"):
             self.assertNotIn("secrets.R2_", jobs[name])
             self.assertNotIn("secrets.UPDATE_SIGNING_KEY", jobs[name])
         self.assertIn("secrets.R2_ACCESS_KEY_ID", jobs["publish"])
@@ -133,7 +133,13 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('[ "$RUNNER_ARCH_VALUE" = "X64" ]', seal)
         publish = section(self.text, "publish")
         self.assertIn("\n    runs-on: macos-15-intel\n", publish)
-        self.assertNotIn("runs-on: macos-15\n", self.text)
+        # The only genuine macos-15 host is the manual ARM64 window rehearsal,
+        # which consumes the Intel cross build without rebuilding it.
+        self.assertEqual(self.text.count("\n    runs-on: macos-15\n"), 1)
+        smoke = section(self.text, "macos-arm-smoke")
+        self.assertIn("\n    runs-on: macos-15\n", smoke)
+        self.assertNotIn("package-macos.sh", smoke)
+        self.assertNotIn("cargo build", smoke)
         # The artifact helper resolves these exact job names, including the ARM
         # target whose job now runs on the Intel cross host.
         self.assertIn("name: native (${{ matrix.target }})", native)
@@ -188,6 +194,58 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
 
             self.assertEqual(run(""), [])
             self.assertEqual(run("arm64"), ["--target-arch", "arm64"])
+
+    def test_manual_arm_smoke_is_nonblocking_and_never_formal(self):
+        smoke = section(self.text, "macos-arm-smoke")
+        self.assertIn("github.event_name == 'workflow_dispatch'", smoke)
+        self.assertIn("needs.preflight.outputs.is_release == 'false'", smoke)
+        self.assertIn("runs-on: macos-15", smoke)
+        self.assertIn('[ "$RUNNER_ARCH_VALUE" = "ARM64" ]', smoke)
+        self.assertIn('[ "$EVENT_NAME" = "workflow_dispatch" ]', smoke)
+        self.assertIn("stage-arm-rehearsal", smoke)
+        self.assertIn("scripts/release/smoke-installed-macos.sh", smoke)
+        self.assertIn("--mode ordinary", smoke)
+        self.assertIn("--screenshot", smoke)
+        self.assertIn("--github-summary", smoke)
+        self.assertNotIn("actions/upload-artifact", smoke)
+        self.assertNotIn("package-macos.sh", smoke)
+        self.assertNotIn("cargo build", smoke)
+        self.assertNotIn("seal.py", smoke)
+        self.assertNotIn("publish-desktop.py", smoke)
+        self.assertNotIn("rehearse-release.py", smoke)
+        self.assertNotIn("secrets.", smoke)
+        # Neither the sealer nor the publisher depends on the smoke.
+        for name in ("macos-seal", "publish"):
+            needs = section(self.text, name).split("needs:", 1)[1].split("runs-on:", 1)[0]
+            self.assertNotIn("macos-arm-smoke", needs)
+        self.assertNotIn("      - macos-arm-smoke\n", self.text)
+
+    def test_rehearsal_dmg_companion_is_manual_only_and_nonblocking(self):
+        native = section(self.text, "native")
+        self.assertIn("record-dmg", native)
+        self.assertIn("--producer-arch x86_64", native)
+        self.assertNotIn("--native", native)
+        self.assertIn(
+            "desktop-rehearsal-dmg-macos-aarch64-r${{ github.run_id }}-a${{ github.run_attempt }}",
+            native,
+        )
+        # Only the companion stage and its upload may be nonblocking; the
+        # existing source artifact upload stays mandatory.
+        self.assertEqual(native.count("continue-on-error: true"), 2)
+        source_upload = native.split("Upload the unsigned native attempt", 1)[1]
+        source_upload = source_upload.split("\n      - name:", 1)[0]
+        self.assertNotIn("continue-on-error", source_upload)
+        companion_upload = native.split("Upload the rehearsal-only unsigned ARM DMG companion", 1)[1]
+        companion_upload = companion_upload.split("\n      - name:", 1)[0]
+        self.assertIn("continue-on-error: true", companion_upload)
+        self.assertIn("github.event_name == 'workflow_dispatch'", companion_upload)
+        self.assertIn("matrix.target == 'macos-aarch64'", companion_upload)
+        self.assertIn("if-no-files-found: error", companion_upload)
+        self.assertIn("retention-days: 1", companion_upload)
+        self.assertNotIn("alloto-native", companion_upload)
+        seal = section(self.text, "macos-seal")
+        self.assertNotIn("desktop-rehearsal-dmg", seal)
+        self.assertNotIn("companion", seal)
 
     def test_no_live_release_action_is_hidden_in_the_file(self):
         self.assertNotIn("gh release create", self.text)

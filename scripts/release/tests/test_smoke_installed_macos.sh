@@ -186,6 +186,15 @@ if (unset GITHUB_ACTIONS; bash "$script" --mode unknown --screenshot "$work/disa
 fi
 grep -q -- '--mode must be probe, ordinary, test-endpoint, window-setup, or local-window-setup' "$work/unknown-mode.txt" ||
   fail "the unknown mode did not stop at argument parsing"
+# The release rehearsal reuses this exact ordinary entry point; valid arguments
+# must get past parsing and stop only at the hosted guard.
+if (unset GITHUB_ACTIONS; RUNNER_TEMP="$work" bash "$script" --mode ordinary \
+  --screenshot "$work/ordinary.png" --github-summary "$work/ordinary.md") \
+  >"$work/ordinary-mode.txt" 2>&1; then
+  fail "ordinary mode ran outside GitHub Actions"
+fi
+grep -q 'refusing to mount or launch a package outside GitHub Actions' "$work/ordinary-mode.txt" ||
+  fail "ordinary mode did not accept the regular --mode ordinary --screenshot CLI"
 
 # The manual lane is local-only: it refuses hosted markers, takes no screenshot
 # or CI summary, and its fixed port must match the checked Rust constant. These
