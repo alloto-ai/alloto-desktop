@@ -17,7 +17,8 @@
 //!
 //! A build compiled with the explicit `test-endpoint` feature does not reach
 //! production: `configure` and `undo` both require the four GitHub-hosted
-//! macOS ARM64 markers, a bare nonzero `ALLOTO_TEST_ENDPOINT_PORT`, and the
+//! macOS markers with an ARM64 or X64 architecture, a bare nonzero
+//! `ALLOTO_TEST_ENDPOINT_PORT`, and the
 //! shared Core proof of the disposable `RUNNER_TEMP/alloto-installed-smoke-*`
 //! root. `configure` uses only the fixed literal loopback endpoint. A missing
 //! or malformed marker, an unvalidated root, or an ambient client-directory
@@ -58,7 +59,7 @@ const SETUP_WRITES_AVAILABLE: bool = true;
 /// The closed test-build route reports the same unavailable posture as a
 /// disabled build, but names the missing guard so an acceptance log is honest.
 #[cfg(feature = "test-endpoint")]
-const TEST_WRITES_CLOSED: &str = "Test-build setup writes require the GitHub-hosted macOS ARM64 markers and a nonzero \
+const TEST_WRITES_CLOSED: &str = "Test-build setup writes require the GitHub-hosted macOS ARM64 or X64 markers and a nonzero \
      ALLOTO_TEST_ENDPOINT_PORT; no configuration was read or changed.";
 
 /// Run `configure` or `undo` with the arguments after the executable name.
