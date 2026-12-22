@@ -46,6 +46,7 @@ import http.server
 import json
 import os
 import secrets
+import socketserver
 import threading
 from pathlib import Path
 from typing import Any
@@ -655,6 +656,16 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
     """A loopback-only fixture server with in-memory, input-free evidence."""
 
     daemon_threads = True
+
+    def server_bind(self) -> None:
+        # `http.server.HTTPServer.server_bind` resolves the bound address with
+        # `socket.getfqdn`. That reverse lookup blocked for tens of seconds on a
+        # hosted macOS runner, longer than the caller's readiness budget, so the
+        # fixture stayed silent and the caller timed out. The fixture binds the
+        # literal loopback address, and the server name is diagnostic only, so
+        # take it from the bound address instead of waiting on the resolver.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def __init__(self) -> None:
         self.evidence: list[dict[str, Any]] = []
