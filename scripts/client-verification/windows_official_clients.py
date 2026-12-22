@@ -1064,7 +1064,12 @@ def accept(
         except BaseException as error:
             undo_failure = error
         finally:
-            server.stop()
+            try:
+                server.stop()
+            except TimeoutError as error:
+                if failure is None and undo_failure is None:
+                    raise AcceptanceError("fixture_drain_timeout") from error
+                print("::error::fixture_drain_timeout", file=sys.stderr)
 
     if failure is not None:
         if undo_failure is not None:
@@ -1074,9 +1079,8 @@ def accept(
         raise undo_failure
     if not configured:
         raise AcceptanceError("configure_not_attempted")
-    # Read the settled fixture ledger only after every client process exited
-    # and the server stopped, so a POST that landed between or after the
-    # per-phase slices cannot stay uncredited.
+    # A successful stop closed the listener and drained all admitted handlers,
+    # so nothing can publish a POST after this final read.
     final_rows = read_ledger(proof / "evidence.json")
     assert_complete_prompt_ledger(final_rows, client_id, verified)
     _write_private(
