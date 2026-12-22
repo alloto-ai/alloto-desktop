@@ -16,6 +16,7 @@ import json
 import os
 import plistlib
 import shutil
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -443,7 +444,7 @@ class OrchestrationTests(unittest.TestCase):
                 "window": {"line": "7 4242 900 700 foreground=true",
                            "window_id": "7", "foreground": True},
                 "screenshot": {"ok": True, "sha256": "a" * 64,
-                               "dimensions": "900x700",
+                               "bytes": 1234, "dimensions": "900x700",
                                "file": "screenshots/retention.png"},
                 "ocr": {
                     "verdict": "proven",
@@ -494,6 +495,25 @@ class OrchestrationTests(unittest.TestCase):
             },
             "retention": self.retention_result(phase, version, workspace),
         }
+        label = {
+            "bootstrap": "bootstrap-old-zero-arg",
+            "apply": "apply-new-zero-arg",
+            "fail": "fail-restored-old-zero-arg",
+        }[phase]
+        payload = (
+            MODULE.PNG_SIGNATURE
+            + f"{phase}:{workspace}:{version}\n".encode("utf-8")
+        )
+        relative = f"screenshots/{label}.png"
+        capture = Path(workspace) / "scratch" / relative
+        capture.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        capture.write_bytes(payload)
+        os.chmod(capture, 0o600)
+        result["retention"]["window"]["screenshot"].update(
+            file=relative,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            bytes=len(payload),
+        )
         if phase in ("apply", "fail"):
             result["old"] = {"version": "0.1.64"}
             result["installation"] = {
@@ -575,7 +595,7 @@ class OrchestrationTests(unittest.TestCase):
         return must
 
     def run_main(self, staging=None, native=None, *, scratch_parent=None,
-                 separate_volume=False):
+                 separate_volume=False, window_evidence_dir=None):
         stdout = io.StringIO()
         stderr = io.StringIO()
         staging = staging or self.fake_staging
@@ -590,6 +610,8 @@ class OrchestrationTests(unittest.TestCase):
         ]
         if scratch_parent is not None:
             argv.extend(["--scratch-parent", str(scratch_parent)])
+        if window_evidence_dir is not None:
+            argv.extend(["--window-evidence-dir", str(window_evidence_dir)])
         with mock.patch.dict(os.environ, self.environ, clear=True), \
                 mock.patch.object(MODULE.HOSTED.pwd, "getpwuid",
                                   return_value=SimpleNamespace(pw_dir=str(self.home))), \
@@ -745,6 +767,43 @@ class OrchestrationTests(unittest.TestCase):
         for call in bootstraps:
             self.assertEqual(call["sha256"], self.old_sha)
             self.assertEqual(call["size"], self.old_size)
+
+    def test_window_evidence_is_opt_in_and_copies_only_the_four_window_pngs(self):
+        code, output, stderr = self.run_main()
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn("window_evidence", json.loads(output))
+
+        evidence = self.runner_temp / "intel-window-evidence"
+        code, output, stderr = self.run_main(window_evidence_dir=evidence)
+        self.assertEqual(code, 0, stderr)
+        result = json.loads(output)
+        manifest = result["window_evidence"]
+        self.assertEqual(manifest["schema"], MODULE.WINDOW_EVIDENCE_SCHEMA)
+        self.assertEqual(manifest["kind"], MODULE.WINDOW_EVIDENCE_KIND)
+        self.assertEqual(manifest["mode"], "transient-test-signing")
+        self.assertEqual(manifest["retention_mode"], MODULE.RETENTION_MODE)
+        self.assertEqual(manifest["commit"], "2" * 40)
+        self.assertEqual(
+            set(manifest["windows"]), set(MODULE.WINDOW_EVIDENCE_LANES)
+        )
+        self.assertFalse(manifest["language_verified"])
+        self.assertTrue(manifest["human_visual_review_required"])
+        files = sorted(
+            str(path.relative_to(evidence))
+            for path in evidence.rglob("*") if path.is_file()
+        )
+        self.assertEqual(files, sorted([
+            MODULE.WINDOW_EVIDENCE_MANIFEST,
+            *[f"{MODULE.WINDOW_EVIDENCE_SHOTS}/{key}.png"
+              for key in MODULE.WINDOW_EVIDENCE_LANES],
+        ]))
+        for key, record in manifest["windows"].items():
+            self.assertEqual(record["status"], "exported")
+            payload = (evidence / record["file"]).read_bytes()
+            self.assertEqual(hashlib.sha256(payload).hexdigest(),
+                             record["sha256"])
+            self.assertTrue(payload.startswith(MODULE.PNG_SIGNATURE))
+        self.assertNotIn(str(self.runner_temp), json.dumps(manifest))
 
     def test_a_missing_or_stale_receipt_never_counts_a_raw_archive_as_signed(self):
         def missing(lane, facts, staging, environ):
@@ -902,6 +961,159 @@ class OrchestrationTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(MODULE.DriverError):
                     MODULE.stage_with_rust(lane, facts, staging, self.environ)
+
+
+class WindowEvidenceTests(unittest.TestCase):
+    """Inert tests for the opt-in Intel window PNG export and its manifest."""
+
+    def setUp(self) -> None:
+        base = make_directory(self)
+        self.runner_temp = base / "work" / "_temp"
+        self.source = base / "work" / "alloto-desktop"
+        self.runner_temp.mkdir(parents=True)
+        self.source.mkdir(parents=True)
+        self.environ = hosted_environ(self.runner_temp, self.source)
+        self.run_root = self.runner_temp / "run-root"
+        self.run_root.mkdir()
+        self.lanes = {}
+        for lane in ("success", "failure"):
+            workspace = self.run_root / f"lane-{lane}"
+            workspace.mkdir()
+            self.lanes[lane] = {"workspace": str(workspace)}
+        self.windows = {}
+        self.add_window("success_old_bootstrap", "success", "bootstrap",
+                        "old-bootstrap", "0.1.0", "bootstrap-old-zero-arg")
+        self.add_window("success_new_apply", "success", "apply",
+                        "new-apply", "0.1.1", "apply-new-zero-arg")
+        self.add_window("failure_old_bootstrap", "failure", "bootstrap",
+                        "old-bootstrap", "0.1.0", "bootstrap-old-zero-arg")
+        self.add_window("failure_restored_old", "failure", "fail",
+                        "restored-old", "0.1.0", "fail-restored-old-zero-arg")
+        self.host = {
+            "repository": "alloto-ai/alloto-desktop",
+            "workflow": "desktop-hosted-arm64-acceptance",
+            "run_id": "9876543210",
+            "run_attempt": "2",
+            "job": "signed_archive",
+            "native_arch": "x86_64",
+            "runner_arch": "X64",
+        }
+        self.facts = {"new": {"commit": "2" * 40}}
+
+    def add_window(self, key: str, lane_name: str, phase: str, role: str,
+                   version: str, label: str) -> Path:
+        payload = MODULE.PNG_SIGNATURE + f"{key}:{label}\n".encode("utf-8")
+        workspace = Path(self.lanes[lane_name]["workspace"])
+        relative = f"screenshots/{label}.png"
+        capture = workspace / "scratch" / relative
+        capture.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        capture.write_bytes(payload)
+        os.chmod(capture, 0o600)
+        self.windows[key] = {
+            "phase": phase,
+            "role": role,
+            "version": version,
+            "pid": 4242,
+            "screenshot": {
+                "file": relative,
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "bytes": len(payload),
+                "dimensions": "640x480",
+            },
+        }
+        return capture
+
+    def export(self, destination: Path | None = None) -> dict:
+        return MODULE.export_window_evidence(
+            destination or (self.runner_temp / "window-evidence"),
+            run_root=self.run_root,
+            lanes=self.lanes,
+            retention={"windows": self.windows},
+            facts=self.facts,
+            host=self.host,
+            evidence_mode="transient-test-signing",
+            environ=self.environ,
+        )
+
+    def test_it_exports_exactly_four_pngs_and_a_sanitized_manifest(self) -> None:
+        lane = Path(self.lanes["success"]["workspace"])
+        (lane / "scratch" / "logs").mkdir()
+        (lane / "scratch" / "logs" / "run.log").write_text("not evidence\n")
+        (lane / "scratch" / "screenshots" / "ocr.json").write_text("{}\n")
+        (lane / "scratch" / "config.toml").write_text("secret = true\n")
+        destination = self.runner_temp / "window-evidence"
+        manifest = self.export(destination)
+        self.assertEqual(manifest["arch"], "x86_64")
+        self.assertEqual(manifest["runner_arch"], "X64")
+        self.assertEqual(manifest["mode"], "transient-test-signing")
+        self.assertEqual(manifest["commit"], "2" * 40)
+        self.assertEqual(manifest["digest_algorithm"], "sha256")
+        self.assertFalse(manifest["language_verified"])
+        self.assertTrue(manifest["human_visual_review_required"])
+        self.assertEqual(set(manifest["windows"]), set(MODULE.WINDOW_EVIDENCE_LANES))
+        files = sorted(
+            str(path.relative_to(destination))
+            for path in destination.rglob("*") if path.is_file()
+        )
+        self.assertEqual(files, sorted([
+            MODULE.WINDOW_EVIDENCE_MANIFEST,
+            *[f"screenshots/{key}.png" for key in MODULE.WINDOW_EVIDENCE_LANES],
+        ]))
+        for key, record in manifest["windows"].items():
+            self.assertEqual(record["status"], "exported")
+            self.assertEqual(record["phase"], self.windows[key]["phase"])
+            payload = (destination / record["file"]).read_bytes()
+            self.assertEqual(hashlib.sha256(payload).hexdigest(), record["sha256"])
+            self.assertTrue(payload.startswith(MODULE.PNG_SIGNATURE))
+            self.assertEqual(stat.S_IMODE((destination / record["file"]).stat().st_mode),
+                             0o600)
+        self.assertNotIn(str(self.runner_temp), json.dumps(manifest))
+        self.assertNotIn("run.log", json.dumps(manifest))
+
+    def test_a_missing_capture_is_recorded_missing_not_invented(self) -> None:
+        self.windows["failure_restored_old"]["screenshot"] = {
+            "file": None, "sha256": None, "bytes": None, "dimensions": None,
+        }
+        destination = self.runner_temp / "window-evidence"
+        manifest = self.export(destination)
+        record = manifest["windows"]["failure_restored_old"]
+        self.assertEqual(record["status"], "missing")
+        self.assertIn("captured no PID-bound window screenshot", record["reason"])
+        self.assertFalse((destination / "screenshots"
+                          / "failure_restored_old.png").exists())
+        self.assertEqual(
+            sorted(path.name for path in (destination / "screenshots").iterdir()),
+            ["failure_old_bootstrap.png", "success_new_apply.png",
+             "success_old_bootstrap.png"],
+        )
+
+    def test_a_digest_or_size_mismatch_is_refused(self) -> None:
+        self.windows["success_new_apply"]["screenshot"]["sha256"] = "0" * 64
+        with self.assertRaises(MODULE.DriverError):
+            self.export()
+        self.windows["success_old_bootstrap"]["screenshot"]["bytes"] += 1
+        with self.assertRaises(MODULE.DriverError):
+            self.export(self.runner_temp / "window-evidence-size")
+
+    def test_a_symlinked_or_unsafe_png_is_refused(self) -> None:
+        capture = Path(self.lanes["success"]["workspace"]) / "scratch" \
+            / "screenshots" / "bootstrap-old-zero-arg.png"
+        capture.unlink()
+        capture.symlink_to(capture.with_name("apply-new-zero-arg.png"))
+        with self.assertRaises(MODULE.DriverError):
+            self.export()
+        self.windows["success_old_bootstrap"]["screenshot"]["file"] = "../evil.png"
+        with self.assertRaises(MODULE.DriverError):
+            self.export(self.runner_temp / "window-evidence-unsafe")
+
+    def test_the_destination_must_be_fresh_runner_scratch(self) -> None:
+        outside = self.source / "evidence"
+        with self.assertRaises(MODULE.DriverError):
+            self.export(outside)
+        existing = self.runner_temp / "window-evidence-existing"
+        existing.mkdir()
+        with self.assertRaises(MODULE.DriverError):
+            self.export(existing)
 
 
 if __name__ == "__main__":
