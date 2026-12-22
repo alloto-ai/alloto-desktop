@@ -23,10 +23,12 @@ same path. That lane is labelled ``manual-overlay``/``independent`` with
 staging receipt and is never counted as signed-archive or Developer ID evidence.
 
 The optional ``--window-evidence-dir`` exports only the native driver's existing,
-PID-bound old/new/restore window PNGs from the two archive lanes plus a sanitized
-arch/mode/phase/commit/digest manifest. It copies no package, config, log,
-credential, OCR output, or desktop screenshot; a missing capture is recorded as
-missing. The PNGs are for human visual inspection and are not a language pass.
+PID-bound old/new/restore window PNGs from the two archive lanes and the
+independent manual-overlay lane plus a sanitized
+arch/mode/role/phase/version/pid/commit/digest manifest. It copies no package,
+config, log, credential, OCR output, or desktop screenshot; a missing capture is
+recorded as missing. The PNGs are for human visual inspection and are not a
+language pass.
 
 Nothing here adds signing trust, provenance, or a production key. A raw
 ``--staged-archive`` invocation of the native driver is host evidence only; it
@@ -83,6 +85,8 @@ WINDOW_EVIDENCE_LANES = {
     "success_new_apply": "success",
     "failure_old_bootstrap": "failure",
     "failure_restored_old": "failure",
+    "manual_overlay_old_bootstrap": "manual_overlay",
+    "manual_overlay_new_apply": "manual_overlay",
 }
 MAX_WINDOW_PNG_BYTES = 64 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -457,13 +461,14 @@ def _write_json_exclusive(path: Path, document: dict) -> None:
     os.chmod(path, 0o600)
 
 
-def export_window_evidence(destination, *, run_root, lanes: dict, retention: dict,
+def export_window_evidence(destination, *, run_root, lanes: dict, windows: dict,
                            facts: dict, host: dict, evidence_mode: str,
                            environ) -> dict:
-    """Export only the four existing archive-lane window PNGs plus a manifest.
+    """Export only the six existing lane window PNGs plus a manifest.
 
     The PNGs are the native driver's own PID-bound ``screencapture`` output from
-    the seeded old/new/restore phases. Nothing else from the lane (packages,
+    the seeded old/new/restore phases of the two archive lanes and the
+    independent manual-overlay lane. Nothing else from the lane (packages,
     logs, configs, credentials, or desktop captures) is copied. A missing
     capture is recorded as missing, never invented, and the manifest explicitly
     keeps language verification a human judgement.
@@ -475,21 +480,27 @@ def export_window_evidence(destination, *, run_root, lanes: dict, retention: dic
     output = _private_dir(destination, "window evidence directory")
     shots = _private_dir(output / WINDOW_EVIDENCE_SHOTS, "window evidence screenshots")
 
-    windows = _mapping(retention.get("windows"), "the aggregate retention windows")
+    windows = _mapping(windows, "the aggregate retention windows")
     if set(windows) != set(WINDOW_EVIDENCE_LANES):
         fail(
-            "the window evidence needs exactly the four archive-lane retention "
-            f"windows, got {sorted(windows)}"
+            "the window evidence needs exactly the six archive/manual-overlay "
+            f"retention windows, got {sorted(windows)}"
         )
     run_root_resolved = Path(run_root).resolve()
     exported = {}
     for key, lane_name in WINDOW_EVIDENCE_LANES.items():
         window = _mapping(windows[key], f"the {key} retention window")
+        if window.get("mode") != RETENTION_MODE:
+            fail(
+                f"the {key} retention window mode must be {RETENTION_MODE!r}, "
+                f"got {window.get('mode')!r}"
+            )
         screenshot = _mapping(
             window.get("screenshot"), f"the {key} retention screenshot"
         )
         record = {
             "lane": lane_name,
+            "mode": window["mode"],
             "phase": window.get("phase"),
             "role": window.get("role"),
             "version": window.get("version"),
@@ -561,8 +572,9 @@ def export_window_evidence(destination, *, run_root, lanes: dict, retention: dic
         "human_visual_review_required": True,
         "note": (
             "These are the existing PID-bound synthetic Alloto window captures "
-            "for the Intel old/new/restore phases. Their presence is not a "
-            "language pass; a human must inspect the windows."
+            "for the Intel old/new/restore phases, including the independent "
+            "manual-overlay old/new pair. Their presence is not a language pass; "
+            "a human must inspect the windows."
         ),
     }
     _write_json_exclusive(output / WINDOW_EVIDENCE_MANIFEST, manifest)
@@ -977,6 +989,8 @@ def _require_retention(result: dict, *, phase: str, facts: dict,
             fail(f"the native {phase} retention seed was not removed from the account home")
 
     return {
+        "mode": retention["mode"],
+        "phase": retention["phase"],
         "role": role,
         "status": retention["status"],
         "version": window["version"],
@@ -1315,8 +1329,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--window-evidence-dir", default=None,
         help=(
-            "fresh RUNNER_TEMP descendant for exactly the four PID-bound "
-            "old/new/restore window PNGs and their sanitized manifest"
+            "fresh RUNNER_TEMP descendant for exactly the six PID-bound "
+            "old/new/restore window PNGs (archive plus manual overlay) and their "
+            "sanitized manifest"
         ),
     )
     return parser.parse_args(argv)
@@ -1414,7 +1429,10 @@ def main(argv: list[str] | None = None) -> int:
                 args.window_evidence_dir,
                 run_root=run_root,
                 lanes=lanes,
-                retention=retention,
+                windows={
+                    **retention["windows"],
+                    **overlay_retention["windows"],
+                },
                 facts=facts,
                 host=host,
                 evidence_mode="transient-test-signing",

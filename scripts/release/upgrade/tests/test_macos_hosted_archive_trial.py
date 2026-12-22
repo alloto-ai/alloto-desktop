@@ -145,6 +145,165 @@ def write_manifest(directory: Path, manifest: dict) -> Path:
     return path
 
 
+def producer_retention(phase: str, version: str, workspace: Path) -> dict:
+    """Build the native driver's retention witness for one seeded phase."""
+    role = MODULE.RETENTION_ROLES[phase]
+    expected = "0.1.64" if phase in ("bootstrap", "fail") else version
+    seed_sha = hashlib.sha256(MODULE.HOSTED.RETENTION_SEED).hexdigest()
+    seeded_here = phase == "bootstrap"
+    checkpoint = str(
+        Path(workspace).resolve() / MODULE.HOSTED.RETENTION_CHECKPOINT
+    )
+    ownership = {
+        "account": {"home": "/Users/runner", "uid": 501,
+                    "device": 16777234},
+        "root": {"device": 16777234, "inode": 100,
+                 "mode": "0700", "uid": 501},
+        "desktop": {"device": 16777234, "inode": 101,
+                    "mode": "0700", "uid": 501},
+        "file_identity": {
+            "device": 16777234, "inode": 102, "mode": "0600", "uid": 501,
+            "size": len(MODULE.HOSTED.RETENTION_SEED),
+        },
+        "created": [] if not seeded_here else [
+            {"path": "Alloto", "kind": "dir", "device": 16777234,
+             "inode": 100, "mode": "0700", "uid": 501},
+            {"path": "desktop", "kind": "dir", "device": 16777234,
+             "inode": 101, "mode": "0700", "uid": 501},
+            {"path": MODULE.HOSTED.PREFERENCES_FILE, "kind": "file",
+             "device": 16777234, "inode": 102, "mode": "0600",
+             "uid": 501, "size": len(MODULE.HOSTED.RETENTION_SEED)},
+        ],
+        "workspace": str(Path(workspace).resolve()),
+        "checkpoint": checkpoint,
+    }
+    return {
+        "schema": 1,
+        "mode": MODULE.RETENTION_MODE,
+        "enabled": True,
+        "phase": phase,
+        "role": role,
+        "status": "proven",
+        "lifecycle": "seeded" if seeded_here else "preserved",
+        "account_home": "/Users/runner",
+        "volume": {"filesystem": "apfs", "mount_point": "/System/Volumes/Data",
+                   "device": "disk3s5", "apfs_container": "disk3"},
+        "root_absent_before": seeded_here,
+        "ownership": ownership,
+        "checkpoint": checkpoint,
+        "seed": {
+            "path": "/Users/runner/Library/Application Support/Alloto/desktop/preferences",
+            "sha256": seed_sha,
+            "bytes": len(MODULE.HOSTED.RETENTION_SEED),
+            "file_mode": "0600",
+            "uid": 501,
+            "values": MODULE.RETENTION_VALUES,
+            "dir_chain": [],
+        },
+        "locale": {"LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8",
+                   "LC_MESSAGES": None, "system_language": "english",
+                   "selected_language": "chinese"},
+        "window": {
+            "role": role,
+            "phase": phase,
+            "version": expected,
+            "pid": 4242,
+            "environment_mode": "native",
+            "environment_witness": {"HOME": "/Users/runner",
+                                    "CFFIXED_USER_HOME": None},
+            "window": {"line": "7 4242 900 700 foreground=true",
+                       "window_id": "7", "foreground": True},
+            "screenshot": {"ok": True, "sha256": "a" * 64,
+                           "bytes": 1234, "dimensions": "900x700",
+                           "file": "screenshots/retention.png"},
+            "ocr": {
+                "verdict": "proven",
+                "reason": None,
+                "chinese": [MODULE.HOSTED.CHINESE_TITLE],
+                "english": [],
+                "observed": [MODULE.HOSTED.CHINESE_TITLE],
+            },
+        },
+        "file": {"sha256": seed_sha, "bytes": len(MODULE.HOSTED.RETENTION_SEED),
+                 "mode": "0600", "uid": 501, "unchanged": True},
+        "cleanup": {
+            "performed": not seeded_here,
+            "removed": [] if seeded_here else ["preferences", "desktop", "Alloto"],
+            "paths_absent_after": not seeded_here,
+            "retained_for_next_phase": seeded_here,
+            "refused": False,
+        },
+    }
+
+
+def producer_native(phase: str, path: Path, sha: str, size: int, version: str,
+                    workspace: Path, kind: str | None = None) -> dict:
+    """Build the native driver's phase reply and its real PID-bound PNG."""
+    kind = kind or ("dmg" if phase == "bootstrap" else "archive")
+    result = {
+        "schema": MODULE.HOSTED.SIGNED.SCHEMA,
+        "kind": MODULE.HOSTED.KIND,
+        "phase": phase,
+        "status": "restored" if phase == "fail" else "ready",
+        "expected_version": version,
+        "verified_version": "0.1.64" if phase == "fail" else version,
+        "executable_sha256": "b" * 64 if phase == "fail" else "c" * 64,
+        "installed_path": str(workspace / "scratch" / "Applications" / "Alloto.app"),
+        "artifact_kind": kind,
+        "pid_proof": {"pid": 4242, "window": {"window_id": "7"}},
+        "staged": {
+            "kind": kind,
+            "path": str(path),
+            "sha256": sha,
+            "size": size,
+        },
+        "host": {
+            "kind": "github-hosted",
+            "run_id": "9876543210",
+            "run_attempt": "2",
+            "artifact_arch": "aarch64",
+            "workspace": str(workspace),
+        },
+        "retention": producer_retention(phase, version, workspace),
+    }
+    label = {
+        "bootstrap": "bootstrap-old-zero-arg",
+        "apply": "apply-new-zero-arg",
+        "fail": "fail-restored-old-zero-arg",
+    }[phase]
+    payload = (
+        MODULE.PNG_SIGNATURE
+        + f"{phase}:{workspace}:{version}\n".encode("utf-8")
+    )
+    relative = f"screenshots/{label}.png"
+    capture = Path(workspace) / "scratch" / relative
+    capture.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    capture.write_bytes(payload)
+    os.chmod(capture, 0o600)
+    result["retention"]["window"]["screenshot"].update(
+        file=relative,
+        sha256=hashlib.sha256(payload).hexdigest(),
+        bytes=len(payload),
+    )
+    if phase in ("apply", "fail"):
+        result["old"] = {"version": "0.1.64"}
+        result["installation"] = {
+            "installed_app": {"executable_sha256": "c" * 64}
+        }
+    if phase == "fail":
+        result["attempted_version"] = version
+        result["controlled_failure"] = {
+            "exit_code": 23, "window_after_failure": "absent"
+        }
+        result["restore"] = {
+            "restored": {
+                "version": "0.1.64",
+                "executable_sha256": "b" * 64,
+            }
+        }
+    return result
+
+
 class InputTests(unittest.TestCase):
     def test_the_example_manifest_is_a_complete_archive_only_caller_input(self):
         environ = hosted_environ(Path("/tmp/runner-temp"), Path("/tmp/source"))
@@ -376,162 +535,6 @@ class OrchestrationTests(unittest.TestCase):
             MODULE.HOSTED.write_retention_checkpoint(lane, record)
         return seed
 
-    def retention_result(self, phase: str, version: str, workspace: Path) -> dict:
-        role = MODULE.RETENTION_ROLES[phase]
-        expected = "0.1.64" if phase in ("bootstrap", "fail") else version
-        seed_sha = hashlib.sha256(MODULE.HOSTED.RETENTION_SEED).hexdigest()
-        seeded_here = phase == "bootstrap"
-        checkpoint = str(
-            Path(workspace).resolve() / MODULE.HOSTED.RETENTION_CHECKPOINT
-        )
-        ownership = {
-            "account": {"home": "/Users/runner", "uid": 501,
-                        "device": 16777234},
-            "root": {"device": 16777234, "inode": 100,
-                     "mode": "0700", "uid": 501},
-            "desktop": {"device": 16777234, "inode": 101,
-                        "mode": "0700", "uid": 501},
-            "file_identity": {
-                "device": 16777234, "inode": 102, "mode": "0600", "uid": 501,
-                "size": len(MODULE.HOSTED.RETENTION_SEED),
-            },
-            "created": [] if not seeded_here else [
-                {"path": "Alloto", "kind": "dir", "device": 16777234,
-                 "inode": 100, "mode": "0700", "uid": 501},
-                {"path": "desktop", "kind": "dir", "device": 16777234,
-                 "inode": 101, "mode": "0700", "uid": 501},
-                {"path": MODULE.HOSTED.PREFERENCES_FILE, "kind": "file",
-                 "device": 16777234, "inode": 102, "mode": "0600",
-                 "uid": 501, "size": len(MODULE.HOSTED.RETENTION_SEED)},
-            ],
-            "workspace": str(Path(workspace).resolve()),
-            "checkpoint": checkpoint,
-        }
-        return {
-            "schema": 1,
-            "mode": MODULE.RETENTION_MODE,
-            "enabled": True,
-            "phase": phase,
-            "role": role,
-            "status": "proven",
-            "lifecycle": "seeded" if seeded_here else "preserved",
-            "account_home": "/Users/runner",
-            "volume": {"filesystem": "apfs", "mount_point": "/System/Volumes/Data",
-                       "device": "disk3s5", "apfs_container": "disk3"},
-            "root_absent_before": seeded_here,
-            "ownership": ownership,
-            "checkpoint": checkpoint,
-            "seed": {
-                "path": "/Users/runner/Library/Application Support/Alloto/desktop/preferences",
-                "sha256": seed_sha,
-                "bytes": len(MODULE.HOSTED.RETENTION_SEED),
-                "file_mode": "0600",
-                "uid": 501,
-                "values": MODULE.RETENTION_VALUES,
-                "dir_chain": [],
-            },
-            "locale": {"LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8",
-                       "LC_MESSAGES": None, "system_language": "english",
-                       "selected_language": "chinese"},
-            "window": {
-                "role": role,
-                "phase": phase,
-                "version": expected,
-                "pid": 4242,
-                "environment_mode": "native",
-                "environment_witness": {"HOME": "/Users/runner",
-                                        "CFFIXED_USER_HOME": None},
-                "window": {"line": "7 4242 900 700 foreground=true",
-                           "window_id": "7", "foreground": True},
-                "screenshot": {"ok": True, "sha256": "a" * 64,
-                               "bytes": 1234, "dimensions": "900x700",
-                               "file": "screenshots/retention.png"},
-                "ocr": {
-                    "verdict": "proven",
-                    "reason": None,
-                    "chinese": [MODULE.HOSTED.CHINESE_TITLE],
-                    "english": [],
-                    "observed": [MODULE.HOSTED.CHINESE_TITLE],
-                },
-            },
-            "file": {"sha256": seed_sha, "bytes": len(MODULE.HOSTED.RETENTION_SEED),
-                     "mode": "0600", "uid": 501, "unchanged": True},
-            "cleanup": {
-                "performed": not seeded_here,
-                "removed": [] if seeded_here else ["preferences", "desktop", "Alloto"],
-                "paths_absent_after": not seeded_here,
-                "retained_for_next_phase": seeded_here,
-                "refused": False,
-            },
-        }
-
-    def native_result(self, phase: str, path: Path, sha: str,
-                      size: int, version: str, workspace: Path,
-                      kind: str | None = None) -> dict:
-        kind = kind or ("dmg" if phase == "bootstrap" else "archive")
-        result = {
-            "schema": MODULE.HOSTED.SIGNED.SCHEMA,
-            "kind": MODULE.HOSTED.KIND,
-            "phase": phase,
-            "status": "restored" if phase == "fail" else "ready",
-            "expected_version": version,
-            "verified_version": "0.1.64" if phase == "fail" else version,
-            "executable_sha256": "b" * 64 if phase == "fail" else "c" * 64,
-            "installed_path": str(workspace / "scratch" / "Applications" / "Alloto.app"),
-            "artifact_kind": kind,
-            "pid_proof": {"pid": 4242, "window": {"window_id": "7"}},
-            "staged": {
-                "kind": kind,
-                "path": str(path),
-                "sha256": sha,
-                "size": size,
-            },
-            "host": {
-                "kind": "github-hosted",
-                "run_id": "9876543210",
-                "run_attempt": "2",
-                "artifact_arch": "aarch64",
-                "workspace": str(workspace),
-            },
-            "retention": self.retention_result(phase, version, workspace),
-        }
-        label = {
-            "bootstrap": "bootstrap-old-zero-arg",
-            "apply": "apply-new-zero-arg",
-            "fail": "fail-restored-old-zero-arg",
-        }[phase]
-        payload = (
-            MODULE.PNG_SIGNATURE
-            + f"{phase}:{workspace}:{version}\n".encode("utf-8")
-        )
-        relative = f"screenshots/{label}.png"
-        capture = Path(workspace) / "scratch" / relative
-        capture.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        capture.write_bytes(payload)
-        os.chmod(capture, 0o600)
-        result["retention"]["window"]["screenshot"].update(
-            file=relative,
-            sha256=hashlib.sha256(payload).hexdigest(),
-            bytes=len(payload),
-        )
-        if phase in ("apply", "fail"):
-            result["old"] = {"version": "0.1.64"}
-            result["installation"] = {
-                "installed_app": {"executable_sha256": "c" * 64}
-            }
-        if phase == "fail":
-            result["attempted_version"] = version
-            result["controlled_failure"] = {
-                "exit_code": 23, "window_after_failure": "absent"
-            }
-            result["restore"] = {
-                "restored": {
-                    "version": "0.1.64",
-                    "executable_sha256": "b" * 64,
-                }
-            }
-        return result
-
     def fake_native(self, *, phase, workspace, artifact_kind, path, sha256, size,
                     version, executable_sha256=None):
         self.calls.append({
@@ -540,7 +543,7 @@ class OrchestrationTests(unittest.TestCase):
             "size": size, "version": version,
             "executable_sha256": executable_sha256,
         })
-        return self.native_result(
+        return producer_native(
             phase, path, sha256, size, version, workspace,
             kind=artifact_kind,
         )
@@ -768,7 +771,7 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(call["sha256"], self.old_sha)
             self.assertEqual(call["size"], self.old_size)
 
-    def test_window_evidence_is_opt_in_and_copies_only_the_four_window_pngs(self):
+    def test_window_evidence_is_opt_in_and_copies_only_the_six_window_pngs(self):
         code, output, stderr = self.run_main()
         self.assertEqual(code, 0, stderr)
         self.assertNotIn("window_evidence", json.loads(output))
@@ -786,6 +789,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(
             set(manifest["windows"]), set(MODULE.WINDOW_EVIDENCE_LANES)
         )
+        self.assertEqual(len(manifest["windows"]), 6)
         self.assertFalse(manifest["language_verified"])
         self.assertTrue(manifest["human_visual_review_required"])
         files = sorted(
@@ -797,11 +801,28 @@ class OrchestrationTests(unittest.TestCase):
             *[f"{MODULE.WINDOW_EVIDENCE_SHOTS}/{key}.png"
               for key in MODULE.WINDOW_EVIDENCE_LANES],
         ]))
+        expected = {
+            "success_old_bootstrap": ("bootstrap", "old-bootstrap", "0.1.64"),
+            "success_new_apply": ("apply", "new-apply", "0.1.72"),
+            "failure_old_bootstrap": ("bootstrap", "old-bootstrap", "0.1.64"),
+            "failure_restored_old": ("fail", "restored-old", "0.1.64"),
+            "manual_overlay_old_bootstrap":
+                ("bootstrap", "old-bootstrap", "0.1.64"),
+            "manual_overlay_new_apply": ("apply", "new-apply", "0.1.72"),
+        }
         for key, record in manifest["windows"].items():
+            phase, role, version = expected[key]
             self.assertEqual(record["status"], "exported")
+            self.assertEqual(record["mode"], MODULE.RETENTION_MODE)
+            self.assertEqual(record["phase"], phase)
+            self.assertEqual(record["role"], role)
+            self.assertEqual(record["version"], version)
+            self.assertEqual(record["pid"], 4242)
+            self.assertTrue(record["pid_bound"])
             payload = (evidence / record["file"]).read_bytes()
             self.assertEqual(hashlib.sha256(payload).hexdigest(),
                              record["sha256"])
+            self.assertEqual(len(payload), record["bytes"])
             self.assertTrue(payload.startswith(MODULE.PNG_SIGNATURE))
         self.assertNotIn(str(self.runner_temp), json.dumps(manifest))
 
@@ -819,7 +840,7 @@ class OrchestrationTests(unittest.TestCase):
 
     def test_native_evidence_must_name_the_receipt_path_size_and_hash(self):
         def wrong_native(**kwargs):
-            result = self.native_result(
+            result = producer_native(
                 kwargs["phase"], kwargs["path"], kwargs["sha256"], kwargs["size"],
                 kwargs["version"], kwargs["workspace"], kind=kwargs["artifact_kind"],
             )
@@ -834,7 +855,7 @@ class OrchestrationTests(unittest.TestCase):
 
     def test_missing_final_retention_evidence_fails_and_recovers_the_seed(self) -> None:
         def without_retention(**kwargs):
-            result = self.native_result(
+            result = producer_native(
                 kwargs["phase"], kwargs["path"], kwargs["sha256"], kwargs["size"],
                 kwargs["version"], kwargs["workspace"], kind=kwargs["artifact_kind"],
             )
@@ -964,7 +985,21 @@ class OrchestrationTests(unittest.TestCase):
 
 
 class WindowEvidenceTests(unittest.TestCase):
-    """Inert tests for the opt-in Intel window PNG export and its manifest."""
+    """Inert tests for the opt-in Intel window PNG export and its manifest.
+
+    The records are built through the real producer path (``producer_native`` ->
+    ``_require_retention`` -> ``aggregate_*_retention``) so the export consumes
+    the same compact phase shape the hosted run does.
+    """
+
+    SPECS = (
+        ("success_old_bootstrap", "success", "bootstrap", "dmg"),
+        ("success_new_apply", "success", "apply", "archive"),
+        ("failure_old_bootstrap", "failure", "bootstrap", "dmg"),
+        ("failure_restored_old", "failure", "fail", "archive"),
+        ("manual_overlay_old_bootstrap", "manual_overlay", "bootstrap", "dmg"),
+        ("manual_overlay_new_apply", "manual_overlay", "apply", "dmg"),
+    )
 
     def setUp(self) -> None:
         base = make_directory(self)
@@ -976,19 +1011,16 @@ class WindowEvidenceTests(unittest.TestCase):
         self.run_root = self.runner_temp / "run-root"
         self.run_root.mkdir()
         self.lanes = {}
-        for lane in ("success", "failure"):
+        for lane in ("success", "failure", "manual_overlay"):
             workspace = self.run_root / f"lane-{lane}"
             workspace.mkdir()
             self.lanes[lane] = {"workspace": str(workspace)}
-        self.windows = {}
-        self.add_window("success_old_bootstrap", "success", "bootstrap",
-                        "old-bootstrap", "0.1.0", "bootstrap-old-zero-arg")
-        self.add_window("success_new_apply", "success", "apply",
-                        "new-apply", "0.1.1", "apply-new-zero-arg")
-        self.add_window("failure_old_bootstrap", "failure", "bootstrap",
-                        "old-bootstrap", "0.1.0", "bootstrap-old-zero-arg")
-        self.add_window("failure_restored_old", "failure", "fail",
-                        "restored-old", "0.1.0", "fail-restored-old-zero-arg")
+        self.facts = {
+            "old": {"version": "0.1.64"},
+            "new": {"version": "0.1.72", "commit": "2" * 40},
+        }
+        self.records = self.produce()
+        self.windows = self.aggregate(self.records)
         self.host = {
             "repository": "alloto-ai/alloto-desktop",
             "workflow": "desktop-hosted-arm64-acceptance",
@@ -998,44 +1030,63 @@ class WindowEvidenceTests(unittest.TestCase):
             "native_arch": "x86_64",
             "runner_arch": "X64",
         }
-        self.facts = {"new": {"commit": "2" * 40}}
 
-    def add_window(self, key: str, lane_name: str, phase: str, role: str,
-                   version: str, label: str) -> Path:
-        payload = MODULE.PNG_SIGNATURE + f"{key}:{label}\n".encode("utf-8")
-        workspace = Path(self.lanes[lane_name]["workspace"])
-        relative = f"screenshots/{label}.png"
-        capture = workspace / "scratch" / relative
-        capture.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        capture.write_bytes(payload)
-        os.chmod(capture, 0o600)
-        self.windows[key] = {
-            "phase": phase,
-            "role": role,
-            "version": version,
-            "pid": 4242,
-            "screenshot": {
-                "file": relative,
-                "sha256": hashlib.sha256(payload).hexdigest(),
-                "bytes": len(payload),
-                "dimensions": "640x480",
-            },
-        }
-        return capture
+    def produce(self, *, missing_key: str | None = None) -> dict:
+        records = {lane: {} for lane in self.lanes}
+        for key, lane, phase, kind in self.SPECS:
+            workspace = Path(self.lanes[lane]["workspace"]).resolve()
+            version = "0.1.64" if phase in ("bootstrap", "fail") else "0.1.72"
+            native = producer_native(
+                phase, workspace / "input", "a" * 64, 1, version, workspace,
+                kind=kind,
+            )
+            if key == missing_key:
+                native["retention"]["status"] = "unproven"
+                native["retention"]["window"]["screenshot"] = {"ok": False}
+                native["retention"]["window"]["ocr"] = {
+                    "verdict": "unproven",
+                    "reason": "window screenshot unavailable",
+                    "chinese": [],
+                    "english": [],
+                    "observed": [],
+                }
+            records[lane][MODULE.RETENTION_ROLES[phase]] = \
+                MODULE._require_retention(
+                    native, phase=phase, facts=self.facts, workspace=workspace
+                )
+        return records
 
-    def export(self, destination: Path | None = None) -> dict:
+    def aggregate(self, records: dict) -> dict:
+        archive = MODULE.aggregate_retention({
+            "success": {"retention": records["success"]},
+            "failure": {"retention": records["failure"]},
+        })
+        overlay = MODULE.aggregate_overlay_retention({
+            "manual_overlay": {"retention": records["manual_overlay"]},
+        })
+        return {**archive["windows"], **overlay["windows"]}
+
+    def export(self, destination: Path | None = None,
+               windows: dict | None = None) -> dict:
         return MODULE.export_window_evidence(
             destination or (self.runner_temp / "window-evidence"),
             run_root=self.run_root,
             lanes=self.lanes,
-            retention={"windows": self.windows},
+            windows=self.windows if windows is None else windows,
             facts=self.facts,
             host=self.host,
             evidence_mode="transient-test-signing",
             environ=self.environ,
         )
 
-    def test_it_exports_exactly_four_pngs_and_a_sanitized_manifest(self) -> None:
+    def expected(self, key: str) -> tuple[str, str, str]:
+        for candidate, _lane, phase, _kind in self.SPECS:
+            if candidate == key:
+                version = "0.1.64" if phase in ("bootstrap", "fail") else "0.1.72"
+                return phase, MODULE.RETENTION_ROLES[phase], version
+        raise AssertionError(key)
+
+    def test_it_exports_exactly_six_pinned_producer_pngs_and_a_manifest(self) -> None:
         lane = Path(self.lanes["success"]["workspace"])
         (lane / "scratch" / "logs").mkdir()
         (lane / "scratch" / "logs" / "run.log").write_text("not evidence\n")
@@ -1046,11 +1097,13 @@ class WindowEvidenceTests(unittest.TestCase):
         self.assertEqual(manifest["arch"], "x86_64")
         self.assertEqual(manifest["runner_arch"], "X64")
         self.assertEqual(manifest["mode"], "transient-test-signing")
+        self.assertEqual(manifest["retention_mode"], MODULE.RETENTION_MODE)
         self.assertEqual(manifest["commit"], "2" * 40)
         self.assertEqual(manifest["digest_algorithm"], "sha256")
         self.assertFalse(manifest["language_verified"])
         self.assertTrue(manifest["human_visual_review_required"])
         self.assertEqual(set(manifest["windows"]), set(MODULE.WINDOW_EVIDENCE_LANES))
+        self.assertEqual(len(manifest["windows"]), 6)
         files = sorted(
             str(path.relative_to(destination))
             for path in destination.rglob("*") if path.is_file()
@@ -1060,10 +1113,21 @@ class WindowEvidenceTests(unittest.TestCase):
             *[f"screenshots/{key}.png" for key in MODULE.WINDOW_EVIDENCE_LANES],
         ]))
         for key, record in manifest["windows"].items():
+            phase, role, version = self.expected(key)
             self.assertEqual(record["status"], "exported")
-            self.assertEqual(record["phase"], self.windows[key]["phase"])
+            self.assertEqual(record["mode"], MODULE.RETENTION_MODE)
+            self.assertEqual(record["phase"], phase)
+            self.assertEqual(record["role"], role)
+            self.assertEqual(record["version"], version)
+            self.assertEqual(record["pid"], 4242)
+            self.assertTrue(record["pid_bound"])
+            self.assertEqual(
+                record["sha256"], self.windows[key]["screenshot"]["sha256"]
+            )
+            self.assertEqual(record["bytes"], self.windows[key]["screenshot"]["bytes"])
             payload = (destination / record["file"]).read_bytes()
             self.assertEqual(hashlib.sha256(payload).hexdigest(), record["sha256"])
+            self.assertEqual(len(payload), record["bytes"])
             self.assertTrue(payload.startswith(MODULE.PNG_SIGNATURE))
             self.assertEqual(stat.S_IMODE((destination / record["file"]).stat().st_mode),
                              0o600)
@@ -1071,21 +1135,39 @@ class WindowEvidenceTests(unittest.TestCase):
         self.assertNotIn("run.log", json.dumps(manifest))
 
     def test_a_missing_capture_is_recorded_missing_not_invented(self) -> None:
-        self.windows["failure_restored_old"]["screenshot"] = {
-            "file": None, "sha256": None, "bytes": None, "dimensions": None,
-        }
+        windows = self.aggregate(self.produce(missing_key="failure_restored_old"))
         destination = self.runner_temp / "window-evidence"
-        manifest = self.export(destination)
+        manifest = self.export(destination, windows=windows)
         record = manifest["windows"]["failure_restored_old"]
         self.assertEqual(record["status"], "missing")
+        self.assertEqual(record["mode"], MODULE.RETENTION_MODE)
+        self.assertEqual(record["phase"], "fail")
+        self.assertEqual(record["role"], "restored-old")
         self.assertIn("captured no PID-bound window screenshot", record["reason"])
         self.assertFalse((destination / "screenshots"
                           / "failure_restored_old.png").exists())
+        exported = sorted(
+            path.name for path in (destination / "screenshots").iterdir()
+        )
+        self.assertEqual(len(exported), 5)
         self.assertEqual(
-            sorted(path.name for path in (destination / "screenshots").iterdir()),
-            ["failure_old_bootstrap.png", "success_new_apply.png",
+            exported,
+            ["failure_old_bootstrap.png", "manual_overlay_new_apply.png",
+             "manual_overlay_old_bootstrap.png", "success_new_apply.png",
              "success_old_bootstrap.png"],
         )
+
+    def test_exactly_the_six_archive_and_overlay_windows_are_required(self) -> None:
+        incomplete = dict(self.windows)
+        incomplete.pop("manual_overlay_new_apply")
+        with self.assertRaises(MODULE.DriverError):
+            self.export(self.runner_temp / "window-evidence-incomplete",
+                        windows=incomplete)
+        wrong_mode = {key: dict(value) for key, value in self.windows.items()}
+        wrong_mode["manual_overlay_old_bootstrap"]["mode"] = "not-the-native-mode"
+        with self.assertRaises(MODULE.DriverError):
+            self.export(self.runner_temp / "window-evidence-mode",
+                        windows=wrong_mode)
 
     def test_a_digest_or_size_mismatch_is_refused(self) -> None:
         self.windows["success_new_apply"]["screenshot"]["sha256"] = "0" * 64

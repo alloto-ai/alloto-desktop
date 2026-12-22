@@ -355,15 +355,18 @@ python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py \
 
 `--window-evidence-dir <绝对 RUNNER_TEMP 子目录>` 是显式 opt-in：当前只有
 `desktop-hosted-arm64-acceptance.yml` 的 Intel（`x86_64`）leg 传入，ARM64 leg 完全保持
-原行为。它只把 native driver 已经捕获、已按真实 PID 绑定窗口的四个归档 lane 截图
-（`success_old_bootstrap`、`success_new_apply`、`failure_old_bootstrap`、
-`failure_restored_old`）复制到固定的 `screenshots/<phase>.png`，并写一份
-`schema/kind/arch/mode/retention_mode/phase/commit/sha256` manifest。它不复制 lane 里的
-DMG、`.app.tar.gz`、配置、日志、OCR 输出、凭据或桌面截图；缺截图只记为 `missing`，
-不会补图。workflow 只上传这份 manifest 与四张 PNG（7 天保留），因此人工可以核对窗口
-语言；**图片存在不等于语言通过，也不改变 OCR 结论**。签名/Developer ID workflow 以后可
-直接调用同一个 `export_window_evidence()` helper（传入自己的 mode）并沿用同样的上传
-allowlist，但不得把任何签名产物放进该 artifact。
+原行为。它只把 native driver 已经捕获、已按真实 PID 绑定窗口的六个 lane 截图——两条归档
+lane 的 `success_old_bootstrap`、`success_new_apply`、`failure_old_bootstrap`、
+`failure_restored_old`，以及独立 manual-overlay lane 的
+`manual_overlay_old_bootstrap`、`manual_overlay_new_apply`——复制到固定的
+`screenshots/<phase>.png`，并写一份
+`schema/kind/arch/mode/retention_mode/commit/windows[mode,role,phase,version,pid,sha256,bytes]`
+manifest。它不复制 lane 里的 DMG、`.app.tar.gz`、配置、日志、OCR 输出、凭据或桌面截图；
+缺截图只记为 `missing`，不会补图。workflow 只按清单上传这份 manifest 与六张 PNG（无
+glob，缺失的 phase 图保持缺席，7 天保留），因此人工可以核对窗口语言；**图片存在不等于
+语言通过，也不改变 OCR 结论**。签名/Developer ID workflow 以后可直接调用同一个
+`export_window_evidence()` helper（传入自己的 mode）并沿用同样的上传 allowlist，但不得把
+任何签名产物放进该 artifact。
 
 stdout 只有一个 JSON 文档。成功时 `signed_evidence: true` 仅指两条归档 lane，并分别记录
 run/attempt、old/new 的 SHA/版本/old DMG/new DMG/new archive + executable digest、两条

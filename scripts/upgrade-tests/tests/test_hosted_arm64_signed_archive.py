@@ -175,17 +175,22 @@ class SignedArchiveLaneTests(unittest.TestCase):
             "${{ runner.temp }}/alloto-hosted-intel-window-evidence/manifest.json",
             block,
         )
-        self.assertIn(
-            "${{ runner.temp }}/alloto-hosted-intel-window-evidence/"
-            "screenshots/*.png",
-            block,
-        )
+        for key in (
+            "success_old_bootstrap", "success_new_apply",
+            "failure_old_bootstrap", "failure_restored_old",
+            "manual_overlay_old_bootstrap", "manual_overlay_new_apply",
+        ):
+            self.assertIn(
+                "${{ runner.temp }}/alloto-hosted-intel-window-evidence/"
+                f"screenshots/{key}.png",
+                block,
+            )
+        self.assertNotIn("*", block.split("path: |", 1)[1].split(
+            "if-no-files-found:", 1)[0])
         for forbidden in (
             "*.dmg", "*.app.tar.gz", "trial-state", "hosted-archive-pair",
-            "screenshots/*.ocr.json", "*.log", "scratch", "screenshots/*",
+            "screenshots/*.ocr.json", "*.log", "scratch",
         ):
-            if forbidden == "screenshots/*":
-                continue
             self.assertNotIn(forbidden, block)
 
     def test_the_intel_trial_opts_into_the_export_and_arm64_does_not(self) -> None:
@@ -320,35 +325,53 @@ class SignedArchiveSummaryTests(unittest.TestCase):
         self.assertIn("no Settings-edit", summary)
         self.assertIn("Not a live or production update", summary)
 
-    def test_intel_window_evidence_is_not_a_language_pass(self) -> None:
-        report = self.ready()
+    def window_evidence(self) -> dict:
         phases = {
-            "success_old_bootstrap": "bootstrap",
-            "success_new_apply": "apply",
-            "failure_old_bootstrap": "bootstrap",
-            "failure_restored_old": "fail",
+            "success_old_bootstrap": ("bootstrap", "old-bootstrap", "0.1.0", 101),
+            "success_new_apply": ("apply", "new-apply", "0.1.1", 102),
+            "failure_old_bootstrap": ("bootstrap", "old-bootstrap", "0.1.0", 201),
+            "failure_restored_old": ("fail", "restored-old", "0.1.0", 202),
+            "manual_overlay_old_bootstrap":
+                ("bootstrap", "old-bootstrap", "0.1.0", 301),
+            "manual_overlay_new_apply": ("apply", "new-apply", "0.1.1", 302),
         }
-        report["window_evidence"] = {
+        return {
             "schema": "alloto-macos-window-evidence/v1",
             "arch": "x86_64",
             "mode": "transient-test-signing",
+            "retention_mode": "seeded-native-preferences-no-click",
             "commit": "a" * 40,
             "windows": {
                 key: {
+                    "mode": "seeded-native-preferences-no-click",
+                    "role": role,
                     "phase": phase,
+                    "version": version,
+                    "pid": pid,
+                    "pid_bound": True,
                     "status": "exported",
                     "sha256": "b" * 64,
                     "file": f"screenshots/{key}.png",
                 }
-                for key, phase in phases.items()
+                for key, (phase, role, version, pid) in phases.items()
             },
         }
+
+    def test_intel_window_evidence_is_not_a_language_pass(self) -> None:
+        report = self.ready()
+        report["window_evidence"] = self.window_evidence()
         summary = self.render(report, arch="x86_64")
-        self.assertIn("exported=4/4", summary)
+        self.assertIn("exported=6/6", summary)
         self.assertIn("Artifact existence is not a language pass", summary)
-        for key, phase in phases.items():
-            self.assertIn(f"{key}: phase={phase} exported", summary)
-        self.assertIn("not a language pass", summary)
+        for key, record in report["window_evidence"]["windows"].items():
+            self.assertIn(
+                f"{key}: mode={record['mode']} role={record['role']} "
+                f"phase={record['phase']} version={record['version']} "
+                f"pid={record['pid']} exported sha256={record['sha256']}",
+                summary,
+            )
+        self.assertIn("manual_overlay_old_bootstrap", summary)
+        self.assertIn("manual_overlay_new_apply", summary)
 
         report["window_evidence"]["windows"]["failure_restored_old"] = {
             "phase": "fail",
@@ -356,12 +379,18 @@ class SignedArchiveSummaryTests(unittest.TestCase):
             "reason": "no PID-bound capture",
         }
         summary = self.render(report, arch="x86_64")
-        self.assertIn("exported=3/4", summary)
+        self.assertIn("exported=5/6", summary)
         self.assertIn("failure_restored_old: missing", summary)
+
+        report["window_evidence"]["windows"]["success_new_apply"]["mode"] = "wrong"
+        summary = self.render(report, arch="x86_64")
+        self.assertIn("success_new_apply: not proven: incomplete phase record",
+                      summary)
+        self.assertIn("exported=4/6", summary)
 
         report.pop("window_evidence")
         summary = self.render(report, arch="x86_64")
-        self.assertIn("not proven: the four exported phase records", summary)
+        self.assertIn("not proven: the six exported phase records", summary)
 
     def test_an_unproven_ocr_phase_is_reported_without_a_lane_pass(self) -> None:
         report = self.ready()
