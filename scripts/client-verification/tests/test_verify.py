@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -469,6 +470,78 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("ConvertFrom-Json", self.text)
         self.assertNotIn('doc.get("slice")', self.text)
         self.assertNotIn('"rows" in top', self.text)
+
+
+C_PHASES = {
+    "build": "compile_preflight compile compile_verify".split(),
+    "install": (
+        "install_preflight npm_view_version npm_view_tarball npm_install "
+        "artifact_resolve install_verify"
+    ).split(),
+    "sandbox": "sandbox_preflight canary_compile sandbox_controls".split(),
+    "proof": (
+        "proof_preflight reset fixture_ready configure configure_verify profile "
+        "run_version_launch run_version version_verify "
+        "run_first_launch run_first first_verify "
+        "run_restarted_launch run_restarted restarted_verify"
+    ).split(),
+    "undo": "undo undo_verify".split(),
+}
+
+
+class OfficialClientAcceptanceLedgerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        workflow = (
+            REPO_ROOT / ".github" / "workflows" / "desktop-official-client-acceptance.yml"
+        ).read_text(encoding="utf-8")
+        summary = workflow.split("name: Report official client outcomes", 1)[1]
+        code = summary.split("<<'PY'\n", 1)[1].split("\n          PY\n", 1)[0]
+        self.code = textwrap.dedent(code)
+
+    def _write(self, root: Path, parts: dict[str, list[str]]) -> None:
+        for part, phases in parts.items():
+            rows = "".join(f"{name}\t0\n" for name in phases)
+            (root / f"c-{part}.steps").write_text(rows, encoding="ascii")
+
+    def _run(self, root: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", self.code, str(root)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_partial_proof_ledger_fails_closed(self) -> None:
+        # The #108 regression stopped after fixture_ready: configure never ran,
+        # the undo ledger was absent, and the old inline checker exited zero.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parts = {name: C_PHASES[name] for name in ("build", "install", "sandbox")}
+            proof = C_PHASES["proof"]
+            parts["proof"] = proof[: proof.index("configure")]
+            self._write(root, parts)
+            result = self._run(root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("| `configure` | not executed | — | — |", result.stdout)
+        self.assertIn("proof: configure was not executed", result.stdout)
+        self.assertIn("undo: undo was not executed", result.stdout)
+
+    def test_complete_proof_ledger_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write(root, C_PHASES)
+            result = self._run(root)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("| `undo_verify` | pass | 0 | — |", result.stdout)
+
+    def test_run_step_binds_the_exported_client_name(self) -> None:
+        workflow = (
+            REPO_ROOT / ".github" / "workflows" / "desktop-official-client-acceptance.yml"
+        ).read_text(encoding="utf-8")
+        block = workflow.split("- name: Run the official client proof", 1)[1]
+        block = block.split("- name: Undo and verify the synthetic configuration", 1)[0]
+        self.assertIn('client="$CLIENT"', block)
+        self.assertIn('configure --client "$client"', block)
 
 
 class ManualMatrixTests(unittest.TestCase):
