@@ -42,11 +42,15 @@ The opt-in single-version contract (``schema``
 Each ``<arch>/source-manifest.json`` records ``repository``, a tag-or-main
 ``ref`` (``refs/heads/main`` or ``refs/tags/...``), the dispatched ``sha``,
 the reviewed ``version``, the target ``arch``, the native producer ``run``
-(``id``/``attempt``/``arch``), a successful hosted native ``producer`` record
-(``hosted``/``native``/``conclusion``/``arch``), the secret-free ``build``
-facts, and the ``app`` executable/tree digests. Both target records must agree
-on repository, ref, SHA, origin main and version; each app executable is a thin
-Mach-O for its own target and its digest, size and tree are re-checked here.
+(``id``/``attempt``/``arch``), the producer's own hosted native facts
+(``hosted``/``native``/``arch``), the secret-free ``build`` provenance
+(``origin_main``/``secret_free``), and the ``app`` executable/tree digests.
+There is no pair digest on this contract: a first release has no old version.
+Both target records must agree on repository, ref, SHA, origin main and
+version; each app executable is a thin Mach-O for its own target and its
+digest, size and tree are re-checked here. Whether the producer job and its
+uploaded artifact actually succeeded is not self-asserted here; the workflow
+proves that downstream through its job/artifact API.
 """
 
 from __future__ import annotations
@@ -92,7 +96,8 @@ SINGLE_MANIFEST_NAME = "source-manifest.json"
 SINGLE_APP_NAME = "Alloto.app"
 SINGLE_REF_MAIN = "refs/heads/main"
 SINGLE_REF_TAG = re.compile(r"refs/tags/[A-Za-z0-9_][A-Za-z0-9._/+-]{0,127}")
-SINGLE_PRODUCER_KEYS = frozenset({"hosted", "native", "conclusion", "arch"})
+SINGLE_PRODUCER_KEYS = frozenset({"hosted", "native", "arch"})
+SINGLE_BUILD_KEYS = frozenset({"origin_main", "secret_free"})
 SINGLE_APP_KEYS = frozenset({
     "bundle_identifier",
     "executable",
@@ -509,8 +514,6 @@ def validate_single_source_manifest(data: dict, app_root: Path, *,
     producer = mapping(data.get("producer"), "single source producer")
     if set(producer) != SINGLE_PRODUCER_KEYS:
         fail(f"single source producer must name exactly {sorted(SINGLE_PRODUCER_KEYS)!r}")
-    if producer.get("conclusion") != "success":
-        fail("the native producer attempt did not conclude successfully")
     for key in ("hosted", "native"):
         if producer.get(key) is not True:
             fail(f"the native producer attempt does not prove {key}")
@@ -518,9 +521,10 @@ def validate_single_source_manifest(data: dict, app_root: Path, *,
         fail("the native producer architecture does not match the target arch")
 
     build = mapping(data.get("build"), "single source build")
+    if set(build) != SINGLE_BUILD_KEYS:
+        fail(f"single source build must name exactly {sorted(SINGLE_BUILD_KEYS)!r}")
     if build.get("secret_free") is not True:
         fail("the single source build is not proven secret-free")
-    digest_value(build, "source_pair_manifest_sha256", "single source build")
     commit_value(build, "origin_main", "single source build")
 
     app = mapping(data.get("app"), "single source app")

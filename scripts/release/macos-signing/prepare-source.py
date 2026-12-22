@@ -16,6 +16,24 @@ The build workflow then runs the sibling ``prebuilt_tools.py manifest`` on the
 fixed names. A sign job carries that whole directory and passes the original
 manifest; it never regenerates trust from the downloaded bytes.
 
+The opt-in single-version mode stages a first formal release, which has no old
+version and therefore no pair:
+
+    prepare-source.py --single-version VERSION --app APP \
+        --arch {arm64|x86_64} --out DIR
+
+It requires a positive GitHub-hosted native macOS runner whose ``RUNNER_ARCH``
+and native machine both equal ``--arch``, the event tag-or-main ``GITHUB_REF``
+and full ``GITHUB_SHA``, and the event numeric run id/attempt (no overrides).
+``APP`` must be that hosted run's existing unpacked, unsigned (or linker-ad-hoc)
+thin ``APP`` Mach-O bundle at ``VERSION``; the producer re-verifies it with the
+same shipped-tool checks the sealer applies. It then stages exactly
+``DIR/Alloto.app`` and ``DIR/source-manifest.json`` under the
+``alloto-macos-signing-source-single/v1`` contract, with genuine executable and
+tree digests and ``build.origin_main`` set to the dispatched origin-main release
+commit. There is no pair digest and no self-claimed job/artifact success: the
+workflow proves job and upload success downstream through its job/artifact API.
+
 Two distinct regular trusted sources are built by the tracked
 ``scripts/upgrade-tests/macos-overlay/build_pair.py`` in an isolated,
 secret-free context (its own ``HOME``/``TMPDIR``, no cargo signer, no
@@ -33,6 +51,7 @@ for a caller that stages them explicitly.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import plistlib
@@ -52,6 +71,7 @@ OCR_SOURCE = (REPO_ROOT / "scripts" / "upgrade-tests" / "macos-overlay"
 
 sys.path.insert(0, str(HERE))
 import signing_contract as contract  # noqa: E402
+import seal as sealer  # noqa: E402
 
 PAIR_KIND = "alloto-macos-overlay-inputs"
 PAIR_SCHEMA = 1
@@ -411,6 +431,147 @@ def assemble(pair: dict, inputs: dict, output: Path, run_id: str,
 
 
 # --------------------------------------------------------------------------- #
+# Opt-in single-version producer (first formal release, no pair)
+# --------------------------------------------------------------------------- #
+def require_native_hosted(environ: dict, arch: str) -> str:
+    """Reuse the sealer's positive hosted-proof for the requested target."""
+    if arch not in contract.ARCHES:
+        fail(f"--arch must be one of {sorted(contract.ARCHES)!r}")
+    hosted = sealer.hosted_platform(environ)
+    if hosted["arch"] != arch:
+        fail("the requested --arch does not match the native hosted runner")
+    return hosted["runner_arch"]
+
+
+def single_event(environ: dict) -> dict[str, str]:
+    """Bind the producer identity to the event's tag-or-main ref and SHA."""
+    ref = environ.get("GITHUB_REF") or ""
+    if ref != contract.SINGLE_REF_MAIN and contract.SINGLE_REF_TAG.fullmatch(ref) is None:
+        fail("GITHUB_REF must be refs/heads/main or a refs/tags/ tag ref")
+    sha = environ.get("GITHUB_SHA") or ""
+    if contract.COMMIT_RE.fullmatch(sha) is None:
+        fail("GITHUB_SHA must be a full commit SHA")
+    return {"ref": ref, "sha": sha}
+
+
+def verify_single_app(app: Path, version: str, arch: str, environ: dict) -> Path:
+    """Verify the existing unpacked unsigned thin app before staging anything."""
+    app = contract.require_directory(Path(app), "--app")
+    contents = contract.require_directory(app / "Contents", "app Contents")
+    macos = contract.require_directory(contents / "MacOS", "app MacOS")
+    executable = contract.require_regular_file(macos / contract.EXECUTABLE_NAME,
+                                               "app executable")
+    if not os.access(executable, os.X_OK) or executable.stat().st_size == 0:
+        fail("the app executable is empty or not owner-executable")
+    try:
+        with (contents / "Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+    except (OSError, plistlib.InvalidFileException) as exc:
+        fail(f"the app Info.plist is unreadable: {exc}")
+    if info.get("CFBundleIdentifier") != contract.APP_IDENTIFIER:
+        fail(f"CFBundleIdentifier is not {contract.APP_IDENTIFIER!r}")
+    if info.get("CFBundleExecutable") != contract.EXECUTABLE_NAME:
+        fail(f"CFBundleExecutable is not {contract.EXECUTABLE_NAME!r}")
+    if info.get("CFBundleShortVersionString") != version:
+        fail(f"CFBundleShortVersionString is not {version!r}")
+    if info.get("LSMinimumSystemVersion") != "12.0":
+        fail("LSMinimumSystemVersion is not '12.0'")
+    # Same shipped-tool input checks the sealer applies before reading a secret.
+    runner = sealer.Runner(sealer.Logger(stream=io.StringIO()),
+                           sealer.build_child_env(environ))
+    sealer.verify_regular_executable(runner, executable, arch, "single app executable")
+    sealer.check_signature_status(runner, app, "single app bundle")
+    return executable
+
+
+def single_app_record(app: Path, arch: str) -> dict:
+    """Genuine executable and tree digests of the staged thin app."""
+    executable = contract.require_regular_file(
+        app / "Contents" / "MacOS" / contract.EXECUTABLE_NAME, "staged app executable")
+    tree = contract.tree_digest(app)
+    return {
+        "bundle_identifier": contract.APP_IDENTIFIER,
+        "executable": f"{contract.SINGLE_APP_NAME}/{contract.EXECUTABLE_REL}",
+        "architectures": arch,
+        "executable_sha256": contract.digest_file(executable),
+        "executable_bytes": executable.stat().st_size,
+        "tree_sha256": tree["sha256"],
+        "tree_bytes": tree["bytes"],
+    }
+
+
+def stage_single(version: str, app: Path, arch: str, out: Path, environ: dict,
+                 run_id: str, run_attempt: str) -> dict:
+    """Stage exactly ``DIR/{Alloto.app,source-manifest.json}`` for one target."""
+    contract.semver_key(version)
+    require_native_hosted(environ, arch)
+    event = single_event(environ)
+    if contract.RUN_MARKER_RE.fullmatch(run_id or "") is None:
+        fail("the event run id must be an exact numeric identifier")
+    if contract.RUN_MARKER_RE.fullmatch(run_attempt or "") is None:
+        fail("the event run attempt must be an exact numeric identifier")
+
+    out = Path(out)
+    if out.exists() or out.is_symlink():
+        fail(f"--out must not exist yet: {out}")
+
+    app = contract.require_directory(Path(app), "--app")
+    contract.iter_tree_files(app)  # rejects symlinks/specials before copying
+    input_executable = verify_single_app(app, version, arch, environ)
+    input_digest = contract.digest_file(input_executable)
+    input_tree = contract.tree_digest(app)
+
+    try:
+        out.mkdir(mode=0o700, parents=True, exist_ok=False)
+        staged = out / contract.SINGLE_APP_NAME
+        shutil.copytree(app, staged, symlinks=False)
+        staged_executable = staged / "Contents" / "MacOS" / contract.EXECUTABLE_NAME
+        if contract.digest_file(staged_executable) != input_digest:
+            fail("the staged app executable digest changed during the copy")
+        staged_tree = contract.tree_digest(staged)
+        if (staged_tree["sha256"], staged_tree["bytes"]) != (
+                input_tree["sha256"], input_tree["bytes"]):
+            fail("the staged app tree digest changed during the copy")
+        manifest = {
+            "schema": contract.SINGLE_SCHEMA,
+            "kind": contract.SINGLE_KIND,
+            "regular": True,
+            "test_endpoint": False,
+            "repository": contract.REPOSITORY,
+            "ref": event["ref"],
+            "sha": event["sha"],
+            "version": version,
+            "arch": arch,
+            "run": {"id": run_id, "attempt": run_attempt, "arch": arch},
+            "producer": {"hosted": True, "native": True, "arch": arch},
+            # The dispatched origin-main release commit; never a pair digest.
+            "build": {"origin_main": event["sha"], "secret_free": True},
+            "app": single_app_record(staged, arch),
+            "non_claims": [
+                "Unsigned single-version output only; no package was signed, "
+                "notarized, or stapled.",
+                "No package was installed, mounted, or launched; nothing is uploaded here.",
+                "Job and artifact success is proven downstream by the workflow's "
+                "job/artifact API, not by this manifest.",
+            ],
+        }
+        contract.validate_single_source_manifest(manifest, out)
+        manifest_path = out / contract.SINGLE_MANIFEST_NAME
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                                 encoding="utf-8")
+        os.chmod(manifest_path, 0o600)
+        observed = {entry.name for entry in os.scandir(out)}
+        expected = {contract.SINGLE_APP_NAME, contract.SINGLE_MANIFEST_NAME}
+        if observed != expected:
+            fail(f"the staged directory must contain exactly {sorted(expected)!r}")
+    except BaseException:
+        if out.exists() and not out.is_symlink():
+            shutil.rmtree(out, ignore_errors=True)
+        raise
+    return manifest
+
+
+# --------------------------------------------------------------------------- #
 # Build via the tracked pair builder
 # --------------------------------------------------------------------------- #
 def run_build_pair(args: argparse.Namespace, work: Path) -> Path:
@@ -498,6 +659,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="legacy alias for --rust-test")
     parser.add_argument("--window-id", type=Path)
     parser.add_argument("--window-foreground", type=Path)
+    parser.add_argument("--single-version", metavar="VERSION",
+                        help="opt-in single-version mode: stage DIR/{Alloto.app,"
+                             "source-manifest.json} for a first formal release")
+    parser.add_argument("--app", type=Path,
+                        help="existing unpacked unsigned thin Alloto.app "
+                             "(single-version only)")
+    parser.add_argument("--out", type=Path,
+                        help="new DIR for the single-version app and manifest")
     parser.add_argument("--plan", action="store_true", help="print the plan and write nothing")
     parser.add_argument("--verify-source", type=Path,
                         help="validate an existing source artifact and exit")
@@ -511,9 +680,52 @@ def _run_marker(value: str | None, environ_name: str, flag: str) -> str:
     return resolved
 
 
+PAIR_ONLY_OPTIONS = (
+    "output", "pair", "work", "cargo_packager_bin", "old_commit", "old_version",
+    "new_commit", "new_version", "bins_dir", "probe_old", "probe_new",
+    "keychain_probe_source", "rust_test", "archive_facts_test", "window_id",
+    "window_foreground",
+)
+
+
+def _event_marker(environ: dict, name: str) -> str:
+    value = environ.get(name) or ""
+    if contract.RUN_MARKER_RE.fullmatch(value) is None:
+        fail(f"the event environment must carry an exact numeric {name}")
+    return value
+
+
+def run_single(args: argparse.Namespace) -> int:
+    pairs = [flag for flag in PAIR_ONLY_OPTIONS if getattr(args, flag) is not None]
+    if pairs:
+        fail("--single-version does not accept "
+             + ", ".join(f"--{flag.replace('_', '-')}" for flag in pairs))
+    if args.plan or args.verify_source is not None:
+        fail("--plan and --verify-source apply to the paired mode only")
+    if args.run_id is not None or args.run_attempt is not None:
+        fail("--run-id/--run-attempt are pair-mode overrides; the single-version "
+             "identity comes from the event environment")
+    if args.app is None or args.arch is None or args.out is None:
+        fail("--single-version requires --app, --arch, and --out")
+    environ = dict(os.environ)
+    assert_secret_free(environ)
+    manifest = stage_single(
+        args.single_version, args.app, args.arch, args.out, environ,
+        _event_marker(environ, "GITHUB_RUN_ID"),
+        _event_marker(environ, "GITHUB_RUN_ATTEMPT"),
+    )
+    print(f"source manifest {args.out / contract.SINGLE_MANIFEST_NAME}")
+    print(f"{manifest['arch']} {manifest['version']} @ {manifest['sha']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
+        if args.single_version is not None:
+            return run_single(args)
+        if args.out is not None or args.app is not None:
+            fail("--out and --app are only valid with --single-version")
         if args.verify_source is not None:
             data = contract.load_source(args.verify_source)
             print_verify(data)

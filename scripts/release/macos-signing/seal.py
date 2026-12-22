@@ -1041,7 +1041,7 @@ def execute_single(version: str, source_root: Path, out: Path, scratch: Path) ->
     if directory_within(out.parent, source_root) or directory_within(scratch.parent, source_root):
         raise contract.GuardError("--out and --scratch must not be inside --source")
     # Both records, both app trees, both digests, the tag-or-main ref/SHA and the
-    # successful native producer attempt are checked before any secret/env read.
+    # recorded hosted native producer identity are checked before any secret read.
     source = contract.load_single_version(source_root, version)
     binding = bind_single_version(environ, source, version)
 
@@ -1140,7 +1140,6 @@ def execute_single(version: str, source_root: Path, out: Path, scratch: Path) ->
                     "producer": {
                         "hosted": record["producer"]["hosted"],
                         "native": record["producer"]["native"],
-                        "conclusion": record["producer"]["conclusion"],
                         "arch": record["producer"]["arch"],
                     },
                 },

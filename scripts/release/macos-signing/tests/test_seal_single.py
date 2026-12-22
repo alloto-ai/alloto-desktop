@@ -136,12 +136,16 @@ class SingleContractTests(unittest.TestCase):
             "run id": lambda record: record["run"].update(id="run-1"),
             "run attempt": lambda record: record["run"].update(attempt="0x1"),
             "producer keys": lambda record: record["producer"].pop("native"),
-            "producer conclusion": lambda record: record["producer"].update(conclusion="failure"),
+            "producer success claim": lambda record: record["producer"].update(
+                conclusion="success"),
             "producer native": lambda record: record["producer"].update(native=False),
             "producer hosted": lambda record: record["producer"].update(hosted=False),
             "producer arch": lambda record: record["producer"].update(arch="x86_64"),
             "secret build": lambda record: record["build"].update(secret_free=False),
             "origin main": lambda record: record["build"].update(origin_main="main"),
+            "pair digest": lambda record: record["build"].update(
+                source_pair_manifest_sha256="0" * 64),
+            "build keys": lambda record: record["build"].pop("secret_free"),
             "app keys": lambda record: record["app"].pop("tree_bytes"),
             "bundle id": lambda record: record["app"].update(bundle_identifier="x"),
             "executable path": lambda record: record["app"].update(executable="Alloto.app/x"),

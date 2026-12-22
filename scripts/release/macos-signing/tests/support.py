@@ -171,8 +171,7 @@ def single_record(target: Path, arch: str, version: str, *, ref: str = "refs/tag
         "version": version,
         "arch": arch,
         "run": {"id": run_id, "attempt": attempt, "arch": arch},
-        "producer": {"hosted": True, "native": True, "conclusion": "success",
-                     "arch": arch},
+        "producer": {"hosted": True, "native": True, "arch": arch},
         "app": {
             "bundle_identifier": contract.APP_IDENTIFIER,
             "executable": f"{contract.SINGLE_APP_NAME}/{contract.EXECUTABLE_REL}",
@@ -182,8 +181,7 @@ def single_record(target: Path, arch: str, version: str, *, ref: str = "refs/tag
             "tree_sha256": tree["sha256"],
             "tree_bytes": tree["bytes"],
         },
-        "build": {"source_pair_manifest_sha256": "0" * 64,
-                  "origin_main": ORIGIN_MAIN, "secret_free": True},
+        "build": {"origin_main": ORIGIN_MAIN, "secret_free": True},
         "non_claims": ["inert fixture"],
     }
 
