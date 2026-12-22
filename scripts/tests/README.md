@@ -95,6 +95,49 @@ workflow or verification script is added. A compile is not a result: only the
 executed commands and their exit statuses are recorded. The smoke fails closed
 when the reviewed B write gates are not open in the built revision.
 
+## Manual ARM64 post-upgrade undo trial
+
+`.github/workflows/desktop-post-upgrade-undo.yml` is a separate manual-only
+`workflow_dispatch` on a standard hosted `macos-15` runner. It is not part of
+`ci.yml`, `ci-gate`, or any automatic trigger. Dispatch it from `main` with two
+distinct full lowercase 64-hex reviewed SHAs: `reviewed_old_sha` must be the
+pinned `e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0`
+trial baseline, and `reviewed_new_sha` must equal the main dispatch
+`GITHUB_SHA`. Both commits must carry the two open setup write gates; the old
+must be an ancestor of the successor.
+
+`scripts/tests/post_upgrade_undo_trial.py` snapshots both commits with
+`git archive` under one private, canonical `RUNNER_TEMP/alloto-installed-smoke-`
+child. The old snapshot stays version `0.1.0`; the new snapshot is patched to
+`0.1.1` only inside its temporary copy. It then builds one real unsigned
+`scripts/release/package-macos.sh --test-endpoint` DMG per snapshot, mounts each
+DMG, checks the bundle version and executable SHA-256, and copies `Alloto.app`
+with `ditto --noclone` to the same scratch install path. Only the installed
+executable is run.
+
+The fixture reuses the #98 layout: synthetic `HOME`/`CFFIXED_USER_HOME`,
+`TMPDIR`, and the four XDG roots under the private root, native `.claude` and
+`.codex` files, a controlled `PATH`, and the #74 loopback server. The old
+installed CLI configures both Claude Code and Codex. The trial requires a v2
+configure journal (staged and written begins plus commit), one applied record
+per client, private baselines, and the original Codex auth bytes in a `0600`
+backup. It appends non-managed Claude editor/note and Codex sandbox edits,
+installs the successor over the same `Alloto.app` path, re-checks the journal
+and backup identity, and runs the successor's installed `undo --all`.
+
+Success requires two `not_configured` rows, the old configure records archived
+in `history`, every old journal line retained, no active records, both managed
+fields removed, the later user edits preserved, and the original Codex auth
+bytes restored at `0600`. The read-only `status` command is not used: it cannot
+prove that the successor recognized the old journal. The trial reports only the
+commands that actually ran and claims no GUI, Settings, Key, Intel, Windows,
+signed-build, release, or updater behavior. No real client configuration,
+credential, keychain item, production endpoint, signing identity, environment
+approval, upload, or deployment is used. Local verification is inert:
+`python3 -B scripts/tests/test_post_upgrade_undo_trial.py`,
+`actionlint .github/workflows/desktop-post-upgrade-undo.yml`, and
+`git diff --check`.
+
 ## Obsolete and dormant paths (retained, not run)
 
 These belong to the withdrawn offline/Tart/trusted-pins line. They are kept in
