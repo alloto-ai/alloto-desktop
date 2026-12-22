@@ -48,7 +48,7 @@
 # explicit `test-endpoint` feature, starts the same private #74 fixture on the
 # fixed literal loopback port, seeds one owned synthetic root under the system
 # temporary directory, and launches the ordinary window with
-# `--manual-synthetic-home R`. The person copies the printed temporary fixture
+# `--manual-synthetic-home R`. The person copies the printed public fixture
 # key and clicks Paste -> Test key -> Clients -> select Claude Code and Codex ->
 # Configure selected -> Undo (wait for the UI result) -> close the window
 # normally. The script never touches the clipboard or closes the window on
@@ -79,6 +79,8 @@ TEST_ENDPOINT_MARKER=ALLOTO_TEST_ENDPOINT_PORT
 # `MANUAL_WINDOW_PORT` in crates/alloto-desktop/src/ui/ordinary.rs; the local
 # lane reads that constant from the checked source before it starts the fixture.
 LOCAL_WINDOW_PORT=47654
+# Public synthetic input for this lane only, never a real credential.
+LOCAL_WINDOW_PUBLIC_KEY=alloto-public-manual-window-fixture-not-a-credential
 MANUAL_HOME_ARG=--manual-synthetic-home
 # After Configure is proven, the user clicks Undo and closes the window; the
 # lane waits this long for that normal exit before failing (cleanup only then).
@@ -145,9 +147,9 @@ Modes:
             private synthetic root (Claude settings, Codex config and auth,
             two discovery stubs), and launches the ordinary window with
             --manual-synthetic-home. It never touches the clipboard: it prints
-            only the temporary fixture key for you to copy. The window refuses
-            every key other than the exact fixture key recorded in the private
-            root before any request or store. You click Paste -> Test key ->
+            only the public fixture key for you to copy. The window refuses
+            other pasted keys without retaining them and only uses the pinned
+            fixture key. You click Paste -> Test key ->
             Clients -> tick Claude Code and Codex -> Configure selected ->
             wait for the check -> Undo (wait for the UI Undo result) -> close
             the window normally. The script waits for the authenticated Models
@@ -897,15 +899,15 @@ print(x, y, width, height)
 }
 
 # Start the private #74 loopback fixture. It binds only 127.0.0.1 on an
-# ephemeral port, publishes its fixed synthetic key/model to a private file,
+# ephemeral port unless pinned by the caller, publishes its fixed synthetic key/model to a private file,
 # and writes input-free request evidence when asked to stop. The key is never
 # printed and never reaches the application's environment or argv.
 start_loopback_fixture() {
-  local repo_root=$1 root=$2 port=${3:-0}
+  local repo_root=$1 root=$2 port=${3:-0} lane=${4:-hosted}
   local config="$root/loopback-fixture.json" evidence="$root/loopback-evidence.json"
   local stop="$root/loopback-stop"
   : >"$evidence"
-  "$PYTHON" -I -B - "$repo_root" "$config" "$evidence" "$stop" "$port" <<'PY' &
+  "$PYTHON" -I -B - "$repo_root" "$config" "$evidence" "$stop" "$port" "$lane" <<'PY' &
 import json
 import os
 import signal
@@ -913,9 +915,9 @@ import socketserver
 import sys
 import time
 
-repo, config_path, evidence_path, stop_path, port = sys.argv[1:6]
+repo, config_path, evidence_path, stop_path, port, lane = sys.argv[1:7]
 sys.path.insert(0, os.path.join(repo, "scripts", "client-verification"))
-from loopback_server import LoopbackServer
+from loopback_server import LoopbackServer, ManualWindowServer
 
 
 class FixtureServer(LoopbackServer):
@@ -935,7 +937,7 @@ class FixtureServer(LoopbackServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
-server = FixtureServer(int(port)).start()
+server = (ManualWindowServer if lane == "manual" else FixtureServer)(int(port)).start()
 finished = False
 
 
@@ -1732,11 +1734,11 @@ TOML
 #   probe-configured / probe-restored are non-waiting modes for offline tests.
 # The Codex TOML is parsed with the standard tomllib, so a nested counterfeit
 # `openai_base_url`/`model` or a missing preserved `[model_providers.keep]` key
-# fails. The expected key is read from the private fixture record inside the
-# validated root, never from argv, and is never printed.
+# fails. Managed credentials must match the pinned public fixture key, not a
+# value read from the run root.
 local_monitor() {
   local mode=$1 home=$2 origin=$3 model=$4 evidence=$5 originals=$6 pid=$7
-  "$PYTHON" -I -B - "$home" "$origin" "$model" "$evidence" "$originals" "$pid" "$mode" <<'PY'
+  "$PYTHON" -I -B - "$home" "$origin" "$model" "$evidence" "$originals" "$pid" "$mode" "$LOCAL_WINDOW_PUBLIC_KEY" <<'PY'
 import json
 import os
 import stat
@@ -1744,14 +1746,13 @@ import sys
 import time
 import tomllib
 
-home, origin, model, evidence_path, originals, pid, mode = sys.argv[1:8]
+home, origin, model, evidence_path, originals, pid, mode, key = sys.argv[1:9]
 settings = os.path.join(home, ".claude", "settings.json")
 codex_config = os.path.join(home, ".codex", "config.toml")
 codex_auth = os.path.join(home, ".codex", "auth.json")
 original_settings = os.path.join(originals, "claude-settings.json")
 original_config = os.path.join(originals, "codex-config.toml")
 original_auth = os.path.join(originals, "codex-auth.json")
-fixture_config = os.path.join(os.path.dirname(evidence_path), "loopback-fixture.json")
 MODEL_TIMEOUT = 900
 CONFIGURE_TIMEOUT = 900
 
@@ -1771,20 +1772,6 @@ def private(path):
         return stat.S_IMODE(os.stat(path).st_mode) == 0o600
     except OSError:
         return False
-
-
-def load_fixture_key():
-    try:
-        with open(fixture_config, encoding="utf-8") as stream:
-            key = json.load(stream)["api_key"]
-    except (OSError, ValueError, KeyError, TypeError):
-        raise SystemExit("FAIL: the private fixture record has no usable key")
-    if not isinstance(key, str) or not key or len(key) > 512:
-        raise SystemExit("FAIL: the private fixture record has no usable key")
-    return key
-
-
-key = load_fixture_key()
 
 
 def same_bytes(current, original):
@@ -1968,7 +1955,7 @@ run_local_window_setup() {
   require_manual_window_marker "$binary" "$config_listing" ||
     fail "the given executable does not expose the manual opt-in"
 
-  start_loopback_fixture "$repo_root" "$root" "$LOCAL_WINDOW_PORT" ||
+  start_loopback_fixture "$repo_root" "$root" "$LOCAL_WINDOW_PORT" manual ||
     fail "the private #74 fixture did not start on 127.0.0.1:$LOCAL_WINDOW_PORT"
   origin=$(read_fixture_field "$root/loopback-fixture.json" anthropic_base_url) ||
     fail "the fixture origin is unavailable"
@@ -1977,9 +1964,11 @@ run_local_window_setup() {
     fail "the fixture did not publish the fixed literal loopback origin"
   key=$(read_fixture_field "$root/loopback-fixture.json" api_key) ||
     fail "the fixture key is unavailable"
+  [ "$key" = "$LOCAL_WINDOW_PUBLIC_KEY" ] ||
+    fail "the fixture did not publish the pinned public manual key"
   model=$(read_fixture_field "$root/loopback-fixture.json" model) ||
     fail "the fixture model is unavailable"
-  [ -n "$key" ] && [ -n "$model" ] || fail "the fixture configuration is incomplete"
+  [ -n "$model" ] || fail "the fixture configuration is incomplete"
 
   local -a launch_env
   launch_env=(
@@ -1995,10 +1984,8 @@ run_local_window_setup() {
     "RUNNER_TEMP=$parent"
   )
   echo "Launching the built ordinary window with the clean synthetic environment"
-  # The clipboard is never overwritten. Print only the fixture's temporary
-  # key; the manual validator accepts no other key, so a real key pasted by
-  # mistake is refused before any request or store and is never logged.
-  printf '\nTemporary fixture key (copy it before clicking Paste):\n%s\n\n' "$key"
+  # The clipboard is never overwritten; the app won't retain a different paste.
+  printf '\nPublic fixture key (copy it before clicking Paste):\n%s\n\n' "$LOCAL_WINDOW_PUBLIC_KEY"
   (
     exec env -i "${launch_env[@]}" "$binary" "$MANUAL_HOME_ARG" "$root"
   ) >"$out_log" 2>"$err_log" &
@@ -2010,7 +1997,7 @@ run_local_window_setup() {
   cat <<EOF
 
 The ordinary window is open. In this order, using the visible buttons:
-  1. Copy the temporary fixture key printed above, then click Paste
+  1. Copy the public fixture key printed above, then click Paste
   2. Test key         (wait until the key is accepted)
   3. Clients
   4. tick Claude Code and Codex

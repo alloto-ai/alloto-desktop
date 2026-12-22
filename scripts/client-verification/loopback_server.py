@@ -485,7 +485,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         return (
             separator == " "
             and scheme.lower() == "bearer"
-            and hmac.compare_digest(token, TEST_API_KEY)
+            and hmac.compare_digest(token, self.server.api_key)
         )
 
     def _read_body(self, method: str, path: str) -> bytes | None:
@@ -658,6 +658,7 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
     """A loopback-only fixture server with in-memory, input-free evidence."""
 
     daemon_threads = True
+    api_key = TEST_API_KEY
 
     def server_bind(self) -> None:
         # `http.server.HTTPServer.server_bind` resolves the bound address with
@@ -703,7 +704,7 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
             "url": self.origin,
             "anthropic_base_url": self.origin,
             "openai_base_url": self.origin + "/v1",
-            "api_key": TEST_API_KEY,
+            "api_key": self.api_key,
             "model": TEST_MODEL,
             "output": TEST_OUTPUT_TEXT,
             "loopback_only": True,
@@ -767,6 +768,12 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
         self._thread.join(timeout=5)
         self.server_close()
         self._thread = None
+
+
+class ManualWindowServer(LoopbackServer):
+    """The manual window fixture only; this public input is not a credential."""
+
+    api_key = "alloto-public-manual-window-fixture-not-a-credential"
 
 
 def main() -> int:

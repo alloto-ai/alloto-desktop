@@ -259,12 +259,13 @@ for candidate in "$local_temp"/alloto-installed-smoke-*; do
   manual_root=$candidate
 done
 [ -n "$manual_root" ] || fail "the manual lane left no synthetic root"
-lane_key=$(read_fixture_field "$manual_root/loopback-fixture.json" api_key)
-[ -n "$lane_key" ] || fail "the fixture did not publish a key for the manual lane"
-grep -qF 'Temporary fixture key (copy it before clicking Paste):' "$work/manual-lane.txt" ||
-  fail "the manual lane did not print the temporary fixture key instruction"
+lane_key=alloto-public-manual-window-fixture-not-a-credential
+[ "$(read_fixture_field "$manual_root/loopback-fixture.json" api_key)" = "$lane_key" ] ||
+  fail "the fixture did not publish the pinned key for the manual lane"
+grep -qF 'Public fixture key (copy it before clicking Paste):' "$work/manual-lane.txt" ||
+  fail "the manual lane did not print the public fixture key instruction"
 grep -qF "$lane_key" "$work/manual-lane.txt" ||
-  fail "the manual lane did not print the temporary fixture key"
+  fail "the manual lane did not print the public fixture key"
 [ "$(wc -l <"$manual_root/home/launch-argv.txt" | tr -d ' ')" = "2" ] ||
   fail "the manual lane passed more than the opt-in and the root to the app"
 if grep -qF "$lane_key" "$manual_root/home/launch-argv.txt"; then

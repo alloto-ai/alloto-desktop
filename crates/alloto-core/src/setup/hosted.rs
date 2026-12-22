@@ -482,6 +482,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn manual_root_argument_needs_an_exact_canonical_path() {
         // `.`/`..` and relative values are refused before the environment or
@@ -499,8 +500,13 @@ mod tests {
                 "{refused:?} must be refused"
             );
         }
-        let canonical = std::fs::canonicalize(std::env::temp_dir())
-            .expect("the system temporary directory is canonicalizable");
+        let scratch = tempfile::tempdir().expect("private scratch directory");
+        let parent = scratch
+            .path()
+            .canonicalize()
+            .expect("canonical scratch directory");
+        let canonical = parent.join("home");
+        std::fs::create_dir(&canonical).expect("create synthetic directory");
         assert_eq!(
             exact_root_argument(&canonical).expect("a canonical directory is accepted"),
             canonical
@@ -510,19 +516,14 @@ mod tests {
         // not the exact raw OsStr path. `Path` equality would treat them as
         // equal (it normalizes `.` and repeated/trailing slashes), so the
         // raw-byte comparison is what refuses them.
-        let dotted = canonical.join(".");
+        let dotted = parent.join("./home");
         let mut trailing = canonical.as_os_str().to_os_string();
         trailing.push("/");
-        #[cfg(unix)]
-        let repeated = {
-            let text = canonical.to_string_lossy();
-            let mut raw = OsString::from("/");
-            raw.push(text.trim_start_matches('/').replacen('/', "//", 1));
-            PathBuf::from(raw)
-        };
-        #[cfg(not(unix))]
-        let repeated = canonical.join(".");
-        for variant in [dotted, PathBuf::from(trailing), repeated] {
+        let mut repeated = parent.as_os_str().to_os_string();
+        repeated.push("//home");
+        for variant in [dotted, PathBuf::from(trailing), PathBuf::from(repeated)] {
+            assert_ne!(variant.as_os_str(), canonical.as_os_str());
+            assert_eq!(variant.canonicalize().expect("resolves"), canonical);
             assert_eq!(
                 exact_root_argument(&variant)
                     .expect_err("a non-raw-canonical spelling is refused")

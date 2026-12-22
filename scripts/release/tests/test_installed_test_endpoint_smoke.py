@@ -7,6 +7,7 @@ and only read repository text.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -290,7 +291,7 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
         self.assertIn("refuses GitHub-hosted markers", lane)
         self.assertIn("--manual-binary is required", text)
         self.assertIn('"$MANUAL_HOME_ARG" "$root"', lane)
-        self.assertIn("Temporary fixture key (copy it before clicking Paste):", lane)
+        self.assertIn("Public fixture key (copy it before clicking Paste):", lane)
         self.assertNotIn("PBCOPY", lane, "the lane must not overwrite the clipboard")
         self.assertNotIn("pbcopy", lane)
         self.assertIn('local_monitor phases "$home" "$origin" "$model" "$evidence" "$originals" "$APP_PID"', lane)
@@ -312,6 +313,44 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
         self.assertNotIn("RUNNER_ENVIRONMENT=", lane)
         self.assertNotIn("RUNNER_ARCH=", lane)
 
+    def test_manual_fixture_authenticates_only_the_public_key_pinned_in_rust(self) -> None:
+        public_key = "alloto-public-manual-window-fixture-not-a-credential"
+        script_env = dict(os.environ, PYTHON=sys.executable)
+        driver = r'''
+set -euo pipefail
+. "$1"
+trap 'stop_loopback_fixture "$3"' EXIT
+start_loopback_fixture "$2" "$3" 0 manual
+read_fixture_field "$3/loopback-fixture.json" url
+read_fixture_field "$3/loopback-fixture.json" api_key
+read -r _
+'''
+        with tempfile.TemporaryDirectory() as root, subprocess.Popen(
+            ["/bin/bash", "--noprofile", "--norc", "-c", driver, "_", str(SMOKE), str(REPO_ROOT), root],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=script_env,
+        ) as fixture:
+            try:
+                assert fixture.stdout is not None
+                origin, key = (fixture.stdout.readline().strip() for _ in range(2))
+                self.assertEqual(key, public_key)
+                self.assertRegex(ORDINARY.read_text(encoding="utf-8"),
+                                 rf'MANUAL_WINDOW_FIXTURE_KEY: &str =\s*"{re.escape(public_key)}";')
+                self.assertRegex(SMOKE.read_text(encoding="utf-8"),
+                                 rf'(?m)^LOCAL_WINDOW_PUBLIC_KEY={re.escape(public_key)}$')
+                for candidate, status in ((public_key, 200),
+                                          ("fixture-bearer-token-not-a-credential", 401)):
+                    connection = http.client.HTTPConnection("127.0.0.1", int(origin.rsplit(":", 1)[1]), timeout=5)
+                    try:
+                        connection.request("GET", "/v1/models", headers={"Authorization": f"Bearer {candidate}"})
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, status)
+                        response.read()
+                    finally:
+                        connection.close()
+            finally:
+                fixture.communicate("stop\n", timeout=20)
+            self.assertEqual(fixture.returncode, 0)
+
     def _local_monitor_source(self) -> str:
         text = SMOKE.read_text(encoding="utf-8")
         start = text.index("local_monitor()")
@@ -323,7 +362,7 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
     def test_manual_monitor_parses_codex_toml_and_rejects_counterfeits(self) -> None:
         source = self._local_monitor_source()
         self.assertIn("tomllib.load", source)
-        key = "fixture-key-for-monitor-test"
+        key = "alloto-public-manual-window-fixture-not-a-credential"
         origin = "http://127.0.0.1:47654"
         model = "alloto-loopback-fixture-model"
         originals = {
@@ -378,16 +417,13 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
                 for path, content in safe:
                     path.write_text(content, encoding="utf-8")
                     os.chmod(path, 0o600)
-                (root / "loopback-fixture.json").write_text(
-                    json.dumps({"api_key": key, "model": model}), encoding="utf-8"
-                )
                 evidence = root / "loopback-evidence.json"
                 evidence.write_text('{"loopback_only": true, "requests": []}', encoding="utf-8")
                 return subprocess.run(
                     [
                         sys.executable, "-B", "-c", source,
                         str(home), origin, model, str(evidence),
-                        str(original_dir), "1", mode,
+                        str(original_dir), "1", mode, key,
                     ],
                     capture_output=True, text=True, timeout=30,
                 )
