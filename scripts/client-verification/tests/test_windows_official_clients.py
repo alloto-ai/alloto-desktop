@@ -1,0 +1,901 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+VERIFY_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(VERIFY_DIR))
+import windows_official_clients as windows  # noqa: E402
+
+
+def _pe_bytes(machine: int, size: int = 1_000_000) -> bytes:
+    header = bytearray(size)
+    header[0:2] = b"MZ"
+    header[0x3C:0x40] = (0x40).to_bytes(4, "little")
+    header[0x40:0x44] = b"PE\0\0"
+    header[0x44:0x46] = machine.to_bytes(2, "little")
+    return bytes(header)
+
+
+def _package(root: Path, relative: str, name: str, version: str) -> Path:
+    directory = root / Path(relative)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "package.json").write_text(
+        json.dumps({"name": name, "version": version}),
+        encoding="utf-8",
+    )
+    return directory
+
+
+def _artifact_tree(root: Path, client: str, version: str, arch: str) -> Path:
+    spec = windows.CLIENTS[client]
+    module_root = root / "node_modules"
+    _package(module_root, spec.npm_package, spec.npm_package, version)
+    platform = _package(
+        module_root,
+        spec.platform_dir.format(arch=arch),
+        spec.platform_name.format(arch=arch),
+        spec.platform_version.format(version=version, arch=arch),
+    )
+    binary = platform / spec.binary[arch]
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(_pe_bytes(windows.PE_MACHINES[arch]))
+    return binary
+
+
+class ClientSpecTests(unittest.TestCase):
+    def test_expected_model_matches_the_shared_fixture(self) -> None:
+        self.assertEqual(windows.EXPECTED_MODEL, windows.loopback.TEST_MODEL)
+
+    def test_both_official_clients_resolve_only_native_windows_exes(self) -> None:
+        for client in ("claude-code", "codex"):
+            with self.subTest(client=client):
+                spec = windows.CLIENTS[client]
+                self.assertTrue(spec.npm_package.startswith("@"))
+                for arch in ("x64", "arm64"):
+                    self.assertTrue(spec.binary[arch].lower().endswith(".exe"))
+                    self.assertNotIn(".cmd", spec.binary[arch].lower())
+                    self.assertNotIn(".bat", spec.binary[arch].lower())
+                    self.assertNotIn(".js", spec.binary[arch].lower())
+                    self.assertNotIn("node", spec.binary[arch].lower())
+                self.assertEqual(windows.expected_version(client, "1.2.3") in (
+                    "1.2.3 (Claude Code)",
+                    "codex-cli 1.2.3",
+                ), True)
+
+    def test_platform_package_names_and_versions_are_exact(self) -> None:
+        claude = windows.CLIENTS["claude-code"]
+        self.assertEqual(
+            claude.platform_dir.format(arch="x64"),
+            "@anthropic-ai/claude-code-win32-x64",
+        )
+        self.assertEqual(
+            claude.platform_version.format(version="2.1.355", arch="x64"),
+            "2.1.355",
+        )
+        codex = windows.CLIENTS["codex"]
+        self.assertEqual(codex.platform_dir.format(arch="arm64"), "@openai/codex-win32-arm64")
+        self.assertEqual(
+            codex.platform_version.format(version="0.179.0", arch="arm64"),
+            "0.179.0-win32-arm64",
+        )
+        self.assertEqual(codex.platform_name.format(arch="arm64"), "@openai/codex")
+        self.assertEqual(
+            codex.binary["arm64"],
+            "vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+        )
+
+    def test_claude_prompt_is_immediately_after_print(self) -> None:
+        args = windows.client_argv(
+            "claude-code", "Return local.", r"C:\root\empty-mcp.json", r"C:\root\work"
+        )
+        self.assertEqual(args[:2], ["-p", "Return local."])
+        self.assertEqual(args.count("Return local."), 1)
+        self.assertEqual(args[-2:], ["--mcp-config", r"C:\root\empty-mcp.json"])
+        self.assertIn("--strict-mcp-config", args)
+        self.assertIn("--tools", args)
+
+    def test_codex_keeps_read_only_no_tools_flags(self) -> None:
+        self.assertEqual(
+            windows.client_argv(
+                "codex", "Return local.", r"C:\root\empty-mcp.json", r"C:\root\work"
+            ),
+            [
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--strict-config",
+                "--sandbox",
+                "read-only",
+                "-C",
+                r"C:\root\work",
+                "Return local.",
+            ],
+        )
+
+    def test_unknown_client_is_refused(self) -> None:
+        with self.assertRaises(windows.AcceptanceError):
+            windows.client_argv("cursor", "prompt", "mcp", "work")
+
+    def test_product_writes_use_the_cli_with_key_on_stdin_only(self) -> None:
+        for client in ("claude-code", "codex"):
+            with self.subTest(client=client):
+                configure = windows.cli_configure_argv(client)
+                self.assertEqual(
+                    configure, ["configure", "--client", client, "--key-stdin"]
+                )
+                self.assertNotIn("--key", configure)
+                self.assertFalse(any("sk-" in token for token in configure))
+                self.assertEqual(
+                    windows.cli_undo_argv(client), ["undo", "--client", client]
+                )
+        self.assertEqual(windows.cli_undo_all_argv(), ["undo", "--all"])
+
+
+class HostedRootTests(unittest.TestCase):
+    def test_creates_a_private_smoke_child_directly_under_runner_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = windows.HostedRoot.create(base)
+            self.assertEqual(root.root.parent, base)
+            self.assertTrue(root.root.name.startswith(windows.SMOKE_PREFIX))
+            self.assertEqual(
+                len(root.root.name), len(windows.SMOKE_PREFIX) + windows.SMOKE_SUFFIX_LEN
+            )
+            self.assertEqual(root.home, root.root / "home")
+            self.assertEqual(root.temp, root.root / "tmp")
+            self.assertEqual(root.app_data, root.home / "AppData")
+            self.assertEqual(root.roaming, root.app_data / "Roaming")
+            self.assertEqual(root.local, root.app_data / "Local")
+            self.assertEqual(
+                root.core_state, root.local / "Alloto" / "desktop"
+            )
+            self.assertEqual(windows.HostedRoot.verify(base, root.root), root)
+
+    def test_rejects_a_root_outside_the_smoke_template(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            for name in (
+                "alloto-installed-smoke-short",
+                "alloto-installed-smoke-Ab12c!",
+                "other-Ab12cd",
+            ):
+                (base / name).mkdir()
+                with self.subTest(name=name):
+                    with self.assertRaises(windows.AcceptanceError):
+                        windows.HostedRoot.verify(base, base / name)
+
+    def test_rejects_a_symlinked_home(self) -> None:
+        if os.name == "nt":
+            self.skipTest("symlink creation needs a Windows privilege")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = windows.HostedRoot.create(base)
+            elsewhere = base / "elsewhere"
+            elsewhere.mkdir()
+            shutil.rmtree(root.home)
+            root.home.symlink_to(elsewhere, target_is_directory=True)
+            with self.assertRaises(windows.AcceptanceError):
+                windows.HostedRoot.verify(base, root.root)
+
+    def test_environment_keeps_clients_on_the_private_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = windows.HostedRoot.create(base)
+            env = root.client_environment(
+                arch="X64",
+                endpoint_port=43123,
+                source={
+                    "SystemRoot": r"C:\Windows",
+                    "PATH": r"C:\Windows\System32",
+                    "GITHUB_ACTIONS": "true",
+                    "RUNNER_ENVIRONMENT": "github-hosted",
+                    "RUNNER_OS": "Windows",
+                    "RUNNER_ARCH": "X64",
+                    "RUNNER_TEMP": str(base),
+                    "CLAUDE_CONFIG_DIR": r"C:\real\.claude",
+                    "CODEX_HOME": r"C:\real\.codex",
+                    "ANTHROPIC_API_KEY": "ambient-must-not-forward",
+                    "OPENAI_API_KEY": "ambient-must-not-forward",
+                },
+            )
+            self.assertEqual(env["HOME"], str(root.home))
+            self.assertEqual(env["USERPROFILE"], str(root.home))
+            self.assertEqual(env["APPDATA"], str(root.roaming))
+            self.assertEqual(env["LOCALAPPDATA"], str(root.local))
+            self.assertEqual(env["TEMP"], str(root.temp))
+            self.assertEqual(env["TMP"], str(root.temp))
+            self.assertEqual(env["ALLOTO_TEST_ENDPOINT_PORT"], "43123")
+            self.assertEqual(env["RUNNER_ARCH"], "X64")
+            self.assertNotIn("CLAUDE_CONFIG_DIR", env)
+            self.assertNotIn("CODEX_HOME", env)
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+            self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertEqual(
+                root.client_environment(
+                    arch="x64", endpoint_port=43123, source={"RUNNER_ARCH": "X64"}
+                )["RUNNER_ARCH"],
+                "X64",
+            )
+
+    def test_hosted_markers_require_windows_and_a_known_arch(self) -> None:
+        valid = {
+            "GITHUB_ACTIONS": "true",
+            "RUNNER_ENVIRONMENT": "github-hosted",
+            "RUNNER_OS": "Windows",
+            "RUNNER_ARCH": "ARM64",
+            "RUNNER_TEMP": r"C:\hosted",
+        }
+        self.assertEqual(windows.require_hosted_windows(valid), "arm64")
+        for name, value in (
+            ("GITHUB_ACTIONS", "false"),
+            ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("RUNNER_OS", "macOS"),
+            ("RUNNER_ARCH", "X86"),
+        ):
+            broken = dict(valid)
+            broken[name] = value
+            with self.subTest(name=name):
+                with self.assertRaises(windows.AcceptanceError):
+                    windows.require_hosted_windows(broken)
+        with self.assertRaises(windows.AcceptanceError):
+            windows.require_hosted_windows({**valid, "OPENAI_API_KEY": "x"})
+
+
+class FixtureTests(unittest.TestCase):
+    def _root(self, directory: str) -> windows.HostedRoot:
+        return windows.HostedRoot.create(Path(directory).resolve())
+
+    def test_claude_fixture_has_only_the_one_settings_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._root(directory)
+            originals = windows.write_fixtures(root, "claude-code")
+            self.assertEqual(set(originals), {root.home / ".claude/settings.json"})
+            document = json.loads(originals[next(iter(originals))])
+            self.assertEqual(document["env"]["ANTHROPIC_MODEL"], windows.EXPECTED_MODEL)
+            self.assertEqual(document["editor"], {"fontSize": 14})
+
+    def test_codex_fixture_preserves_unrelated_toml_and_opaque_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._root(directory)
+            originals = windows.write_fixtures(root, "codex")
+            config = originals[root.home / ".codex/config.toml"]
+            auth = originals[root.home / ".codex/auth.json"]
+            self.assertEqual(config, b'approval_policy = "never"\n')
+            self.assertEqual(auth, b"\x00synthetic-official-auth\xff")
+
+    def test_claude_configured_values_are_exact_and_keep_the_model(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._root(directory)
+            windows.write_fixtures(root, "claude-code")
+            path = root.home / ".claude/settings.json"
+            document = json.loads(path.read_text(encoding="utf-8"))
+            document["env"].update(
+                {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:43123",
+                    "ANTHROPIC_AUTH_TOKEN": "synthetic-key",
+                    "ALLOTO_MANAGED": "1",
+                }
+            )
+            path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(path, 0o600)
+            windows.verify_configured(root, "claude-code", "synthetic-key", 43123)
+            document["env"]["ANTHROPIC_BASE_URL"] = "https://api.alloto.ai"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(path, 0o600)
+            with self.assertRaises(windows.AcceptanceError):
+                windows.verify_configured(root, "claude-code", "synthetic-key", 43123)
+
+    def test_codex_configured_values_are_exact(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._root(directory)
+            windows.write_fixtures(root, "codex")
+            config = root.home / ".codex/config.toml"
+            config.write_text(
+                'approval_policy = "never"\n'
+                'openai_base_url = "http://127.0.0.1:43123/v1"\n'
+                f'model = "{windows.EXPECTED_MODEL}"\n',
+                encoding="utf-8",
+            )
+            (root.home / ".codex/auth.json").write_text(
+                json.dumps({"OPENAI_API_KEY": "synthetic-key"}) + "\n",
+                encoding="utf-8",
+            )
+            for path in (config, root.home / ".codex/auth.json"):
+                if os.name != "nt":
+                    os.chmod(path, 0o600)
+            windows.verify_configured(root, "codex", "synthetic-key", 43123)
+            (root.home / ".codex/auth.json").write_text(
+                json.dumps({"OPENAI_API_KEY": "other-key"}) + "\n", encoding="utf-8"
+            )
+            if os.name != "nt":
+                os.chmod(root.home / ".codex/auth.json", 0o600)
+            with self.assertRaises(windows.AcceptanceError):
+                windows.verify_configured(root, "codex", "synthetic-key", 43123)
+
+    def test_restore_requires_exact_original_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._root(directory)
+            originals = windows.write_fixtures(root, "codex")
+            windows.verify_restored(originals)
+            config = root.home / ".codex/config.toml"
+            config.write_text('model = "changed"\n', encoding="utf-8")
+            with self.assertRaises(windows.AcceptanceError):
+                windows.verify_restored(originals)
+            config.unlink()
+            with self.assertRaises(windows.AcceptanceError):
+                windows.verify_restored(originals)
+
+    def test_restore_also_rejects_a_key_in_cli_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._root(directory)
+            originals = windows.write_fixtures(root, "claude-code")
+            output = root.root / "configure.err"
+            output.write_bytes(b"noise synthetic-key noise")
+            with self.assertRaises(windows.AcceptanceError):
+                windows.verify_restored(
+                    originals, key="synthetic-key", outputs=[output]
+                )
+            output.write_bytes(b"clean")
+            windows.verify_restored(
+                originals, key="synthetic-key", outputs=[output]
+            )
+
+
+class LedgerTests(unittest.TestCase):
+    def _rows(self) -> list[dict]:
+        return [
+            {
+                "request_id": 1,
+                "method": "GET",
+                "path": "/v1/models",
+                "authenticated": True,
+                "model": None,
+                "status": 200,
+                "rejected": None,
+                "phase": None,
+            },
+            {
+                "request_id": 2,
+                "method": "POST",
+                "path": "/v1/messages",
+                "authenticated": True,
+                "model": windows.EXPECTED_MODEL,
+                "status": 200,
+                "rejected": None,
+                "phase": "first",
+            },
+            {
+                "request_id": 3,
+                "method": "POST",
+                "path": "/v1/messages",
+                "authenticated": True,
+                "model": windows.EXPECTED_MODEL,
+                "status": 200,
+                "rejected": None,
+                "phase": "restarted",
+            },
+        ]
+
+    def test_exact_requests_are_accepted(self) -> None:
+        rows = self._rows()
+        windows.validate_ledger(rows)
+        windows.assert_no_prompt_requests(rows[:1])
+        self.assertEqual(windows.assert_phase_requests(rows[1:2], "claude-code", "first"), [2])
+        self.assertEqual(
+            windows.assert_phase_requests(rows[2:], "claude-code", "restarted"), [3]
+        )
+
+    def test_wrong_key_model_phase_or_path_is_refused(self) -> None:
+        for field, value in (
+            ("authenticated", False),
+            ("model", "other-model"),
+            ("phase", "restarted"),
+            ("path", "/v1/responses"),
+            ("rejected", "bad_key"),
+        ):
+            rows = self._rows()
+            rows[1][field] = value
+            with self.subTest(field=field):
+                with self.assertRaises(windows.AcceptanceError):
+                    windows.assert_phase_requests(rows[1:2], "claude-code", "first")
+
+    def test_missing_or_non_sequential_requests_are_refused(self) -> None:
+        with self.assertRaises(windows.AcceptanceError):
+            windows.validate_ledger(
+                [{"request_id": 2, "method": "GET", "path": "/v1/models",
+                  "authenticated": True, "rejected": None}]
+            )
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_phase_requests(self._rows()[:1], "claude-code", "first")
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_no_prompt_requests(self._rows())
+
+    def test_codex_uses_responses_and_rejects_a_message_request(self) -> None:
+        rows = self._rows()
+        for row in rows[1:]:
+            row["path"] = "/v1/responses"
+        windows.assert_phase_requests(rows[1:2], "codex", "first")
+        rows[1]["path"] = "/v1/messages"
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_phase_requests(rows[1:2], "codex", "first")
+
+
+class WorkflowContractTests(unittest.TestCase):
+    def test_manual_workflow_keeps_the_reviewed_boundary(self) -> None:
+        workflow = (
+            VERIFY_DIR.parents[1]
+            / ".github"
+            / "workflows"
+            / "desktop-official-windows-client-acceptance.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("name: desktop-official-windows-client-acceptance", workflow)
+        self.assertIn("workflow_dispatch:", workflow)
+        for forbidden in (
+            "pull_request:",
+            "pull_request_target:",
+            "push:",
+            "schedule:",
+            "secrets.",
+            "actions/upload-artifact",
+            "api.alloto.ai",
+        ):
+            self.assertNotIn(forbidden, workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertIn("- windows-2022", workflow)
+        self.assertIn("- windows-11-arm", workflow)
+        self.assertIn("- claude-code", workflow)
+        self.assertIn("- codex", workflow)
+        self.assertIn("reviewed_sha:", workflow)
+        self.assertIn("desktop-official-windows-client-acceptance.yml@refs/heads/main", workflow)
+        self.assertIn("windows_official_clients.py accept", workflow)
+
+
+class ReportTests(unittest.TestCase):
+    def test_configure_and_undo_reports_are_strict(self) -> None:
+        configure = {
+            "schema_version": 1,
+            "command": "configure",
+            "results": [
+                {"client_id": "codex", "scope": "native", "state": "configured",
+                 "can_undo": True, "error": None}
+            ],
+        }
+        windows.assert_cli_report(configure, "configure", "codex")
+        undo = {
+            "schema_version": 1,
+            "command": "undo",
+            "results": [
+                {"client_id": "codex", "scope": "native", "state": "not_configured",
+                 "can_undo": False, "error": None}
+            ],
+        }
+        windows.assert_cli_report(undo, "undo", "codex")
+        undo["results"][0]["state"] = "error"
+        with self.assertRaises(windows.AcceptanceError):
+            windows.assert_cli_report(undo, "undo", "codex")
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_failure_diagnostic_is_bounded_redacted_and_neutralized(self) -> None:
+        key = b"alloto-synthetic-fixture-key-not-a-credential"
+        stdout = (
+            b"stdout-first\n::error::injected::bad\n::add-mask::injected\n"
+            + key
+            + b"\n"
+            + b"A" * 10000
+            + b"\nSTDOUT_TAIL_MARKER\n"
+        )
+        stderr = b"stderr-first\n\x1b[31m::warning::colored\x07\x00\n" + key
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            windows.emit_failure_diagnostic(
+                "claude-code", "first", 1, False, stdout, stderr, key
+            )
+        text = capture.getvalue()
+        self.assertIn(
+            "[claude-code first] official client process unsuccessful: timed_out=false exit=1",
+            text,
+        )
+        self.assertIn("[claude-code first] stdout (first 4096 of", text)
+        self.assertIn("[claude-code first] stderr (", text)
+        self.assertIn("| stdout-first", text)
+        self.assertIn("| stderr-first", text)
+        self.assertIn("[redacted]", text)
+        self.assertNotIn(key.decode(), text)
+        self.assertNotIn("STDOUT_TAIL_MARKER", text)
+        self.assertNotIn("::", text)
+        self.assertNotIn("##[", text)
+        self.assertNotIn("#", text)
+        for control in ("\x1b", "\x07", "\x00"):
+            self.assertNotIn(control, text)
+        self.assertLess(len(text.encode("utf-8")), 2 * 4096 + 512)
+
+    def test_key_straddling_the_display_limit_is_redacted(self) -> None:
+        key = b"alloto-synthetic-fixture-key-not-a-credential"
+        stdout = b"A" * (4096 - 10) + key + b"B" * 200
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            windows.emit_failure_diagnostic(
+                "claude-code", "first", 1, False, stdout, b"", key
+            )
+        text = capture.getvalue()
+        self.assertNotIn(key[:10].decode("ascii"), text)
+        self.assertIn("[redacted]", text)
+
+    def test_launch_failure_neutralizes_both_syntaxes(self) -> None:
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            windows.emit_launch_failure(
+                "codex",
+                "first",
+                OSError("##[error]legacy ::warning::modern :::: ##### tail"),
+            )
+        detail = capture.getvalue().split("OSError: ", 1)[1]
+        self.assertNotIn(":", detail)
+        self.assertNotIn("#", detail)
+        self.assertIn("\\x23\\x23[error]legacy", detail)
+        self.assertIn("\\x3a\\x3a\\x3a\\x3a", detail)
+
+
+class NativeArtifactTests(unittest.TestCase):
+    def test_pe_machine_reads_without_executing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fake.exe"
+            path.write_bytes(_pe_bytes(0x8664))
+            self.assertEqual(windows.pe_machine(path), 0x8664)
+            path.write_bytes(b"not a pe")
+            with self.assertRaises(windows.AcceptanceError):
+                windows.pe_machine(path)
+
+    def test_resolves_one_native_binary_for_both_architectures(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            expected = _artifact_tree(root, "claude-code", "2.1.355", "x64")
+            artifact = windows.resolve_native_binary(
+                root, "claude-code", version="2.1.355", arch="x64"
+            )
+            self.assertEqual(artifact.path, expected.resolve())
+            self.assertEqual(artifact.version, "2.1.355")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            expected = _artifact_tree(root, "codex", "0.179.0", "arm64")
+            artifact = windows.resolve_native_binary(
+                root, "codex", version="0.179.0", arch="arm64"
+            )
+            self.assertEqual(artifact.path, expected.resolve())
+
+    def test_rejects_a_wrong_machine_version_or_shell_shim(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = _artifact_tree(root, "claude-code", "2.1.355", "x64")
+            binary.write_bytes(_pe_bytes(0xAA64))
+            with self.assertRaises(windows.AcceptanceError):
+                windows.resolve_native_binary(
+                    root, "claude-code", version="2.1.355", arch="x64"
+                )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _artifact_tree(root, "codex", "0.179.0", "x64")
+            with self.assertRaises(windows.AcceptanceError):
+                windows.resolve_native_binary(
+                    root, "codex", version="0.179.1", arch="x64"
+                )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = windows.CLIENTS["claude-code"]
+            module_root = root / "node_modules"
+            _package(module_root, spec.npm_package, spec.npm_package, "2.1.355")
+            platform = _package(
+                module_root,
+                spec.platform_dir.format(arch="x64"),
+                spec.platform_name.format(arch="x64"),
+                "2.1.355",
+            )
+            # A shim in place of the native image is never selected.
+            (platform / "claude.cmd").write_text("@echo off\n", encoding="ascii")
+            with self.assertRaises(windows.AcceptanceError):
+                windows.resolve_native_binary(
+                    root, "claude-code", version="2.1.355", arch="x64"
+                )
+
+    def test_rejects_a_duplicate_matching_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _artifact_tree(root, "claude-code", "2.1.355", "x64")
+            top = root / "node_modules" / "@anthropic-ai" / "claude-code"
+            nested = _package(
+                top / "node_modules",
+                "@anthropic-ai/claude-code-win32-x64",
+                "@anthropic-ai/claude-code-win32-x64",
+                "2.1.355",
+            )
+            nested_binary = nested / "claude.exe"
+            nested_binary.write_bytes(_pe_bytes(0x8664))
+            with self.assertRaises(windows.AcceptanceError):
+                windows.resolve_native_binary(
+                    root, "claude-code", version="2.1.355", arch="x64"
+                )
+
+    def test_registry_metadata_is_exact(self) -> None:
+        windows.verify_registry_metadata(
+            "claude-code",
+            "2.1.355",
+            "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.355.tgz",
+        )
+        for tarball in (
+            "https://example.invalid/pkg.tgz",
+            "https://registry.npmjs.org/pkg.tgz/",
+            "",
+        ):
+            with self.subTest(tarball=tarball):
+                with self.assertRaises(windows.AcceptanceError):
+                    windows.verify_registry_metadata("claude-code", "2.1.355", tarball)
+        with self.assertRaises(windows.AcceptanceError):
+            windows.verify_registry_metadata("claude-code", "2.1.355; rm -rf /", "https://registry.npmjs.org/x.tgz")
+
+
+class ProfileTests(unittest.TestCase):
+    def test_snapshot_detects_byte_and_missing_entry_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / ".claude").mkdir()
+            (home / ".claude/settings.json").write_text("{}\n", encoding="utf-8")
+            (home / ".codex").mkdir()
+            (home / ".codex/auth.json").write_bytes(b"secret")
+            before = windows.profile_snapshot(home)
+            self.assertEqual(before, windows.profile_snapshot(home))
+            (home / ".claude/settings.json").write_text("{}\n\n", encoding="utf-8")
+            self.assertNotEqual(before, windows.profile_snapshot(home))
+            (home / ".codex/auth.json").unlink()
+            changed = windows.profile_snapshot(home)
+            self.assertNotEqual(before, changed)
+
+    def test_snapshot_hashes_a_link_target_without_following_it(self) -> None:
+        if os.name == "nt":
+            self.skipTest("symlink creation needs a Windows privilege")
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / ".claude").mkdir()
+            outside = home / "outside"
+            outside.write_text("outside\n", encoding="utf-8")
+            (home / ".claude/settings.json").symlink_to(outside)
+            digest = windows.profile_snapshot(home)
+            outside.write_text("changed\n", encoding="utf-8")
+            self.assertEqual(digest, windows.profile_snapshot(home))
+
+
+_FAKE_CLI = r'''#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import shutil
+import sys
+
+home = pathlib.Path(os.environ["USERPROFILE"])
+command = sys.argv[1]
+client = sys.argv[sys.argv.index("--client") + 1]
+backup = home / ".fake-backup"
+
+
+def report(state):
+    print(json.dumps({
+        "schema_version": 1,
+        "command": command,
+        "results": [{
+            "client_id": client,
+            "scope": "native",
+            "state": state,
+            "can_undo": state == "configured",
+            "error": None,
+        }],
+    }))
+
+
+if command == "configure":
+    key = sys.stdin.read().strip()
+    port = os.environ["ALLOTO_TEST_ENDPOINT_PORT"]
+    backup.mkdir(exist_ok=True)
+    if client == "claude-code":
+        path = home / ".claude/settings.json"
+        shutil.copy2(path, backup / "settings.json")
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["env"].update({
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+            "ANTHROPIC_AUTH_TOKEN": key,
+            "ALLOTO_MANAGED": "1",
+        })
+        path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    else:
+        config = home / ".codex/config.toml"
+        auth = home / ".codex/auth.json"
+        shutil.copy2(config, backup / "config.toml")
+        shutil.copy2(auth, backup / "auth.json")
+        config.write_text(
+            config.read_text(encoding="utf-8")
+            + f'openai_base_url = "http://127.0.0.1:{port}/v1"\n'
+            + 'model = "alloto-loopback-fixture-model"\n',
+            encoding="utf-8",
+        )
+        auth.write_text(json.dumps({"OPENAI_API_KEY": key}) + "\n", encoding="utf-8")
+    report("configured")
+elif command == "undo":
+    if client == "claude-code":
+        shutil.copy2(backup / "settings.json", home / ".claude/settings.json")
+    else:
+        shutil.copy2(backup / "config.toml", home / ".codex/config.toml")
+        shutil.copy2(backup / "auth.json", home / ".codex/auth.json")
+    report("not_configured")
+else:
+    raise SystemExit(2)
+'''
+
+_FAKE_CLIENT = r'''#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import sys
+import tomllib
+import urllib.request
+
+home = pathlib.Path(os.environ["USERPROFILE"])
+port = os.environ["ALLOTO_TEST_ENDPOINT_PORT"]
+claude = (home / ".claude" / "settings.json").is_file()
+if "--version" in sys.argv:
+    print("2.1.355 (Claude Code)" if claude else "codex-cli 0.179.0")
+    raise SystemExit(0)
+if claude:
+    prompt = sys.argv[sys.argv.index("-p") + 1]
+    document = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8"))
+    env = document["env"]
+    key, model = env["ANTHROPIC_AUTH_TOKEN"], env["ANTHROPIC_MODEL"]
+    path = "/v1/messages"
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": True}
+else:
+    prompt = sys.argv[-1]
+    config = tomllib.loads((home / ".codex/config.toml").read_text(encoding="utf-8"))
+    key = json.loads((home / ".codex/auth.json").read_text(encoding="utf-8"))["OPENAI_API_KEY"]
+    model = config["model"]
+    path = "/v1/responses"
+    body = {"model": model, "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}], "stream": True}
+request = urllib.request.Request(
+    f"http://127.0.0.1:{port}{path}",
+    data=json.dumps(body).encode("utf-8"),
+    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(request, timeout=10) as response:
+    response.read()
+print("ok" if claude else '{"type":"ok"}')
+'''
+
+_FAKE_FAILING_CLIENT = _FAKE_CLIENT.replace(
+    'request = urllib.request.Request(',
+    'raise SystemExit(1)\nrequest = urllib.request.Request(',
+)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX fake executables use a shebang")
+class AcceptanceOrchestrationTests(unittest.TestCase):
+    def _write(self, path: Path, text: str) -> Path:
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _env(self, root: Path) -> dict[str, str]:
+        return {
+            "GITHUB_ACTIONS": "true",
+            "RUNNER_ENVIRONMENT": "github-hosted",
+            "RUNNER_OS": "Windows",
+            "RUNNER_ARCH": "X64",
+            "RUNNER_TEMP": str(root),
+            "SystemRoot": os.environ.get("SystemRoot", "/"),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        }
+
+    def test_acceptance_refuses_a_shell_shaped_or_mismatched_input(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cli = self._write(root / "alloto-fake.exe", _FAKE_CLI)
+            shell = self._write(root / "client-fake.cmd", "@echo off\n")
+            with self.assertRaises(windows.AcceptanceError) as caught:
+                windows.accept(
+                    client_id="claude-code",
+                    runner_temp=root,
+                    runner_env=self._env(root),
+                    alloto_binary=cli,
+                    client_binary=shell,
+                    version="2.1.355",
+                    arch="x64",
+                )
+            self.assertIn("client_binary_not_native_exe", str(caught.exception))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cli = self._write(root / "alloto-fake.exe", _FAKE_CLI)
+            binary = self._write(root / "client-fake.exe", _FAKE_CLIENT)
+            with self.assertRaises(windows.AcceptanceError) as caught:
+                windows.accept(
+                    client_id="claude-code",
+                    runner_temp=root,
+                    runner_env=self._env(root),
+                    alloto_binary=cli,
+                    client_binary=binary,
+                    version="2.1.355",
+                    arch="arm64",
+                )
+            self.assertIn("runner_arch_mismatch", str(caught.exception))
+
+    def test_configure_two_fresh_processes_and_undo_restore_exact_bytes(self) -> None:
+        for client in ("claude-code", "codex"):
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                cli = self._write(root / "alloto-fake.exe", _FAKE_CLI)
+                binary = self._write(root / "client-fake.exe", _FAKE_CLIENT)
+                result = windows.accept(
+                    client_id=client,
+                    runner_temp=root,
+                    runner_env=self._env(root),
+                    alloto_binary=cli,
+                    client_binary=binary,
+                    version="2.1.355" if client == "claude-code" else "0.179.0",
+                    arch="x64",
+                )
+                proof = Path(result["root"]) / "proof"
+                self.assertTrue((proof / "summary.md").is_file())
+                self.assertTrue((proof / "evidence.json").is_file())
+                ledger = (proof / "proof.steps").read_text(encoding="ascii")
+                for row in (
+                    "configure\t0",
+                    "run_version\t0",
+                    "run_first\t0",
+                    "run_restarted\t0",
+                    "undo\t0",
+                    "undo_verify\t0",
+                ):
+                    self.assertIn(row, ledger)
+                originals = windows.fixture_files(client)
+                for relative, expected in originals.items():
+                    live = Path(result["root"]) / "home" / Path(relative)
+                    self.assertEqual(live.read_bytes(), expected)
+
+    def test_failed_client_still_runs_undo_and_restores_exact_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cli = self._write(root / "alloto-fake.exe", _FAKE_CLI)
+            binary = self._write(root / "client-fake.exe", _FAKE_FAILING_CLIENT)
+            with self.assertRaises(windows.AcceptanceError) as caught:
+                windows.accept(
+                    client_id="codex",
+                    runner_temp=root,
+                    runner_env=self._env(root),
+                    alloto_binary=cli,
+                    client_binary=binary,
+                    version="0.179.0",
+                    arch="x64",
+                )
+            self.assertIn("first_process_failed", str(caught.exception))
+            smoke = list(root.glob("alloto-installed-smoke-*"))
+            self.assertEqual(len(smoke), 1)
+            proof = smoke[0] / "proof"
+            ledger = (proof / "proof.steps").read_text(encoding="ascii")
+            self.assertIn("configure\t0", ledger)
+            self.assertIn("run_first\t1", ledger)
+            self.assertIn("undo\t0", ledger)
+            self.assertIn("undo_verify\t0", ledger)
+            originals = windows.fixture_files("codex")
+            for relative, expected in originals.items():
+                live = smoke[0] / "home" / Path(relative)
+                self.assertEqual(live.read_bytes(), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

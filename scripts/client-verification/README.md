@@ -231,6 +231,7 @@ Run only these; they do not touch real client state:
 ```sh
 python3 -m unittest discover -s scripts/client-verification/tests -v
 actionlint .github/workflows/client-verification.yml
+actionlint .github/workflows/desktop-official-windows-client-acceptance.yml
 python3 -m py_compile scripts/client-verification/verify.py scripts/client-verification/validate_output.py
 ```
 
@@ -266,15 +267,115 @@ python3 scripts/client-verification/validate_output.py --out "$tmp/out"
 The fake `claude` script must not be executed; the test suite asserts that a
 sentinel file it would create is absent.
 
+## Windows official-client acceptance
+
+`windows_official_clients.py` is the Windows counterpart of the macOS proof in
+`.github/workflows/desktop-official-client-acceptance.yml`. The manual
+`.github/workflows/desktop-official-windows-client-acceptance.yml` calls it. It
+is inert on import: it executes no client, installs no package, and reads no
+real profile. It supplies the pieces the workflow calls:
+
+- `HostedRoot` creates and re-validates one
+  `%RUNNER_TEMP%\alloto-installed-smoke-XXXXXX` root with `home`, `tmp`,
+  `home\AppData\Roaming`, and `home\AppData\Local`, and builds the child
+  environment that points `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
+  `TEMP`, and `TMP` at that root. It enforces the canonical, non-reparse
+  shape; owner-only Windows ACL proof stays with the product hosted guard.
+  Ambient credential names are refused.
+- `CLIENTS` pins the official npm packages and native Windows images for both
+  x64 and arm64: `@anthropic-ai/claude-code` with
+  `claude-code-win32-<arch>/claude.exe`, and `@openai/codex` with
+  `codex-win32-<arch>/vendor/<vendor>-pc-windows-msvc/bin/codex.exe`.
+  `resolve_native_binary` checks the top and platform `package.json`
+  name/version, requires exactly one real `.exe` of at least 1 MB inside the
+  private clients root, and reads the PE machine field instead of launching it.
+  Shell shims (`.cmd`, `.bat`, `.js`, `node`) are never selected.
+- `verify_registry_metadata` requires the official
+  `https://registry.npmjs.org/` tarball before installation.
+- `fixture_files`/`write_fixtures` create only the selected client's fake
+  files: Claude Code `settings.json` with an unrelated `editor` key and the
+  fixture model, or Codex `config.toml` with an unrelated `approval_policy`
+  plus opaque non-UTF-8 `auth.json` bytes.
+- `verify_configured` checks the exact managed values. Claude Code must have
+  `env.ANTHROPIC_BASE_URL = http://127.0.0.1:<port>`,
+  `env.ANTHROPIC_AUTH_TOKEN = <synthetic key>`, `env.ALLOTO_MANAGED = 1`, and
+  the original model. Codex must have the top-level
+  `openai_base_url = http://127.0.0.1:<port>/v1`, `model = <fixture model>`,
+  the unrelated `approval_policy`, and `auth.json == {"OPENAI_API_KEY": ...}`.
+  No production origin may appear.
+- `assert_phase_requests` consumes the existing `loopback_server.py` evidence
+  ledger (`request_id`, method/path, authenticated, model, status, rejected,
+  phase) and requires fresh exact authenticated requests for the `first` and
+  `restarted` processes; `assert_no_prompt_requests` proves the `--version`
+  process sent none.
+- `client_argv` keeps the Claude Code prompt immediately after `-p` and before
+  the greedy `--mcp-config`, and keeps Codex's ordinary read-only, no-tools,
+  non-interactive flags.
+- `verify_restored` compares every original settings/TOML/auth byte after Undo
+  and rejects the synthetic key in CLI output, even when the client process
+  failed. The client processes read a copy under the same root, not the
+  configured originals, so a client write cannot turn Undo into a conflict.
+- `cli_configure_argv`, `cli_undo_argv`, and `cli_undo_all_argv` pin the only
+  allowed product write routes; the key is never an argument.
+- `safe_output_lines`/`emit_failure_diagnostic` bound and redact diagnostics
+  and neutralize both `::command::` and `##[command]` GitHub syntaxes.
+
+Run only the inert tests:
+
+```sh
+python3 -m unittest discover -s scripts/client-verification/tests \
+  -p 'test_windows_official_clients.py' -v
+```
+
+### Resolved Windows hosted route (`0d02fc32`) and staging gate
+
+The sibling Windows hosted route now fixes the contract this adapter follows:
+
+- `$R = %RUNNER_TEMP%\alloto-installed-smoke-XXXXXX` with exactly six
+  alphanumeric characters, canonical and directly under `RUNNER_TEMP`.
+- `USERPROFILE = $R\home` (and optional `HOME` the same);
+  `TEMP = $R\tmp` (and optional `TMP` the same); `LOCALAPPDATA` and `APPDATA`
+  point at `$R\home\AppData\Local` and `$R\home\AppData\Roaming`.
+  `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are unset completely.
+- `$R`, `$R\home`, and `$R\tmp` use protected owner-only DACLs; `home\AppData`,
+  `home\AppData\Local`, and `home\AppData\Roaming` are owned with no
+  group/other writes. `HostedRoot` sets these DACLs with the existing `icacls`
+  fixture step; the product guard re-proves them. The Core state is
+  `home\AppData\Local\Alloto\desktop`; the product writes `~/.claude` and
+  `~/.codex` under the synthetic home.
+- The guard requires the real hosted markers `GITHUB_ACTIONS=true`,
+  `RUNNER_ENVIRONMENT=github-hosted`, `RUNNER_OS=Windows`,
+  `RUNNER_ARCH=X64|ARM64`, and an exact nonzero
+  `ALLOTO_TEST_ENDPOINT_PORT`; the endpoint is literal loopback only.
+- The compiled `alloto-desktop --features test-endpoint` CLI owns
+  `configure --client ... --key-stdin`, `undo --client ...`, and `undo --all`;
+  no PowerShell substitute writes product configuration.
+
+The workflow is a manual `workflow_dispatch` lane only. `0d02fc32` settles the
+route, but actual compliance awaits the sibling storage/executor implementation
+in `main`. Until it lands, the compiled CLI fails closed with its structured
+unsupported result and the workflow claims no acceptance; the official client is
+not launched before the CLI configure step succeeds. The workflow remains
+`workflow_dispatch` from `main` with `contents: read`, no secrets, no
+environment, no paid runner, and an exact reviewed lowercase 40- or 64-hex SHA
+guard equal to the dispatch SHA. It runs both clients on `windows-2022` first.
+A separate explicit `windows-11-arm` dispatch may follow only after both x64
+lanes pass; the matrix never adds ARM64 automatically and never orders clients
+across dispatches.
+
 ## Deliberate gaps after slice 2
+
+These gaps describe the slice-2 metadata workflow. The separate Windows
+official-client acceptance lane above is the only lane that executes a client,
+and only on a manual hosted dispatch.
 
 Slice 2 adds the checklist and a validated intake, not any real observation.
 Still open:
 
 - Real config **format** produced by each client after a non-login first run.
 - Official CLI/desktop install, executable version, and runtime gateway checks.
-  Version and path match require a human pack; this workflow never executes a
-  client.
+  Version and path match require a human pack; the slice-2 metadata workflow
+  never executes a client.
 - Real `/v1/models` and request shapes (needs a valid key; owned by D4/D7b).
 - Desktop GUI observations: Claude 桌面端 third-party mode and restart prompt,
   Cursor settings-page wording, Cherry Studio deep-link confirmation, WorkBuddy
