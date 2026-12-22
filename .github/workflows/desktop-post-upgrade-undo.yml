@@ -7,11 +7,8 @@
 # exact native host and machine architecture, so a mislabelled or emulated
 # runner fails closed.
 #
-# The pinned e1c2f25 snapshot's test-endpoint CLI accepts only RUNNER_ARCH=ARM64,
-# so an Intel dispatch stops at the harness preflight before building until a
-# reviewed old pin with the ARM64-or-X64 setup-CLI gate is approved. That is
-# pinned behavior, not a harness limit: the packager and Core still build both
-# architectures.
+# Both runner selections use the same reviewed #108 baseline, whose hosted
+# test-endpoint setup CLI accepts RUNNER_ARCH=ARM64 or X64.
 #
 # This workflow proves one CLI-only cell: an installed old test-endpoint build
 # configures both Claude Code and Codex, a reviewed successor is installed over
@@ -62,7 +59,7 @@ on:
           - macos-15-intel
           - macos-15
       reviewed_old_sha:
-        description: Reviewed old lowercase 64-hex commit SHA (must be the pinned e1c2f25 trial baseline).
+        description: Reviewed old lowercase 64-hex commit SHA (must be the pinned #108 trial baseline).
         required: true
         type: string
       reviewed_new_sha:
@@ -96,7 +93,7 @@ jobs:
           REVIEWED_OLD_SHA: ${{ inputs.reviewed_old_sha }}
           REVIEWED_NEW_SHA: ${{ inputs.reviewed_new_sha }}
           RUNNER_LABEL: ${{ inputs.runner }}
-          PINNED_OLD_SHA: e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0
+          PINNED_OLD_SHA: b95fb552cdc50f322dd0f8ab4e269a0570579d06e6929d087ea4f6404e9840f1
         run: |
           set -euo pipefail
           fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -157,7 +154,7 @@ jobs:
               fail "both reviewed SHAs must be exactly 64 characters, got ${#value}"
           done
           [ "$REVIEWED_OLD_SHA" = "$PINNED_OLD_SHA" ] ||
-            fail "reviewed_old_sha must be the pinned e1c2f25 trial baseline"
+            fail "reviewed_old_sha must be the pinned #108 trial baseline ($PINNED_OLD_SHA)"
           [ "$REVIEWED_NEW_SHA" = "${GITHUB_SHA:-}" ] ||
             fail "reviewed_new_sha must equal the main dispatch GITHUB_SHA"
           [ "$REVIEWED_OLD_SHA" != "$REVIEWED_NEW_SHA" ] ||

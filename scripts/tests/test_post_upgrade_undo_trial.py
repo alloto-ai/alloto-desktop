@@ -25,6 +25,8 @@ TRIAL = HERE / "post_upgrade_undo_trial.py"
 sys.path.insert(0, str(HERE))
 import post_upgrade_undo_trial as trial  # noqa: E402
 
+APPROVED_OLD = "b95fb552cdc50f322dd0f8ab4e269a0570579d06e6929d087ea4f6404e9840f1"
+RETIRED_OLD = "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0"
 VALID_NEW = "a" * 64
 
 
@@ -99,7 +101,7 @@ class WorkflowContractTests(unittest.TestCase):
             "expected_machine=arm64",
             "actual_machine=$(uname -m)",
             "/usr/sbin/sysctl -in hw.optional.arm64",
-            "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0",
+            f"PINNED_OLD_SHA: {APPROVED_OLD}",
             "old and new reviewed commitments must be distinct",
         ):
             self.assertIn(exact, self.text)
@@ -181,17 +183,18 @@ class RunnerSelectionTests(unittest.TestCase):
 class PairTests(unittest.TestCase):
     def test_accepts_only_the_pinned_old_and_current_distinct_new(self) -> None:
         with mock.patch.dict(os.environ, {"GITHUB_SHA": VALID_NEW}, clear=False):
-            trial.check_pair(trial.PINNED_OLD_SHA, VALID_NEW)
+            trial.check_pair(APPROVED_OLD, VALID_NEW)
             for old, new in (
-                (trial.PINNED_OLD_SHA.upper(), VALID_NEW),
-                (trial.PINNED_OLD_SHA[:-1], VALID_NEW),
+                (APPROVED_OLD.upper(), VALID_NEW),
+                (APPROVED_OLD[:-1], VALID_NEW),
+                (RETIRED_OLD, VALID_NEW),
                 ("b" * 64, VALID_NEW),
-                (trial.PINNED_OLD_SHA, trial.PINNED_OLD_SHA),
+                (APPROVED_OLD, APPROVED_OLD),
             ):
                 with self.subTest(old=old, new=new), self.assertRaises(trial.TrialError):
                     trial.check_pair(old, new)
             with self.assertRaises(trial.TrialError):
-                trial.check_pair(trial.PINNED_OLD_SHA, "c" * 64)
+                trial.check_pair(APPROVED_OLD, "c" * 64)
 
 
 class LayoutTests(unittest.TestCase):
@@ -275,7 +278,7 @@ class GateAndDmgTests(unittest.TestCase):
             source = Path(temporary)
             gate = source / trial.DESKTOP_ORDINARY_GATE
             gate.parent.mkdir(parents=True)
-            # The pinned e1c2f25 snapshot accepts only ARM64. A tuple literal
+            # The retired e1c2f25 snapshot accepts only ARM64. A tuple literal
             # such as ("RUNNER_ARCH", "X64") is a negative test value, not a gate.
             write_private(
                 gate,
@@ -283,10 +286,10 @@ class GateAndDmgTests(unittest.TestCase):
                 'value("RUNNER_ARCH").as_deref() == Some("ARM64")\n',
             )
             self.assertEqual(trial.accepted_cli_arches(gate.read_text()), {"ARM64"})
-            trial.assert_cli_arch_gate(source, "old", trial.PINNED_OLD_SHA, "arm64")
-            with self.assertRaises(trial.TrialError):
-                trial.assert_cli_arch_gate(source, "old", trial.PINNED_OLD_SHA, "x86_64")
-            # The reviewed successor adds an ARM64-or-X64 setup-CLI gate.
+            trial.assert_cli_arch_gate(source, "old", RETIRED_OLD, "arm64")
+            with self.assertRaisesRegex(trial.TrialError, "not RUNNER_ARCH=X64"):
+                trial.assert_cli_arch_gate(source, "old", RETIRED_OLD, "x86_64")
+            # The #108 baseline has an ARM64-or-X64 setup-CLI gate.
             write_private(
                 gate,
                 'matches!(value("RUNNER_ARCH").as_deref(), Some("ARM64" | "X64"))\n',
@@ -294,11 +297,13 @@ class GateAndDmgTests(unittest.TestCase):
             self.assertEqual(
                 trial.accepted_cli_arches(gate.read_text()), {"ARM64", "X64"}
             )
-            trial.assert_cli_arch_gate(source, "new", "b" * 64, "x86_64")
-            trial.assert_cli_arch_gate(source, "new", "b" * 64, "arm64")
+            for side, sha in (("old", APPROVED_OLD), ("new", VALID_NEW)):
+                for runner_arch, machine, _ in trial.RUNNER_TARGETS.values():
+                    with self.subTest(side=side, runner_arch=runner_arch):
+                        trial.assert_cli_arch_gate(source, side, sha, machine)
             gate.unlink()
             with self.assertRaises(trial.TrialError):
-                trial.assert_cli_arch_gate(source, "old", trial.PINNED_OLD_SHA, "arm64")
+                trial.assert_cli_arch_gate(source, "old", APPROVED_OLD, "arm64")
 
     def test_native_macho_requires_exactly_one_selected_architecture(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

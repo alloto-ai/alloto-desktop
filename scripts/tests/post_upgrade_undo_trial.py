@@ -56,7 +56,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
-PINNED_OLD_SHA = "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0"
+PINNED_OLD_SHA = "b95fb552cdc50f322dd0f8ab4e269a0570579d06e6929d087ea4f6404e9840f1"
 OLD_VERSION = "0.1.0"
 NEW_VERSION = "0.1.1"
 CLIENTS = ("claude-code", "codex")
@@ -77,11 +77,7 @@ GATE_FILES = (
     "crates/alloto-desktop/src/setup_cli.rs",
 )
 GATE_TRUE = re.compile(r"const SETUP_WRITES_AVAILABLE: bool = true;")
-# The compiled test-endpoint CLI gate. The pinned e1c2f25 snapshot accepts only
-# RUNNER_ARCH=ARM64 here, so its installed configure/undo refuses native Intel.
-# Later reviewed commits add an ARM64-or-X64 setup-CLI gate; the preflight below
-# reads the pinned snapshot itself so a selection can only pass when that
-# snapshot's own gate accepts the selected architecture.
+# Check each snapshot's compiled test-endpoint CLI gate before packaging.
 DESKTOP_ORDINARY_GATE = "crates/alloto-desktop/src/ui/ordinary.rs"
 GATE_SOME_ARCH = re.compile(r"Some\(([^)\n]*)\)")
 FORBIDDEN_ENV = (
@@ -277,7 +273,7 @@ def check_pair(old_sha: str, new_sha: str) -> None:
         if not FULL_SHA.fullmatch(value):
             fail(f"{label} SHA must be a full lowercase 64-hex commit SHA-256")
     if old_sha != PINNED_OLD_SHA:
-        fail("old SHA must be the pinned e1c2f25 trial baseline")
+        fail(f"old SHA must be the pinned #108 trial baseline ({PINNED_OLD_SHA})")
     if old_sha == new_sha:
         fail("old and new reviewed commitments must be distinct")
     dispatch = os.environ.get("GITHUB_SHA")
@@ -457,9 +453,7 @@ def assert_cli_arch_gate(source: Path, side: str, sha: str, machine: str) -> Non
             f"{side} snapshot {sha} test-endpoint CLI gate "
             f"({DESKTOP_ORDINARY_GATE}) accepts {sorted(arches) or 'no architecture token'}, "
             f"not RUNNER_ARCH={token}; its installed configure/undo cannot run on this "
-            "native host. The pinned e1c2f25 baseline is ARM64-only: re-pin "
-            "reviewed_old_sha to a reviewed commit whose setup CLI accepts ARM64 or "
-            "X64, or dispatch macos-15 (ARM64) for this cell."
+            "native host."
         )
 
 

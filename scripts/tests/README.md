@@ -101,28 +101,19 @@ when the reviewed B write gates are not open in the built revision.
 dispatch through the required `runner` choice: `macos-15-intel` (native
 x86_64) is the default and first option, and `macos-15` (native arm64) remains
 available through the same workflow and harness. The selection drives
-`runs-on`, and both the guard and the harness require that label's exact
-native `RUNNER_ARCH` (`X64` or `ARM64`), `uname -m` machine (`x86_64` or
-`arm64`), and `hw.optional.arm64` probe, so an emulated or mislabelled host
-fails closed. It is not part of `ci.yml`, `ci-gate`, or any automatic trigger.
+`runs-on`. Both the guard and the harness require the matching `RUNNER_ARCH`
+(`X64` or `ARM64`) and machine (`x86_64` or `arm64`); the workflow guard also
+checks `hw.optional.arm64` to reject emulation. This workflow is not part of
+`ci.yml`, `ci-gate`, or any automatic trigger.
 Dispatch it from `main` with two distinct full lowercase 64-hex reviewed SHAs:
-`reviewed_old_sha` must be the pinned
-`e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0` trial
-baseline, and `reviewed_new_sha` must equal the main dispatch `GITHUB_SHA`.
-Both commits must carry the two open setup write gates; the old must be an
-ancestor of the successor. The pinned old packager and Core already choose the
-native Intel x86_64 or ARM64 Rust target from the running host, and the existing
-version injection still patches the successor copy only, so this selection does
-not patch pinned source beyond that injection.
-
-The pinned `e1c2f25` snapshot predates the ARM64-or-X64 setup-CLI gate: its
-compiled test-endpoint CLI accepts only `RUNNER_ARCH=ARM64`
-(`crates/alloto-desktop/src/ui/ordinary.rs`), even though its packager and Core
-build Intel. The harness therefore preflights the pinned snapshot's own gate and
-stops an Intel selection with a precise message instead of building. A reviewed
-main commit (`b95fb55`, #108) carries the ARM64-or-X64 setup-CLI gate;
-re-pinning `reviewed_old_sha` to it would enable the Intel cell. Until that pin
-is approved, dispatch `macos-15` (ARM64) for this cell.
+`reviewed_old_sha` must be the pinned #108 baseline
+`b95fb552cdc50f322dd0f8ab4e269a0570579d06e6929d087ea4f6404e9840f1` on both
+runners. `reviewed_new_sha` must be a reviewed successor and equal the exact
+`GITHUB_SHA` of the `main` dispatch. The old commit must be its ancestor.
+Before building each snapshot, the harness checks that the Core and desktop
+CLI setup write gates are open and that the test-endpoint setup CLI accepts the
+selected architecture. #108 accepts hosted `ARM64` and `X64` for the CLI; the
+retired `e1c2f25` trial pin rejected Intel before I/O.
 
 `scripts/tests/post_upgrade_undo_trial.py` snapshots both commits with
 `git archive` under one private, canonical `RUNNER_TEMP/alloto-installed-smoke-`
