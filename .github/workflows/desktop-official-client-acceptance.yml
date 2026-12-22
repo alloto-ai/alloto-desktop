@@ -804,6 +804,11 @@ jobs:
                   ledger.write(f"{name}\t{code}" + (f"\t{pid}" if pid else "") + "\n")
 
           DIAGNOSTIC_LIMIT = 4096
+          # Neutralize both modern `::command::` and legacy `##[command]`
+          # workflow command delimiters anywhere in a line. Escape delimiter
+          # characters (and backslash for reversible decoding) so longer runs
+          # cannot leave a residual delimiter pair.
+          DELIMITER_ESCAPES = {ord("\\"): "\\\\", ord(":"): "\\x3a", ord("#"): "\\x23"}
 
           def client_args(kind, prompt, empty_mcp, work):
               if kind == "claude-code":
@@ -816,17 +821,25 @@ jobs:
               return ["exec", "--json", "--skip-git-repo-check", "--strict-config",
                       "--sandbox", "read-only", "-C", work, prompt]
 
+          def neutralize_command_delimiters(text):
+              return text.translate(DELIMITER_ESCAPES)
+
           def safe_output_lines(data, key):
-              bounded = (data or b"")[:DIAGNOSTIC_LIMIT]
+              raw = data or b""
               if key:
-                  bounded = bounded.replace(key, b"[redacted]")
+                  # Redact across the display boundary before slicing, so a
+                  # synthetic key straddling the limit cannot leak a prefix.
+                  window = raw[:DIAGNOSTIC_LIMIT + len(key) - 1].replace(key, b"[redacted]")
+                  bounded = window[:DIAGNOSTIC_LIMIT]
+              else:
+                  bounded = raw[:DIAGNOSTIC_LIMIT]
               text = bounded.decode("utf-8", "backslashreplace")
               lines = []
-              for raw in text.splitlines() or [""]:
+              for raw_line in text.splitlines() or [""]:
                   cleaned = "".join(
-                      ch if ch.isprintable() or ch == "\t" else " " for ch in raw
-                  ).replace("::", ": :")
-                  lines.append("| " + cleaned)
+                      ch if ch.isprintable() or ch == "\t" else " " for ch in raw_line
+                  )
+                  lines.append("| " + neutralize_command_delimiters(cleaned))
               return "\n".join(lines)
 
           def emit_failure_diagnostic(kind, label, exit_code, timed_out, out, err, key):
@@ -842,7 +855,8 @@ jobs:
           def emit_launch_failure(kind, label, error):
               detail = "".join(
                   ch if ch.isprintable() and ch != "\x7f" else " " for ch in str(error)
-              ).replace("::", ": :")[:300]
+              )
+              detail = neutralize_command_delimiters(detail[:300])
               print(f"[{kind} {label}] launch failed: {error.__class__.__name__}: {detail}", flush=True)
 
           def run(label, args):

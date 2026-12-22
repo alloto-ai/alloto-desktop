@@ -718,7 +718,9 @@ class OfficialClientAcceptanceProofTests(unittest.TestCase):
         )
 
     def test_failure_diagnostic_is_labelled_bounded_redacted_and_neutralized(self) -> None:
-        helpers = self._helpers("emit_failure_diagnostic", "safe_output_lines")
+        helpers = self._helpers(
+            "emit_failure_diagnostic", "safe_output_lines", "neutralize_command_delimiters"
+        )
         key = b"alloto-synthetic-fixture-key-not-a-credential"
         stdout = (
             b"stdout-first\n::error::injected::bad\n::add-mask::injected\n"
@@ -758,6 +760,107 @@ class OfficialClientAcceptanceProofTests(unittest.TestCase):
         self.assertIn("[codex restarted] stdout (0 bytes):", timeout_text)
         self.assertIn("[codex restarted] stderr (0 bytes):", timeout_text)
 
+    def test_both_command_syntaxes_are_neutralized_in_middle_and_odd_runs(self) -> None:
+        helpers = self._helpers(
+            "emit_failure_diagnostic", "safe_output_lines",
+            "emit_launch_failure", "neutralize_command_delimiters",
+        )
+        key = b"alloto-synthetic-fixture-key-not-a-credential"
+        # Inert payloads only: the diagnostic helper must print escaped text
+        # and never parse or evaluate workflow command syntax.
+        stdout = "\n".join(
+            (
+                "before ::error::modern-after",
+                "before ##[error]legacy-after",
+                "before ::::odd-modern-after",
+                "before ####[warning]odd-legacy-after",
+                "middle ##[set-output name=owned;]value and ::set-output::value end",
+                "trailing ::::::",
+                "trailing #####",
+                "path C:\\temp\\file and hash # tag",
+            )
+        ).encode("utf-8")
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            helpers["emit_failure_diagnostic"](
+                "claude-code", "first", 1, False, stdout, b"", key
+            )
+        text = capture.getvalue()
+        payload_lines = [
+            line for line in text.splitlines() if line.startswith("| ") and line != "| "
+        ]
+        self.assertEqual(len(payload_lines), 8)
+        for line in payload_lines:
+            self.assertNotIn(":", line)
+            self.assertNotIn("#", line)
+            self.assertNotIn("::", line)
+            self.assertNotIn("##[", line)
+        self.assertIn("before \\x3a\\x3aerror\\x3a\\x3amodern-after", text)
+        self.assertIn("before \\x23\\x23[error]legacy-after", text)
+        self.assertIn("before \\x3a\\x3a\\x3a\\x3aodd-modern-after", text)
+        self.assertIn("before \\x23\\x23\\x23\\x23[warning]odd-legacy-after", text)
+        self.assertIn("trailing \\x3a\\x3a\\x3a\\x3a\\x3a\\x3a", text)
+        self.assertIn("trailing \\x23\\x23\\x23\\x23\\x23", text)
+
+        def decode(line: str) -> str:
+            body = line[2:]
+            out: list[str] = []
+            index = 0
+            while index < len(body):
+                if body.startswith("\\\\", index):
+                    out.append("\\")
+                    index += 2
+                elif body.startswith("\\x3a", index):
+                    out.append(":")
+                    index += 4
+                elif body.startswith("\\x23", index):
+                    out.append("#")
+                    index += 4
+                else:
+                    out.append(body[index])
+                    index += 1
+            return "".join(out)
+
+        self.assertEqual(
+            [decode(line) for line in payload_lines],
+            stdout.decode("utf-8").splitlines(),
+        )
+
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            helpers["emit_launch_failure"](
+                "claude-code",
+                "first",
+                OSError("##[error]legacy ::warning::modern :::: ##### tail"),
+            )
+        launch = capture.getvalue()
+        self.assertIn("[claude-code first] launch failed: OSError: ", launch)
+        detail = launch.split("OSError: ", 1)[1]
+        self.assertNotIn(":", detail)
+        self.assertNotIn("#", detail)
+        self.assertNotIn("::", detail)
+        self.assertNotIn("##[", detail)
+        self.assertIn("\\x23\\x23[error]legacy", detail)
+        self.assertIn("\\x3a\\x3a\\x3a\\x3a", detail)
+        self.assertNotIn("\n", detail.strip())
+
+    def test_key_straddling_the_display_limit_is_redacted(self) -> None:
+        helpers = self._helpers(
+            "emit_failure_diagnostic", "safe_output_lines", "neutralize_command_delimiters"
+        )
+        key = b"alloto-synthetic-fixture-key-not-a-credential"
+        stdout = b"A" * (4096 - 10) + key + b"B" * 200
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            helpers["emit_failure_diagnostic"](
+                "claude-code", "first", 1, False, stdout, b"", key
+            )
+        text = capture.getvalue()
+        self.assertNotIn(key[:10].decode("ascii"), text)
+        self.assertNotIn(key[:20].decode("ascii"), text)
+        self.assertIn("[redacted]", text)
+        self.assertNotIn("::", text)
+
     def test_failed_client_process_emits_safe_diagnostic_and_positional_argv(self) -> None:
         key = "alloto-synthetic-fixture-key-not-a-credential"
         with tempfile.TemporaryDirectory() as directory:
@@ -773,6 +876,8 @@ class OfficialClientAcceptanceProofTests(unittest.TestCase):
                 "printf 'client stdout\\n'\n"
                 "printf '::error::client-injected::bad\\n'\n"
                 "printf '::add-mask::client-injected\\n'\n"
+                "printf '##[error]legacy-client-injected\\n'\n"
+                "printf '::::odd-client-injected\\n'\n"
                 f"printf 'key={key}\\n'\n"
                 "printf '%05000d\\n' 0\n"
                 "printf 'STDOUT_TAIL_MARKER\\n'\n"
@@ -800,6 +905,8 @@ class OfficialClientAcceptanceProofTests(unittest.TestCase):
         self.assertNotIn(key, stdout)
         self.assertNotIn("STDOUT_TAIL_MARKER", stdout)
         self.assertNotIn("::", stdout)
+        self.assertNotIn("##[", stdout)
+        self.assertNotIn("#", stdout)
         self.assertNotIn("[claude-code version]", stdout)
         self.assertEqual(
             argv,
