@@ -48,8 +48,10 @@ import http.server
 import json
 import os
 import secrets
+import socket
 import socketserver
 import threading
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -62,6 +64,8 @@ TEST_OUTPUT_TEXT = "Alloto loopback fixture response."
 MAX_HEADER_BYTES = 8192
 MAX_BODY_BYTES = 2 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 2.0
+HANDLER_DRAIN_TIMEOUT_SECONDS = 5.0
+HAS_O_NOFOLLOW = os.name != "nt" and hasattr(os, "O_NOFOLLOW")
 
 MODELS_PATH = "/v1/models"
 MESSAGES_PATH = "/v1/messages"
@@ -658,6 +662,7 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
     """A loopback-only fixture server with in-memory, input-free evidence."""
 
     daemon_threads = True
+    block_on_close = False  # stop() drains admitted requests with a deadline.
     api_key = TEST_API_KEY
 
     def server_bind(self) -> None:
@@ -673,6 +678,8 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
     def __init__(self, port: int = 0) -> None:
         self.evidence: list[dict[str, Any]] = []
         self._evidence_lock = threading.Lock()
+        self._request_condition = threading.Condition()
+        self._active_requests: set[socket.socket] = set()
         self._thread: threading.Thread | None = None
         self._evidence_file: Path | None = None
         self._prompts: dict[str, str] = {}
@@ -736,8 +743,20 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
 
     def _publish(self, rows: list[dict[str, Any]]) -> None:
         if self._evidence_file is not None:
-            pending = self._evidence_file.with_suffix(".pending")
-            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            if HAS_O_NOFOLLOW:
+                pending = self._evidence_file.with_suffix(".pending")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+            else:
+                # Windows has no O_NOFOLLOW. A unique O_EXCL pending file in
+                # the same protected fixture directory never opens an existing
+                # file or link, so the final replace cannot clobber a followed
+                # target. POSIX keeps its reviewed O_NOFOLLOW path unchanged.
+                pending = self._evidence_file.with_name(
+                    self._evidence_file.name + ".pending." + secrets.token_hex(8)
+                )
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+            fd = os.open(pending, flags, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as target:
                 json.dump(rows, target, separators=(",", ":"))
                 target.flush()
@@ -751,6 +770,27 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
                 self._publish([*self.evidence, evidence])
             self.evidence.append(evidence)
 
+    def process_request(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        # Register before dispatch: the worker may not run until after shutdown.
+        with self._request_condition:
+            self._active_requests.add(request)
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_finished(request)
+            raise
+
+    def process_request_thread(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_finished(request)
+
+    def _request_finished(self, request: socket.socket) -> None:
+        with self._request_condition:
+            self._active_requests.remove(request)
+            self._request_condition.notify_all()
+
     def start(self) -> "LoopbackServer":
         self._thread = threading.Thread(
             target=self.serve_forever,
@@ -762,12 +802,24 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
         return self
 
     def stop(self) -> None:
-        if self._thread is None:
-            return
-        self.shutdown()
-        self._thread.join(timeout=5)
-        self.server_close()
-        self._thread = None
+        """Close the listener and drain handlers, or raise without a settled ledger."""
+        if self._thread is not None:
+            self.shutdown()
+            self._thread.join(timeout=5)
+            self.server_close()
+            self._thread = None
+        with self._request_condition:
+            if self._request_condition.wait_for(
+                lambda: not self._active_requests, timeout=HANDLER_DRAIN_TIMEOUT_SECONDS
+            ):
+                return
+            pending = tuple(self._active_requests)
+        for request in pending:
+            with suppress(OSError):
+                request.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                self.close_request(request)
+        raise TimeoutError("loopback fixture handlers did not drain")
 
 
 class ManualWindowServer(LoopbackServer):

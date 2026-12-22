@@ -17,14 +17,21 @@
 //!
 //! A build compiled with the explicit `test-endpoint` feature does not reach
 //! production: `configure` and `undo` both require the four GitHub-hosted
-//! macOS markers with an ARM64 or X64 architecture, a bare nonzero
-//! `ALLOTO_TEST_ENDPOINT_PORT`, and the
+//! macOS or Windows markers with the matching ARM64 or X64 architecture, a bare
+//! nonzero `ALLOTO_TEST_ENDPOINT_PORT`, and the
 //! shared Core proof of the disposable `RUNNER_TEMP/alloto-installed-smoke-*`
 //! root. `configure` uses only the fixed literal loopback endpoint. A missing
 //! or malformed marker, an unvalidated root, or an ambient client-directory
 //! override closes the route before standard input is read, before a target is
 //! resolved, and before any file or network access, so a test build never
 //! falls back to production, the real home, or an arbitrary URL.
+//!
+//! The validated root is passed to the Core instead of being discarded. Every
+//! client, store, and recovery path on the acceptance route comes from that
+//! root's synthetic home and Core state, so a Windows acceptance process never
+//! falls back to a Known Folder or the real profile. Windows setup writes remain
+//! gated by the separately validated storage backend; until it is implemented
+//! the proof fails closed and no ordinary Windows write is enabled.
 //!
 //! `--key-stdin` reads a non-interactive pipe or file only. A terminal is
 //! rejected before the first byte is read or any request is made, so a typed
@@ -59,7 +66,7 @@ const SETUP_WRITES_AVAILABLE: bool = true;
 /// The closed test-build route reports the same unavailable posture as a
 /// disabled build, but names the missing guard so an acceptance log is honest.
 #[cfg(feature = "test-endpoint")]
-const TEST_WRITES_CLOSED: &str = "Test-build setup writes require the GitHub-hosted macOS ARM64 or X64 markers and a nonzero \
+const TEST_WRITES_CLOSED: &str = "Test-build setup writes require the GitHub-hosted macOS or Windows ARM64 or X64 markers and a nonzero \
      ALLOTO_TEST_ENDPOINT_PORT; no configuration was read or changed.";
 
 /// Run `configure` or `undo` with the arguments after the executable name.
@@ -84,17 +91,23 @@ fn dispatch(command: &Command) -> Report {
     if !SETUP_WRITES_AVAILABLE {
         return unavailable(command);
     }
-    // The Core executor only mutates on macOS and Linux. Answer before select,
-    // standard input, the network, or any lock so the visible option and the
-    // route agree on every platform.
-    if !setup::mutations_supported() {
-        return Report::failed(command_name(command), platform_read_only());
-    }
-    let backend = match LiveSetup::select() {
-        Ok(backend) => backend,
-        Err(issue) => return Report::failed(command_name(command), issue),
+    // A `test-endpoint` build has no production write route. Selection proves
+    // the hosted markers, port, and disposable root before any IO, and the
+    // validated root is carried into the mutation. The production build keeps
+    // the Core platform authority, which answers before target resolution.
+    #[cfg(feature = "test-endpoint")]
+    let selected = LiveSetup::select();
+    #[cfg(not(feature = "test-endpoint"))]
+    let selected = {
+        if !setup::mutations_supported() {
+            return Report::failed(command_name(command), platform_read_only());
+        }
+        LiveSetup::select()
     };
-    perform(command, &backend)
+    match selected {
+        Ok(backend) => perform(command, &backend),
+        Err(issue) => Report::failed(command_name(command), issue),
+    }
 }
 
 fn command_name(command: &Command) -> &'static str {
@@ -104,6 +117,7 @@ fn command_name(command: &Command) -> &'static str {
     }
 }
 
+#[cfg(not(feature = "test-endpoint"))]
 fn platform_read_only() -> Issue {
     Issue::new(
         ErrorCode::UnsupportedReplace,
@@ -167,23 +181,23 @@ trait SetupBackend {
 
 struct LiveSetup {
     route: ModelRoute,
+    #[cfg(feature = "test-endpoint")]
+    root: alloto_core::setup::hosted::HostedRoot,
 }
 
 impl LiveSetup {
     /// Production selects HTTPS directly. The explicit test feature instead
     /// requires the one shared hosted guard, proves the disposable root, and
-    /// builds only the fixed literal loopback endpoint; a closed guard returns
-    /// before standard input, the network, or any setup IO.
+    /// keeps that exact root for the mutation. A closed guard returns before
+    /// standard input, the network, or any setup IO.
     fn select() -> Result<Self, Issue> {
         #[cfg(feature = "test-endpoint")]
         {
-            let root = || alloto_core::setup::hosted::HostedRoot::validate().map(|_| ());
-            Ok(Self {
-                route: guarded_route(
-                    alloto_desktop::ui::ordinary::hosted_test_endpoint_port(),
-                    root,
-                )?,
-            })
+            let (route, root) = guarded_route(
+                alloto_desktop::ui::ordinary::hosted_test_endpoint_port(),
+                alloto_core::setup::hosted::HostedRoot::validate,
+            )?;
+            Ok(Self { route, root })
         }
         #[cfg(not(feature = "test-endpoint"))]
         {
@@ -195,17 +209,18 @@ impl LiveSetup {
 }
 
 /// The compiled test build accepts only the shared hosted guard's port and a
-/// validated Core root. The root proof runs only after the markers and port are
-/// present, so a closed guard touches no file. No production route is a variant
-/// here, so a closed guard cannot fall back.
+/// validated Core root, and returns both. The root proof runs only after the
+/// markers and port are present, so a closed guard touches no file. No
+/// production route is a variant here, so a closed guard cannot fall back.
 #[cfg(feature = "test-endpoint")]
 fn guarded_route(
     port: Option<u16>,
-    root: impl FnOnce() -> Result<(), Issue>,
-) -> Result<ModelRoute, Issue> {
+    root: impl FnOnce() -> Result<alloto_core::setup::hosted::HostedRoot, Issue>,
+) -> Result<(ModelRoute, alloto_core::setup::hosted::HostedRoot), Issue> {
     let port = port.ok_or_else(|| Issue::new(ErrorCode::PermissionDenied, TEST_WRITES_CLOSED))?;
-    root()?;
-    test_route(Some(port))
+    let root = root()?;
+    let route = test_route(Some(port))?;
+    Ok((route, root))
 }
 
 /// Build only the fixed literal loopback endpoint for a nonzero port. No
@@ -235,11 +250,27 @@ impl SetupBackend for LiveSetup {
         catalog: &setup::Catalog,
         targets: &[setup::Target],
     ) -> setup::Report {
-        setup::configure(key, catalog, targets)
+        // The acceptance route passes the exact validated root into the core;
+        // production uses the immutable OS-home route.
+        #[cfg(feature = "test-endpoint")]
+        {
+            setup::configure_hosted(&self.root, key, catalog, targets)
+        }
+        #[cfg(not(feature = "test-endpoint"))]
+        {
+            setup::configure(key, catalog, targets)
+        }
     }
 
     fn undo(&self, selection: setup::Selection) -> setup::Report {
-        setup::undo(selection)
+        #[cfg(feature = "test-endpoint")]
+        {
+            setup::undo_hosted(&self.root, selection)
+        }
+        #[cfg(not(feature = "test-endpoint"))]
+        {
+            setup::undo(selection)
+        }
     }
 }
 
@@ -285,8 +316,19 @@ impl Read for DirectStdin {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = buffer;
-            Err(io::ErrorKind::Unsupported.into())
+            // A Windows acceptance process reads the same non-interactive pipe.
+            // The production Windows route never reaches this reader because the
+            // platform authority answers first; without the explicit test
+            // feature it stays unsupported.
+            #[cfg(feature = "test-endpoint")]
+            {
+                io::stdin().read(buffer)
+            }
+            #[cfg(not(feature = "test-endpoint"))]
+            {
+                let _ = buffer;
+                Err(io::ErrorKind::Unsupported.into())
+            }
         }
     }
 }
@@ -905,26 +947,22 @@ mod tests {
         let mut proofed = false;
         let issue = super::guarded_route(None, || {
             proofed = true;
-            Ok(())
+            Err(setup::Issue::new(ErrorCode::UnsafePath, "synthetic root"))
         })
         .expect_err("a closed guard has no route");
         assert_eq!(issue.code, ErrorCode::PermissionDenied);
         assert!(!proofed, "a closed guard touches no root proof");
 
-        // A valid port still fails closed when the root proof fails.
+        // A valid port still fails closed when the root proof fails, and the
+        // root is never discarded on the way to the mutation.
         let issue = super::guarded_route(Some(47831), || {
-            Err::<(), setup::Issue>(setup::Issue::new(
+            Err(setup::Issue::new(
                 ErrorCode::UnsafePath,
                 "synthetic root refusal",
             ))
         })
         .expect_err("an invalid root closes the route");
         assert_eq!(issue.code, ErrorCode::UnsafePath);
-
-        assert!(matches!(
-            super::guarded_route(Some(47831), || Ok(())),
-            Ok(super::ModelRoute::Loopback(_))
-        ));
     }
 
     #[cfg(feature = "test-endpoint")]

@@ -239,6 +239,18 @@ pub fn configure(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report 
 /// Internal route used by unit, hosted and CLI tests after the public entry
 /// point's reviewed activation check. This function is not exported.
 pub(crate) fn configure_internal(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+    configure_internal_at(key, catalog, targets, TargetContext::resolve)
+}
+
+/// Configure against a caller-supplied target resolution. The production route
+/// resolves from the OS home; the hosted acceptance route resolves every
+/// client and state path from the already validated synthetic root.
+fn configure_internal_at(
+    key: &ApiKey,
+    catalog: &Catalog,
+    targets: &[Target],
+    resolve: impl Fn(&Target) -> Result<TargetContext, Issue>,
+) -> Report {
     if !catalog.belongs_to(key) {
         return Report::failed(
             "configure",
@@ -260,19 +272,44 @@ pub(crate) fn configure_internal(key: &ApiKey, catalog: &Catalog, targets: &[Tar
 
     let mut rows = Vec::new();
     for target in targets {
-        rows.push(configure_one(key, catalog, target));
+        let context = match resolve(target) {
+            Ok(context) => context,
+            Err(issue) => {
+                rows.push(
+                    Row::new(&target.client, &target.scope, RowState::Error).with_error(issue),
+                );
+                continue;
+            }
+        };
+        rows.push(configure_one_at(key, catalog, &context));
     }
     Report::with_results("configure", rows)
 }
 
-fn configure_one(key: &ApiKey, catalog: &Catalog, target: &Target) -> Row {
-    let context = match TargetContext::resolve(target) {
-        Ok(context) => context,
-        Err(issue) => {
-            return Row::new(&target.client, &target.scope, RowState::Error).with_error(issue);
-        }
-    };
-    configure_one_at(key, catalog, &context)
+/// Configure one explicit hosted root. Called only by the compiled
+/// `test-endpoint` acceptance CLI after it has already validated the same root.
+/// The root is re-proved here, then every client and store path is taken from
+/// its synthetic home and Core state, so a Windows acceptance process can never
+/// fall back to a Known Folder or the real profile.
+#[cfg(feature = "test-endpoint")]
+pub fn configure_hosted(
+    root: &super::hosted::HostedRoot,
+    key: &ApiKey,
+    catalog: &Catalog,
+    targets: &[Target],
+) -> Report {
+    if !SETUP_WRITES_AVAILABLE {
+        return writes_disabled("configure");
+    }
+    if let Err(issue) = root.verify() {
+        return Report::failed("configure", issue);
+    }
+    let home = root.home();
+    let state = root.core_state().to_path_buf();
+    let platform = root.platform();
+    configure_internal_at(key, catalog, targets, |target| {
+        TargetContext::resolve_hosted(target, home, state.clone(), platform)
+    })
 }
 
 fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) -> Row {
@@ -904,20 +941,32 @@ pub fn undo(selection: Selection) -> Report {
 
 /// Internal undo route sharing the public entry point's activation check.
 pub(crate) fn undo_internal(selection: Selection) -> Report {
+    let platform = Platform::current();
+    let native = match paths::native_home_public() {
+        Ok(home) => home,
+        Err(issue) => return Report::failed("undo", issue),
+    };
+    let state = state_root(&native, platform);
+    undo_internal_at(selection, state, &TargetContext::resolve)
+}
+
+/// Undo against an explicit state root and target resolution. The production
+/// route uses the OS home; the hosted acceptance route supplies the already
+/// validated synthetic root and never reads a native Known Folder.
+fn undo_internal_at(
+    selection: Selection,
+    state: PathBuf,
+    resolve: &impl Fn(&Target) -> Result<TargetContext, Issue>,
+) -> Report {
     match selection {
         Selection::All => {
-            let platform = Platform::current();
-            let native = match paths::native_home_public() {
-                Ok(home) => home,
-                Err(issue) => return Report::failed("undo", issue),
-            };
-            let state = state_root(&native, platform);
             let store = Store::new(&state);
             let mut lock = match super::lock::SetupLock::acquire(&state, Vec::new()) {
                 Ok(lock) => lock,
                 Err(issue) => return Report::failed("undo", issue),
             };
-            let blocked = match store.recover_all(context_for_record) {
+            let blocked = match store.recover_all(|record| context_for_record_with(record, resolve))
+            {
                 Ok(blocked) => blocked,
                 Err(issue) => return Report::failed("undo", issue),
             };
@@ -933,7 +982,7 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                     rows.push(record_error_row(&record, issue.clone()));
                     continue;
                 }
-                let context = match context_for_record(&record) {
+                let context = match context_for_record_with(&record, resolve) {
                     Ok(context) => context,
                     Err(issue) => {
                         rows.push(record_error_row(&record, issue));
@@ -975,7 +1024,7 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                 let row = |issue: Issue| {
                     Row::new(&target.client, &target.scope, RowState::Error).with_error(issue)
                 };
-                let context = match TargetContext::resolve(&target) {
+                let context = match resolve(&target) {
                     Ok(context) => context,
                     Err(issue) => {
                         rows.push(row(issue));
@@ -1031,6 +1080,26 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
             Report::with_results("undo", rows)
         }
     }
+}
+
+/// Undo one explicit hosted root. Called only by the compiled `test-endpoint`
+/// acceptance CLI after it has already validated the same root. The root is
+/// re-proved here, then every client, store, and recovery path comes from its
+/// synthetic home and Core state.
+#[cfg(feature = "test-endpoint")]
+pub fn undo_hosted(root: &super::hosted::HostedRoot, selection: Selection) -> Report {
+    if !SETUP_WRITES_AVAILABLE {
+        return writes_disabled("undo");
+    }
+    if let Err(issue) = root.verify() {
+        return Report::failed("undo", issue);
+    }
+    let home = root.home();
+    let state = root.core_state().to_path_buf();
+    let platform = root.platform();
+    let resolve =
+        |target: &Target| TargetContext::resolve_hosted(target, home, state.clone(), platform);
+    undo_internal_at(selection, state.clone(), &resolve)
 }
 
 /// Read the eligible applied backups for this platform.
@@ -1360,7 +1429,10 @@ fn stale_backup() -> Issue {
     )
 }
 
-fn context_for_record(record: &Record) -> Result<TargetContext, Issue> {
+fn context_for_record_with(
+    record: &Record,
+    resolve: &impl Fn(&Target) -> Result<TargetContext, Issue>,
+) -> Result<TargetContext, Issue> {
     let client = ClientId::parse(&record.client_id)?;
     let scope = match record.scope.strip_prefix("wsl:") {
         Some(distro) => Scope::Wsl {
@@ -1368,7 +1440,7 @@ fn context_for_record(record: &Record) -> Result<TargetContext, Issue> {
         },
         None => Scope::Native,
     };
-    TargetContext::resolve(&Target::new(client, scope))
+    resolve(&Target::new(client, scope))
 }
 
 fn record_error_row(record: &Record, issue: Issue) -> Row {
@@ -1965,6 +2037,7 @@ pub(crate) fn test_context(
         state_root: state.to_path_buf(),
         platform,
         dirs: std::collections::BTreeMap::new(),
+        hosted: false,
     };
     let default = match client {
         "claude-code" => home.join(".claude"),
@@ -2023,6 +2096,94 @@ mod tests {
         assert!(super::mutations_supported_on(Platform::MacOs));
         assert!(super::mutations_supported_on(Platform::Linux));
         assert!(!super::mutations_supported_on(Platform::Windows));
+    }
+
+    #[test]
+    fn configure_internal_at_resolves_through_the_given_context_only() {
+        // The hosted route supplies its own resolver. An unsupported client is
+        // rejected after that one resolution and before any lock or staging, so
+        // the test proves the resolver is the only target source without
+        // touching a real home or client file.
+        let key = ApiKey::parse("synthetic-test-input").unwrap();
+        let catalog = catalog(&key);
+        let home = PathBuf::from("/runner/alloto-installed-smoke-Ab12cd/home");
+        let state = paths::hosted_state_root(&home, Platform::MacOs);
+        let calls = std::cell::Cell::new(0usize);
+        let report = super::configure_internal_at(
+            &key,
+            &catalog,
+            &[Target::native("cursor").expect("registered client")],
+            |target| {
+                calls.set(calls.get() + 1);
+                TargetContext::resolve_hosted(target, &home, state.clone(), Platform::MacOs)
+            },
+        );
+        assert_eq!(calls.get(), 1, "the supplied resolution ran exactly once");
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(
+            report.results[0]
+                .error
+                .as_ref()
+                .expect("the unsupported client is reported")
+                .code,
+            ErrorCode::InvalidConfig
+        );
+    }
+
+    #[test]
+    fn undo_internal_at_keeps_recovery_inside_the_supplied_state() {
+        // A target with no record resolves from the synthetic home and reads
+        // only the supplied state root. Its setup lock must appear under that
+        // root and the row must be a plain "not configured".
+        let scratch = test_tempdir();
+        let home = scratch.path().join("home");
+        let state = scratch.path().join("state");
+        let resolve_state = state.clone();
+        let report = super::undo_internal_at(
+            Selection::Targets(vec![
+                Target::native("claude-code").expect("registered client"),
+            ]),
+            state.clone(),
+            &|target| {
+                TargetContext::resolve_hosted(target, &home, resolve_state.clone(), Platform::MacOs)
+            },
+        );
+        assert_eq!(report.command, "undo");
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].state, RowState::NotConfigured);
+        assert!(
+            state.join("locks").join("setup.lock").exists(),
+            "the setup lock is created under the supplied state root"
+        );
+    }
+
+    #[test]
+    fn hosted_recovery_refuses_a_pending_wsl_record_before_any_path() {
+        // `undo --all` recovery resolves each record before it touches the
+        // store. A WSL record must fail that resolution, not inherit the
+        // synthetic native home.
+        let home = PathBuf::from("/runner/alloto-installed-smoke-Ab12cd/home");
+        let state = paths::hosted_state_root(&home, Platform::MacOs);
+        let record = Record {
+            schema_version: 2,
+            target_key: "codex@wsl:Ubuntu".to_owned(),
+            client_id: "codex".to_owned(),
+            scope: "wsl:Ubuntu".to_owned(),
+            mutation_id: "0".repeat(32),
+            undo_of: None,
+            operation: "configure".to_owned(),
+            status: "applied".to_owned(),
+            phase: "applied".to_owned(),
+            created_at: 0,
+            rollback_dir: None,
+            files: Vec::new(),
+            opaque: Vec::new(),
+        };
+        let error = context_for_record_with(&record, &|target| {
+            TargetContext::resolve_hosted(target, &home, state.clone(), Platform::MacOs)
+        })
+        .expect_err("a WSL record has no hosted resolution");
+        assert_eq!(error.code, ErrorCode::UnsupportedReplace);
     }
 
     #[test]

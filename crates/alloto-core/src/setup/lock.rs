@@ -7,7 +7,9 @@
 //! same lock cannot interleave a write.
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use super::types::{ErrorCode, Issue};
@@ -19,16 +21,21 @@ pub struct FileLock {
 impl FileLock {
     pub fn try_acquire(path: &Path) -> Result<Self, Issue> {
         super::paths::ensure_safe_path(&[path.to_owned()], path)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| Issue::io(parent, &error))?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| Issue::io(path, &error))?;
+        #[cfg(windows)]
+        let file = super::fsops::open_private_lock_file(path)?;
+        #[cfg(not(windows))]
+        let file = {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| Issue::io(parent, &error))?;
+            }
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|error| Issue::io(path, &error))?
+        };
         try_lock(&file).map_err(|error| {
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 Issue::new(
@@ -129,7 +136,10 @@ impl SetupLock {
     ) -> Result<Self, Issue> {
         let lock_dir = state_root.join("locks");
         super::paths::ensure_safe_path(&[state_root.to_owned()], &lock_dir)?;
-        std::fs::create_dir_all(&lock_dir).map_err(|error| Issue::io(&lock_dir, &error))?;
+        // Create a missing state/locks chain owner-only. Windows cannot prove
+        // an inherited ACL private, and the lock file must not be opened before
+        // the directory that holds it has passed that proof.
+        super::fsops::ensure_private_dirs(&lock_dir)?;
         let global = FileLock::try_acquire(&lock_dir.join("setup.lock"))?;
         let mut lock = Self {
             lock_dir,
@@ -170,4 +180,23 @@ fn digest_path(path: &Path) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_lock_file_is_private_and_exclusive() {
+        let dir = super::super::execute::test_tempdir();
+        let path = dir.path().join("locks").join("setup.lock");
+        let first = FileLock::try_acquire(&path).unwrap();
+        let error = match FileLock::try_acquire(&path) {
+            Ok(_) => panic!("a second lock must not be acquired"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::FileBusy);
+        drop(first);
+        FileLock::try_acquire(&path).unwrap();
+    }
 }
