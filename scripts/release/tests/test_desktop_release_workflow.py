@@ -156,19 +156,28 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         build = build.split("\n      - name:", 1)[0]
         self.assertIn("PACKAGE_TARGET_ARCH: ${{ matrix.package_target_arch }}", build)
         self.assertIn("PACKAGE_SOURCE_ONLY: ${{ matrix.package_source_only }}", build)
-        self.assertIn('if [ "${PACKAGE_SOURCE_ONLY:-}" = "true" ]; then', build)
+        self.assertIn(
+            'if [ "${PACKAGE_SOURCE_ONLY:-}" = "true" ] && [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then',
+            build,
+        )
+        self.assertIn(
+            'bash scripts/release/package-macos.sh --source-only --target-arch "$PACKAGE_TARGET_ARCH"',
+            build,
+        )
+        self.assertIn('elif [ "${PACKAGE_SOURCE_ONLY:-}" = "true" ]; then', build)
         self.assertIn("bash scripts/release/package-macos.sh --source-only", build)
         self.assertIn('elif [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then', build)
         self.assertIn('bash scripts/release/package-macos.sh --target-arch "$PACKAGE_TARGET_ARCH"', build)
         self.assertIn(
             "else\n            bash scripts/release/package-macos.sh\n          fi", build)
-        # Only the native x86_64 release/rehearsal row requests the app-only
-        # source package; the ARM companion still asks for its DMG.
-        self.assertEqual(native.count("package_source_only: true"), 1)
+        # Both macOS release/rehearsal rows request the app-only source package:
+        # the ARM row also passes its explicit target so its companion DMG can
+        # be created from the exact same verified app.
+        self.assertEqual(native.count("package_source_only: true"), 2)
         arm_row = native[native.index("target: macos-aarch64"):native.index("target: macos-x86_64")]
         x64_row = native[native.index("target: macos-x86_64"):native.index("target: windows-x86_64")]
-        self.assertNotIn("package_source_only", arm_row)
         self.assertIn("package_target_arch: arm64", arm_row)
+        self.assertIn("package_source_only: true", arm_row)
         self.assertIn("package_source_only: true", x64_row)
         self.assertNotIn("package_target_arch", x64_row)
         # macOS still runs the shipped Bash 3.2, which cannot expand an empty
@@ -208,9 +217,11 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
             self.assertEqual(run(""), [])
             self.assertEqual(run("", "true"), ["--source-only"])
             self.assertEqual(run("arm64"), ["--target-arch", "arm64"])
-            # The native x86_64 row never combines both flags, but the explicit
-            # branch order must still keep the app-only request unambiguous.
-            self.assertEqual(run("arm64", "true"), ["--source-only"])
+            # The ARM row is the explicit Intel-to-ARM cross producer and now
+            # asks for the app bundle only; its companion DMG is built later.
+            self.assertEqual(
+                run("arm64", "true"), ["--source-only", "--target-arch", "arm64"]
+            )
 
     def test_manual_arm_smoke_is_nonblocking_and_never_formal(self):
         smoke = section(self.text, "macos-arm-smoke")
@@ -245,6 +256,16 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("record-dmg", native)
         self.assertIn("--producer-arch x86_64", native)
         self.assertNotIn("--native", native)
+        # The ARM producer now asks cargo-packager for Alloto.app only; the
+        # companion DMG is created from that exact verified app with the
+        # helper's hdiutil path, never an upstream create-dmg tool.
+        stage = native.split("Stage the rehearsal-only unsigned ARM DMG companion", 1)[1]
+        stage = stage.split("\n      - name:", 1)[0]
+        self.assertIn("build-rehearsal-dmg", stage)
+        self.assertIn('--app "$attempt/out/Alloto.app"', stage)
+        self.assertIn('--dmg "$dmg"', stage)
+        self.assertNotIn("/usr/bin/hdiutil", stage)
+        self.assertNotIn("create-dmg", native)
         self.assertIn(
             "desktop-rehearsal-dmg-macos-aarch64-r${{ github.run_id }}-a${{ github.run_attempt }}",
             native,
@@ -295,12 +316,15 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
             fixture.parent.mkdir(parents=True)
             fixture.write_text(
                 "import sys\nfrom pathlib import Path\n"
-                "if sys.argv[1] == 'find-attempt': print('.')\n"
-                "else: Path(sys.argv[sys.argv.index('--out') + 1]).touch()\n",
+                "command = sys.argv[1]\n"
+                "if command == 'find-attempt':\n"
+                "    print('.')\n"
+                "elif command == 'build-rehearsal-dmg':\n"
+                "    Path(sys.argv[sys.argv.index('--dmg') + 1]).write_bytes(b'unsigned-arm-dmg')\n"
+                "else:\n"
+                "    Path(sys.argv[sys.argv.index('--out') + 1]).write_bytes(b'{}\\n')\n",
                 encoding="utf-8",
             )
-            (root / "out").mkdir()
-            (root / "out/Alloto_1.2.3_aarch64.dmg").touch()
             # Freeze only clock reads; execute the workflow's actual Bash and
             # Python admission code. Preflight ended 10 minutes before the
             # first native step; that gap must not extend the budget.
@@ -352,6 +376,10 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
                     outputs = run(stage, **context, FAKE_WALL="1700000000", FAKE_MONOTONIC=clock,
                                   ARM_COMPANION_CUTOFF=timing.get("arm_companion_cutoff", ""))
                     self.assertEqual((temp / "alloto-dmg-companion").exists(), admitted)
+                    self.assertEqual(
+                        (temp / "alloto-dmg-companion" / "Alloto_1.2.3_aarch64.dmg").exists(),
+                        admitted,
+                    )
                     self.assertEqual(outputs.get("admitted") == "true", admitted)
 
         self.assertIn("\n    timeout-minutes: 120\n", native)

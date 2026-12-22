@@ -22,8 +22,9 @@ the API digest before safe extraction, and:
 * verifies the sealed installers and Windows installers, then builds the
   four-installer stage consumed by the sibling publisher,
 * verifies that stage before the publish job reads any secret,
-* records one unsigned ARM DMG companion and stages the same-attempt Intel-built
-  ARM source slice with it for the manual hosted `macos-15` window smoke, and
+* builds one unsigned ARM DMG companion from the same verified app, records its
+  exact bytes, and stages it with the same-attempt Intel-built ARM source slice
+  for the manual hosted `macos-15` window smoke, and
 * writes the offline #116 rehearsal plan for a manual run.
 
 The macOS source manifests are produced by the sibling
@@ -107,6 +108,8 @@ NSIS_EXTRACT_TIMEOUT = 300
 API_ORIGIN = "https://api.github.com"
 ARTIFACT_DIGEST = re.compile(r"^sha256:([0-9a-f]{64})$")
 USER_AGENT = "alloto-desktop-release-inputs/1"
+DITTO = "/usr/bin/ditto"
+HDIUTIL = "/usr/bin/hdiutil"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -1210,6 +1213,41 @@ def require_arm_cross_producer(producer: dict, label: str) -> dict:
     return producer
 
 
+def build_rehearsal_dmg(app: Path, dmg: Path, *, version: str) -> Path:
+    """Build the unsigned ARM companion DMG from the exact verified app."""
+    stable_version(version)
+    app = require_directory(Path(app), "Alloto.app")
+    verify_mac_app(app, ARM_REHEARSAL_ARCH, version)
+    dmg = Path(dmg)
+    expected_name = f"Alloto_{version}_aarch64.dmg"
+    if dmg.name != expected_name:
+        fail(f"the rehearsal DMG must be named {expected_name!r}, got {dmg.name!r}")
+    if sys.platform != "darwin":
+        fail("building the rehearsal DMG requires macOS hdiutil")
+    require_directory(dmg.parent, "rehearsal DMG directory")
+    require_new(dmg, "rehearsal DMG")
+    # Match the sibling sealer: ditto the verified bundle into a private stage,
+    # then create one compressed read-only image with hdiutil. This never
+    # mounts, signs, notarizes, or launches the result.
+    try:
+        with tempfile.TemporaryDirectory(prefix="alloto-rehearsal-dmg-") as raw:
+            stage_root = Path(raw)
+            stage = stage_root / APP_NAME
+            subprocess.run([DITTO, str(app), str(stage)], check=True)
+            subprocess.run(
+                [HDIUTIL, "create", "-volname", "Alloto", "-srcfolder", str(stage_root),
+                 "-ov", "-format", "UDZO", str(dmg)],
+                check=True,
+            )
+    except subprocess.CalledProcessError as error:
+        fail(f"building the rehearsal DMG failed: {error}")
+    require_regular(dmg, "rehearsal DMG")
+    size = dmg.stat().st_size
+    if size <= 0 or size > MAX_REHEARSAL_DMG_BYTES:
+        fail(f"the rehearsal DMG size is out of bounds: {size}")
+    return dmg
+
+
 def rehearsal_dmg(dmg: Path, app: Path, *, version: str, ref: str, sha: str,
                   run_id: str, run_attempt: str, producer_arch: str,
                   native: bool) -> dict:
@@ -2062,6 +2100,11 @@ def command_verify_stage(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_build_rehearsal_dmg(args: argparse.Namespace) -> int:
+    build_rehearsal_dmg(Path(args.app), Path(args.dmg), version=args.version)
+    return 0
+
+
 def command_record_dmg(args: argparse.Namespace) -> int:
     document = rehearsal_dmg(
         Path(args.dmg), Path(args.app), version=args.version, ref=args.ref,
@@ -2174,6 +2217,15 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--sha", required=True)
     verify.add_argument("--run-id", required=True)
     verify.set_defaults(func=command_verify_stage)
+
+    build_dmg = sub.add_parser(
+        "build-rehearsal-dmg",
+        help="build the unsigned ARM companion DMG from the verified app",
+    )
+    build_dmg.add_argument("--app", required=True)
+    build_dmg.add_argument("--dmg", required=True)
+    build_dmg.add_argument("--version", required=True)
+    build_dmg.set_defaults(func=command_build_rehearsal_dmg)
 
     companion = sub.add_parser(
         "record-dmg", help="record one unsigned ARM DMG companion for the manual smoke"

@@ -730,6 +730,92 @@ class ArmRehearsalTests(unittest.TestCase):
         )
         return record, repo
 
+    def test_build_rehearsal_dmg_stages_the_verified_app_with_udzo_srcfolder(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            slice_root = make_slice(root / "slice", "arm64")
+            dmg = root / f"Alloto_{VERSION}_aarch64.dmg"
+            commands = []
+
+            def run(argv, **kwargs):
+                commands.append(list(argv))
+                if argv[0] == HELPER_MODULE.DITTO:
+                    self.assertEqual(Path(argv[1]), slice_root / HELPER_MODULE.APP_NAME)
+                    shutil.copytree(argv[1], argv[2])
+                elif argv[0] == HELPER_MODULE.HDIUTIL:
+                    Path(argv[-1]).write_bytes(b"unsigned-arm-dmg")
+                else:
+                    self.fail(f"unexpected command: {argv}")
+
+            with (patch.object(HELPER_MODULE.sys, "platform", "darwin"),
+                  patch.object(HELPER_MODULE.subprocess, "run", side_effect=run)):
+                built = HELPER_MODULE.build_rehearsal_dmg(
+                    slice_root / HELPER_MODULE.APP_NAME, dmg, version=VERSION,
+                )
+            self.assertEqual(built, dmg)
+            self.assertEqual(dmg.read_bytes(), b"unsigned-arm-dmg")
+            self.assertEqual(len(commands), 2)
+            ditto, hdiutil = commands
+            stage = Path(hdiutil[hdiutil.index("-srcfolder") + 1])
+            self.assertEqual(
+                hdiutil,
+                [HELPER_MODULE.HDIUTIL, "create", "-volname", "Alloto",
+                 "-srcfolder", str(stage), "-ov", "-format", "UDZO", str(dmg)],
+            )
+            self.assertEqual(ditto[0], HELPER_MODULE.DITTO)
+            self.assertEqual(ditto[1], str(slice_root / HELPER_MODULE.APP_NAME))
+            self.assertEqual(Path(ditto[2]).name, HELPER_MODULE.APP_NAME)
+            # The staging directory is private scratch and is removed again.
+            self.assertFalse(stage.exists())
+
+    def test_build_rehearsal_dmg_rejects_unsafe_inputs_without_running_tools(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            arm = make_slice(root / "arm", "arm64") / HELPER_MODULE.APP_NAME
+            x64 = make_slice(root / "x64", "x86_64") / HELPER_MODULE.APP_NAME
+            with patch.object(HELPER_MODULE.subprocess, "run",
+                              side_effect=AssertionError("hdiutil/ditto must not run")):
+                with patch.object(HELPER_MODULE.sys, "platform", "darwin"):
+                    with self.assertRaisesRegex(
+                        HELPER_MODULE.InputError, "expected arm64"
+                    ):
+                        HELPER_MODULE.build_rehearsal_dmg(
+                            x64, root / f"Alloto_{VERSION}_aarch64.dmg", version=VERSION,
+                        )
+                    wrong_name = root / f"Alloto_{VERSION}_x86_64.dmg"
+                    with self.assertRaisesRegex(
+                        HELPER_MODULE.InputError, "must be named"
+                    ):
+                        HELPER_MODULE.build_rehearsal_dmg(
+                            arm, wrong_name, version=VERSION,
+                        )
+                    existing = root / f"Alloto_{VERSION}_aarch64.dmg"
+                    existing.write_bytes(b"already-here")
+                    with self.assertRaisesRegex(
+                        HELPER_MODULE.InputError, "must not exist"
+                    ):
+                        HELPER_MODULE.build_rehearsal_dmg(
+                            arm, existing, version=VERSION,
+                        )
+                with patch.object(HELPER_MODULE.sys, "platform", "linux"):
+                    with self.assertRaisesRegex(
+                        HELPER_MODULE.InputError, "requires macOS"
+                    ):
+                        HELPER_MODULE.build_rehearsal_dmg(
+                            arm, root / f"Alloto_{VERSION}_aarch64.dmg", version=VERSION,
+                        )
+
+    def test_build_rehearsal_dmg_cli_is_wired_without_executing(self):
+        args = HELPER_MODULE.build_parser().parse_args(
+            [
+                "build-rehearsal-dmg",
+                "--app", "app",
+                "--dmg", "dmg",
+                "--version", VERSION,
+            ]
+        )
+        self.assertEqual(args.func, HELPER_MODULE.command_build_rehearsal_dmg)
+
     def test_record_dmg_rejects_native_arm_companion(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
