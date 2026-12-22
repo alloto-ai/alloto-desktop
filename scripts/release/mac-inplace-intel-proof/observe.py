@@ -944,6 +944,26 @@ def failure_markers(parsed: dict) -> list[str]:
     return found
 
 
+def grouped_failure_marks(parsed: dict) -> str:
+    # Report only the product's fixed mark vocabulary, never the trigger log's raw suffixes.
+    marks = {
+        f"{MARKER_REFUSED} {entry}" if re.fullmatch(
+            r"stage=(guard|check|download|restart) reason="
+            r"(Guard|Command|Network|FileBusy|PermissionDenied|Conflict|UnsafePath|"
+            r"UnsupportedReplace|RecoveryRequired|Unknown)", entry
+        ) else MARKER_REFUSED
+        for entry in parsed["refused"]
+    }
+    marks.update(marker for key, marker in (
+        ("integrity_rejected_stages", MARKER_INTEGRITY_REJECTED),
+        ("no_ready", MARKER_NO_READY),
+        ("window_ready", MARKER_WINDOW_READY),
+        ("committed", MARKER_COMMITTED),
+        ("rolled_back", MARKER_ROLLED_BACK),
+    ) if parsed[key])
+    return ", ".join(sorted(marks))
+
+
 def tamper_handoff(
     case_root: Path, records: list[dict], original_key: tuple[int, int, int], parsed: dict
 ) -> bool:
@@ -1767,7 +1787,10 @@ def run_case(args: argparse.Namespace) -> int:
                         failure_reason = f"product failure markers appeared during the ready case: {fatal_markers}"
                         break
                     if markers["refused"] or markers["integrity_rejected_stages"] or markers["no_ready"] or markers["rolled_back"]:
-                        failure_reason = "refusal, integrity, no-ready, or rollback markers appeared during the ready case"
+                        failure_reason = (
+                            "refusal, integrity, no-ready, or rollback markers appeared during the ready case: "
+                            f"{grouped_failure_marks(markers)}"
+                        )
                         break
                     bundle_is_new = (
                         bundle is not None
@@ -1842,7 +1865,8 @@ def run_case(args: argparse.Namespace) -> int:
                         or markers["committed"]
                     ):
                         failure_reason = (
-                            "refusal, integrity, window-ready, or committed markers appeared during the no-ready case"
+                            "refusal, integrity, window-ready, or committed markers appeared during the no-ready case: "
+                            f"{grouped_failure_marks(markers)}"
                         )
                         break
                     new_images = [
