@@ -110,10 +110,12 @@ must be an ancestor of the successor.
 `git archive` under one private, canonical `RUNNER_TEMP/alloto-installed-smoke-`
 child. The old snapshot stays version `0.1.0`; the new snapshot is patched to
 `0.1.1` only inside its temporary copy. It then builds one real unsigned
-`scripts/release/package-macos.sh --test-endpoint` DMG per snapshot, mounts each
-DMG, checks the bundle version and executable SHA-256, and copies `Alloto.app`
-with `ditto --noclone` to the same scratch install path. Only the installed
-executable is run.
+`scripts/release/package-macos.sh --test-endpoint` DMG per snapshot. Each DMG is
+rehashed before mount; the mounted and installed executables must match the
+digest of the adjacent staged `Alloto.app`, and the installed digest is
+rechecked before every CLI launch. `Alloto.app` is copied with `ditto
+--noclone` to the same scratch install path. Only the installed executable is
+run.
 
 The fixture reuses the #98 layout: synthetic `HOME`/`CFFIXED_USER_HOME`,
 `TMPDIR`, and the four XDG roots under the private root, native `.claude` and
@@ -125,13 +127,14 @@ backup. It appends non-managed Claude editor/note and Codex sandbox edits,
 installs the successor over the same `Alloto.app` path, re-checks the journal
 and backup identity, and runs the successor's installed `undo --all`.
 
-Success requires two `not_configured` rows, the old configure records archived
-in `history`, every old journal line retained, no active records, both managed
-fields removed, the later user edits preserved, and the original Codex auth
-bytes restored at `0600`. The read-only `status` command is not used: it cannot
-prove that the successor recognized the old journal. The trial reports only the
-commands that actually ran and claims no GUI, Settings, Key, Intel, Windows,
-signed-build, release, or updater behavior. No real client configuration,
+Success requires two `not_configured` rows, the complete old configure records
+archived in `history`, the exact pre-undo journal bytes retained as a prefix
+(with the old and final line counts reported separately), no active records,
+both managed fields removed, the later user edits preserved, and the original
+Codex auth bytes restored at `0600`. The read-only `status` command is not used:
+it cannot prove that the successor recognized the old journal. The trial reports
+only the commands that actually ran and claims no GUI, Settings, Key, Intel,
+Windows, signed-build, release, or updater behavior. No real client configuration,
 credential, keychain item, production endpoint, signing identity, environment
 approval, upload, or deployment is used. Local verification is inert:
 `python3 -B scripts/tests/test_post_upgrade_undo_trial.py`,

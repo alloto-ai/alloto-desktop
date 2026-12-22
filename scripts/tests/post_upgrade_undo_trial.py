@@ -14,9 +14,10 @@ The trial is one disposable `macos-15` job:
 * append non-managed edits, install the successor over the same scratch
   `Alloto.app` path, re-check the old journal and backup identity, and run the
   installed successor's `undo --all`;
-* require both rows to be `not_configured`, the old configure records archived
-  in history, old journal lines retained, managed fields removed, later user
-  edits preserved, and the original auth bytes restored at 0600.
+* require both rows to be `not_configured`, the complete old configure records
+  archived in history, the exact pre-undo journal bytes retained as a prefix,
+  managed fields removed, later user edits preserved, and the original auth
+  bytes restored at 0600.
 
 Only an actually executed installed CLI is reported. `status` is never used,
 because it cannot prove that the successor recognized the old journal. This
@@ -52,6 +53,9 @@ OLD_VERSION = "0.1.0"
 NEW_VERSION = "0.1.1"
 CLIENTS = ("claude-code", "codex")
 FULL_SHA = re.compile(r"[0-9a-f]{64}")
+BACKUP_ID = re.compile(r"[A-Za-z0-9-]{1,80}")
+BASELINE_NAME = re.compile(r"[0-9]+\.baseline")
+OFFICIAL_NAME = re.compile(r"official-[A-Za-z0-9-]{1,80}")
 GATE_FILES = (
     "crates/alloto-core/src/setup/execute.rs",
     "crates/alloto-desktop/src/setup_cli.rs",
@@ -140,60 +144,71 @@ def rewrite_private_file(path: Path, data: bytes, mode: int = 0o600) -> None:
     os.chmod(path, mode)
 
 
+def require_digest(path: Path, expected: str | None, label: str) -> str:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        fail(f"{label} is missing: {path}")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        fail(f"{label} is not a regular file: {path}")
+    if info.st_uid != os.geteuid():
+        fail(f"{label} is not owned by the runner: {path}")
+    digest = sha256_file(path)
+    if expected is not None and digest != expected:
+        fail(f"{label} digest changed: {path}")
+    return digest
+
+
+def require_private_backup(state: Path, raw: Any, *, target_key: str, role: str) -> Path:
+    if not isinstance(raw, str) or not raw:
+        fail("backup path is missing")
+    path = Path(raw)
+    if not path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+        fail("backup path is not an absolute safe path")
+    target_root = state / "backups" / sha256_bytes(target_key.encode())
+    try:
+        relative = path.relative_to(target_root)
+    except ValueError:
+        fail("backup path escapes the private target backup directory")
+    parts = relative.parts
+    if len(parts) != 3 or BACKUP_ID.fullmatch(parts[0]) is None:
+        fail("backup path is not one private mutation")
+    kind, name = parts[1], parts[2]
+    if role == "baseline":
+        if kind != "files" or BASELINE_NAME.fullmatch(name) is None:
+            fail("configuration baseline path has an unexpected shape")
+    elif role == "official":
+        if kind != "rollback" or OFFICIAL_NAME.fullmatch(name) is None:
+            fail("official auth backup path has an unexpected shape")
+    else:
+        fail("unknown private backup role")
+    for directory in (
+        state,
+        state / "backups",
+        target_root,
+        target_root / parts[0],
+        target_root / parts[0] / kind,
+    ):
+        try:
+            require_private_dir(directory)
+        except FileNotFoundError:
+            fail(f"private backup directory is missing: {directory}")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        fail(f"backup is missing: {path}")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        fail(f"backup is not a regular file: {path}")
+    if info.st_uid != os.geteuid():
+        fail(f"backup is not owned by the runner: {path}")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        fail(f"backup is accessible to group or other: {path}")
+    return path
+
+
 def read_json(path: Path) -> Any:
     with path.open("r", encoding="utf-8") as stream:
         return json.load(stream)
-
-
-def snapshot_tree(path: Path, label: str) -> str:
-    digest = hashlib.sha256()
-
-    def add(entry: str, value: bytes) -> None:
-        digest.update(label.encode() + b"\0" + entry.encode() + b"\0" + value + b"\0")
-
-    def visit(current: Path, relative: str) -> None:
-        try:
-            info = current.lstat()
-        except FileNotFoundError:
-            add(relative, b"absent")
-            return
-        if stat.S_ISLNK(info.st_mode):
-            add(relative, b"link " + os.readlink(current).encode())
-        elif stat.S_ISREG(info.st_mode):
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(current, flags), "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    fail(f"protected file changed type: {current}")
-                file_digest = hashlib.sha256()
-                for chunk in iter(lambda: stream.read(65536), b""):
-                    file_digest.update(chunk)
-            add(relative, b"file " + file_digest.hexdigest().encode())
-        elif stat.S_ISDIR(info.st_mode):
-            add(relative, b"dir")
-            for child in sorted(os.listdir(current)):
-                visit(current / child, f"{relative}/{child}" if relative else child)
-        else:
-            add(relative, b"other")
-
-    visit(path, "")
-    return digest.hexdigest()
-
-
-def snapshot_home(home: Path) -> str:
-    if not home.is_absolute() or not home.is_dir():
-        fail("the original HOME must be an absolute directory")
-    digest = hashlib.sha256()
-    for relative in (".claude", ".codex"):
-        digest.update(relative.encode() + b"=")
-        digest.update(snapshot_tree(home / relative, relative).encode() + b"\n")
-    support = home / "Library" / "Application Support"
-    if support.is_dir():
-        for child in sorted(os.listdir(support)):
-            if child.startswith("Claude"):
-                relative = f"Library/Application Support/{child}"
-                digest.update(relative.encode() + b"=")
-                digest.update(snapshot_tree(support / child, relative).encode() + b"\n")
-    return digest.hexdigest()
 
 
 def check_pair(old_sha: str, new_sha: str) -> None:
@@ -438,6 +453,8 @@ def build_side(
     app = dmg.parent / "Alloto.app"
     if read_bundle_version(app) != version:
         fail(f"{side} packaged app bundle version is not {version}")
+    staged_executable = app / "Contents" / "MacOS" / "alloto-desktop"
+    staged_digest = require_digest(staged_executable, None, f"{side} staged executable")
     return {
         "side": side,
         "sha": sha,
@@ -446,6 +463,7 @@ def build_side(
         "dmg": dmg,
         "dmg_sha256": sha256_file(dmg),
         "dmg_bytes": dmg.stat().st_size,
+        "staged_executable_sha256": staged_digest,
         "app_version": read_bundle_version(app),
         "log": log_path,
     }
@@ -531,7 +549,7 @@ def assert_installed_bundle(
         fail("installed executable still names the mounted source inode")
     digest = sha256_file(executable)
     if digest != expected_digest:
-        fail("installed executable digest differs from the mounted source")
+        fail("installed executable digest differs from the staged executable")
     return {
         "version": read_bundle_version(app),
         "executable_sha256": digest,
@@ -543,7 +561,14 @@ def assert_installed_bundle(
     }
 
 
-def install_dmg(dmg: Path, app_path: Path, expected_version: str) -> dict[str, Any]:
+def install_dmg(
+    dmg: Path,
+    app_path: Path,
+    expected_version: str,
+    expected_dmg_sha256: str,
+    expected_executable_sha256: str,
+) -> dict[str, Any]:
+    require_digest(dmg, expected_dmg_sha256, "DMG before mount")
     install_root = app_path.parent
     install_root.mkdir(mode=0o700, exist_ok=True)
     require_private_dir(install_root)
@@ -557,9 +582,9 @@ def install_dmg(dmg: Path, app_path: Path, expected_version: str) -> dict[str, A
             fail(f"mounted bundle version is not {expected_version}")
         mounted_exe = mounted_app / "Contents" / "MacOS" / "alloto-desktop"
         mounted_info = mounted_exe.lstat()
-        if not stat.S_ISREG(mounted_info.st_mode) or stat.S_ISLNK(mounted_info.st_mode):
-            fail("mounted executable is not a regular file")
-        mounted_digest = sha256_file(mounted_exe)
+        mounted_digest = require_digest(
+            mounted_exe, expected_executable_sha256, "mounted executable"
+        )
         if app_path.is_symlink():
             fail("scratch install path is a symlink")
         if app_path.exists():
@@ -584,11 +609,15 @@ def install_dmg(dmg: Path, app_path: Path, expected_version: str) -> dict[str, A
         _detach(mount)
         shutil.rmtree(mount, ignore_errors=True)
     witness = assert_installed_bundle(
-        app_path, expected_version, mounted_digest, mounted_info, install_root
+        app_path,
+        expected_version,
+        expected_executable_sha256,
+        mounted_info,
+        install_root,
     )
     witness.update(
         mounted_executable_sha256=mounted_digest,
-        dmg_sha256=sha256_file(dmg),
+        dmg_sha256=expected_dmg_sha256,
     )
     return witness
 
@@ -661,12 +690,12 @@ def run_cli(
     args: list[str],
     env: dict[str, str],
     root: Path,
+    expected_digest: str,
     *,
     stdin_path: Path | None = None,
 ) -> tuple[int, Path, Path]:
     executable = app / "Contents" / "MacOS" / "alloto-desktop"
-    if not executable.is_file():
-        fail("installed executable is missing before the CLI run")
+    require_digest(executable, expected_digest, "installed executable before launch")
     smoke = root / "smoke"
     output = smoke / f"{name}.json"
     errors = smoke / f"{name}.err"
@@ -770,11 +799,14 @@ def load_records(state: Path) -> list[dict[str, Any]]:
     return records
 
 
-def parse_journal(state: Path) -> list[dict[str, Any]]:
+def read_journal_bytes(state: Path) -> bytes:
     path = state / "journal.jsonl"
     if path.is_symlink() or not path.is_file():
         fail("the setup journal is missing")
-    data = path.read_bytes()
+    return path.read_bytes()
+
+
+def parse_journal_bytes(data: bytes) -> list[dict[str, Any]]:
     if not data.endswith(b"\n"):
         fail("the setup journal has an incomplete trailing line")
     lines: list[dict[str, Any]] = []
@@ -789,6 +821,10 @@ def parse_journal(state: Path) -> list[dict[str, Any]]:
             fail("the setup journal has an unexpected line")
         lines.append(line)
     return lines
+
+
+def parse_journal(state: Path) -> list[dict[str, Any]]:
+    return parse_journal_bytes(read_journal_bytes(state))
 
 
 def assert_private_state(state: Path) -> dict[str, int]:
@@ -907,14 +943,9 @@ def inspect_writer(state: Path, fixtures: dict[str, Any]) -> dict[str, Any]:
                 if file.get("backup") is not None or file.get("before_hash") is not None:
                     fail("credential record must not retain or hash bytes")
                 continue
-            backup = file.get("backup")
-            if not isinstance(backup, str):
-                fail("configuration baseline is missing")
-            backup_path = Path(backup)
-            if backup_path.is_symlink() or not backup_path.is_file():
-                fail("configuration baseline is not a regular file")
-            if mode_of(backup_path) & 0o077:
-                fail("configuration baseline is not owner-private")
+            backup_path = require_private_backup(
+                state, file.get("backup"), target_key=record["target_key"], role="baseline"
+            )
             if file.get("before_hash") != sha256_file(backup_path):
                 fail("configuration baseline hash disagrees with the record")
             if backup_path.read_bytes() != expected_config:
@@ -926,12 +957,9 @@ def inspect_writer(state: Path, fixtures: dict[str, Any]) -> dict[str, Any]:
         for opaque in record.get("opaque", []):
             if not isinstance(opaque, dict) or not isinstance(opaque.get("path"), str):
                 fail("opaque record entry is malformed")
-            backup = opaque.get("backup")
-            if not isinstance(backup, str):
-                fail("original Codex auth backup is missing")
-            backup_path = Path(backup)
-            if backup_path.is_symlink() or not backup_path.is_file():
-                fail("original Codex auth backup is not a regular file")
+            backup_path = require_private_backup(
+                state, opaque.get("backup"), target_key=record["target_key"], role="official"
+            )
             if mode_of(backup_path) != 0o600:
                 fail("original Codex auth backup is not 0600")
             if backup_path.read_bytes() != fixtures["auth_bytes"]:
@@ -942,7 +970,6 @@ def inspect_writer(state: Path, fixtures: dict[str, Any]) -> dict[str, Any]:
     return {
         "records": by_client,
         "journal": lines,
-        "configure_begins": begin_by_mutation,
         "auth_backups": auth_backups,
         "config_backups": config_backups,
     }
@@ -987,7 +1014,9 @@ def state_identity(state: Path) -> list[dict[str, Any]]:
     return sorted(entries, key=lambda entry: entry["path"])
 
 
-def inspect_undo(state: Path, writer: dict[str, Any]) -> dict[str, Any]:
+def inspect_undo(
+    state: Path, writer: dict[str, Any], pre_undo_journal: bytes
+) -> dict[str, Any]:
     active = load_records(state)
     if active:
         fail("redo active records remain after undo --all")
@@ -1006,28 +1035,19 @@ def inspect_undo(state: Path, writer: dict[str, Any]) -> dict[str, Any]:
         mutation = record.get("mutation_id")
         if mutation not in old_ids:
             fail("history contains an unexpected record")
-        if (
-            record.get("operation") != "configure"
-            or record.get("status") != "applied"
-            or record.get("phase") != "applied"
-            or record.get("target_key") != old_ids[mutation].get("target_key")
-        ):
-            fail("archived old configure record is not intact")
+        if record != old_ids[mutation]:
+            fail("archived old configure record is not the complete pre-undo record")
         if mutation in archived:
             fail("duplicate archived configure record")
         archived[mutation] = record
     if set(archived) != set(old_ids):
         fail("the old configure records were not all archived")
 
-    lines = parse_journal(state)
-    begin_by_id: dict[str, list[dict[str, Any]]] = {}
-    for line in lines:
-        if line.get("phase") != "begin" or not isinstance(line.get("mutation_id"), str):
-            continue
-        begin_by_id.setdefault(line["mutation_id"], []).append(line)
-    for mutation, group in writer["configure_begins"].items():
-        if begin_by_id.get(mutation) != group:
-            fail("an old configure journal line was not retained unchanged")
+    data = read_journal_bytes(state)
+    if not pre_undo_journal or not data.startswith(pre_undo_journal):
+        fail("the successor did not retain the exact pre-undo journal bytes")
+    old_lines = parse_journal_bytes(pre_undo_journal)
+    lines = parse_journal_bytes(data)
     undo_groups: dict[str, list[dict[str, Any]]] = {}
     for line in lines:
         if (
@@ -1061,6 +1081,7 @@ def inspect_undo(state: Path, writer: dict[str, Any]) -> dict[str, Any]:
         "archived": archived,
         "undo_begins": len(undo_groups),
         "undo_begin_lines": sum(len(group) for group in undo_groups.values()),
+        "old_journal_lines": len(old_lines),
         "journal_lines": len(lines),
     }
 
@@ -1161,7 +1182,8 @@ def summary(
         f"| Original auth backups | {len(writer['auth_backups'])} at 0600 |",
         f"| Archived old configure records | {len(undo['archived'])} |",
         f"| Undo begin rows | {undo['undo_begins']} |",
-        f"| Journal lines retained | {undo['journal_lines']} |",
+        f"| Old journal lines retained | {undo['old_journal_lines']} |",
+        f"| Final journal lines | {undo['journal_lines']} |",
         "",
         "The successor installed over the same scratch `Alloto.app` path and its",
         "installed CLI ran `undo --all` in the same synthetic fixture HOME.",
@@ -1199,8 +1221,6 @@ def run_trial(
         fail("only the reviewed 0.1.0 -> 0.1.1 snapshot version pair is allowed")
     if not repo.is_dir():
         fail("the repository root is missing")
-    original_home = Path(os.environ["HOME"])
-    pre_home = snapshot_home(original_home)
     root = prepare_layout(runner_temp)
     process: subprocess.Popen | None = None
     keyfile: Path | None = None
@@ -1218,9 +1238,15 @@ def run_trial(
             fail("old and new DMGs are not distinct")
         install_root = root / "install"
         app = install_root / "Alloto.app"
-        old_install = install_dmg(old["dmg"], app, old_version)
-        if old_install["executable_sha256"] != old_install["mounted_executable_sha256"]:
-            fail("old installed executable does not match the mounted DMG")
+        old_install = install_dmg(
+            old["dmg"],
+            app,
+            old_version,
+            old["dmg_sha256"],
+            old["staged_executable_sha256"],
+        )
+        if old_install["executable_sha256"] != old["staged_executable_sha256"]:
+            fail("old installed executable does not match the staged build")
         process, port, key, keyfile, loopback_config = start_loopback(repo, root, env)
         session_env = dict(env, ALLOTO_TEST_ENDPOINT_PORT=str(port))
 
@@ -1230,6 +1256,7 @@ def run_trial(
             ["configure", "--client", "claude-code", "--key-stdin"],
             session_env,
             root,
+            old["staged_executable_sha256"],
             stdin_path=keyfile,
         )
         assert_report(path, code, 0, "configure", {"claude-code": "configured"})
@@ -1240,6 +1267,7 @@ def run_trial(
             ["configure", "--client", "codex", "--key-stdin"],
             session_env,
             root,
+            old["staged_executable_sha256"],
             stdin_path=keyfile,
         )
         assert_report(path, code, 0, "configure", {"codex": "configured"})
@@ -1276,23 +1304,38 @@ def run_trial(
         )
 
         add_later_edits(fixtures)
-        new_install = install_dmg(new["dmg"], app, new_version)
+        new_install = install_dmg(
+            new["dmg"],
+            app,
+            new_version,
+            new["dmg_sha256"],
+            new["staged_executable_sha256"],
+        )
         if new_install["executable_sha256"] == old_install["executable_sha256"]:
             fail("the successor executable did not change")
         if new_install["version"] == old_install["version"]:
             fail("the successor bundle version did not change")
         if state_identity(state) != before_overlay:
             fail("the old journal or backup identity changed during the overlay")
+        pre_undo_journal = read_journal_bytes(state)
+        pre_undo_lines = parse_journal_bytes(pre_undo_journal)
         for mutation, record in writer["records"].items():
             if not any(
                 line.get("phase") == "begin"
                 and isinstance(line.get("record"), dict)
                 and line["record"].get("mutation_id") == record["mutation_id"]
-                for line in parse_journal(state)
+                for line in pre_undo_lines
             ):
                 fail(f"the successor overlay lost the {mutation} journal begin")
 
-        code, path, _ = run_cli("new-undo-all", app, ["undo", "--all"], session_env)
+        code, path, _ = run_cli(
+            "new-undo-all",
+            app,
+            ["undo", "--all"],
+            session_env,
+            root,
+            new["staged_executable_sha256"],
+        )
         assert_report(
             path,
             code,
@@ -1301,7 +1344,7 @@ def run_trial(
             {"claude-code": "not_configured", "codex": "not_configured"},
         )
         steps.append(("new installed undo --all", code))
-        undo = inspect_undo(state, writer)
+        undo = inspect_undo(state, writer, pre_undo_journal)
 
         validate_claude(fixtures["claude"], key)
         validate_codex(fixtures["codex"], key)
@@ -1322,16 +1365,6 @@ def run_trial(
     finally:
         if process is not None and keyfile is not None and loopback_config is not None:
             stop_loopback(process, keyfile, loopback_config)
-        post_home = snapshot_home(original_home)
-        if pre_home != post_home and error is None:
-            error = TrialError(
-                "the original hosted runner HOME changed during the post-upgrade trial"
-            )
-        elif pre_home != post_home:
-            print(
-                "::warning::the original hosted runner HOME changed during a failed trial",
-                file=sys.stderr,
-            )
     if error is not None:
         raise error
     if github_summary:

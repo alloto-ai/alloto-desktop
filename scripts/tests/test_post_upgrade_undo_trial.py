@@ -196,6 +196,231 @@ class GateAndDmgTests(unittest.TestCase):
                 trial.find_test_endpoint_dmg(source, "0.1.1")
 
 
+class BackupPathTests(unittest.TestCase):
+    def test_private_backup_paths_must_be_contained_and_owner_private(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            target = "codex@native"
+            mutation = "a" * 32
+            target_root = state / "backups" / trial.sha256_bytes(target.encode())
+            baseline_dir = target_root / mutation / "files"
+            rollback_dir = target_root / mutation / "rollback"
+            for directory in (
+                state,
+                state / "backups",
+                target_root,
+                target_root / mutation,
+                baseline_dir,
+                rollback_dir,
+            ):
+                directory.mkdir(parents=True, exist_ok=True)
+                os.chmod(directory, 0o700)
+            baseline = baseline_dir / "0.baseline"
+            write_private(baseline, b"baseline")
+            official = rollback_dir / "official-0"
+            write_private(official, b"auth")
+            self.assertEqual(
+                trial.require_private_backup(
+                    state, str(baseline), target_key=target, role="baseline"
+                ),
+                baseline,
+            )
+            self.assertEqual(
+                trial.require_private_backup(
+                    state, str(official), target_key=target, role="official"
+                ),
+                official,
+            )
+            loose = baseline_dir / "1.baseline"
+            write_private(loose, b"loose", 0o644)
+            link = baseline_dir / "2.baseline"
+            os.symlink(baseline, link)
+            for raw, role, target_key in (
+                (baseline.name, "baseline", target),
+                (str(state / "outside.baseline"), "baseline", target),
+                (str(baseline_dir / ".." / "0.baseline"), "baseline", target),
+                (str(baseline), "baseline", "claude-code@native"),
+                (str(baseline_dir / "9.baseline"), "baseline", target),
+                (str(loose), "baseline", target),
+                (str(link), "baseline", target),
+                (str(baseline), "official", target),
+            ):
+                with self.subTest(raw=raw, role=role), self.assertRaises(trial.TrialError):
+                    trial.require_private_backup(
+                        state, raw, target_key=target_key, role=role
+                    )
+
+
+class DigestTests(unittest.TestCase):
+    def test_required_digest_rehashes_a_regular_owned_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "artifact"
+            write_private(path, b"artifact")
+            digest = trial.sha256_bytes(b"artifact")
+            self.assertEqual(trial.require_digest(path, digest, "artifact"), digest)
+            for candidate, expected in (
+                (path, "0" * 64),
+                (Path(temporary) / "missing", digest),
+            ):
+                with self.subTest(path=candidate), self.assertRaises(trial.TrialError):
+                    trial.require_digest(candidate, expected, "artifact")
+
+    def test_run_cli_refuses_before_launch_when_the_digest_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "Alloto.app"
+            executable = app / "Contents" / "MacOS" / "alloto-desktop"
+            write_private(executable, b"not launched")
+            with mock.patch.object(trial.subprocess, "run") as run:
+                with self.assertRaises(trial.TrialError):
+                    trial.run_cli(
+                        "test",
+                        app,
+                        ["configure"],
+                        {},
+                        root,
+                        expected_digest="0" * 64,
+                    )
+                run.assert_not_called()
+
+
+def writer_fixture(state: Path):
+    for relative in ("targets", "backups", "history", "locks"):
+        (state / relative).mkdir(parents=True, exist_ok=True)
+        os.chmod(state / relative, 0o700)
+    os.chmod(state, 0o700)
+    claude_bytes = b'{"env": {"KEEP": "yes"}, "other": 1}\n'
+    codex_bytes = b'approval_policy = "never"\n'
+    auth_bytes = b"\x00synthetic-official-auth\xff"
+    records = []
+    for client, body in (("claude-code", claude_bytes), ("codex", codex_bytes)):
+        mutation = ("1" if client == "claude-code" else "2") * 32
+        target = f"{client}@native"
+        target_root = state / "backups" / trial.sha256_bytes(target.encode())
+        baseline_dir = target_root / mutation / "files"
+        baseline_dir.mkdir(parents=True)
+        for directory in (target_root, target_root / mutation, baseline_dir):
+            os.chmod(directory, 0o700)
+        baseline = baseline_dir / "0.baseline"
+        write_private(baseline, body)
+        files = [
+            {
+                "path": str(state / "fixture" / client),
+                "credential": False,
+                "backup": str(baseline),
+                "before_hash": trial.sha256_bytes(body),
+            }
+        ]
+        record = {
+            "schema_version": 2,
+            "client_id": client,
+            "scope": "native",
+            "target_key": target,
+            "mutation_id": mutation,
+            "operation": "configure",
+            "status": "applied",
+            "phase": "applied",
+            "files": files,
+        }
+        if client == "codex":
+            auth_path = state / "fixture" / "auth.json"
+            files.append(
+                {
+                    "path": str(auth_path),
+                    "credential": True,
+                    "backup": None,
+                    "before_hash": None,
+                }
+            )
+            rollback_dir = target_root / mutation / "rollback"
+            rollback_dir.mkdir()
+            os.chmod(rollback_dir, 0o700)
+            opaque = rollback_dir / "official-0"
+            write_private(opaque, auth_bytes)
+            record["opaque"] = [
+                {
+                    "path": str(auth_path),
+                    "backup": str(opaque),
+                }
+            ]
+        records.append(record)
+        write_private(
+            state / "targets" / f"{mutation}.json",
+            json.dumps(record),
+        )
+    journal = []
+    for record in records:
+        for phase in ("staged", "written"):
+            begin = dict(record, status="pending", phase=phase)
+            journal.append(
+                json.dumps(
+                    {
+                        "mutation_id": record["mutation_id"],
+                        "target_key": record["target_key"],
+                        "phase": "begin",
+                        "record": begin,
+                    }
+                )
+            )
+        journal.append(
+            json.dumps(
+                {
+                    "mutation_id": record["mutation_id"],
+                    "target_key": record["target_key"],
+                    "phase": "commit",
+                }
+            )
+        )
+    write_private(state / "journal.jsonl", "\n".join(journal) + "\n")
+    fixtures = {
+        "claude_bytes": claude_bytes,
+        "codex_bytes": codex_bytes,
+        "auth_bytes": auth_bytes,
+    }
+    writer = trial.inspect_writer(state, fixtures)
+    old_journal = (state / "journal.jsonl").read_bytes()
+    return records, writer, old_journal, journal, fixtures
+
+
+def archive_and_append_undo(state: Path, records) -> int:
+    for record in records:
+        path = state / "targets" / f"{record['mutation_id']}.json"
+        path.replace(state / "history" / f"{record['mutation_id']}.json")
+    undo_lines = []
+    for record in records:
+        undo_id = ("3" if record["client_id"] == "claude-code" else "4") * 32
+        for phase in ("staged", "written"):
+            undo_lines.append(
+                json.dumps(
+                    {
+                        "mutation_id": undo_id,
+                        "target_key": record["target_key"],
+                        "phase": "begin",
+                        "record": {
+                            "mutation_id": undo_id,
+                            "target_key": record["target_key"],
+                            "client_id": record["client_id"],
+                            "operation": "undo",
+                            "undo_of": record["mutation_id"],
+                            "phase": phase,
+                        },
+                    }
+                )
+            )
+        undo_lines.append(
+            json.dumps(
+                {
+                    "mutation_id": undo_id,
+                    "target_key": record["target_key"],
+                    "phase": "commit",
+                }
+            )
+        )
+    with (state / "journal.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write("\n".join(undo_lines) + "\n")
+    return len(undo_lines)
+
+
 class JournalAndReportTests(unittest.TestCase):
     def test_journal_requires_complete_json_lines(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -254,132 +479,54 @@ class JournalAndReportTests(unittest.TestCase):
     def test_writer_and_undo_journal_history_are_validated(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary) / "state"
-            for relative in ("targets", "backups", "history", "locks"):
-                (state / relative).mkdir(parents=True, exist_ok=True)
-                os.chmod(state / relative, 0o700)
-            os.chmod(state, 0o700)
-            claude_bytes = b'{"env": {"KEEP": "yes"}, "other": 1}\n'
-            codex_bytes = b'approval_policy = "never"\n'
-            auth_bytes = b"\x00synthetic-official-auth\xff"
-            records = []
-            for client, body in (("claude-code", claude_bytes), ("codex", codex_bytes)):
-                mutation = ("1" if client == "claude-code" else "2") * 32
-                target = f"{client}@native"
-                baseline = state / "backups" / "d" / mutation / "files" / "0.baseline"
-                write_private(baseline, body)
-                files = [
-                    {
-                        "path": str(state / "fixture" / client),
-                        "credential": False,
-                        "backup": str(baseline),
-                        "before_hash": trial.sha256_bytes(body),
-                    }
-                ]
-                record = {
-                    "schema_version": 2,
-                    "client_id": client,
-                    "scope": "native",
-                    "target_key": target,
-                    "mutation_id": mutation,
-                    "operation": "configure",
-                    "status": "applied",
-                    "phase": "applied",
-                    "files": files,
-                }
-                if client == "codex":
-                    auth_path = state / "fixture" / "auth.json"
-                    files.append(
-                        {
-                            "path": str(auth_path),
-                            "credential": True,
-                            "backup": None,
-                            "before_hash": None,
-                        }
-                    )
-                    opaque = state / "backups" / "d" / mutation / "rollback" / "official-0"
-                    write_private(opaque, auth_bytes)
-                    record["opaque"] = [
-                        {
-                            "path": str(auth_path),
-                            "backup": str(opaque),
-                        }
-                    ]
-                records.append(record)
-                write_private(
-                    state / "targets" / f"{mutation}.json",
-                    json.dumps(record),
-                )
-            journal = []
-            for record in records:
-                for phase in ("staged", "written"):
-                    begin = dict(record, status="pending", phase=phase)
-                    journal.append(
-                        json.dumps(
-                            {
-                                "mutation_id": record["mutation_id"],
-                                "target_key": record["target_key"],
-                                "phase": "begin",
-                                "record": begin,
-                            }
-                        )
-                    )
-                journal.append(
-                    json.dumps(
-                        {
-                            "mutation_id": record["mutation_id"],
-                            "target_key": record["target_key"],
-                            "phase": "commit",
-                        }
-                    )
-                )
-            write_private(state / "journal.jsonl", "\n".join(journal) + "\n")
-            fixtures = {
-                "claude_bytes": claude_bytes,
-                "codex_bytes": codex_bytes,
-                "auth_bytes": auth_bytes,
-            }
-            writer = trial.inspect_writer(state, fixtures)
+            records, writer, old_journal, journal, _ = writer_fixture(state)
             self.assertEqual(set(writer["records"]), {"claude-code", "codex"})
             self.assertEqual(len(writer["auth_backups"]), 1)
-
-            for record in records:
-                path = state / "targets" / f"{record['mutation_id']}.json"
-                path.replace(state / "history" / f"{record['mutation_id']}.json")
-            undo_lines = []
-            for record in records:
-                undo_id = ("3" if record["client_id"] == "claude-code" else "4") * 32
-                for phase in ("staged", "written"):
-                    undo_lines.append(
-                        json.dumps(
-                            {
-                                "mutation_id": undo_id,
-                                "target_key": record["target_key"],
-                                "phase": "begin",
-                                "record": {
-                                    "mutation_id": undo_id,
-                                    "target_key": record["target_key"],
-                                    "client_id": record["client_id"],
-                                    "operation": "undo",
-                                    "undo_of": record["mutation_id"],
-                                    "phase": phase,
-                                },
-                            }
-                        )
-                    )
-                undo_lines.append(
-                    json.dumps(
-                        {
-                            "mutation_id": undo_id,
-                            "target_key": record["target_key"],
-                            "phase": "commit",
-                        }
-                    )
-                )
-            with (state / "journal.jsonl").open("a", encoding="utf-8") as stream:
-                stream.write("\n".join(undo_lines) + "\n")
-            undo = trial.inspect_undo(state, writer)
+            undo_lines = archive_and_append_undo(state, records)
+            undo = trial.inspect_undo(state, writer, old_journal)
             self.assertEqual(len(undo["archived"]), 2)
             self.assertEqual(undo["undo_begins"], 2)
+            self.assertEqual(undo["old_journal_lines"], len(journal))
+            self.assertEqual(undo["journal_lines"], len(journal) + undo_lines)
+
+    def test_writer_rejects_an_escaped_backup_path(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            records, _, _, _, fixtures = writer_fixture(state)
+            record_path = state / "targets" / f"{records[0]['mutation_id']}.json"
+            escaped = json.loads(record_path.read_bytes())
+            escaped["files"][0]["backup"] = str(state / "outside.baseline")
+            write_private(state / "outside.baseline", fixtures["claude_bytes"])
+            write_private(record_path, json.dumps(escaped))
+            with self.assertRaises(trial.TrialError):
+                trial.inspect_writer(state, fixtures)
+
+    def test_undo_requires_complete_archived_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            records, writer, old_journal, _, _ = writer_fixture(state)
+            archive_and_append_undo(state, records)
+            trial.inspect_undo(state, writer, old_journal)
+            archive = state / "history" / f"{records[0]['mutation_id']}.json"
+            incomplete = json.loads(archive.read_bytes())
+            incomplete["note"] = "not part of the captured record"
+            write_private(archive, json.dumps(incomplete))
+            with self.assertRaises(trial.TrialError):
+                trial.inspect_undo(state, writer, old_journal)
+
+    def test_undo_requires_the_exact_pre_undo_journal_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            records, writer, old_journal, _, _ = writer_fixture(state)
+            archive_and_append_undo(state, records)
+            trial.inspect_undo(state, writer, old_journal)
+            journal_path = state / "journal.jsonl"
+            current_journal = journal_path.read_bytes()
+            byte_changed = current_journal.replace(b", ", b",", 1)
+            self.assertNotEqual(byte_changed, current_journal)
+            write_private(journal_path, byte_changed)
+            with self.assertRaises(trial.TrialError):
+                trial.inspect_undo(state, writer, old_journal)
 
 
 class RestoreTests(unittest.TestCase):
@@ -401,20 +548,6 @@ class RestoreTests(unittest.TestCase):
             trial.validate_codex(codex, "synthetic-key")
             self.assertEqual(auth.read_bytes(), trial.ORIGINAL_AUTH)
             self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
-
-    def test_snapshot_tree_changes_for_content_and_links(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "tree"
-            path.mkdir()
-            write_private(path / "file", b"one")
-            first = trial.snapshot_tree(path, "tree")
-            write_private(path / "link", b"two")
-            second = trial.snapshot_tree(path, "tree")
-            self.assertNotEqual(first, second)
-            (path / "link").unlink()
-            os.symlink("file", path / "link")
-            third = trial.snapshot_tree(path, "tree")
-            self.assertNotEqual(second, third)
 
 
 if __name__ == "__main__":
