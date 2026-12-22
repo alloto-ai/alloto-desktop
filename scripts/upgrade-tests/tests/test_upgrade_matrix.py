@@ -23,6 +23,8 @@ OLD_REF = "a" * 40
 NEW_REF = "b" * 40
 TART_OLD_REF = "71d56f70f3f7b17c7ac297cdd3d62f0b9ded2d1f23dbdf96f9fd97851b9e40a0"
 TART_NEW_REF = "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f"
+GATE_BASELINE_REF = "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0"
+CLOSED_GATE = {"post-upgrade-undo": {"gate": "setup-write-gate", "open": False}}
 
 
 def hosted_evidence(old_ref: str = OLD_REF, new_ref: str = NEW_REF) -> dict:
@@ -112,14 +114,14 @@ class MatrixValidationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.matrix = um._load_valid_matrix(um.DEFAULT_MATRIX)
 
-    def test_committed_matrix_is_valid_with_12_pending_and_4_gate_blocked_cells(self) -> None:
+    def test_committed_matrix_is_valid_with_16_pending_and_no_gate_blocked_cells(self) -> None:
         self.assertEqual(len(self.matrix["targets"]), 4)
         self.assertEqual(len(self.matrix["modes"]), 4)
         self.assertEqual(len(self.matrix["cells"]), 16)
         self.assertNotEqual(self.matrix["old"]["version"], self.matrix["new"]["version"])
         statuses = [cell["status"] for cell in self.matrix["cells"]]
-        self.assertEqual(statuses.count("pending"), 12)
-        self.assertEqual(statuses.count("blocked"), 4)
+        self.assertEqual(statuses.count("pending"), 16)
+        self.assertEqual(statuses.count("blocked"), 0)
         self.assertEqual(statuses.count("failed"), 0)
         self.assertEqual(statuses.count("passed"), 0)
         self.assertEqual(statuses.count("passed-reauth"), 0)
@@ -130,11 +132,11 @@ class MatrixValidationTests(unittest.TestCase):
                 self.assertIn(cell["checks"][check_id]["status"], um.VALID_CHECK_STATUSES)
             derived = um.derive_cell_status(cell["checks"], cell["mode"])
             self.assertEqual(cell["status"], derived)
+            self.assertEqual(cell["status"], "pending")
             if cell["mode"] == "post-upgrade-undo":
-                self.assertEqual(cell["status"], "blocked")
-                self.assertIn("setup write gate", cell["reason"])
-            else:
-                self.assertEqual(cell["status"], "pending")
+                self.assertIn("主基线 #97", cell["reason"])
+                self.assertIn("SETUP_WRITES_AVAILABLE=true", cell["reason"])
+                self.assertNotIn("gate 仍为 false", cell["reason"])
         self.assertEqual(self.matrix["builds"]["status"], "pending")
         self.assertEqual(len(self.matrix["failure_modes"]), 7)
         for mode in self.matrix["failure_modes"]:
@@ -148,6 +150,14 @@ class MatrixValidationTests(unittest.TestCase):
                 "system_prompt": "manual",
             },
         )
+
+    def test_setup_write_gate_baseline_records_main_97_open_with_both_flags(self) -> None:
+        baseline = um.SETUP_WRITE_GATE_BASELINE
+        self.assertEqual(baseline["pr"], 97)
+        self.assertEqual(baseline["ref"], GATE_BASELINE_REF)
+        self.assertIs(baseline["core_setup_writes_available"], True)
+        self.assertIs(baseline["desktop_cli_setup_writes_available"], True)
+        self.assertTrue(um.MODE_GATES["post-upgrade-undo"]["open"])
 
     def test_committed_matrix_records_tart_partial_evidence_without_whole_cell_passes(self) -> None:
         by_key = {
@@ -372,7 +382,8 @@ class MatrixValidationTests(unittest.TestCase):
             if cell["mode"] == "post-upgrade-undo"
         )
         cell = fully_passed_cell(matrix, index)
-        errors = um.validate_matrix(matrix)
+        with mock.patch.object(um, "MODE_GATES", CLOSED_GATE):
+            errors = um.validate_matrix(matrix)
         self.assertTrue(any("setup-write-gate is closed" in error for error in errors), errors)
         self.assertEqual(cell["status"], "passed")
 
@@ -730,7 +741,7 @@ class RecordAndRenderTests(unittest.TestCase):
         self.assertEqual(um.validate_evidence(recorded, self.matrix), [])
 
     def test_record_refuses_undo_pass_while_write_gate_is_closed(self) -> None:
-        with self.assertRaises(um.HarnessError):
+        with mock.patch.object(um, "MODE_GATES", CLOSED_GATE), self.assertRaises(um.HarnessError):
             um.record(
                 self.matrix,
                 self.evidence,
@@ -781,7 +792,8 @@ class RecordAndRenderTests(unittest.TestCase):
             },
             "builds": {},
         }
-        errors = um.validate_evidence(evidence, self.matrix)
+        with mock.patch.object(um, "MODE_GATES", CLOSED_GATE):
+            errors = um.validate_evidence(evidence, self.matrix)
         self.assertTrue(any("setup-write-gate is closed" in error for error in errors), errors)
 
     def test_imported_evidence_rejects_empty_source_refs(self) -> None:
@@ -818,9 +830,11 @@ class RecordAndRenderTests(unittest.TestCase):
         self.assertIn("| install/relaunch |", markdown)
         self.assertIn("URL https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157", markdown)
 
-    def test_render_distinguishes_12_pending_from_4_gate_blocked_cells(self) -> None:
+    def test_render_shows_16_pending_and_no_gate_blocked_cells(self) -> None:
         markdown = um.render_markdown(self.matrix, None)
-        self.assertIn("| **Whole cells** | 0 | 0 | 4 | 12 | 0 |", markdown)
+        self.assertIn("| **Whole cells** | 0 | 0 | 0 | 16 | 0 |", markdown)
+        self.assertIn("main baseline #97 (`e1c2f25`)", markdown)
+        self.assertIn("`SETUP_WRITES_AVAILABLE=true`", markdown)
         self.assertIn("macOS signing / notarization", markdown)
         self.assertIn("macos-signing", markdown)
         self.assertIn("#90", markdown)

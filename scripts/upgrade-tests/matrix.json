@@ -202,20 +202,20 @@
     {
       "target": "macos-arm64",
       "mode": "post-upgrade-undo",
-      "status": "blocked",
-      "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。",
+      "status": "pending",
+      "reason": "setup write gate 已在主基线 #97（e1c2f25，core 与 desktop CLI 的 SETUP_WRITES_AVAILABLE=true）验证开启；撤销证据与 #17 仍未完成，故整格 pending，不判通过。",
       "checks": {
         "settings": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         },
         "key": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         },
         "install-relaunch": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         }
       }
     },
@@ -282,20 +282,20 @@
     {
       "target": "macos-x64",
       "mode": "post-upgrade-undo",
-      "status": "blocked",
-      "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。",
+      "status": "pending",
+      "reason": "setup write gate 已在主基线 #97（e1c2f25，core 与 desktop CLI 的 SETUP_WRITES_AVAILABLE=true）验证开启；撤销证据与 #17 仍未完成，故整格 pending，不判通过。",
       "checks": {
         "settings": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         },
         "key": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         },
         "install-relaunch": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         }
       }
     },
@@ -370,20 +370,20 @@
     {
       "target": "windows-x64",
       "mode": "post-upgrade-undo",
-      "status": "blocked",
-      "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。",
+      "status": "pending",
+      "reason": "setup write gate 已在主基线 #97（e1c2f25，core 与 desktop CLI 的 SETUP_WRITES_AVAILABLE=true）验证开启；撤销证据与 #17 仍未完成，故整格 pending，不判通过。",
       "checks": {
         "settings": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         },
         "key": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         },
         "install-relaunch": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         }
       }
     },
@@ -458,20 +458,20 @@
     {
       "target": "windows-arm64",
       "mode": "post-upgrade-undo",
-      "status": "blocked",
-      "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。",
+      "status": "pending",
+      "reason": "setup write gate 已在主基线 #97（e1c2f25，core 与 desktop CLI 的 SETUP_WRITES_AVAILABLE=true）验证开启；撤销证据与 #17 仍未完成，故整格 pending，不判通过。",
       "checks": {
         "settings": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         },
         "key": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         },
         "install-relaunch": {
           "status": "blocked",
-          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
         }
       }
     }

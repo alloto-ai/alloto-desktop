@@ -2,7 +2,7 @@
 
 本目录只做**准备和证据框架**：两个版本号不同的实际打包构建、空白与已有数据两套合成基线、本地清单与测试签名、可记录的四平台 × 四种升级方式结果表。它**不安装、不启动、不升级、不回退**任何产品包，也不读写真实客户端配置、凭据、钥匙串或生产更新源。
 
-已安装路径的结果现在可以验收，但必须按每格的 **Settings / Key / 安装·重启** 三项独立证据判断；整格只有在所有适用项都充分、且三项引用**同一个精确的旧/新提交对**时才通过。当前已记录的是部分证据：macOS ARM64 手动覆盖的 Settings 与同路径安装/启动（一次性 Tart 来宾）；Windows x64 与 ARM64 手动覆盖的安装/启动（托管 50929679660，两个架构分别记录同路径新旧版安装与普通可见启动，合成设置文件字节存活不是应用 Settings）；以及托管 signed archive 的安装/启动与精确 exit-23 自动恢复；Key 仍无签名隔离探针证据，因此整格通过数为 0。推导结果是 **12 格 pending、4 格 blocked（等 setup write gate）**，failed 为 0。四个撤销格继续等 setup write gate（#89 已合并但 gate 仍为 false）和 #17。合成基线、构建摘要、#87 固定夹具、#91 托管烟测或 payload 摘要都不能单独判通过。
+已安装路径的结果现在可以验收，但必须按每格的 **Settings / Key / 安装·重启** 三项独立证据判断；整格只有在所有适用项都充分、且三项引用**同一个精确的旧/新提交对**时才通过。当前已记录的是部分证据：macOS ARM64 手动覆盖的 Settings 与同路径安装/启动（一次性 Tart 来宾）；Windows x64 与 ARM64 手动覆盖的安装/启动（托管 50929679660，两个架构分别记录同路径新旧版安装与普通可见启动，合成设置文件字节存活不是应用 Settings）；以及托管 signed archive 的安装/启动与精确 exit-23 自动恢复；Key 仍无签名隔离探针证据，因此整格通过数为 0。主基线 #97（`e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0`）已验证 core 与 desktop CLI 的 `SETUP_WRITES_AVAILABLE=true`，所以推导结果是 **0 passed、0 failed、16 格 pending、0 格等待 setup write gate**。四个撤销格仍为 pending，等 #17 与各自的撤销证据，不判通过。合成基线、构建摘要、#87 固定夹具、#91 托管烟测或 payload 摘要都不能单独判通过。
 
 Key 的 macOS 通过**只**接受签名旧/新隔离探针：标识 `ai.alloto.desktop.keychain-test`、同一合成条目在两个签名版本间静默读取、删除后缺失证明。重新授权、重新输入或拒绝保留旧 Key 在 macOS 上是**人工非通过**（记为 blocked/pending 并写原因），`通过（需重新授权）` 分类只保留给非 macOS 的 Key 检查。`passed`/`passed-reauth` 都必须证明旧 Key 条目仍在；静默通过不得带人工提示；系统提示是人工步骤，只允许合成 Key/隔离环境，不得使用生产用户输入。历史探针不主张 macOS 或 Windows 的 Key 通过。
 
@@ -33,7 +33,7 @@ scripts/upgrade-tests/tests/                  离线回归：矩阵、隔离、�
 - `key`：旧 Key 条目的静默沿用；macOS 只接受 `ai.alloto.desktop.keychain-test` 的签名旧/新隔离探针（同一合成条目静默跨版本读取 + 删除后缺失）；重新授权/重输/拒绝在 macOS 是人工非通过；非 macOS 的提示保留 `通过（需重新授权）` 分类（旧条目在、界面提示授权/重输、拒绝保留旧 Key），提示不得记成静默通过；
 - `install-relaunch`：安装或覆盖后从同一路径以新版本启动；故障恢复另记自动或手动。
 
-整格状态由三项推导，不能手写一个与证据矛盾的 `passed`：有 `failed` 才是 failed；撤销格在 write gate 关闭时是 blocked；其余只要还有未通过的检查就是 pending；三项都通过但引用了不同的旧/新提交对时仍是 blocked，**不算整格通过**（本地与托管检查可以并存，但必须共享同一对提交）。每项通过证据只能是**精确的 GitHub Actions 运行 URL**或**相对本地证据路径**，并同时记录精确的旧/新（以及可选的 harness）提交。没有证据的 `passed`、空的证据引用、用 URL/版本号冒充的通过、只给一侧提交、绝对路径或 `..` 都会被拒绝。
+整格状态由三项推导，不能手写一个与证据矛盾的 `passed`：有 `failed` 才是 failed；撤销格在 write gate 关闭时是 blocked（当前主基线 #97 已开启，故撤销格为 pending，不判通过）；其余只要还有未通过的检查就是 pending；三项都通过但引用了不同的旧/新提交对时仍是 blocked，**不算整格通过**（本地与托管检查可以并存，但必须共享同一对提交）。每项通过证据只能是**精确的 GitHub Actions 运行 URL**或**相对本地证据路径**，并同时记录精确的旧/新（以及可选的 harness）提交。没有证据的 `passed`、空的证据引用、用 URL/版本号冒充的通过、只给一侧提交、绝对路径或 `..` 都会被拒绝。
 
 失败注入计划（断网、404、签名/清单被拒、包损坏、系统不兼容、进程占用、首次启动失败）也逐项标记为 `blocked`，没有用一个笼统结果代替。
 
@@ -142,18 +142,18 @@ python3 scripts/upgrade-tests/upgrade_matrix.py render \
   --github-summary "$GITHUB_STEP_SUMMARY"
 ```
 
-`blocked`/`pending`/`failed` 必须有原因。`passed`/`passed-reauth`/`failed` 必须给 `--run-url` 或 `--evidence-path` 之一，并给出精确的 `--source-old-ref`/`--source-new-ref`；空的证据引用会被拒绝。所有 Key 通过都必须带 `--old-item-present`。macOS 的 Key `passed` 还必须带四个 `--key-probe-*` 标志（`ai.alloto.desktop.keychain-test` 的签名旧/新隔离探针、同一合成条目、删除后缺失）；macOS 不能用 `passed-reauth`，重新授权/重输/拒绝要按人工非通过记 blocked/pending。非 macOS 的 `passed-reauth` 仍必须有授权/重输 `--prompt`、`--denial-preserves-old` 和 `--manual-prompt`；带提示却没有这些证明的 Key 不能被接受，静默通过也不能带 `--manual-prompt`。`passed-reauth` 只属于 Key 检查。录完一项后整格状态由三项合并推导，撤销格在 write gate 关闭时拒绝任何通过检查——包括导入的 evidence 文件。
+`blocked`/`pending`/`failed` 必须有原因。`passed`/`passed-reauth`/`failed` 必须给 `--run-url` 或 `--evidence-path` 之一，并给出精确的 `--source-old-ref`/`--source-new-ref`；空的证据引用会被拒绝。所有 Key 通过都必须带 `--old-item-present`。macOS 的 Key `passed` 还必须带四个 `--key-probe-*` 标志（`ai.alloto.desktop.keychain-test` 的签名旧/新隔离探针、同一合成条目、删除后缺失）；macOS 不能用 `passed-reauth`，重新授权/重输/拒绝要按人工非通过记 blocked/pending。非 macOS 的 `passed-reauth` 仍必须有授权/重输 `--prompt`、`--denial-preserves-old` 和 `--manual-prompt`；带提示却没有这些证明的 Key 不能被接受，静默通过也不能带 `--manual-prompt`。`passed-reauth` 只属于 Key 检查。录完一项后整格状态由三项合并推导；撤销格只有在 #17 与逐项撤销证据齐备时才可能通过。当前主基线 #97 已开启 setup write gate，但撤销格仍保持 pending，不能记录或导入任何缺少证据的通过检查。
 
 ## 当前计数与证据（不追加新试验）
 
-- 16 格 × 3 项 = 48 项检查；整格通过 **0**，`通过（需重新授权）` **0**；推导为 **12 格 pending、4 格 blocked**（撤销格等 write gate），failed **0**。
+- 16 格 × 3 项 = 48 项检查；整格通过 **0**，`通过（需重新授权）` **0**；主基线 #97（`e1c2f25`）已验证 core 与 desktop CLI 的 `SETUP_WRITES_AVAILABLE=true`，推导为 **0 passed / 0 failed / 16 pending / 0 等待 setup write gate**。
 - Settings：通过 **1**（macOS ARM64 手动覆盖，本地一次性 Tart 来宾证据 `artifacts/macos-overlay-item1.rbgCHN6X`，旧 `71d56f7` → 新 `0a8c74b`，同路径覆盖与正常重开）。这项 Settings 证据来自 Tart 来宾，不来自托管 signed archive 运行。Windows 托管 50929679660 只见证合成设置文件字节存活，不是应用 Settings，Windows Settings 通过数仍为 **0**。
 - Key：通过 **0**；`#87` 合成固定夹具和 `#91` 托管烟测不是签名隔离探针证据，历史探针也不主张 macOS 或 Windows 的 Key 通过；Windows overlay 的 50929679660 同样未验证 Key。
 - 安装/重启：通过 **5**；macOS ARM64 手动覆盖用同一 Tart 本地证据，macOS ARM64 自动下载/重启与中断恢复引用托管 [50809380157](https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157)（旧 `0a8c74b` → 新 `8a5fc78`，signed archive，仅测试签名；记录安装/启动与精确 exit-23 自动恢复，不主张 Settings 或 Key，也不主张 Apple 签名/公证）；Windows x64 与 Windows ARM64 手动覆盖引用托管 [50929679660](https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660)（旧 `9beb297` → 新 `981822a`，0.1.0→0.1.1；两个架构各自记录同路径安装与普通可见启动，不主张应用 Settings、Key、签名或发布）。
 - 自动下载并重启：托管 signed archive 记录安装/启动，但没有 Settings/Key 数据证据；等 U 的真实下载/验签/激活与 J 接入。
 - 手动覆盖：macOS ARM64 的 Settings 与同路径安装/启动已记录；Windows x64/ARM64 的安装/启动已由托管 50929679660 的两个架构 job 记录，但合成设置文件字节存活不是应用 Settings，Key 未验证。该试用中的失败恢复是**手动还原**，属于手动 Settings 还原证据，不是自动恢复的数据保留。Windows 安装只在一次性托管 runner 的隔离账户里执行，仍不在真实在用账户上运行。
 - 中断或失败恢复：托管记录精确 exit-23 自动恢复；没有 Settings/Key 数据证据。本地手动恢复不能替代自动恢复，自动恢复也尚未与 Settings/Key 数据保留一起验证。
-- 升级后撤销旧配置：四格保持 blocked，等待 setup write gate（#89 已合并但 gate 仍为 false）和 #17；导入 evidence 同样不能绕过。合成基线不代表真实 Claude Code/Codex 配置。
+- 升级后撤销旧配置：四格保持 **pending（不是 passed）**；setup write gate 已在主基线 #97（`e1c2f25`，core 与 desktop CLI 的 `SETUP_WRITES_AVAILABLE=true`）验证开启，但 #17 与各自的撤销证据仍未完成，导入 evidence 也不能凭空判通过。合成基线不代表真实 Claude Code/Codex 配置。
 - 非升级旁证：Windows 同一构建的 synthetic 生命周期 50926760246/job 157208700915（安装与普通覆盖，不启动应用）只是布局/生命周期 smoke，不是跨版本升级，也不计入任何矩阵项。
 - macOS 签名/公证：macOS ARM64 与 macOS x64 都记 **blocked**，`apple_signed`/`notarized` 恒为 false，等待用户提供 macos-signing 环境与全部 secrets；没有 Apple 签名或公证结果，临时 #90 运行不计入（不新增矩阵格）。
 - 真实客户端请求、会话可见性、钥匙串无交互读取：属于 K/J 和后续平台验收，不在本矩阵。
