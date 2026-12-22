@@ -54,7 +54,7 @@ certificate subjects, Team IDs, paths, and raw stderr are never printed.
     }
 
 Only an app assessment from an unambiguously active Gatekeeper and a zero-exit
-``spctl --assess --type execute`` whose sole source line is exactly
+``spctl --assess --verbose --type execute`` whose sole source line is exactly
 ``source=Notarized Developer ID`` counts as ``notarized_developer_id``. A
 stapled ticket is reported separately and never implies a passing assessment.
 The DMG is checked for signature and staple only; no DMG assessment runs.
@@ -173,7 +173,9 @@ def _assessment(app: str, gatekeeper: dict) -> dict:
             "unavailable": "gatekeeper_unavailable",
         }.get(gatekeeper["status"], "gatekeeper_indeterminate")
         return _result("unavailable", detail)
-    completed, error = _native([SPCTL, "--assess", "--type", "execute", app])
+    completed, error = _native(
+        [SPCTL, "--assess", "--verbose", "--type", "execute", app]
+    )
     if error is not None:
         return _result("unavailable", error)
     if completed.returncode != 0:

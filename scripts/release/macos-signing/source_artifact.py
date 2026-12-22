@@ -16,7 +16,9 @@ Subcommands::
 manifest before writing one deterministic tar (regular files and directories
 only, no links, permissions preserved). ``extract`` refuses traversal, absolute
 names, links, devices, setuid/setgid/sticky modes, duplicate names, and an
-existing destination, then restores the recorded modes. ``verify`` re-binds the
+existing destination, accepts empty regular app-bundle resources while keeping
+the manifest, helpers, and main executable nonempty, then restores the recorded
+modes. ``verify`` re-binds the
 relocated tree to this exact run/attempt/reviewed SHA/architecture and checks
 the carried original ``bin/prebuilt-tools.json`` v2 manifest's fixed file
 names, digests, sizes, modes, source commit, and architecture. Trust is never
@@ -156,8 +158,20 @@ def extract(archive: Path, destination: Path) -> None:
                     fail(f"the archive contains a duplicate member: {member.name!r}")
                 seen.add(parts)
                 if member.isreg():
-                    if member.size <= 0 or member.size > MAX_TOTAL_BYTES:
+                    if member.size > MAX_TOTAL_BYTES:
                         fail(f"the archive member size is out of bounds: {member.name!r}")
+                    if member.size == 0:
+                        # The packer may write empty bundle resources; keep the
+                        # manifest, helpers, and main executable nonempty.
+                        empty_bundle_file = (
+                            len(parts) >= 3
+                            and parts[0] in ("old", "new")
+                            and parts[1] == "Alloto.app"
+                            and parts[-3:] != ("Contents", "MacOS",
+                                               contract.EXECUTABLE_NAME)
+                        )
+                        if not empty_bundle_file:
+                            fail(f"the archive member must not be empty: {member.name!r}")
                     total += member.size
                     if total > MAX_TOTAL_BYTES:
                         fail("the archive expands beyond the extraction bound")

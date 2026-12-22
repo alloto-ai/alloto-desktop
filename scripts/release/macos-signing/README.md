@@ -71,7 +71,8 @@ python3 -B scripts/release/macos-signing/prepare-source.py --verify-source "$OUT
 python3 -B scripts/release/macos-signing/prepare-source.py \
   --output "$OUT" \
   --cargo-packager-bin "$(command -v cargo-packager)" \
-  --old-commit 0a8c74b --old-version 0.1.0 \
+  --old-commit 0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f \
+  --old-version 0.1.0 \
   --new-commit "$REVIEWED_SHA" --new-version 0.1.1 \
   --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
   --probe-old "$PROBE_OLD" --probe-new "$PROBE_NEW" \
@@ -167,7 +168,7 @@ Apple 工具**（`security`、`codesign`、`xcrun notarytool/stapler`、`ditto`�
   `stapler staple` 并 `validate`；
 - 用**实际已签名并装订**的 `.app` 重新打包
   `Alloto_<version>_<arch-tag>.dmg` 和 `Alloto_<version>_<arch-tag>.app.tar.gz`
-  （arm64 → `aarch64`，x86_64 → `x86_64`；`COPYFILE_DISABLE=1 tar -czf - Alloto.app`）；
+  （arm64 → `aarch64`，x86_64 → `x64`；`COPYFILE_DISABLE=1 tar -czf - Alloto.app`）；
 - 两个 DMG 再分别 `codesign`、`notarytool`、`stapler staple`；
 - 两个专用探针 `bin/probe-old`、`bin/probe-new` 只在
   `--identifier ai.alloto.desktop.keychain-test` 下签名，**绝不**使用
@@ -250,7 +251,8 @@ DMG/`.app.tar.gz`/probe。**这些只是本地 scratch，不上传、不发布�
   手动 main dispatch、`RUNNER_ARCH` 与 `arch` 输入一致、显式 `reviewed_sha` 是
   40/64 位小写十六进制且等于本次 `GITHUB_SHA`。`arch` 选择默认且第一项是
   `arm64`；只有显式选 `x86_64` 才在 `macos-15-intel` 上运行同一套脚本。
-- **build-source（secret-free）**：构建 pinned old `0a8c74b`/`0.1.0` 与 reviewed
+- **build-source（secret-free）**：构建 pinned old
+  `0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f`/`0.1.0` 与 reviewed
   新提交/`0.1.1`，编译 `probe-old/probe-new`、`window-id`、`window-foreground`、
   `ocr-text`，并从 `cargo test --no-run` 取 `alloto-updater-lib-tests`；再在
   同一 `bin/` 目录用 sibling `prebuilt_tools.py manifest --source-commit` 生成 v2
@@ -274,9 +276,10 @@ DMG/`.app.tar.gz`/probe。**这些只是本地 scratch，不上传、不发布�
   该文件直接位于同一 `--sealed-root "$SEALED"`；随后独立运行两次
   `verify.py`（old/new app+DMG）、`accept-key.py` 与
   `macos_hosted_archive_trial.py --prebuilt-tools`（真实 archive/manual/
-  external exit-23 lane）。`acceptance_report.py` 逐项报告状态；disabled/
+  external exit-23 lane）。`acceptance_report.py` 逐项报告状态，并从两个顶层
+  retention aggregate 独立复核 seeded Chinese 语言与 digest；disabled/
   indeterminate Gatekeeper、缺失 receipt 或未完成 lane 一律 **not proven**，
-  final step 再 fail-closed。
+  最终 redacted verdict 不是 `passed` 时 final step 会 fail-closed。
 
 ## 四、离线测试（不签名、不碰 Keychain/真实用户数据）
 

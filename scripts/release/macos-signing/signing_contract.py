@@ -56,7 +56,7 @@ PROBE_IDENTIFIER = "ai.alloto.desktop.keychain-test"
 # macOS architecture as long as the manifest, the runner and the Mach-O agree.
 ARCH = "arm64"
 ARCHES = ("arm64", "x86_64")
-ARCH_TAG = {"arm64": "aarch64", "x86_64": "x86_64"}
+ARCH_TAG = {"arm64": "aarch64", "x86_64": "x64"}
 # A regular release executable must not contain the opt-in test-endpoint seam.
 TEST_ENDPOINT_MARKER = b"ALLOTO_TEST_ENDPOINT_PORT"
 EXECUTABLE_NAME = "alloto-desktop"

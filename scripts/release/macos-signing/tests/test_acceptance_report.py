@@ -8,7 +8,9 @@ missing/partial lane into a pass.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -73,6 +75,60 @@ def accept_result(status: str = "passed") -> dict:
     }
 
 
+SEED_SHA = "a" * 64
+ARCHIVE_WINDOWS = (
+    "success_old_bootstrap",
+    "success_new_apply",
+    "failure_old_bootstrap",
+    "failure_restored_old",
+)
+OVERLAY_WINDOWS = (
+    "manual_overlay_old_bootstrap",
+    "manual_overlay_new_apply",
+)
+
+
+def retention_window(*, lifecycle: str, version: str, seed: str = SEED_SHA,
+                     file_sha: str = SEED_SHA) -> dict:
+    seeded = lifecycle == "seeded"
+    return {
+        "status": "proven",
+        "lifecycle": lifecycle,
+        "version": version,
+        "seed_sha256": seed,
+        "file_sha256": file_sha,
+        "file_unchanged": True,
+        "retained_for_next_phase": seeded,
+        "cleanup_absent": not seeded,
+        "ocr": {
+            "verdict": "proven",
+            "chinese": ["\u8bbe\u7f6e"],
+            "english": [],
+        },
+    }
+
+
+def retention_aggregate(names=ARCHIVE_WINDOWS, status: str = "proven") -> dict:
+    windows = {}
+    for name in names:
+        lifecycle = "seeded" if "bootstrap" in name else "preserved"
+        version = "0.1.0" if lifecycle == "seeded" else "0.1.1"
+        if name == "failure_restored_old":
+            version = "0.1.0"
+        windows[name] = retention_window(lifecycle=lifecycle, version=version)
+    return {
+        "schema": 1,
+        "mode": "seeded-no-click-v1",
+        "status": status,
+        "seed_sha256": SEED_SHA,
+        "seed_equal_across_phases": True,
+        "preserved_across_upgrade": True,
+        "lanes_independent": True,
+        "file_sha_unchanged": True,
+        "windows": windows,
+    }
+
+
 def archive_result(status: str = "ready", *, exit_code: int = 23,
                    external: bool = True, intact: bool = True,
                    crash: bool = False, retention: str = "proven") -> dict:
@@ -88,7 +144,6 @@ def archive_result(status: str = "ready", *, exit_code: int = 23,
         "lanes": {
             "success": {
                 "apply": {"status": "ready", "verified_version": "0.1.1"},
-                "retention": {"status": retention},
             },
             "failure": {
                 "fail": {
@@ -102,16 +157,16 @@ def archive_result(status: str = "ready", *, exit_code: int = 23,
                         "fault_injection": "external-launcher-exit-23" if external else None,
                     },
                 },
-                "retention": {"status": retention},
             },
             "manual_overlay": {
                 "apply": {"status": "ready", "verified_version": "0.1.1"},
                 "same_path": True,
-                "retention": {"status": retention},
             },
         },
-        "retention": {"status": retention},
-        "manual_overlay_retention": {"status": retention},
+        "retention": retention_aggregate(status=retention),
+        "manual_overlay_retention": retention_aggregate(
+            OVERLAY_WINDOWS, status=retention
+        ),
     }
 
 
@@ -154,6 +209,70 @@ class ReportTests(unittest.TestCase):
         self.assertIn("external launcher exit 23: proven", text)
         self.assertIn("signed bundle intact: proven", text)
         self.assertIn("retention: proven", text)
+        self.assertIn("manual overlay retention: proven", text)
+        self.assertIn("Settings UI=unproven (not exercised)", text)
+
+    def test_an_unproven_top_level_retention_aggregate_is_not_a_pass(self):
+        text = self.render(archive=archive_result(retention="unproven"))
+        self.assertIn("retention: not proven", text)
+        self.assertIn("manual overlay retention: not proven", text)
+        self.assertIn("Overall: not proven", text)
+        self.assertNotIn("Overall: passed", text)
+
+    def test_retention_rechecks_seeded_chinese_language_and_digests(self):
+        mutations = {
+            "empty Chinese witness": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ]["ocr"].update(chinese=[]),
+            "English contradiction": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ]["ocr"].update(english=["Settings"]),
+            "final digest changed": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ].update(file_sha256="b" * 64),
+            "bootstrap seed changed": lambda doc: doc["retention"]["windows"][
+                "success_old_bootstrap"
+            ].update(seed_sha256="b" * 64),
+            "overlay aggregate unproven": lambda doc: doc[
+                "manual_overlay_retention"
+            ].update(status="unproven"),
+            "overlay digest changed": lambda doc: doc[
+                "manual_overlay_retention"
+            ]["windows"]["manual_overlay_new_apply"].update(file_sha256="b" * 64),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                document = archive_result()
+                mutate(document)
+                text = self.render(archive=document)
+                self.assertIn("Overall: not proven", text)
+                self.assertNotIn("Overall: passed", text)
+
+    def test_the_redacted_verdict_is_exact_and_rejects_an_unproven_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            verdict = Path(tmp) / "verdict.json"
+            self.assertTrue(REPORT_MODULE.write_verdict(verdict, True))
+            self.assertEqual(
+                json.loads(verdict.read_text(encoding="utf-8")),
+                {
+                    "schema": 1,
+                    "kind": REPORT_MODULE.VERDICT_KIND,
+                    "status": "passed",
+                },
+            )
+            self.assertTrue(REPORT_MODULE.check_verdict(verdict))
+            self.assertEqual(
+                REPORT_MODULE.main(["--check-verdict", str(verdict)]), 0
+            )
+            self.assertFalse(REPORT_MODULE.write_verdict(verdict, False))
+            self.assertFalse(REPORT_MODULE.check_verdict(verdict))
+            self.assertEqual(
+                REPORT_MODULE.main(["--check-verdict", str(verdict)]), 1
+            )
+            self.assertEqual(
+                json.loads(verdict.read_text(encoding="utf-8"))["status"],
+                "not_proven",
+            )
 
     def test_disabled_gatekeeper_is_not_reported_as_a_pass(self):
         text = self.render(

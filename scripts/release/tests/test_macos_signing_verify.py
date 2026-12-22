@@ -110,8 +110,8 @@ def default_handler(app: Path, dmg: Path):
         (MODULE.XCRUN, "stapler", "validate", str(dmg)): completed(
             [MODULE.XCRUN, "stapler", "validate", str(dmg)]
         ),
-        (MODULE.SPCTL, "--assess", "--type", "execute", str(app)): completed(
-            [MODULE.SPCTL, "--assess", "--type", "execute", str(app)],
+        (MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)): completed(
+            [MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)],
             0,
             b"",
             f"{app}: accepted\nsource=Notarized Developer ID\n".encode(),
@@ -167,11 +167,11 @@ class PassingTests(unittest.TestCase):
                 (MODULE.CODESIGN, "--verify", "--strict", str(dmg)),
                 (MODULE.XCRUN, "stapler", "validate", str(app)),
                 (MODULE.XCRUN, "stapler", "validate", str(dmg)),
-                (MODULE.SPCTL, "--assess", "--type", "execute", str(app)),
+                (MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)),
             },
         )
         self.assertNotIn(
-            (MODULE.SPCTL, "--assess", "--type", "execute", str(dmg)),
+            (MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(dmg)),
             {key(argv) for argv, _ in fake.calls},
         )
         for argv, kwargs in fake.calls:
@@ -242,7 +242,7 @@ class GatekeeperTests(unittest.TestCase):
         self.assertEqual(payload["app"]["signature"]["status"], "passed")
         self.assertEqual(payload["dmg"]["staple"]["status"], "passed")
         self.assertNotIn(
-            (MODULE.SPCTL, "--assess", "--type", "execute", str(app)),
+            (MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)),
             {key(argv) for argv, _ in fake.calls},
         )
 
@@ -277,7 +277,7 @@ class GatekeeperTests(unittest.TestCase):
                     {"status": "unavailable", "detail": "gatekeeper_indeterminate"},
                 )
                 self.assertNotIn(
-                    (MODULE.SPCTL, "--assess", "--type", "execute", str(app)),
+                    (MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)),
                     {key(argv) for argv, _ in fake.calls},
                 )
 
@@ -305,7 +305,7 @@ class GatekeeperTests(unittest.TestCase):
                     {"status": "unavailable", "detail": "gatekeeper_unavailable"},
                 )
                 self.assertNotIn(
-                    (MODULE.SPCTL, "--assess", "--type", "execute", str(app)),
+                    (MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)),
                     {key(argv) for argv, _ in fake.calls},
                 )
 
@@ -327,8 +327,8 @@ class IndependentChecksTests(unittest.TestCase):
             (MODULE.XCRUN, "stapler", "validate", str(dmg)): completed(
                 [MODULE.XCRUN, "stapler", "validate", str(dmg)]
             ),
-            (MODULE.SPCTL, "--assess", "--type", "execute", str(app)): completed(
-                [MODULE.SPCTL, "--assess", "--type", "execute", str(app)],
+            (MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)): completed(
+                [MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)],
                 0,
                 b"",
                 b"accepted\nsource=Notarized Developer ID\n",
@@ -364,8 +364,8 @@ class IndependentChecksTests(unittest.TestCase):
         app, dmg = make_paths(self)
         handler = default_handler(app, dmg)
         responses = {
-            (MODULE.SPCTL, "--assess", "--type", "execute", str(app)): completed(
-                [MODULE.SPCTL, "--assess", "--type", "execute", str(app)],
+            (MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)): completed(
+                [MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)],
                 3,
                 b"",
                 b"rejected\nsource=Developer ID\n",
@@ -398,8 +398,8 @@ class AssessmentSourceTests(unittest.TestCase):
             with self.subTest(stderr=stderr):
                 handler = default_handler(app, dmg)
                 responses = {
-                    (MODULE.SPCTL, "--assess", "--type", "execute", str(app)): completed(
-                        [MODULE.SPCTL, "--assess", "--type", "execute", str(app)],
+                    (MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)): completed(
+                        [MODULE.SPCTL, "--assess", "--verbose", "--type", "execute", str(app)],
                         returncode,
                         b"",
                         stderr,
@@ -533,7 +533,7 @@ class SourceTests(unittest.TestCase):
             '"--verify", "--strict"',
             '"stapler", "validate"',
             '"--status"',
-            '"--assess", "--type", "execute"',
+            '"--assess", "--verbose", "--type", "execute"',
             '"LC_ALL": "C"',
             "capture_output=True",
         ):

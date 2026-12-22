@@ -251,6 +251,18 @@ class PlanTests(unittest.TestCase):
                                    "rm -rf", "curl", "xcodebuild"):
                     self.assertNotIn(forbidden, line)
 
+    def test_plan_uses_the_sealed_runner_x64_suffix_and_keeps_x86_64_native(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            document = support.make_source(source, arch="x86_64")
+            result = run_seal("--plan", "--source", str(source))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(document["run"]["arch"], "x86_64")
+            self.assertIn("(x86_64)", result.stdout)
+            self.assertIn("Alloto_0.1.1_x64.dmg", result.stdout)
+            self.assertIn("Alloto_0.1.1_x64.app.tar.gz", result.stdout)
+            self.assertNotIn("Alloto_0.1.1_x86_64", result.stdout)
+
     def test_plan_requires_a_regular_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source"

@@ -128,6 +128,53 @@ class PackExtractTests(unittest.TestCase):
             with self.assertRaises(contract.GuardError):
                 ARTIFACT_MODULE.extract(archive, Path(tmp) / "out")
 
+    def test_round_trip_accepts_zero_byte_regular_bundle_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            support.make_source(root)
+            empty = root / "old" / "Alloto.app" / "Contents" / "Resources" / "empty"
+            empty.parent.mkdir(parents=True)
+            empty.write_bytes(b"")
+            manifest_path = root / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["old"].update({
+                key: value
+                for key, value in support._side_record(
+                    "old", root / "old" / "Alloto.app", "0.1.0",
+                    support.OLD_COMMIT, contract.ARCH,
+                ).items()
+                if key.startswith("app_tree_")
+            })
+            manifest_path.write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            archive = Path(tmp) / "source.tar"
+            ARTIFACT_MODULE.pack(root, archive)
+            destination = Path(tmp) / "relocated"
+            ARTIFACT_MODULE.extract(archive, destination)
+            self.assertEqual(
+                (destination / "old/Alloto.app/Contents/Resources/empty").read_bytes(),
+                b"",
+            )
+
+    def test_extract_keeps_manifest_and_executables_nonempty(self):
+        cases = {
+            "manifest": ("manifest.json", b""),
+            "executable": ("old/Alloto.app/Contents/MacOS/alloto-desktop", b""),
+            "bin helper": ("bin/window-id", b""),
+        }
+        for label, (name, payload) in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                archive = Path(tmp) / "bad.tar"
+                with tarfile.open(archive, "w") as tar:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    tar.addfile(info, io.BytesIO(payload))
+                with self.assertRaises(contract.GuardError):
+                    ARTIFACT_MODULE.extract(archive, Path(tmp) / "out")
+                self.assertFalse((Path(tmp) / "out").exists())
+
     def test_extract_refuses_an_existing_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "source"

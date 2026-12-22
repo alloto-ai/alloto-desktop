@@ -8,7 +8,8 @@
 #
 # Exactly two jobs:
 #   * build-source runs on the native macOS image chosen by `arch`, builds the
-#     pinned old commit (0a8c74b) and the reviewed new commit with the tracked
+#     pinned old commit (0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f)
+#     and the reviewed new commit with the tracked
 #     build_pair.py path, precompiles the reviewed helpers, then uses the
 #     sibling prebuilt_tools.py to write the original relative v2
 #     `bin/prebuilt-tools.json` beside the fixed-name tools. It packs that whole
@@ -193,7 +194,8 @@ jobs:
           python3 -B scripts/release/macos-signing/prepare-source.py \
             --output "$source_root" \
             --cargo-packager-bin "$(command -v cargo-packager)" \
-            --old-commit 0a8c74b --old-version 0.1.0 \
+            --old-commit 0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f \
+            --old-version 0.1.0 \
             --new-commit "$REVIEWED_SHA" --new-version 0.1.1 \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --arch "$REQUESTED_ARCH" \
@@ -507,6 +509,7 @@ jobs:
             /usr/bin/tee "$RUNNER_TEMP/archive-trial.json"
 
       - name: Report independent proof statuses and scope
+        id: report
         if: always()
         shell: bash
         env:
@@ -525,7 +528,8 @@ jobs:
             --verify-old-outcome "$VERIFY_OLD_OUTCOME" \
             --verify-new-outcome "$VERIFY_NEW_OUTCOME" \
             --accept-key-outcome "$ACCEPT_KEY_OUTCOME" \
-            --archive-outcome "$ARCHIVE_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+            --archive-outcome "$ARCHIVE_OUTCOME" \
+            --verdict "$RUNNER_TEMP/acceptance-verdict.json" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fail closed unless every independent proof passed
         if: always()
@@ -548,4 +552,7 @@ jobs:
             fail "the Developer ID Keychain probe acceptance did not pass"
           [ "$ARCHIVE_OUTCOME" = "success" ] ||
             fail "the prebuilt archive/manual/external exit-23 trial did not pass"
+          /usr/bin/python3 -B scripts/release/macos-signing/acceptance_report.py \
+            --check-verdict "$RUNNER_TEMP/acceptance-verdict.json" ||
+            fail "the redacted acceptance verdict is not proven"
           echo "all independent post-seal proofs passed; no signed output was uploaded"

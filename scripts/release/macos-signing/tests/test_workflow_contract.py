@@ -19,6 +19,7 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "desktop-macos-signing.yml"
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 DOWNLOAD = "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
 UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
+OLD_COMMIT = "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f"
 SECRETS = (
     "APPLE_CERTIFICATE",
     "APPLE_CERTIFICATE_PASSWORD",
@@ -85,6 +86,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("unittest discover -s scripts/release/macos-signing/tests",
                       self.build)
         self.assertIn("prepare-source.py", self.build)
+        self.assertIn(f"--old-commit {OLD_COMMIT}", self.build)
+        self.assertNotIn("--old-commit 0a8c74b ", self.build)
         self.assertIn("--arch", self.build)
         self.assertIn("--rust-test", self.build)
         self.assertIn("prebuilt_tools.py manifest", self.build)
@@ -140,6 +143,13 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("--sealed-sha256", self.sign)
         self.assertIn("--signing-scratch", self.sign)
         self.assertIn("acceptance_report.py", self.sign)
+
+    def test_final_job_validates_the_redacted_acceptance_verdict(self) -> None:
+        self.assertIn('--verdict "$RUNNER_TEMP/acceptance-verdict.json"', self.sign)
+        final = self.sign.split("- name: Fail closed unless every independent proof passed", 1)[1]
+        self.assertIn("--check-verdict", final)
+        self.assertIn("acceptance-verdict.json", final)
+        self.assertIn("fail ", final)
 
     def test_no_signed_upload_release_deployment_or_dispatch(self) -> None:
         for forbidden in ("uses: " + UPLOAD, "gh workflow run", "gh release",

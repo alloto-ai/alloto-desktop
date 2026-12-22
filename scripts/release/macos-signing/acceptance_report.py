@@ -4,8 +4,13 @@
 The workflow appends this fixed Markdown to the step summary. It reads only the
 JSON receipts produced in the same job and prints independent statuses, never
 raw tool output, a certificate subject, a Team ID, a secret, a digest, or an
-absolute path. A disabled/indeterminate Gatekeeper, a missing receipt, or a
-partial lane is reported as not proven and never as a pass.
+absolute path. The two top-level retention aggregates are re-derived from their
+per-phase Chinese-witness and digest records rather than trusted on status
+alone; the summary makes no Settings-UI claim. A disabled/indeterminate
+Gatekeeper, a missing receipt, or a partial lane is reported as not proven and
+never as a pass. `--verdict` writes that redacted verdict and `--check-verdict`
+fails unless it is exactly `passed`, so the final job cannot rely on a
+zero-exit trial alone.
 """
 
 from __future__ import annotations
@@ -17,9 +22,21 @@ import sys
 from pathlib import Path
 
 SAFE_DETAIL = re.compile(r"[a-z][a-z0-9_]{0,63}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 CHECK_ORDER = ("handoff", "append_only", "codesign", "keychain", "probes",
                "teardown")
+ARCHIVE_RETENTION_WINDOWS = (
+    "success_old_bootstrap",
+    "success_new_apply",
+    "failure_old_bootstrap",
+    "failure_restored_old",
+)
+OVERLAY_RETENTION_WINDOWS = (
+    "manual_overlay_old_bootstrap",
+    "manual_overlay_new_apply",
+)
+VERDICT_KIND = "alloto-macos-signing-acceptance-verdict"
 
 
 def _load(path: str | None) -> dict | None:
@@ -118,6 +135,57 @@ def _version(value) -> str | None:
     return None
 
 
+def _digest(value) -> str | None:
+    return value if isinstance(value, str) and SHA256.fullmatch(value) else None
+
+
+def _retention_line(label: str, aggregate, expected: tuple[str, ...]
+                    ) -> tuple[str, bool]:
+    """Re-derive one top-level aggregate from its independent phase witnesses.
+
+    The aggregate status and booleans are not trusted on their own: every
+    expected window must be present, carry a proven pure-Chinese seeded OCR
+    witness, and keep the same seed/file digest.
+    """
+    if not isinstance(aggregate, dict):
+        return f"- {label}: not proven (missing aggregate)", False
+    status = _text(aggregate, "status")
+    seed = _digest(aggregate.get("seed_sha256"))
+    windows = aggregate.get("windows")
+    if (status != "proven" or seed is None or not isinstance(windows, dict)
+            or set(windows) != set(expected)):
+        return f"- {label}: not proven", False
+    for name in expected:
+        record = windows.get(name)
+        if not isinstance(record, dict):
+            return f"- {label}: not proven", False
+        ocr = record.get("ocr")
+        if not isinstance(ocr, dict) or ocr.get("verdict") != "proven":
+            return f"- {label}: not proven", False
+        chinese = ocr.get("chinese")
+        english = ocr.get("english")
+        if (not isinstance(chinese, list) or not chinese
+                or not all(isinstance(item, str) and item for item in chinese)
+                or not isinstance(english, list) or english):
+            return f"- {label}: not proven", False
+        if (record.get("seed_sha256") != seed
+                or record.get("file_sha256") != seed
+                or _digest(record.get("seed_sha256")) is None
+                or record.get("file_unchanged") is not True):
+            return f"- {label}: not proven", False
+        lifecycle = _text(record, "lifecycle")
+        if lifecycle == "seeded":
+            if (record.get("retained_for_next_phase") is not True
+                    or record.get("cleanup_absent") is not False):
+                return f"- {label}: not proven", False
+        elif lifecycle == "preserved":
+            if record.get("cleanup_absent") is not True:
+                return f"- {label}: not proven", False
+        else:
+            return f"- {label}: not proven", False
+    return f"- {label}: proven (seeded Chinese read-back; digest preserved)", True
+
+
 def _archive_lines(document: dict | None) -> tuple[list[str], bool]:
     if not isinstance(document, dict):
         return ["- sealed archive/manual/external exit-23 trial: not proven (missing)"], False
@@ -167,23 +235,22 @@ def _archive_lines(document: dict | None) -> tuple[list[str], bool]:
                     if overlay_ok and overlay_version else ""))
     all_ok = all_ok and overlay_ok
 
-    retention = _text(document.get("retention"), "status")
-    retention_ok = retention == "proven"
-    lanes_retention = []
-    for lane in ("success", "failure"):
-        block = lanes.get(lane) if isinstance(lanes.get(lane), dict) else {}
-        lanes_retention.append(_text(block.get("retention"), "status"))
-    overlay_retention = _text(overlay.get("retention"), "status")
-    retention_ok = (retention_ok and overlay_retention == "proven"
-                    and all(value == "proven" for value in lanes_retention))
-    lines.append(f"- retention: {'proven' if retention_ok else 'not proven'}")
-    all_ok = all_ok and retention_ok
+    retention_line, retention_ok = _retention_line(
+        "retention", document.get("retention"), ARCHIVE_RETENTION_WINDOWS
+    )
+    overlay_line, overlay_ok = _retention_line(
+        "manual overlay retention", document.get("manual_overlay_retention"),
+        OVERLAY_RETENTION_WINDOWS,
+    )
+    lines.append(retention_line)
+    lines.append(overlay_line)
+    all_ok = all_ok and retention_ok and overlay_ok
     if not all_ok:
         lines.append("- sealed archive/manual/external exit-23 trial overall: not proven")
     return lines, all_ok
 
 
-def render(payloads: dict, outcomes: dict) -> str:
+def evaluate(payloads: dict, outcomes: dict) -> tuple[str, bool]:
     seal_ok = outcomes.get("seal") == "success"
     lines = [
         "### macOS Developer ID signing evidence (local scratch only)",
@@ -217,12 +284,44 @@ def render(payloads: dict, outcomes: dict) -> str:
         "",
         "- scope: Gatekeeper and TCC were not modified; no Team ID, subject, "
         "secret, digest, or raw tool output is shown.",
+        "- retention scope: seeded preference read-back only; "
+        "Settings UI=unproven (not exercised); no Settings UI interaction, "
+        "keyboard input, or Accessibility automation is involved.",
         "- non-claims: no release, deployment, publication, upload of signed "
         "output, environment mutation, approval, or dispatch is performed.",
     ])
     passed = seal_ok and old_ok and new_ok and accept_ok and archive_ok
     lines.append(f"- Overall: {'passed' if passed else 'not proven'}")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n", passed
+
+
+def render(payloads: dict, outcomes: dict) -> str:
+    return evaluate(payloads, outcomes)[0]
+
+
+def write_verdict(path, passed: bool) -> bool:
+    """Write the redacted pass/not-proven verdict; return the verdict."""
+    document = {
+        "schema": 1,
+        "kind": VERDICT_KIND,
+        "status": "passed" if passed else "not_proven",
+    }
+    target = Path(path)
+    target.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n",
+                      encoding="utf-8")
+    target.chmod(0o600)
+    return passed
+
+
+def check_verdict(path) -> bool:
+    document = _load(str(path) if path is not None else None)
+    return (
+        document is not None
+        and set(document) == {"schema", "kind", "status"}
+        and document.get("schema") == 1
+        and document.get("kind") == VERDICT_KIND
+        and document.get("status") == "passed"
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -236,11 +335,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verify-new-outcome", default="")
     parser.add_argument("--accept-key-outcome", default="")
     parser.add_argument("--archive-outcome", default="")
+    parser.add_argument("--verdict",
+                        help="write the redacted pass/not-proven verdict here")
+    parser.add_argument("--check-verdict",
+                        help="fail unless this redacted verdict is exactly passed")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.check_verdict:
+        return 0 if check_verdict(args.check_verdict) else 1
     payloads = {
         "verify_old": _load(args.verify_old),
         "verify_new": _load(args.verify_new),
@@ -254,7 +359,10 @@ def main(argv: list[str] | None = None) -> int:
         "accept_key": args.accept_key_outcome,
         "archive": args.archive_outcome,
     }
-    print(render(payloads, outcomes), end="")
+    text, passed = evaluate(payloads, outcomes)
+    print(text, end="")
+    if args.verdict:
+        write_verdict(args.verdict, passed)
     return 0
 
 
