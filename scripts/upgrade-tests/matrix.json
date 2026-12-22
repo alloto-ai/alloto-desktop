@@ -283,11 +283,19 @@
       "target": "macos-x64",
       "mode": "manual-overlay",
       "status": "pending",
-      "reason": "托管 50949185554 的 macOS x64 job 157284064278 记录 old 0a8c74b（0.1.0）→ new 75d85af（0.1.1）同路径 DMG 覆盖与启动，install/relaunch 通过；但 Settings 的 seed digest 虽未变、窗口 OCR 未 proven，Key 也无签名隔离探针证据，整格 pending。",
+      "reason": "托管 50967979897（macOS x64/Intel job 157346191811）manual-overlay lane 记录 old 0a8c74b（0.1.0）→ new eaae0c64（0.1.1）同路径 DMG 覆盖与启动；Settings 由用户确认的六张 PID 绑定窗口 PNG 人工目视（全中文）加 seed digest 未变证明，install/relaunch 按同一 exact pair 通过；但 Key 仍无签名隔离探针证据，整格 pending。50949185554 的 x64 old 0a8c74b→new 75d85af 安装/启动见证只作 historical supplemental evidence，不混入本行。",
       "checks": {
         "settings": {
-          "status": "blocked",
-          "reason": "托管 50949185554（macOS x64 job 157284064278）manual-overlay lane 实际执行旧 0.1.0 → 新 0.1.1 同路径覆盖，seed SHA-256=6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018 在 bootstrap/apply 两阶段 file_unchanged=true、seed_equal_across_phases=true；但窗口 OCR verdict=unproven（observed=17，chinese/english 为空，reason=OCR text did not contain enough exact Chinese labels；screenshot 02d24ac8… / 805c035c…）。digest 未变不能替代缺失 OCR，所以 Settings 不判通过。"
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50967979897",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "eaae0c646f69823c494c7d8e14dd7e35021ab563cd447b1608cefc5063cfd6e4"
+            }
+          },
+          "reason": "托管 50967979897（macOS x64/Intel job 157346191811）manual-overlay lane：旧 0.1.0（pid 32451）→ 新 0.1.1（pid 33105）同路径覆盖；旧 v1 preferences 的 seed SHA-256=6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018 在 bootstrap/apply 两阶段 file_unchanged=true、seed_equal_across_phases=true。artifact alloto-hosted-intel-window-evidence-50967979897-1（六张 PID 绑定 PNG 加 manifest，zip SHA-256=22fed2661a22eb2f63fcaffa60ca126e17da1a59eb5ac2aaad6c9e2ce6ed26a2；manual-overlay 旧/新对 dadea15c… / dcb8d87e…）已由用户人工目视确认全部为中文窗口；这是用户确认的人工视觉检查（human visual review），不是 OCR（自动 Vision OCR 仍 verdict=unproven，observed=17，chinese/english 为空），也不是 Settings UI 编辑或点击。"
         },
         "key": {
           "status": "blocked",
@@ -295,13 +303,13 @@
         },
         "install-relaunch": {
           "status": "passed",
-          "reason": "托管 50949185554（macOS x64 job 157284064278）manual-overlay lane：旧 DMG 0.1.0（exe 03715b732cc19fd7f2301fcd85678d36072863bc7fbe2fd670e6f359e05f33a8）安装并启动；新 DMG 0.1.1（exe 9a98c56cd72eeda60291e68bfdc1860e3460c587068fefc827fcf15553c40f30）覆盖同一路径后以新 PID/版本启动，same_path=true。该 lane developer_id=false、signed_evidence=false，仅测试签名，不主张 Apple 签名或公证。",
+          "reason": "托管 50967979897（macOS x64/Intel job 157346191811）manual-overlay lane：旧 DMG 0.1.0（exe 03715b732cc19fd7f2301fcd85678d36072863bc7fbe2fd670e6f359e05f33a8）安装并启动；新 DMG 0.1.1（exe 170de7b7f3dcb0934e7681ee649a40d84735392290151b04f0f2149fdd0d366c）覆盖同一路径后以新 PID/版本启动，same_path=true。该 lane manual-overlay/independent、developer_id=false、signed_evidence=false，仅测试签名，不主张 Apple 签名或公证。",
           "evidence": {
             "kind": "hosted-actions",
-            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50967979897",
             "source": {
               "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
-              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+              "new_ref": "eaae0c646f69823c494c7d8e14dd7e35021ab563cd447b1608cefc5063cfd6e4"
             }
           }
         }
@@ -595,8 +603,9 @@
       "No package is installed, launched, or upgraded by this matrix's prepare/build jobs.",
       "A build or payload digest is not upgrade evidence.",
       "Synthetic baseline files are not product preference or client-config formats.",
-      "The historical local macOS ARM64 Tart evidence (old 71d56f7 -> new 0a8c74b) is retained as non-qualifying supplemental evidence; current macOS rows cite the hosted 50949185554 pair old 0a8c74b -> new 75d85af.",
+      "The historical local macOS ARM64 Tart evidence (old 71d56f7 -> new 0a8c74b) is retained as non-qualifying supplemental evidence; the macOS ARM64 manual-overlay and macOS x64 archive/failure rows cite hosted 50949185554 (old 0a8c74b -> new 75d85af), while the macOS x64 manual-overlay row cites hosted 50967979897 (old 0a8c74b -> new eaae0c64) and keeps 50949185554's x64 install/relaunch witness as historical only.",
       "Hosted 50949185554's manual-overlay lane proves seeded ordinary preferences read-back without input automation, not a Settings UI edit, production updater, Apple signing, or notarization; its auto-update-restart and interrupted-recovery lanes are test script/harness package replacement and exit-23 restore, so product-owned check/download/install/restart/recovery stay unverified and their witnesses are only historical supplemental evidence; macOS x64 OCR is unproven.",
+      "Hosted 50967979897's Intel manual-overlay row is a macOS x64 Settings pass only because the user confirmed a human visual inspection of the six PID-bound window PNGs (all Chinese) with an unchanged seed digest; automated Vision OCR stays unproven, it is not a Settings UI edit or click, and Key remains unverified so the whole cell stays pending.",
       "Hosted 50809380157 is retained as non-qualifying historical evidence for the older 0a8c74b -> 8a5fc78 pair; Windows 50929679660 remains the current Windows manual-overlay evidence for its own 9beb297 -> 981822a pair. Neither is mixed into the 50949185554 rows.",
       "#87 synthetic pinned fixtures and #91 hosted smoke are not ordinary cross-version Key proof.",
       "Windows 50929679660 witnessed a synthetic settings file's byte survival only, not application Settings or Key.",

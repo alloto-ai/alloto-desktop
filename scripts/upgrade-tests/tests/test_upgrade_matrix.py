@@ -24,6 +24,9 @@ NEW_REF = "b" * 40
 HOSTED_50949185554_OLD = "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f"
 HOSTED_50949185554_NEW = "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
 HOSTED_50949185554_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554"
+HOSTED_50967979897_OLD = HOSTED_50949185554_OLD
+HOSTED_50967979897_NEW = "eaae0c646f69823c494c7d8e14dd7e35021ab563cd447b1608cefc5063cfd6e4"
+HOSTED_50967979897_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/50967979897"
 GATE_BASELINE_REF = "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0"
 CLOSED_GATE = {"post-upgrade-undo": {"gate": "setup-write-gate", "open": False}}
 
@@ -174,14 +177,26 @@ class MatrixValidationTests(unittest.TestCase):
         self.assertIn("连接你的 Alloto 账号", settings["reason"])
         self.assertIn("71d56f7", settings["reason"])
         x64_manual = by_key[("macos-x64", "manual-overlay")]["checks"]["settings"]
-        self.assertEqual(x64_manual["status"], "blocked")
+        self.assertEqual(x64_manual["status"], "passed")
+        self.assertEqual(x64_manual["evidence"]["kind"], "hosted-actions")
+        self.assertEqual(x64_manual["evidence"]["run_url"], HOSTED_50967979897_URL)
+        self.assertEqual(x64_manual["evidence"]["source"]["old_ref"], HOSTED_50967979897_OLD)
+        self.assertEqual(x64_manual["evidence"]["source"]["new_ref"], HOSTED_50967979897_NEW)
+        self.assertIn("人工", x64_manual["reason"])
+        self.assertIn("OCR", x64_manual["reason"])
         self.assertIn("unproven", x64_manual["reason"])
+        self.assertEqual(by_key[("macos-x64", "manual-overlay")]["status"], "pending")
         for target in ("macos-arm64", "macos-x64"):
             manual = by_key[(target, "manual-overlay")]["checks"]["install-relaunch"]
             self.assertEqual(manual["status"], "passed")
-            self.assertEqual(manual["evidence"]["run_url"], HOSTED_50949185554_URL)
-            self.assertEqual(manual["evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
-            self.assertEqual(manual["evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
+            if target == "macos-arm64":
+                self.assertEqual(manual["evidence"]["run_url"], HOSTED_50949185554_URL)
+                self.assertEqual(manual["evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
+                self.assertEqual(manual["evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
+            else:
+                self.assertEqual(manual["evidence"]["run_url"], HOSTED_50967979897_URL)
+                self.assertEqual(manual["evidence"]["source"]["old_ref"], HOSTED_50967979897_OLD)
+                self.assertEqual(manual["evidence"]["source"]["new_ref"], HOSTED_50967979897_NEW)
             for mode in ("auto-update-restart", "interrupted-recovery"):
                 check = by_key[(target, mode)]["checks"]["install-relaunch"]
                 self.assertEqual(check["status"], "pending")
