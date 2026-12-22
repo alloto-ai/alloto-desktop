@@ -22,6 +22,14 @@ same path. That lane is labelled ``manual-overlay``/``independent`` with
 ``archive_staging: false`` and ``developer_id: false``; it consumes no Rust
 staging receipt and is never counted as signed-archive or Developer ID evidence.
 
+The optional ``--window-evidence-dir`` exports only the native driver's existing,
+PID-bound old/new/restore window PNGs from the two archive lanes and the
+independent manual-overlay lane plus a sanitized
+arch/mode/role/phase/version/pid/commit/digest manifest. It copies no package,
+config, log, credential, OCR output, or desktop screenshot; a missing capture is
+recorded as missing. The PNGs are for human visual inspection and are not a
+language pass.
+
 An opt-in sealed path (``--sealed-manifest``/``--sealed-sha256``/
 ``--sealed-root`` plus ``--prebuilt-tools``) consumes only the same-job sealed
 manifest, its actual post-signing files, and reviewed prebuilt Rust/Swift
@@ -86,6 +94,20 @@ COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 RUN_ID = re.compile(r"[1-9]\d{0,19}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 VERSION = re.compile(r"\d+\.\d+\.\d+")
+WINDOW_EVIDENCE_SCHEMA = "alloto-macos-window-evidence/v1"
+WINDOW_EVIDENCE_KIND = "alloto-hosted-macos-window-evidence"
+WINDOW_EVIDENCE_MANIFEST = "manifest.json"
+WINDOW_EVIDENCE_SHOTS = "screenshots"
+WINDOW_EVIDENCE_LANES = {
+    "success_old_bootstrap": "success",
+    "success_new_apply": "success",
+    "failure_old_bootstrap": "failure",
+    "failure_restored_old": "failure",
+    "manual_overlay_old_bootstrap": "manual_overlay",
+    "manual_overlay_new_apply": "manual_overlay",
+}
+MAX_WINDOW_PNG_BYTES = 64 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def load_hosted(path: Path = HOSTED_PATH):
@@ -624,6 +646,194 @@ def copy_verified(source: Path, destination: Path, *, sha256: str, size: int,
     return destination
 
 
+def _window_png_relative(value) -> str:
+    """Return one fixed ``screenshots/<safe>.png`` relative path or fail."""
+    if not isinstance(value, str):
+        fail("the retention screenshot file must be a relative PNG path")
+    prefix = f"{WINDOW_EVIDENCE_SHOTS}/"
+    if not value.startswith(prefix):
+        fail(f"the retention screenshot file must start with {prefix!r}: {value!r}")
+    _safe_name(value[len(prefix):], ".png", "retention screenshot file name")
+    return value
+
+
+def _copy_window_png(source: Path, destination: Path, *, sha256: str,
+                     size: int, label: str) -> Path:
+    """Copy one already PID-bound window PNG without following symlinks."""
+    try:
+        descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        fail(f"{label} could not be opened without following symlinks: {exc}")
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            fail(f"{label} is not a regular file: {source}")
+        if info.st_size != size:
+            fail(f"{label} size {info.st_size} != the recorded size {size}")
+        header = os.read(descriptor, len(PNG_SIGNATURE))
+        if header != PNG_SIGNATURE:
+            fail(f"{label} is not a PNG image: {source}")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        target = os.open(
+            destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+        digest = hashlib.sha256()
+        try:
+            with os.fdopen(descriptor, "rb", closefd=False) as reader, \
+                    os.fdopen(target, "wb") as writer:
+                target = -1
+                while chunk := reader.read(COPY_CHUNK):
+                    digest.update(chunk)
+                    writer.write(chunk)
+                writer.flush()
+                os.fsync(writer.fileno())
+        finally:
+            if target >= 0:
+                os.close(target)
+    finally:
+        os.close(descriptor)
+    if digest.hexdigest() != sha256:
+        destination.unlink(missing_ok=True)
+        fail(f"{label} sha256 does not match the retention witness")
+    os.chmod(destination, 0o600)
+    return destination
+
+
+def _write_json_exclusive(path: Path, document: dict) -> None:
+    payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = -1
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    os.chmod(path, 0o600)
+
+
+def export_window_evidence(destination, *, run_root, lanes: dict, windows: dict,
+                           facts: dict, host: dict, evidence_mode: str,
+                           environ) -> dict:
+    """Export only the six existing lane window PNGs plus a manifest.
+
+    The PNGs are the native driver's own PID-bound ``screencapture`` output from
+    the seeded old/new/restore phases of the two archive lanes and the
+    independent manual-overlay lane. Nothing else from the lane (packages,
+    logs, configs, credentials, or desktop captures) is copied. A missing
+    capture is recorded as missing, never invented, and the manifest explicitly
+    keeps language verification a human judgement.
+    """
+    destination = Path(destination)
+    if not destination.is_absolute():
+        fail(f"--window-evidence-dir must be absolute: {destination}")
+    HOSTED.hosted_scratch_proof(destination, environ)
+    output = _private_dir(destination, "window evidence directory")
+    shots = _private_dir(output / WINDOW_EVIDENCE_SHOTS, "window evidence screenshots")
+
+    windows = _mapping(windows, "the aggregate retention windows")
+    if set(windows) != set(WINDOW_EVIDENCE_LANES):
+        fail(
+            "the window evidence needs exactly the six archive/manual-overlay "
+            f"retention windows, got {sorted(windows)}"
+        )
+    run_root_resolved = Path(run_root).resolve()
+    exported = {}
+    for key, lane_name in WINDOW_EVIDENCE_LANES.items():
+        window = _mapping(windows[key], f"the {key} retention window")
+        if window.get("mode") != RETENTION_MODE:
+            fail(
+                f"the {key} retention window mode must be {RETENTION_MODE!r}, "
+                f"got {window.get('mode')!r}"
+            )
+        screenshot = _mapping(
+            window.get("screenshot"), f"the {key} retention screenshot"
+        )
+        record = {
+            "lane": lane_name,
+            "mode": window["mode"],
+            "phase": window.get("phase"),
+            "role": window.get("role"),
+            "version": window.get("version"),
+            "pid": window.get("pid"),
+            "pid_bound": True,
+        }
+        if screenshot.get("sha256") is None:
+            record.update(
+                status="missing",
+                reason="the native driver captured no PID-bound window screenshot",
+            )
+            exported[key] = record
+            continue
+        expected = _digest(screenshot, "sha256", f"the {key} screenshot")
+        relative = _window_png_relative(screenshot.get("file"))
+        size = screenshot.get("bytes")
+        if (
+            isinstance(size, bool)
+            or not isinstance(size, int)
+            or not 0 < size <= MAX_WINDOW_PNG_BYTES
+        ):
+            fail(f"the {key} screenshot has no usable byte count")
+        lane = _mapping(lanes.get(lane_name), f"the {lane_name} lane")
+        lane_workspace = Path(_text(lane, "workspace", f"the {lane_name} lane"))
+        if lane_workspace.is_symlink() or not lane_workspace.is_dir():
+            fail(f"the {lane_name} lane workspace is missing: {lane_workspace}")
+        lane_workspace = lane_workspace.resolve()
+        if run_root_resolved not in lane_workspace.parents:
+            fail(f"the {lane_name} lane workspace escapes this run root")
+        source = lane_workspace / "scratch" / relative
+        if source.is_symlink() or not source.is_file():
+            fail(f"the {key} PID-bound window screenshot is missing: {source}")
+        source = source.resolve()
+        if lane_workspace not in source.parents:
+            fail(f"the {key} window screenshot escapes its lane workspace")
+        if source.stat().st_size != size:
+            fail(f"the {key} window screenshot size differs from its witness")
+        name = f"{key}.png"
+        _copy_window_png(source, shots / name, sha256=expected, size=size,
+                         label=f"the {key} window screenshot")
+        record.update(
+            status="exported",
+            file=f"{WINDOW_EVIDENCE_SHOTS}/{name}",
+            sha256=expected,
+            bytes=size,
+            dimensions=screenshot.get("dimensions"),
+        )
+        exported[key] = record
+
+    manifest = {
+        "schema": WINDOW_EVIDENCE_SCHEMA,
+        "kind": WINDOW_EVIDENCE_KIND,
+        "source": "existing-pid-bound-window-capture",
+        "arch": host["native_arch"],
+        "runner_arch": host["runner_arch"],
+        "mode": evidence_mode,
+        "retention_mode": RETENTION_MODE,
+        "commit": facts["new"]["commit"],
+        "digest_algorithm": "sha256",
+        "run": {
+            "repository": host["repository"],
+            "workflow": host.get("workflow"),
+            "id": host["run_id"],
+            "attempt": host["run_attempt"],
+            "job": host["job"],
+        },
+        "windows": exported,
+        "language_verified": False,
+        "human_visual_review_required": True,
+        "note": (
+            "These are the existing PID-bound synthetic Alloto window captures "
+            "for the Intel old/new/restore phases, including the independent "
+            "manual-overlay old/new pair. Their presence is not a language pass; "
+            "a human must inspect the windows."
+        ),
+    }
+    _write_json_exclusive(output / WINDOW_EVIDENCE_MANIFEST, manifest)
+    return manifest
+
+
 def rust_staging_command(archive: Path, facts: dict, staging_parent: Path,
                          environ, executable: Path | None = None
                          ) -> tuple[list[str], dict]:
@@ -1066,6 +1276,15 @@ def _require_retention(result: dict, *, phase: str, facts: dict,
         _digest(screenshot, "sha256", f"the native {phase} retention screenshot")
         if not isinstance(screenshot.get("dimensions"), str):
             fail(f"the native {phase} retention screenshot has no dimensions")
+    if screenshot.get("ok") is True:
+        _window_png_relative(screenshot.get("file"))
+        size = screenshot.get("bytes")
+        if (
+            isinstance(size, bool)
+            or not isinstance(size, int)
+            or not 0 < size <= MAX_WINDOW_PNG_BYTES
+        ):
+            fail(f"the native {phase} retention screenshot has no usable byte count")
 
     file_record = _mapping(retention.get("file"), f"the native {phase} retention file")
     digest = _digest(file_record, "sha256", f"the native {phase} retention file")
@@ -1091,6 +1310,8 @@ def _require_retention(result: dict, *, phase: str, facts: dict,
             fail(f"the native {phase} retention seed was not removed from the account home")
 
     return {
+        "mode": retention["mode"],
+        "phase": retention["phase"],
         "role": role,
         "status": retention["status"],
         "version": window["version"],
@@ -1117,7 +1338,9 @@ def _require_retention(result: dict, *, phase: str, facts: dict,
         "file_sha256": digest,
         "file_unchanged": True,
         "screenshot": {
+            "file": screenshot.get("file") if screenshot.get("ok") is True else None,
             "sha256": screenshot.get("sha256") if screenshot.get("ok") is True else None,
+            "bytes": screenshot.get("bytes") if screenshot.get("ok") is True else None,
             "dimensions": screenshot.get("dimensions") if screenshot.get("ok") is True else None,
         },
         "ocr": {
@@ -1463,6 +1686,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="reviewed prebuilt Rust/Swift helper handoff JSON")
     parser.add_argument("--scratch-parent", default=None,
                         help="RUNNER_TEMP descendant that holds fresh lanes")
+    parser.add_argument(
+        "--window-evidence-dir", default=None,
+        help=(
+            "fresh RUNNER_TEMP descendant for exactly the six PID-bound "
+            "old/new/restore window PNGs (archive plus manual overlay) and their "
+            "sanitized manifest"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -1617,6 +1848,20 @@ def main(argv: list[str] | None = None) -> int:
                 "is_native_evidence": False,
             },
         }
+        if args.window_evidence_dir is not None:
+            result["window_evidence"] = export_window_evidence(
+                args.window_evidence_dir,
+                run_root=run_root,
+                lanes=lanes,
+                windows={
+                    **retention["windows"],
+                    **overlay_retention["windows"],
+                },
+                facts=facts,
+                host=host,
+                evidence_mode="transient-test-signing",
+                environ=environ,
+            )
     except Exception as exc:
         result = {
             "schema": SCHEMA,

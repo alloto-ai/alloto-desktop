@@ -60,9 +60,17 @@
 # described above: no Settings edit or Key retention, and no live, production,
 # updater-driven, release, deployment, or Developer ID update.
 #
+# The Intel leg alone additionally asks the same CLI to export exactly the six
+# already-captured, PID-bound old/new/restore window PNGs (the two archive lanes
+# plus the independent manual-overlay old/new pair) and a sanitized
+# arch/mode/role/phase/version/pid/commit/digest manifest, then uploads only
+# that enumerated allowlist with short retention. Missing phase images stay
+# absent. It is not a language pass: a human must inspect the windows.
+# ARM64 keeps its existing behavior with no export.
+#
 # workflow_dispatch only; contents: read; standard hosted macOS runners; no
 # secrets, no environment, no write token, no self-hosted or paid runner, no
-# upload, and no release or publication.
+# package/log/config/credential upload, and no release or publication.
 
 name: desktop-hosted-arm64-acceptance
 
@@ -238,6 +246,8 @@ jobs:
       - name: Run the independent signed apply and exit-23 failure lanes
         id: trial
         shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           pair="$RUNNER_TEMP/alloto-hosted-archive-pair"
@@ -246,11 +256,37 @@ jobs:
           old=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["old"]["dmg"]["file_name"])' "$facts")
           new=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["new"]["archive"]["file_name"])' "$facts")
           new_dmg=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["new"]["dmg"]["file_name"])' "$facts")
-          python3 scripts/release/upgrade/macos_hosted_archive_trial.py \
-            --input "$facts" \
-            --old-dmg "$pair/$old" \
-            --archive "$pair/$new" \
-            --new-dmg "$pair/$new_dmg" | tee "$result"
+          run_trial() {
+            python3 scripts/release/upgrade/macos_hosted_archive_trial.py \
+              --input "$facts" \
+              --old-dmg "$pair/$old" \
+              --archive "$pair/$new" \
+              --new-dmg "$pair/$new_dmg" "$@"
+          }
+          if [ "${ARCH}" = "x86_64" ]; then
+            run_trial \
+              --window-evidence-dir "$RUNNER_TEMP/alloto-hosted-intel-window-evidence" \
+              | tee "$result"
+          else
+            run_trial | tee "$result"
+          fi
+
+      - name: Upload the Intel PID-bound window evidence
+        id: window-upload
+        if: matrix.arch == 'x86_64' && steps.trial.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-hosted-intel-window-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/alloto-hosted-intel-window-evidence/manifest.json
+            ${{ runner.temp }}/alloto-hosted-intel-window-evidence/screenshots/success_old_bootstrap.png
+            ${{ runner.temp }}/alloto-hosted-intel-window-evidence/screenshots/success_new_apply.png
+            ${{ runner.temp }}/alloto-hosted-intel-window-evidence/screenshots/failure_old_bootstrap.png
+            ${{ runner.temp }}/alloto-hosted-intel-window-evidence/screenshots/failure_restored_old.png
+            ${{ runner.temp }}/alloto-hosted-intel-window-evidence/screenshots/manual_overlay_old_bootstrap.png
+            ${{ runner.temp }}/alloto-hosted-intel-window-evidence/screenshots/manual_overlay_new_apply.png
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Record the separate signed apply and failure outcomes and non-claims
         if: always()
@@ -457,6 +493,72 @@ jobs:
               return rows
 
 
+          def window_evidence_lines(document):
+              label = ("Intel window screenshots (human visual check; not a "
+                       "language pass)")
+              if arch != "x86_64":
+                  return [f"- {label}: not requested on {arch}; ARM64 behavior is "
+                          "unchanged."]
+              if blocked is not None:
+                  return [f"- {label}: not attempted: setup did not complete, so "
+                          "no window evidence is claimed."]
+              if outcomes["trial"] != "success":
+                  return [f"- {label}: not proven: the trial step did not succeed, "
+                          "so no window evidence is claimed."]
+              record = document.get("window_evidence") if isinstance(document, dict) else None
+              expected = (
+                  "success_old_bootstrap", "success_new_apply",
+                  "failure_old_bootstrap", "failure_restored_old",
+                  "manual_overlay_old_bootstrap", "manual_overlay_new_apply",
+              )
+              windows = record.get("windows") if isinstance(record, dict) else None
+              if not isinstance(windows, dict) or set(windows) != set(expected):
+                  return [f"- {label}: not proven: the six exported phase records "
+                          "are incomplete."]
+              retention_mode = text_of(record, "retention_mode")
+              rows = []
+              exported = 0
+              for key in expected:
+                  item = windows.get(key)
+                  if not isinstance(item, dict):
+                      rows.append(f"  - {key}: not proven: no phase record")
+                      continue
+                  status = item.get("status")
+                  mode = text_of(item, "mode")
+                  phase = text_of(item, "phase")
+                  role = text_of(item, "role")
+                  version = text_of(item, "version")
+                  pid = item.get("pid")
+                  digest = text_of(item, "sha256")
+                  if (
+                      status == "exported"
+                      and mode is not None
+                      and mode == retention_mode
+                      and phase is not None
+                      and role is not None
+                      and version is not None
+                      and isinstance(pid, int)
+                      and not isinstance(pid, bool)
+                      and digest is not None
+                  ):
+                      exported += 1
+                      rows.append(
+                          f"  - {key}: mode={mode} role={role} phase={phase} "
+                          f"version={version} pid={pid} exported sha256={digest}"
+                      )
+                  elif status == "missing":
+                      reason = text_of(item, "reason") or "no PID-bound capture"
+                      rows.append(f"  - {key}: missing ({reason})")
+                  else:
+                      rows.append(f"  - {key}: not proven: incomplete phase record")
+              rows.append(
+                  f"- {label}: exported={exported}/6 of the existing PID-bound old/"
+                  "new/restore captures, including the manual overlay pair; a human "
+                  "must inspect them. Artifact existence is not a language pass."
+              )
+              return rows
+
+
           def manual_overlay_lines(document):
               label = ("Manual overlay lane (independent reviewed new DMG, same "
                        "install path, not archive staging or Developer ID)")
@@ -556,6 +658,7 @@ jobs:
           lines.extend(apply_lines(document if blocked is None else None))
           lines.extend(failure_lines(document if blocked is None else None))
           lines.extend(retention_lines(document))
+          lines.extend(window_evidence_lines(document))
           lines.extend(manual_overlay_lines(document))
 
           if (
@@ -586,8 +689,12 @@ jobs:
               "unmodified native driver. It is not a production key, and this is "
               "not the Key test endpoint or a Key loopback.",
               "- Not a live or production update: there is no production update "
-              "source, live updater channel, artifact upload, release, publication, "
-              "deployment, or client config here.",
+              "source, live updater channel, release, publication, deployment, or "
+              "client config here. The only upload is the scoped Intel window "
+              "evidence above: six PID-bound window PNGs (archive plus manual "
+              "overlay) and a sanitized manifest. "
+              "No signed package, DMG, archive, config, credential, log, or desktop "
+              "screenshot is uploaded.",
               "- The Rust synthetic catalog rollback is reported separately and is not native evidence.",
               "",
           ])
