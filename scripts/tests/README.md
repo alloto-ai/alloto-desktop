@@ -123,13 +123,16 @@ The fixture reuses the #98 layout: synthetic `HOME`/`CFFIXED_USER_HOME`,
 installed CLI configures both Claude Code and Codex. The trial requires a v2
 configure journal (staged and written begins plus commit), one applied record
 per client, private baselines, and the original Codex auth bytes in a `0600`
-backup. It appends non-managed Claude editor/note and Codex sandbox edits,
+backup. Backup reads and inventories require owned, owner-private, single-link
+regular files beneath real `0700` directories inside the scratch root.
+The trial appends non-managed Claude editor/note and Codex sandbox edits,
 installs the successor over the same `Alloto.app` path, re-checks the journal
 and backup identity, and runs the successor's installed `undo --all`.
 
-Success requires two `not_configured` rows, the complete old configure records
-archived in `history`, the exact pre-undo journal bytes retained as a prefix
-(with the old and final line counts reported separately), no active records,
+Success requires two `not_configured` rows, byte-identical old configure records
+in `history`, the exact pre-undo journal bytes retained as a prefix (with old and
+final line counts reported separately), no appended begins for old configure
+mutations, no active records,
 both managed fields removed, the later user edits preserved, and the original
 Codex auth bytes restored at `0600`. The read-only `status` command is not used:
 it cannot prove that the successor recognized the old journal. The trial reports

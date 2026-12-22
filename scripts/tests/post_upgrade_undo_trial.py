@@ -45,6 +45,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -105,13 +106,66 @@ def mode_of(path: Path) -> int:
 
 
 def require_private_dir(path: Path) -> None:
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+    check_private_dir(path, path.lstat())
+
+
+def check_private_dir(path: Path | str, info: os.stat_result) -> None:
+    if not stat.S_ISDIR(info.st_mode):
         fail(f"not a real directory: {path}")
     if info.st_uid != os.geteuid():
         fail(f"directory is not owned by the runner: {path}")
     if stat.S_IMODE(info.st_mode) != 0o700:
         fail(f"directory is not 0700: {path}")
+
+
+@contextmanager
+def open_private_dir(path: Path | str, *, dir_fd: int | None = None):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as error:
+        fail(f"cannot open private directory {path}: {error}")
+    try:
+        check_private_dir(path, os.fstat(fd))
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_scratch_dir(root: Path, path: Path):
+    if not root.is_absolute() or not path.is_relative_to(root) or ".." in path.parts:
+        fail("state path escapes the private scratch root")
+    # Only the canonical scratch root is opened by absolute path.
+    with ExitStack() as stack:
+        fd = stack.enter_context(open_private_dir(root))
+        for part in path.relative_to(root).parts:
+            fd = stack.enter_context(open_private_dir(part, dir_fd=fd))
+        yield fd
+
+
+def check_private_file(name: str, info: os.stat_result) -> None:
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        fail(f"state entry is not an owned private single-link regular file: {name}")
+
+
+@contextmanager
+def open_private_file(name: str, directory: int):
+    try:
+        check_private_file(name, os.lstat(name, dir_fd=directory))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(name, flags, dir_fd=directory)
+    except OSError as error:
+        fail(f"cannot open private state file {name}: {error}")
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        check_private_file(name, info)
+        os.set_blocking(fd, True)
+        yield stream, info
 
 
 def write_private_file(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -159,7 +213,9 @@ def require_digest(path: Path, expected: str | None, label: str) -> str:
     return digest
 
 
-def require_private_backup(state: Path, raw: Any, *, target_key: str, role: str) -> Path:
+def read_private_backup(
+    root: Path, state: Path, raw: Any, *, target_key: str, role: str
+) -> bytes:
     if not isinstance(raw, str) or not raw:
         fail("backup path is missing")
     path = Path(raw)
@@ -182,28 +238,11 @@ def require_private_backup(state: Path, raw: Any, *, target_key: str, role: str)
             fail("official auth backup path has an unexpected shape")
     else:
         fail("unknown private backup role")
-    for directory in (
-        state,
-        state / "backups",
-        target_root,
-        target_root / parts[0],
-        target_root / parts[0] / kind,
-    ):
-        try:
-            require_private_dir(directory)
-        except FileNotFoundError:
-            fail(f"private backup directory is missing: {directory}")
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        fail(f"backup is missing: {path}")
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        fail(f"backup is not a regular file: {path}")
-    if info.st_uid != os.geteuid():
-        fail(f"backup is not owned by the runner: {path}")
-    if stat.S_IMODE(info.st_mode) & 0o077:
-        fail(f"backup is accessible to group or other: {path}")
-    return path
+    with open_scratch_dir(root, path.parent) as directory:
+        with open_private_file(path.name, directory) as (stream, info):
+            if role == "official" and stat.S_IMODE(info.st_mode) != 0o600:
+                fail("original Codex auth backup is not 0600")
+            return stream.read()
 
 
 def read_json(path: Path) -> Any:
@@ -784,26 +823,28 @@ def assert_report(
     return report
 
 
-def load_records(state: Path) -> list[dict[str, Any]]:
-    directory = state / "targets"
-    records: list[dict[str, Any]] = []
-    if not directory.is_dir():
-        return records
-    for path in sorted(directory.glob("*.json")):
-        if path.is_symlink() or not path.is_file() or mode_of(path) & 0o077:
-            fail(f"active record is not a private regular file: {path}")
-        document = read_json(path)
-        if not isinstance(document, dict):
-            fail("record is not an object")
-        records.append(document)
+def load_records(root: Path, path: Path) -> dict[str, tuple[dict[str, Any], bytes]]:
+    records: dict[str, tuple[dict[str, Any], bytes]] = {}
+    with open_scratch_dir(root, path) as directory:
+        for name in sorted(os.listdir(directory)):
+            if not name.endswith(".json"):
+                continue
+            with open_private_file(name, directory) as (stream, _):
+                contents = stream.read()
+            document = json.loads(contents)
+            if not isinstance(document, dict):
+                fail("record is not an object")
+            mutation = document.get("mutation_id")
+            if not isinstance(mutation, str) or mutation in records:
+                fail("record has a missing or duplicate mutation ID")
+            records[mutation] = document, contents
     return records
 
 
-def read_journal_bytes(state: Path) -> bytes:
-    path = state / "journal.jsonl"
-    if path.is_symlink() or not path.is_file():
-        fail("the setup journal is missing")
-    return path.read_bytes()
+def read_journal_bytes(root: Path, state: Path) -> bytes:
+    with open_scratch_dir(root, state) as directory:
+        with open_private_file("journal.jsonl", directory) as (stream, _):
+            return stream.read()
 
 
 def parse_journal_bytes(data: bytes) -> list[dict[str, Any]]:
@@ -823,8 +864,8 @@ def parse_journal_bytes(data: bytes) -> list[dict[str, Any]]:
     return lines
 
 
-def parse_journal(state: Path) -> list[dict[str, Any]]:
-    return parse_journal_bytes(read_journal_bytes(state))
+def parse_journal(root: Path, state: Path) -> list[dict[str, Any]]:
+    return parse_journal_bytes(read_journal_bytes(root, state))
 
 
 def assert_private_state(state: Path) -> dict[str, int]:
@@ -860,12 +901,12 @@ def assert_private_state(state: Path) -> dict[str, int]:
     return {"files": files, "locks": locks}
 
 
-def inspect_writer(state: Path, fixtures: dict[str, Any]) -> dict[str, Any]:
-    records = load_records(state)
+def inspect_writer(root: Path, state: Path, fixtures: dict[str, Any]) -> dict[str, Any]:
+    records = load_records(root, state / "targets")
     if len(records) != 2:
         fail(f"expected two active configure records, found {len(records)}")
     by_client: dict[str, dict[str, Any]] = {}
-    for record in records:
+    for record, _ in records.values():
         client = record.get("client_id")
         if client not in CLIENTS or client in by_client:
             fail("active records are not the two supported clients")
@@ -883,7 +924,7 @@ def inspect_writer(state: Path, fixtures: dict[str, Any]) -> dict[str, Any]:
     if set(by_client) != set(CLIENTS):
         fail("both Claude Code and Codex must have an active record")
 
-    lines = parse_journal(state)
+    lines = parse_journal(root, state)
     begins = [line for line in lines if line.get("phase") == "begin"]
     configure_begins = [
         line
@@ -943,113 +984,91 @@ def inspect_writer(state: Path, fixtures: dict[str, Any]) -> dict[str, Any]:
                 if file.get("backup") is not None or file.get("before_hash") is not None:
                     fail("credential record must not retain or hash bytes")
                 continue
-            backup_path = require_private_backup(
-                state, file.get("backup"), target_key=record["target_key"], role="baseline"
+            backup = read_private_backup(
+                root, state, file.get("backup"), target_key=record["target_key"], role="baseline"
             )
-            if file.get("before_hash") != sha256_file(backup_path):
+            if file.get("before_hash") != sha256_bytes(backup):
                 fail("configuration baseline hash disagrees with the record")
-            if backup_path.read_bytes() != expected_config:
+            if backup != expected_config:
                 fail("configuration baseline is not the synthetic original")
             config_seen = True
-            config_backups.append(str(backup_path.relative_to(state)))
+            config_backups.append(str(Path(file["backup"]).relative_to(state)))
         if not config_seen:
             fail(f"{client} has no configuration baseline")
         for opaque in record.get("opaque", []):
             if not isinstance(opaque, dict) or not isinstance(opaque.get("path"), str):
                 fail("opaque record entry is malformed")
-            backup_path = require_private_backup(
-                state, opaque.get("backup"), target_key=record["target_key"], role="official"
+            backup = read_private_backup(
+                root, state, opaque.get("backup"), target_key=record["target_key"], role="official"
             )
-            if mode_of(backup_path) != 0o600:
-                fail("original Codex auth backup is not 0600")
-            if backup_path.read_bytes() != fixtures["auth_bytes"]:
+            if backup != fixtures["auth_bytes"]:
                 fail("original Codex auth backup bytes changed")
-            auth_backups.append(str(backup_path.relative_to(state)))
+            auth_backups.append(str(Path(opaque["backup"]).relative_to(state)))
     if len(auth_backups) != 1:
         fail("expected exactly one original Codex auth backup")
     return {
         "records": by_client,
+        "record_bytes": {mutation: raw for mutation, (_, raw) in records.items()},
         "journal": lines,
         "auth_backups": auth_backups,
         "config_backups": config_backups,
     }
 
 
-def state_identity(state: Path) -> list[dict[str, Any]]:
-    journal = state / "journal.jsonl"
-    entries: list[dict[str, Any]] = [
-        {
-            "path": "journal.jsonl",
-            "kind": "file",
-            "mode": mode_of(journal),
-            "size": journal.stat().st_size,
-            "sha256": sha256_file(journal),
-        }
-    ]
-    for base, directories, names in os.walk(state / "backups", followlinks=False):
-        base_path = Path(base)
-        relative_base = base_path.relative_to(state)
-        require_private_dir(base_path)
-        entries.append(
-            {
-                "path": str(relative_base),
-                "kind": "dir",
-                "mode": mode_of(base_path),
-            }
-        )
-        for name in sorted(names):
-            path = base_path / name
-            info = path.lstat()
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-                fail(f"backup entry is not a regular file: {path}")
+def state_identity(root: Path, state: Path) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+
+    def add_file(path: Path, directory: int) -> None:
+        with open_private_file(path.name, directory) as (stream, info):
             entries.append(
                 {
-                    "path": str(path.relative_to(state)),
+                    "path": str(path),
                     "kind": "file",
-                    "mode": mode_of(path),
+                    "mode": stat.S_IMODE(info.st_mode),
                     "size": info.st_size,
-                    "sha256": sha256_file(path),
+                    "sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
                 }
             )
+
+    def add_backup_dir(path: Path, parent: int) -> None:
+        with open_private_dir(path.name, dir_fd=parent) as directory:
+            entries.append({"path": str(path), "kind": "dir", "mode": 0o700})
+            for name in os.listdir(directory):
+                if stat.S_ISDIR(os.lstat(name, dir_fd=directory).st_mode):
+                    add_backup_dir(path / name, directory)
+                else:
+                    add_file(path / name, directory)
+
+    with open_scratch_dir(root, state) as directory:
+        add_file(Path("journal.jsonl"), directory)
+        add_backup_dir(Path("backups"), directory)
     return sorted(entries, key=lambda entry: entry["path"])
 
 
 def inspect_undo(
-    state: Path, writer: dict[str, Any], pre_undo_journal: bytes
+    root: Path, state: Path, writer: dict[str, Any], pre_undo_journal: bytes
 ) -> dict[str, Any]:
-    active = load_records(state)
-    if active:
+    if load_records(root, state / "targets"):
         fail("redo active records remain after undo --all")
-    old_ids = {
-        record["mutation_id"]: record
-        for record in writer["records"].values()
-    }
-    history = state / "history"
-    archived: dict[str, dict[str, Any]] = {}
-    for path in sorted(history.glob("*.json")):
-        if path.is_symlink() or not path.is_file() or mode_of(path) & 0o077:
-            fail("archived record is not a private regular file")
-        record = read_json(path)
-        if not isinstance(record, dict):
-            fail("archived record is not an object")
-        mutation = record.get("mutation_id")
-        if mutation not in old_ids:
-            fail("history contains an unexpected record")
-        if record != old_ids[mutation]:
-            fail("archived old configure record is not the complete pre-undo record")
-        if mutation in archived:
-            fail("duplicate archived configure record")
-        archived[mutation] = record
-    if set(archived) != set(old_ids):
+    old_records = writer["record_bytes"]
+    archived = load_records(root, state / "history")
+    if archived.keys() != old_records.keys():
         fail("the old configure records were not all archived")
+    # Core renames the active record into history without reserializing it.
+    for mutation, (_, raw) in archived.items():
+        if raw != old_records[mutation]:
+            fail("archived old configure record does not match the pre-undo bytes")
 
-    data = read_journal_bytes(state)
+    data = read_journal_bytes(root, state)
     if not pre_undo_journal or not data.startswith(pre_undo_journal):
         fail("the successor did not retain the exact pre-undo journal bytes")
     old_lines = parse_journal_bytes(pre_undo_journal)
-    lines = parse_journal_bytes(data)
+    appended = data[len(pre_undo_journal):]
+    lines = parse_journal_bytes(appended) if appended else []
     undo_groups: dict[str, list[dict[str, Any]]] = {}
     for line in lines:
+        if line["phase"] == "begin" and line["mutation_id"] in old_records:
+            fail("the successor reopened an old configure journal mutation")
         if (
             line.get("phase") == "begin"
             and isinstance(line.get("record"), dict)
@@ -1065,10 +1084,10 @@ def inspect_undo(
             fail("undo journal does not have staged and written begins")
         for line in group:
             undo_of = line["record"].get("undo_of")
-            if undo_of not in old_ids:
+            if undo_of not in old_records:
                 fail("undo journal names an unknown old configure mutation")
             undone.add(undo_of)
-    if undone != set(old_ids):
+    if undone != set(old_records):
         fail("undo journal does not name both old configure mutations")
     committed = {
         line.get("mutation_id")
@@ -1082,7 +1101,7 @@ def inspect_undo(
         "undo_begins": len(undo_groups),
         "undo_begin_lines": sum(len(group) for group in undo_groups.values()),
         "old_journal_lines": len(old_lines),
-        "journal_lines": len(lines),
+        "journal_lines": len(old_lines) + len(lines),
     }
 
 
@@ -1181,7 +1200,8 @@ def summary(
         f"| Old configure journal mutations | {len(writer['records'])} applied v2 records |",
         f"| Original auth backups | {len(writer['auth_backups'])} at 0600 |",
         f"| Archived old configure records | {len(undo['archived'])} |",
-        f"| Undo begin rows | {undo['undo_begins']} |",
+        f"| Undo mutations | {undo['undo_begins']} |",
+        f"| Undo begin rows | {undo['undo_begin_lines']} |",
         f"| Old journal lines retained | {undo['old_journal_lines']} |",
         f"| Final journal lines | {undo['journal_lines']} |",
         "",
@@ -1296,8 +1316,8 @@ def run_trial(
 
         state = fixtures["home"] / "Library" / "Application Support" / "Alloto" / "desktop"
         private = assert_private_state(state)
-        writer = inspect_writer(state, fixtures)
-        before_overlay = state_identity(state)
+        writer = inspect_writer(root, state, fixtures)
+        before_overlay = state_identity(root, state)
         print(
             f"writer journal: {len(writer['journal'])} lines; "
             f"{len(writer['records'])} records; {private['files']} private files"
@@ -1315,18 +1335,14 @@ def run_trial(
             fail("the successor executable did not change")
         if new_install["version"] == old_install["version"]:
             fail("the successor bundle version did not change")
-        if state_identity(state) != before_overlay:
+        if state_identity(root, state) != before_overlay:
             fail("the old journal or backup identity changed during the overlay")
-        pre_undo_journal = read_journal_bytes(state)
-        pre_undo_lines = parse_journal_bytes(pre_undo_journal)
-        for mutation, record in writer["records"].items():
-            if not any(
-                line.get("phase") == "begin"
-                and isinstance(line.get("record"), dict)
-                and line["record"].get("mutation_id") == record["mutation_id"]
-                for line in pre_undo_lines
-            ):
-                fail(f"the successor overlay lost the {mutation} journal begin")
+        pre_undo_journal = read_journal_bytes(root, state)
+        pre_undo_record_bytes = {
+            mutation: raw for mutation, (_, raw) in load_records(root, state / "targets").items()
+        }
+        if pre_undo_record_bytes != writer["record_bytes"]:
+            fail("the old configure record bytes changed during the overlay")
 
         code, path, _ = run_cli(
             "new-undo-all",
@@ -1344,7 +1360,7 @@ def run_trial(
             {"claude-code": "not_configured", "codex": "not_configured"},
         )
         steps.append(("new installed undo --all", code))
-        undo = inspect_undo(state, writer, pre_undo_journal)
+        undo = inspect_undo(root, state, writer, pre_undo_journal)
 
         validate_claude(fixtures["claude"], key)
         validate_codex(fixtures["codex"], key)

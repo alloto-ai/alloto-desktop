@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -220,16 +221,16 @@ class BackupPathTests(unittest.TestCase):
             official = rollback_dir / "official-0"
             write_private(official, b"auth")
             self.assertEqual(
-                trial.require_private_backup(
-                    state, str(baseline), target_key=target, role="baseline"
+                trial.read_private_backup(
+                    state.parent, state, str(baseline), target_key=target, role="baseline"
                 ),
-                baseline,
+                b"baseline",
             )
             self.assertEqual(
-                trial.require_private_backup(
-                    state, str(official), target_key=target, role="official"
+                trial.read_private_backup(
+                    state.parent, state, str(official), target_key=target, role="official"
                 ),
-                official,
+                b"auth",
             )
             loose = baseline_dir / "1.baseline"
             write_private(loose, b"loose", 0o644)
@@ -246,8 +247,8 @@ class BackupPathTests(unittest.TestCase):
                 (str(baseline), "official", target),
             ):
                 with self.subTest(raw=raw, role=role), self.assertRaises(trial.TrialError):
-                    trial.require_private_backup(
-                        state, raw, target_key=target_key, role=role
+                    trial.read_private_backup(
+                        state.parent, state, raw, target_key=target_key, role=role
                     )
 
 
@@ -377,7 +378,7 @@ def writer_fixture(state: Path):
         "codex_bytes": codex_bytes,
         "auth_bytes": auth_bytes,
     }
-    writer = trial.inspect_writer(state, fixtures)
+    writer = trial.inspect_writer(state.parent, state, fixtures)
     old_journal = (state / "journal.jsonl").read_bytes()
     return records, writer, old_journal, journal, fixtures
 
@@ -431,10 +432,10 @@ class JournalAndReportTests(unittest.TestCase):
                 "phase": "commit",
             }
             write_private(state / "journal.jsonl", json.dumps(line) + "\n")
-            self.assertEqual(len(trial.parse_journal(state)), 1)
+            self.assertEqual(len(trial.parse_journal(state, state)), 1)
             write_private(state / "journal.jsonl", json.dumps(line))
             with self.assertRaises(trial.TrialError):
-                trial.parse_journal(state)
+                trial.parse_journal(state, state)
 
     def test_report_requires_the_exact_successful_rows(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -483,9 +484,10 @@ class JournalAndReportTests(unittest.TestCase):
             self.assertEqual(set(writer["records"]), {"claude-code", "codex"})
             self.assertEqual(len(writer["auth_backups"]), 1)
             undo_lines = archive_and_append_undo(state, records)
-            undo = trial.inspect_undo(state, writer, old_journal)
+            undo = trial.inspect_undo(state.parent, state, writer, old_journal)
             self.assertEqual(len(undo["archived"]), 2)
             self.assertEqual(undo["undo_begins"], 2)
+            self.assertEqual(undo["undo_begin_lines"], 4)
             self.assertEqual(undo["old_journal_lines"], len(journal))
             self.assertEqual(undo["journal_lines"], len(journal) + undo_lines)
 
@@ -499,34 +501,118 @@ class JournalAndReportTests(unittest.TestCase):
             write_private(state / "outside.baseline", fixtures["claude_bytes"])
             write_private(record_path, json.dumps(escaped))
             with self.assertRaises(trial.TrialError):
-                trial.inspect_writer(state, fixtures)
+                trial.inspect_writer(state.parent, state, fixtures)
+
+    def test_writer_and_inventory_reject_unsafe_backup_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            _, _, _, _, fixtures = writer_fixture(state)
+            paths = {entry["path"] for entry in trial.state_identity(state.parent, state)}
+            self.assertIn("journal.jsonl", paths)
+            self.assertEqual(sum(path.endswith("/0.baseline") for path in paths), 2)
+            self.assertEqual(sum(path.endswith("/official-0") for path in paths), 1)
+            real_lstat = os.lstat
+            for name in ("0.baseline", "official-0"):
+                for field, value in (
+                    ("st_nlink", 2),
+                    ("st_uid", os.geteuid() + 1),
+                    ("st_mode", stat.S_IFREG | 0o644),
+                ):
+                    def backup_metadata(path, **kwargs):
+                        info = real_lstat(path, **kwargs)
+                        if Path(path).name != name:
+                            return info
+                        fields = {
+                            key: getattr(info, key)
+                            for key in ("st_nlink", "st_uid", "st_mode", "st_size")
+                        }
+                        fields[field] = value
+                        return SimpleNamespace(**fields)
+
+                    with mock.patch.object(os, "lstat", side_effect=backup_metadata):
+                        with self.subTest(name=name, field=field):
+                            with self.assertRaises(trial.TrialError):
+                                trial.inspect_writer(state.parent, state, fixtures)
+                            with self.assertRaises(trial.TrialError):
+                                trial.state_identity(state.parent, state)
+
+    def test_writer_and_inventory_reject_nonprivate_state_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            state = home / "state"
+            _, _, _, _, fixtures = writer_fixture(state)
+            home.chmod(0o755)
+            with self.assertRaises(trial.TrialError):
+                trial.inspect_writer(root, state, fixtures)
+            with self.assertRaises(trial.TrialError):
+                trial.state_identity(root, state)
+            home.chmod(0o700)
+            moved = home.rename(root / "synthetic-home")
+            home.symlink_to(moved, target_is_directory=True)
+            with self.assertRaises(trial.TrialError):
+                trial.inspect_writer(root, state, fixtures)
+            with self.assertRaises(trial.TrialError):
+                trial.state_identity(root, state)
 
     def test_undo_requires_complete_archived_records(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary) / "state"
             records, writer, old_journal, _, _ = writer_fixture(state)
             archive_and_append_undo(state, records)
-            trial.inspect_undo(state, writer, old_journal)
+            trial.inspect_undo(state.parent, state, writer, old_journal)
             archive = state / "history" / f"{records[0]['mutation_id']}.json"
             incomplete = json.loads(archive.read_bytes())
             incomplete["note"] = "not part of the captured record"
             write_private(archive, json.dumps(incomplete))
             with self.assertRaises(trial.TrialError):
-                trial.inspect_undo(state, writer, old_journal)
+                trial.inspect_undo(state.parent, state, writer, old_journal)
+
+    def test_undo_requires_byte_identical_archived_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            records, writer, old_journal, _, _ = writer_fixture(state)
+            archive_and_append_undo(state, records)
+            archive = state / "history" / f"{records[0]['mutation_id']}.json"
+            original = archive.read_bytes()
+            changes = {
+                "whitespace": original + b"\n",
+                "type": original.replace(b'"credential": false', b'"credential": 0'),
+            }
+            for label, changed in changes.items():
+                with self.subTest(change=label):
+                    self.assertNotEqual(original, changed)
+                    self.assertEqual(json.loads(original), json.loads(changed))
+                    write_private(archive, changed)
+                    with self.assertRaises(trial.TrialError):
+                        trial.inspect_undo(state.parent, state, writer, old_journal)
 
     def test_undo_requires_the_exact_pre_undo_journal_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary) / "state"
             records, writer, old_journal, _, _ = writer_fixture(state)
             archive_and_append_undo(state, records)
-            trial.inspect_undo(state, writer, old_journal)
+            trial.inspect_undo(state.parent, state, writer, old_journal)
             journal_path = state / "journal.jsonl"
             current_journal = journal_path.read_bytes()
             byte_changed = current_journal.replace(b", ", b",", 1)
             self.assertNotEqual(byte_changed, current_journal)
             write_private(journal_path, byte_changed)
             with self.assertRaises(trial.TrialError):
-                trial.inspect_undo(state, writer, old_journal)
+                trial.inspect_undo(state.parent, state, writer, old_journal)
+
+    def test_undo_rejects_a_new_begin_for_an_old_configure_id(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            records, writer, old_journal, journal, _ = writer_fixture(state)
+            archive_and_append_undo(state, records)
+            trial.inspect_undo(state.parent, state, writer, old_journal)
+            # Core begins carry the mutation ID in both the row and its record.
+            with (state / "journal.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(journal[0] + "\n")
+            with self.assertRaises(trial.TrialError):
+                trial.inspect_undo(state.parent, state, writer, old_journal)
 
 
 class RestoreTests(unittest.TestCase):
