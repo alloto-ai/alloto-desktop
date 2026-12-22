@@ -320,13 +320,15 @@ absent and seeds the pinned Chinese v1 preferences there (0700 product
 directories, 0600 record). An occupied `Alloto` tree, even an empty or
 byte-identical one, is inspected only and never adopted or cleaned. Seeding
 journals each entry from its exclusive create; a partial seed removes only the
-exact dev/inode it created. The later apply/fail phase reuses that same record
-without rewriting it only when the lane's `retention-seed-checkpoint.json`
-binds the passwd home, root/desktop/file dev+inode, and exact digest; a missing
-or foreign checkpoint is refused, not adopted. The inherited `HOME` must resolve
-to the verified passwd home before seeding, so the launch and the final home
-guard inspect the same account. At each launch the real installed PID's window
-is captured and read with the system Vision OCR helper, then the exact file
+exact dev/inode it created; the final seed path is created exclusively, never
+replaced. Before launching, bootstrap writes `retention-seed-checkpoint.json`
+to its lane workspace. Apply/fail reuse the seed without rewriting it, and the
+orchestrator recovers it on failure, only from that checkpoint when it binds
+the workspace, account UID and home, root/desktop/file dev+inode, and exact
+digest. A missing or invalid checkpoint authorizes no orchestrator cleanup.
+Inherited `HOME` and the passwd home must be identical literal canonical paths,
+so the launch, sandbox and home guard use the same account. The installed PID's
+window is captured and read with the system Vision OCR helper, then the exact file
 SHA-256 and dev/inode are checked again after the process stops. The record is
 removed only at the end of that lane, and only when its ownership matches. A
 missing screenshot or OCR result is reported as not proven; an English window is
@@ -339,8 +341,9 @@ executable, and architecture, then repeats the old/new seeded window and exact
 file witness. It is labelled `manual-overlay`/`independent` with
 `archive_staging: false`, `developer_id: false`, and `signed_evidence: false`:
 it consumes no Rust archive staging receipt and claims neither signed-archive
-evidence nor Developer ID signing. The summary claims no Settings edit or Key
-retention and no live or production update. It also states that staging is the
+evidence nor Developer ID signing. The summary separates seeded-language OCR
+from the unproven Settings UI, and claims no Settings edit or Key retention and
+no live or production update. It also states that staging is the
 #90 signed-loopback path with in-process transient test signing only, so it is
 not a production key and not the Key test endpoint or a Key loopback.
 

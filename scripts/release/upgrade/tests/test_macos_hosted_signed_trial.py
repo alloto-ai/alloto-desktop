@@ -388,7 +388,7 @@ class ContractTests(unittest.TestCase):
 
 class RetentionSeedTests(unittest.TestCase):
     def home(self) -> Path:
-        root = make_workspace(self)
+        root = make_workspace(self).resolve()
         home = root / "home"
         (home / "Library" / "Application Support").mkdir(parents=True)
         os.chmod(home, 0o700)
@@ -450,9 +450,73 @@ class RetentionSeedTests(unittest.TestCase):
                 self.assertTrue(alloto.is_dir(), "the occupied root must survive")
                 self.assertEqual(self.tree_witness(alloto), before)
 
+    def test_a_preferences_collision_preserves_the_existing_inode(self):
+        home = self.home()
+        path = MODULE.preferences_path(home)
+        open_file = os.open
+        foreign_inode = None
+
+        def occupied(name, flags, mode=0o777, *, dir_fd=None):
+            nonlocal foreign_inode
+            if flags & os.O_CREAT and dir_fd is not None:
+                self.populate_identical(path.parent.parent)
+                foreign_inode = path.stat().st_ino
+            return open_file(name, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "open", side_effect=occupied):
+            with self.assertRaises(MODULE.DriverError):
+                self.seed(home)
+        self.assertIsNotNone(foreign_inode)
+        self.assertEqual(path.stat().st_ino, foreign_inode)
+        self.assertEqual(path.read_bytes(), MODULE.RETENTION_SEED)
+
+    def test_a_failed_seed_sync_rolls_back_even_a_partial_write(self):
+        for target in ("file", "directory"):
+            with self.subTest(target=target):
+                home = self.home()
+                path = MODULE.preferences_path(home)
+                sync = os.fsync
+
+                def failed_sync(fd):
+                    info = os.fstat(fd)
+                    if target == "file" and stat.S_ISREG(info.st_mode):
+                        os.ftruncate(fd, 1)
+                        raise OSError("seed sync failed")
+                    if target == "directory" and path.parent.is_dir() and (
+                        info.st_ino == path.parent.stat().st_ino
+                    ):
+                        raise OSError("seed sync failed")
+                    sync(fd)
+
+                with mock.patch.object(os, "fsync", side_effect=failed_sync):
+                    with self.assertRaisesRegex(OSError, "seed sync failed"):
+                        self.seed(home)
+                self.assertFalse(path.parent.parent.exists())
+
+    def test_readback_refuses_a_replaced_preferences_inode(self):
+        home = self.home()
+        path = MODULE.preferences_path(home)
+        sync = os.fsync
+        replacement = home / "replacement"
+        replacement.write_bytes(MODULE.RETENTION_SEED)
+        replacement.chmod(0o600)
+        foreign_inode = replacement.stat().st_ino
+
+        def sync_with_replacement(fd):
+            if replacement.exists() and path.exists() and (
+                os.fstat(fd).st_ino == path.parent.stat().st_ino
+            ):
+                os.replace(replacement, path)
+            sync(fd)
+
+        with mock.patch.object(os, "fsync", side_effect=sync_with_replacement):
+            with self.assertRaises(MODULE.DriverError):
+                self.seed(home)
+        self.assertEqual(path.stat().st_ino, foreign_inode)
+
     def populate_identical(self, alloto: Path) -> None:
         desktop = alloto / "desktop"
-        desktop.mkdir(mode=0o700)
+        desktop.mkdir(mode=0o700, exist_ok=True)
         path = desktop / MODULE.PREFERENCES_FILE
         path.write_bytes(MODULE.RETENTION_SEED)
         os.chmod(path, 0o600)
@@ -640,8 +704,8 @@ class RetentionSeedTests(unittest.TestCase):
 
 
 class AccountHomeTests(unittest.TestCase):
-    def test_the_inherited_home_must_resolve_to_the_passwd_home(self):
-        root = Path(make_workspace(self))
+    def test_the_inherited_home_must_be_the_literal_canonical_passwd_home(self):
+        root = make_workspace(self).resolve()
         passwd_home = root / "passwd-home"
         other_home = root / "other-home"
         for path in (passwd_home, other_home):
@@ -655,6 +719,26 @@ class AccountHomeTests(unittest.TestCase):
                     MODULE.resolve_account_home()
                 self.assertIn("inherited HOME", str(raised.exception))
             with mock.patch.dict(os.environ, {"HOME": ""}, clear=False):
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.resolve_account_home()
+
+    def test_equivalent_home_spellings_and_symlink_aliases_are_refused(self):
+        root = make_workspace(self).resolve()
+        home = root / "account" / "home"
+        home.mkdir(parents=True, mode=0o700)
+        alias = root / "alias"
+        alias.symlink_to(home.parent, target_is_directory=True)
+        for passwd, inherited in (
+            (str(home), str(alias / "home")),
+            (str(home), str(home) + "/."),
+            (str(home), str(home) + "/"),
+            (str(alias / "home"), str(alias / "home")),
+            (str(home) + "/", str(home)),
+        ):
+            with self.subTest(passwd=passwd, inherited=inherited), \
+                    mock.patch.object(MODULE.pwd, "getpwuid",
+                                      return_value=types.SimpleNamespace(pw_dir=passwd)), \
+                    mock.patch.dict(os.environ, {"HOME": inherited}):
                 with self.assertRaises(MODULE.DriverError):
                     MODULE.resolve_account_home()
 
@@ -693,6 +777,34 @@ class RetentionContractTests(unittest.TestCase):
         self.assertEqual(trial.expected_executable_architectures(), ["x86_64"])
         trial.guest = {"macho_arch": "arm64"}
         self.assertEqual(trial.expected_executable_architectures(), ["arm64"])
+
+    def test_bootstrap_persists_seed_ownership_before_the_launch_phase(self):
+        workspace = make_workspace(self).resolve()
+        home = workspace / "account-home"
+        (home / "Library" / "Application Support").mkdir(parents=True)
+        trial = MODULE.HostedTrial(MODULE.parse_hosted_args(
+            self.arguments(workspace, stage_file(workspace)) + ["--retention-seed"]
+        ))
+        checkpoint = workspace / "retention-seed-checkpoint.json"
+
+        def bootstrap():
+            self.assertTrue(checkpoint.is_file(), "seed ownership must precede launch")
+            record = json.loads(checkpoint.read_text(encoding="utf-8"))
+            self.assertEqual(record["workspace"], str(workspace))
+            self.assertEqual(record["account"]["home"], str(home))
+            self.assertEqual(record["account"]["uid"], os.geteuid())
+            self.assertEqual(record["file"]["inode"], MODULE.preferences_path(home).stat().st_ino)
+            raise MODULE.DriverError("simulated launch failure")
+
+        with mock.patch.object(trial, "verify_guest"), \
+                mock.patch.object(trial, "retention_home", return_value=home), \
+                mock.patch.object(MODULE.SIGNED, "prove_local_apfs_volume",
+                                  return_value={"workspace": {"FilesystemType": "apfs"}}), \
+                mock.patch.object(trial, "home_snapshot"), \
+                mock.patch.object(trial, "network_control"), \
+                mock.patch.object(trial, "bootstrap", side_effect=bootstrap):
+            with self.assertRaisesRegex(MODULE.DriverError, "simulated launch failure"):
+                trial.run()
 
     def test_the_historical_tart_path_keeps_its_arm64_default(self):
         self.assertEqual(

@@ -676,14 +676,12 @@ def _require_retention(result: dict, *, phase: str, facts: dict,
     checkpoint = _text(
         ownership, "checkpoint", f"the native {phase} retention ownership"
     )
-    if not Path(checkpoint).is_absolute() or not Path(lane_workspace).is_absolute():
-        fail(f"the native {phase} retention checkpoint/workspace must be absolute")
-    try:
-        Path(checkpoint).resolve().relative_to(Path(lane_workspace).resolve())
-    except ValueError:
-        fail(f"the native {phase} retention checkpoint is outside its lane workspace")
-    if workspace is not None and Path(lane_workspace).resolve() != Path(workspace).resolve():
+    if workspace is not None and lane_workspace != str(workspace):
         fail(f"the native {phase} retention checkpoint belongs to another lane")
+    if not Path(lane_workspace).is_absolute() or checkpoint != str(
+        HOSTED.retention_checkpoint_path(lane_workspace)
+    ):
+        fail(f"the native {phase} retention checkpoint is not at its known lane path")
     if retention.get("checkpoint") != checkpoint:
         fail(f"the native {phase} retention checkpoint witness disagrees")
 
@@ -838,48 +836,21 @@ def _compact_native(result: dict, phase: str) -> dict:
     return record
 
 
-def _cleanup_rejected_bootstrap_seed(result: dict) -> None:
-    """Remove a retained bootstrap seed only when its own ownership proves it.
-
-    The bootstrap process exits successfully after retaining the seed for the
-    next phase, so a later orchestrator-side evidence rejection would otherwise
-    leave that seed in the account home. This runs only for a ``seeded`` record
-    that was explicitly retained, and only through the identity-bound cleanup.
-    """
-    retention = result.get("retention")
-    if not isinstance(retention, dict):
-        return
-    if retention.get("lifecycle") != "seeded":
-        return
-    cleanup = retention.get("cleanup")
-    if not isinstance(cleanup, dict):
-        return
-    if (
-        cleanup.get("performed") is not False
-        or cleanup.get("retained_for_next_phase") is not True
-    ):
-        return
-    home = retention.get("account_home")
-    seed = retention.get("seed")
-    ownership = retention.get("ownership")
-    if not isinstance(home, str) or not isinstance(seed, dict):
-        return
-    seed_sha256 = seed.get("sha256")
-    if not isinstance(seed_sha256, str) or not isinstance(ownership, dict):
-        return
+def _recover_bootstrap_seed(lane: Path, home: Path) -> None:
+    """Recover from the pre-launch checkpoint, never from subprocess stdout."""
     try:
+        seed = HOSTED.load_native_preferences(home, lane)
         record = HOSTED.cleanup_native_preferences(
-            Path(home), seed_sha256, ownership=ownership
+            home, seed["sha256"], ownership=seed,
         )
     except Exception as exc:
         print(
-            "hosted archive trial: refused to clean the rejected bootstrap seed: "
-            f"{exc}",
+            f"hosted archive trial: refused to recover the bootstrap seed: {exc}",
             file=sys.stderr,
         )
         return
     print(
-        "hosted archive trial: cleaned the rejected bootstrap seed "
+        "hosted archive trial: recovered the bootstrap seed "
         f"(absent_after={record.get('paths_absent_after')})",
         file=sys.stderr,
     )
@@ -912,12 +883,13 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
         file=sys.stderr, flush=True,
     )
 
-    bootstrap = run_native_phase(
-        phase="bootstrap", workspace=lane, artifact_kind="dmg",
-        path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
-        version=old["version"],
-    )
+    home = HOSTED.resolve_account_home()
     try:
+        bootstrap = run_native_phase(
+            phase="bootstrap", workspace=lane, artifact_kind="dmg",
+            path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+            version=old["version"],
+        )
         _require_native(
             bootstrap, phase="bootstrap", workspace=lane, kind="dmg",
             path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
@@ -926,10 +898,6 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
         bootstrap_retention = _require_retention(
             bootstrap, phase="bootstrap", facts=facts, workspace=lane
         )
-    except Exception:
-        _cleanup_rejected_bootstrap_seed(bootstrap)
-        raise
-    try:
         staged = run_native_phase(
             phase=phase, workspace=lane, artifact_kind="archive",
             path=Path(receipt["archive"]), sha256=receipt["sha256"],
@@ -945,11 +913,11 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
         staged_retention = _require_retention(
             staged, phase=phase, facts=facts, workspace=lane
         )
+        bootstrap_record = _compact_native(bootstrap, "bootstrap")
+        staged_record = _compact_native(staged, phase)
     except Exception:
-        _cleanup_rejected_bootstrap_seed(bootstrap)
+        _recover_bootstrap_seed(lane, home)
         raise
-    bootstrap_record = _compact_native(bootstrap, "bootstrap")
-    staged_record = _compact_native(staged, phase)
     bootstrap_record["retention"] = bootstrap_retention
     staged_record["retention"] = staged_retention
     return {
@@ -992,12 +960,13 @@ def run_overlay_lane(run_root: Path, facts: dict, old_source: Path,
         maximum=HOSTED.SIGNED.MAX_STAGED_BYTES, label="reviewed new DMG",
     )
 
-    bootstrap = run_native_phase(
-        phase="bootstrap", workspace=lane, artifact_kind="dmg",
-        path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
-        version=old["version"],
-    )
+    home = HOSTED.resolve_account_home()
     try:
+        bootstrap = run_native_phase(
+            phase="bootstrap", workspace=lane, artifact_kind="dmg",
+            path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+            version=old["version"],
+        )
         _require_native(
             bootstrap, phase="bootstrap", workspace=lane, kind="dmg",
             path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
@@ -1006,10 +975,6 @@ def run_overlay_lane(run_root: Path, facts: dict, old_source: Path,
         bootstrap_retention = _require_retention(
             bootstrap, phase="bootstrap", facts=facts, workspace=lane
         )
-    except Exception:
-        _cleanup_rejected_bootstrap_seed(bootstrap)
-        raise
-    try:
         overlay = run_native_phase(
             phase="apply", workspace=lane, artifact_kind="dmg",
             path=new_copy, sha256=new["dmg"]["sha256"], size=new["dmg"]["size"],
@@ -1025,16 +990,16 @@ def run_overlay_lane(run_root: Path, facts: dict, old_source: Path,
         overlay_retention = _require_retention(
             overlay, phase="apply", facts=facts, workspace=lane
         )
+        same_path = Path(bootstrap["installed_path"]) == Path(overlay["installed_path"])
+        if not same_path:
+            fail("the reviewed new DMG did not install at the bootstrap's install path")
+        if overlay["artifact_kind"] != "dmg":
+            fail("the manual overlay lane did not install a DMG artifact")
+        bootstrap_record = _compact_native(bootstrap, "bootstrap")
+        overlay_record = _compact_native(overlay, "apply")
     except Exception:
-        _cleanup_rejected_bootstrap_seed(bootstrap)
+        _recover_bootstrap_seed(lane, home)
         raise
-    same_path = Path(bootstrap["installed_path"]) == Path(overlay["installed_path"])
-    if not same_path:
-        fail("the reviewed new DMG did not install at the bootstrap's install path")
-    if overlay["artifact_kind"] != "dmg":
-        fail("the manual overlay lane did not install a DMG artifact")
-    bootstrap_record = _compact_native(bootstrap, "bootstrap")
-    overlay_record = _compact_native(overlay, "apply")
     bootstrap_record["retention"] = bootstrap_retention
     overlay_record["retention"] = overlay_retention
     return {

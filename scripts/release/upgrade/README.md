@@ -228,15 +228,15 @@ python3 -B scripts/release/upgrade/macos_archive_stage.py \
 命令行与原驱动完全一致，另可加 `--retention-seed`（只读观察，不点击）：
 
 - 用 Darwin 账户数据库（`getpwuid`，不是 `HOME`）解析真实 runner 账户 home，并要求
-  继承的 `HOME` 规范化后等于该 passwd home（否则拒绝 seed；真实启动与最终 home
-  guard 因而检查同一账户）；**每条 lane 的 bootstrap** 要求
+  继承的 `HOME` 和 passwd home 都是字面相同的规范路径（否则拒绝 seed；真实启动、sandbox
+  和最终 home guard 因而使用同一路径）；**每条 lane 的 bootstrap** 要求
   `Library/Application Support/Alloto` 整棵树初始不存在，并写入固定的 v1 偏好文件
   （`language = chinese`、两个开关 `false`、`selected_model =` 空、
-  `target_scope = native`，0600，0600 的 `Alloto`/`desktop` 目录）并核对文件 SHA-256；
+  `target_scope = native`，0600，0700 的 `Alloto`/`desktop` 目录）并核对文件 SHA-256；
   已存在的 `Alloto`（即使空目录或字节完全相同）只被检查、绝不被 adopt 或清理；
-  seed 从独占 `mkdir`/`rename` 起记录每个新建条目的 dev/inode，失败时只删除这次
+  seed 从独占 `mkdir`/`open` 起记录每个新建条目的 dev/inode，失败时只删除这次
   确实创建且身份仍匹配的条目；**该 lane 的 apply/fail 阶段只读取同一份文件**，不重写、
-  不重新 seed，并依据 lane 工作区里的 `retention-seed-checkpoint.json`（passwd home、
+  不重新 seed，并依据 bootstrap 启动应用前写入 lane 工作区的 `retention-seed-checkpoint.json`（UID、passwd home、
   root/desktop/preferences 的 dev/inode、文件 SHA-256）验证所有权后才复用；缺失或
   未知 checkpoint 一律拒绝而不是 adopt；进程停止后除 SHA-256 外还核对同一 dev/inode，
   证明"No-write relaunch"没有替换文件；lane 结束时只删除可证明属于本次 seed 的树；
@@ -360,9 +360,9 @@ run/attempt、old/new 的 SHA/版本/old DMG/new DMG/new archive + executable di
 catalog rollback 单列为 `is_native_evidence: false`。直接给
 `macos_hosted_signed_trial.py` 传 `--staged-archive` 只是 raw-archive 宿主证据；本 CLI
 绝不把它算作 signed evidence，缺少/陈旧/不匹配的 receipt 会在任何 native 阶段之前失败。
-若编排器在最终 phase 之前拒绝 bootstrap 证据，它只会用结果里可证明的 ownership
-（passwd home、root/desktop/file dev+inode）清理该 lane 自己的 seed；未知或身份不符时
-拒绝删除。
+若 bootstrap 调用或后续 phase 失败，编排器仅使用 bootstrap 启动应用前写在固定 lane 路径的
+checkpoint，核对 workspace、UID、passwd home 及 root/desktop/file dev+inode 后清理该 lane 的
+seed，不使用子进程的输出作为删除依据。缺少 checkpoint 或校验不通过时拒绝删除。
 
 ## 六、已验证 / 未验证
 

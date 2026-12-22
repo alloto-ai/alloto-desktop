@@ -285,6 +285,19 @@ class SignedArchiveSummaryTests(unittest.TestCase):
         self.assertIn("reason=window screenshot unavailable", summary)
         self.assertIn("status='unproven'", summary)
 
+    def test_manual_overlay_install_does_not_imply_a_settings_or_ocr_pass(self) -> None:
+        report = self.ready()
+        retention = report["manual_overlay_retention"]
+        retention["status"] = "unproven"
+        retention["windows"]["manual_overlay_new_apply"].update(
+            status="unproven", ocr={"verdict": "unproven", "reason": "no screenshot"},
+        )
+        summary = self.render(report)
+        overlay = next(line for line in summary.splitlines() if "Manual overlay lane" in line)
+        self.assertIn("same_path=true artifact=dmg", overlay)
+        self.assertIn("seeded_language_ocr=unproven", overlay)
+        self.assertIn("Settings UI=unproven", overlay)
+
     def test_missing_or_inconsistent_retention_records_are_not_proven(self) -> None:
         mutations = (
             lambda report: report.pop("retention"),

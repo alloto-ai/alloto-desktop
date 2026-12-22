@@ -328,6 +328,7 @@ class OrchestrationTests(unittest.TestCase):
         self.inputs = base / "inputs"
         self.inputs.mkdir()
         self.environ = hosted_environ(self.runner_temp, self.source)
+        self.home = self.make_account_home()
         self.old_dmg, old_sha, old_size = file_facts(
             self.inputs, "Alloto_0.1.64_aarch64.dmg", b"old dmg bytes\n"
         )
@@ -354,6 +355,25 @@ class OrchestrationTests(unittest.TestCase):
         self.old_sha = old_sha
         self.old_size = old_size
         self.calls: list[dict] = []
+
+    def make_account_home(self) -> Path:
+        home = make_directory(self).resolve()
+        (home / "Library" / "Application Support").mkdir(parents=True)
+        self.environ["HOME"] = str(home)
+        return home
+
+    def seed_bootstrap(self, lane, *, checkpoint=True, **updates) -> dict:
+        seed = MODULE.HOSTED.seed_native_preferences(self.home)
+        if checkpoint:
+            record = MODULE.HOSTED.checkpoint_record(
+                self.home, lane, "bootstrap", "old-bootstrap", seed
+            )
+            for key in ("uid", "home"):
+                if key in updates:
+                    record["account"][key] = updates.pop(key)
+            record.update(updates)
+            MODULE.HOSTED.write_retention_checkpoint(lane, record)
+        return seed
 
     def retention_result(self, phase: str, version: str, workspace: Path) -> dict:
         role = MODULE.RETENTION_ROLES[phase]
@@ -528,13 +548,14 @@ class OrchestrationTests(unittest.TestCase):
 
     def volume_probe(self, parent: Path, *, separate_volume: bool):
         parent = parent.resolve()
+        before = sorted(parent.iterdir())
         mount = str(parent) if separate_volume else "/System/Volumes/Data"
         device, container = ("disk9s1", "disk9") if separate_volume else ("disk3s5", "disk3")
         diskutil = str(MODULE.HOSTED.SIGNED.HELPERS.DISKUTIL)
 
         def must(command, **_kwargs):
             if command == ["/bin/df", "-P", str(parent)]:
-                self.assertEqual(list(parent.iterdir()), [], "scratch was written before preflight")
+                self.assertEqual(sorted(parent.iterdir()), before, "scratch was written before preflight")
                 return SimpleNamespace(stdout=(
                     "Filesystem 512-blocks Used Available Capacity Mounted on\n"
                     f"/dev/{device} 1000 700 300 70% {mount}\n"
@@ -570,6 +591,8 @@ class OrchestrationTests(unittest.TestCase):
         if scratch_parent is not None:
             argv.extend(["--scratch-parent", str(scratch_parent)])
         with mock.patch.dict(os.environ, self.environ, clear=True), \
+                mock.patch.object(MODULE.HOSTED.pwd, "getpwuid",
+                                  return_value=SimpleNamespace(pw_dir=str(self.home))), \
                 mock.patch.object(MODULE.HOSTED.SIGNED.HELPERS, "must", side_effect=probe), \
                 mock.patch.object(MODULE, "stage_with_rust", side_effect=staging), \
                 mock.patch.object(MODULE, "run_native_phase", side_effect=native), \
@@ -750,13 +773,15 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(json.loads(output)["status"], "failed")
         self.assertFalse(json.loads(output)["signed_evidence"])
 
-    def test_a_missing_retention_witness_fails_the_trial(self) -> None:
+    def test_missing_final_retention_evidence_fails_and_recovers_the_seed(self) -> None:
         def without_retention(**kwargs):
             result = self.native_result(
                 kwargs["phase"], kwargs["path"], kwargs["sha256"], kwargs["size"],
                 kwargs["version"], kwargs["workspace"], kind=kwargs["artifact_kind"],
             )
-            if kwargs["phase"] != "bootstrap":
+            if kwargs["phase"] == "bootstrap":
+                self.seed_bootstrap(kwargs["workspace"])
+            else:
                 result.pop("retention")
             return result
 
@@ -766,36 +791,67 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertFalse(result["signed_evidence"])
         self.assertIn("retention", result["error"])
+        self.assertFalse(MODULE.HOSTED.preferences_path(self.home).parent.parent.exists())
 
-    def test_a_rejected_bootstrap_witness_cleans_only_its_owned_seed(self) -> None:
+    def test_a_rejected_bootstrap_reply_does_not_supply_cleanup_ownership(self) -> None:
         def rejected(**kwargs):
-            result = self.native_result(
-                kwargs["phase"], kwargs["path"], kwargs["sha256"], kwargs["size"],
-                kwargs["version"], kwargs["workspace"], kind=kwargs["artifact_kind"],
-            )
-            if kwargs["phase"] == "bootstrap":
-                result["retention"]["status"] = "rejected"
+            self.seed_bootstrap(kwargs["workspace"])
+            result = self.fake_native(**kwargs)
+            result.pop("retention")
             return result
 
-        cleaned = {"paths_absent_after": True}
-        with mock.patch.object(
-            MODULE.HOSTED, "cleanup_native_preferences", return_value=cleaned
-        ) as cleanup:
-            code, output, stderr = self.run_main(native=rejected)
+        code, output, stderr = self.run_main(native=rejected)
         self.assertEqual(code, 1)
-        self.assertEqual(json.loads(output)["status"], "failed")
-        cleanup.assert_called_once()
-        args, kwargs = cleanup.call_args
-        self.assertEqual(args[0], Path("/Users/runner"))
-        self.assertEqual(
-            kwargs["ownership"]["account"]["home"], "/Users/runner"
-        )
-        self.assertTrue(
-            kwargs["ownership"]["checkpoint"].endswith(
-                MODULE.HOSTED.RETENTION_CHECKPOINT
-            )
-        )
-        self.assertIn("cleaned the rejected bootstrap seed", stderr)
+        self.assertIn("retention", json.loads(output)["error"])
+        self.assertFalse(MODULE.HOSTED.preferences_path(self.home).parent.parent.exists())
+        self.assertIn("absent_after=True", stderr)
+
+    def test_a_failed_bootstrap_call_recovers_in_each_independent_lane(self) -> None:
+        for lane in ("lane-success", "lane-failure", "lane-manual-overlay"):
+            with self.subTest(lane=lane):
+                self.home = self.make_account_home()
+
+                def interrupted(**kwargs):
+                    workspace = kwargs["workspace"]
+                    if kwargs["phase"] == "bootstrap" and workspace.name == lane:
+                        self.seed_bootstrap(workspace)
+                        raise MODULE.DriverError("native bootstrap produced no reply")
+                    return self.fake_native(**kwargs)
+
+                code, output, _ = self.run_main(native=interrupted)
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(output)["error"], "native bootstrap produced no reply")
+                self.assertFalse(MODULE.HOSTED.preferences_path(self.home).parent.parent.exists())
+
+    def test_missing_or_invalid_checkpoint_cannot_authorize_deletion(self) -> None:
+        for updates in (
+            {"checkpoint": False},
+            {"workspace": "/foreign-workspace"},
+            {"home": "/foreign-account"},
+            {"uid": os.geteuid() + 1},
+            {"phase": "apply"},
+            {"seed_sha256": "0" * 64},
+        ):
+            with self.subTest(updates=updates):
+                self.home = self.make_account_home()
+
+                def rejected(**kwargs):
+                    seed = self.seed_bootstrap(kwargs["workspace"], **updates)
+                    result = self.fake_native(**kwargs)
+                    retention = result["retention"]
+                    retention.update(status="rejected", account_home=str(self.home))
+                    retention["ownership"].update(
+                        account=seed["account"], root=seed["root"], desktop=seed["desktop"],
+                        file_identity=seed["identity"],
+                    )
+                    return result
+
+                code, output, _ = self.run_main(native=rejected)
+                self.assertEqual(code, 1)
+                self.assertIn("retention status", json.loads(output)["error"])
+                path = MODULE.HOSTED.preferences_path(self.home)
+                self.assertTrue(path.is_file(), "refused cleanup must leave the seed in place")
+                self.assertEqual(path.read_bytes(), MODULE.HOSTED.RETENTION_SEED)
 
     def test_the_native_driver_is_invoked_with_the_retention_flag(self) -> None:
         workspace = self.runner_temp / "lane-success"

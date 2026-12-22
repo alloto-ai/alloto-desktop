@@ -510,10 +510,16 @@ jobs:
               ):
                   return [unproven(label, "the manual overlay seeded file digest was not "
                                           "identical across its phases")]
+              ocr = "proven" if retention.get("status") == "proven" and all(
+                  windows[key].get("status") == "proven"
+                  and text_of(windows[key].get("ocr"), "verdict") == "proven"
+                  for key in expected_windows
+              ) else "unproven"
               return [f"- {label}: version={version} status=ready "
                       f"executable={executable} same_path=true artifact=dmg "
                       f"seed={retention.get('seed_sha256')} "
-                      "lifecycle=seeded|preserved signed=false"]
+                      f"lifecycle=seeded|preserved signed=false seeded_language_ocr={ocr}; "
+                      "Settings UI=unproven (not exercised)"]
 
 
           document = None
