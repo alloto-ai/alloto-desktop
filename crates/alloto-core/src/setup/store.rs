@@ -831,6 +831,65 @@ impl Store {
         Ok(records)
     }
 
+    /// Journal targets with an unfinished mutation. This is a read-only probe:
+    /// it never rewrites the journal, finalizes a transaction, or touches a
+    /// client file. A caller deciding whether to restore an exact backup uses
+    /// it to refuse a target whose state is still in flight.
+    pub fn pending_target_keys(&self) -> Result<std::collections::BTreeSet<String>, Issue> {
+        let path = self.journal_path();
+        let Some(bytes) = fsops::read_optional(&path)? else {
+            return Ok(std::collections::BTreeSet::new());
+        };
+        let (unfinished, _) = parse_journal(&bytes).map_err(|()| {
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The setup journal contains an unreadable line.",
+            )
+            .at_path(path.display().to_string())
+        })?;
+        Ok(unfinished
+            .values()
+            .map(|line| line.target_key.clone())
+            .collect())
+    }
+
+    /// Prove an applied record's immutable baseline and retained official
+    /// credential are still exactly the recorded objects. This reads but never
+    /// writes. `false` means the record is no longer eligible to list or
+    /// restore; an error means the proof itself could not be read.
+    pub fn verify_eligible_baseline(&self, record: &Record) -> Result<bool, Issue> {
+        for file in &record.files {
+            if file.existed && !file.baseline_matches()? {
+                return Ok(false);
+            }
+            // A credential file is verified by its live object identity, never
+            // by reading its bytes. If that proof is missing or the object was
+            // replaced, the record is no longer eligible to list or restore.
+            if file.credential {
+                let Some(identity) = file.after_identity() else {
+                    return Ok(false);
+                };
+                if !fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity)? {
+                    return Ok(false);
+                }
+            }
+        }
+        for opaque in &record.opaque {
+            let Some(identity) = opaque.identity() else {
+                return Ok(false);
+            };
+            if !fsops::verify_retained_opaque_file(
+                &opaque.backup_path(),
+                record.opaque_backup_parents(opaque),
+                identity,
+                record.is_v2(),
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn save_record(&self, record: &Record) -> Result<(), Issue> {
         self.ensure_dirs()?;
         let bytes = serde_json::to_vec_pretty(record)

@@ -5,6 +5,8 @@
 //! fetch_models(&ApiKey) -> Result<Catalog, Issue>     (exactly one GET /v1/models)
 //! configure(&ApiKey, &Catalog, &[Target]) -> Report
 //! undo(Selection) -> Report                           (offline)
+//! backup_inventory() -> BackupInventory               (offline, read-only)
+//! restore_selected(&[BackupRef]) -> Report            (offline, exact)
 //! ```
 //!
 //! `configure` and `undo` are disabled in this build. The draft executor
@@ -24,11 +26,14 @@ mod store;
 mod text;
 mod types;
 
-pub use execute::{configure, fetch_models, mutations_supported, status, supported, undo};
+pub use execute::{
+    backup_inventory, configure, fetch_models, mutations_supported, restore_selected, status,
+    supported, undo,
+};
 pub use paths::Platform;
 pub use types::{
-    ApiKey, Catalog, ClientId, ErrorCode, Issue, Model, NextAction, Report, Row, RowState,
-    SCHEMA_VERSION, Scope, Selection, SetupMode, Target,
+    ApiKey, BackupInventory, BackupRef, Catalog, ClientId, EligibleBackup, ErrorCode, Issue, Model,
+    NextAction, Report, Row, RowState, SCHEMA_VERSION, Scope, Selection, SetupMode, Target,
 };
 
 impl crate::ClientSpec {

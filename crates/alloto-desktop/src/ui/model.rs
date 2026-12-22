@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use alloto_core::models as model_api;
 
 use super::contract::{
-    ApiKey, AvailableUpdate, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue,
+    ApiKey, AvailableUpdate, Backup, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue,
     KeyValidation, NetworkState, Report, Scope, Selection, StagedUpdate, Target,
     UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
@@ -110,6 +110,16 @@ pub enum UpdateStep {
     Restart,
 }
 
+/// The outcome of one explicit Settings restore, keyed to the exact backup
+/// that was selected. The list may already have refreshed by the time the
+/// message is painted, so the feedback carries its own copy of the reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupRestoreFeedback {
+    pub backup: Backup,
+    pub restored: bool,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsState {
     pub sync_new_models: bool,
@@ -120,6 +130,10 @@ pub struct SettingsState {
     pub update: UpdateState,
     pub last_sync: Option<String>,
     pub notice: Option<String>,
+    /// The latest exact-backup restore result. It is separate from `notice` so
+    /// a later sync/update message cannot hide a genuine restore or refresh
+    /// error.
+    pub restore: Option<BackupRestoreFeedback>,
 }
 
 impl Default for SettingsState {
@@ -133,6 +147,7 @@ impl Default for SettingsState {
             update: UpdateState::Idle,
             last_sync: None,
             notice: None,
+            restore: None,
         }
     }
 }
@@ -878,6 +893,13 @@ impl UiSession {
         }
     }
 
+    /// The latest exact-backup restore result. Kept separate from the sync and
+    /// update notice so a refresh error cannot replace a genuine restore error
+    /// (or the reverse).
+    pub fn settings_restore(&self) -> Option<&BackupRestoreFeedback> {
+        self.state.settings.restore.as_ref()
+    }
+
     /// An uncertain write is independent of sync progress or results.
     pub fn settings_preferences_warning(&self) -> Option<&'static str> {
         self.preferences_write_uncertain.then(|| {
@@ -1481,6 +1503,66 @@ impl UiSession {
             None if changed => Some(self.copy().undo_next_step().to_owned()),
             None => Some(self.copy().undo_nothing_changed().to_owned()),
         };
+    }
+
+    /// Restore exactly the backup selected in Settings.
+    ///
+    /// Success is claimed only when the core reports that same target as
+    /// undone after its journaled terminal verification. The list and report
+    /// are then refreshed from the core; a restore error and a refresh error
+    /// are both kept in the keyed feedback rather than one replacing the other.
+    pub fn restore_backup(&mut self, backup: Backup) {
+        if !self.capabilities().undo {
+            self.state.settings.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
+            return;
+        }
+        if !self.begin_setup_request() {
+            return;
+        }
+        self.restore_backup_inner(backup);
+        self.finish_setup_request();
+    }
+
+    fn restore_backup_inner(&mut self, backup: Backup) {
+        let reference = backup.reference.clone();
+        let target = reference.target.clone();
+        let report = self.core.undo(Selection::for_backups([reference]));
+        self.observe_network(report.network);
+        let issue = report.issue.clone().or_else(|| {
+            report
+                .outcome_for(&target)
+                .and_then(|outcome| outcome.issue.clone())
+        });
+        let outcome = report.outcome_for(&target).cloned();
+        let restored = outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.status == super::contract::OutcomeStatus::Undone);
+        if let Some(results) = self.state.results.as_mut()
+            && let Some(outcome) =
+                outcome.filter(|outcome| outcome.status == super::contract::OutcomeStatus::Undone)
+        {
+            // A restore from Settings changes only the matching results row.
+            let mut replacement = report.clone();
+            replacement.outcomes = vec![outcome];
+            results.replace_outcomes(replacement);
+        }
+
+        self.refresh_status();
+        let refresh_issue = self.state.status.issue.clone();
+        let label = self.copy().backup_target_label(&target);
+        let mut message = match (issue, restored) {
+            (Some(issue), _) => self.copy().backup_restore_failed(&label, &issue),
+            (None, true) => self.copy().backup_restored(&label),
+            (None, false) => self.copy().backup_restore_nothing(&label),
+        };
+        if let Some(issue) = refresh_issue {
+            message = format!("{message} {}", self.copy().backup_refresh_failed(&issue));
+        }
+        self.state.settings.restore = Some(BackupRestoreFeedback {
+            backup,
+            restored,
+            message,
+        });
     }
 
     pub fn undo_all(&mut self) {
@@ -2550,11 +2632,18 @@ impl UiSession {
                 } else {
                     for backup in &self.state.status.backups {
                         lines.push(format!(
-                            "{} · {}",
-                            backup.client.as_str(),
-                            backup.created_at
+                            "{} · {} · {}",
+                            self.copy().backup_target_label(&backup.reference.target),
+                            backup.created_at,
+                            backup.path
                         ));
                     }
+                }
+                if let Some(feedback) = &self.state.settings.restore {
+                    lines.push(feedback.message.clone());
+                }
+                if let Some(issue) = &self.state.status.issue {
+                    lines.push(self.copy().error(issue).combined());
                 }
                 lines.push(copy.retained_files_note().to_owned());
                 lines.push(copy.settings_language_heading().to_owned());
@@ -2594,11 +2683,17 @@ fn auto_setup_supported(target: &Target) -> bool {
 /// written. UTC keeps the label independent of the host timezone without adding
 /// a date-formatting dependency.
 fn utc_now_label() -> String {
-    let seconds = std::time::SystemTime::now()
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let days = (seconds / 86_400) as i64;
+        .as_nanos();
+    utc_label_from_unix_nanos(nanos)
+}
+
+/// Format one record's Unix nanosecond timestamp in UTC for display.
+pub(crate) fn utc_label_from_unix_nanos(nanos: u128) -> String {
+    let seconds = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX);
     let day_seconds = seconds % 86_400;
     let (year, month, day) = civil_from_days(days);
     let hour = day_seconds / 3_600;

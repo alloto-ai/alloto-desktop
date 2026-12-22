@@ -10,8 +10,8 @@ use super::store::{
     FileRecord, ManagedFormat, OpaqueRecord, Record, Store, new_mutation_id, now_nanos,
 };
 use super::types::{
-    ApiKey, Catalog, ClientId, ErrorCode, Issue, NextAction, Report, Row, RowState, Scope,
-    Selection, SetupMode, Target,
+    ApiKey, BackupInventory, BackupRef, Catalog, ClientId, EligibleBackup, ErrorCode, Issue,
+    NextAction, Report, Row, RowState, Scope, Selection, SetupMode, Target,
 };
 
 // Retention, recovery and isolation evidence for this build has landed, so the
@@ -1021,6 +1021,318 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
             Report::with_results("undo", rows)
         }
     }
+}
+
+/// Read the eligible applied backups for this platform.
+///
+/// Only the current applied record per client + scope is listed: an older
+/// generation, an in-flight mutation, and an undo archive are recovery-only.
+/// Every listed entry has a proved baseline and retained credential copy. A
+/// damaged or in-flight target is reported as an issue while the other entries
+/// stay available.
+pub fn backup_inventory() -> BackupInventory {
+    if !SETUP_WRITES_AVAILABLE || !mutations_supported() {
+        return BackupInventory::default();
+    }
+    if let Err(issue) = hosted_root_guard() {
+        return BackupInventory {
+            issues: vec![issue],
+            ..BackupInventory::default()
+        };
+    }
+    let platform = Platform::current();
+    let native = match paths::native_home_public() {
+        Ok(home) => home,
+        Err(issue) => {
+            return BackupInventory {
+                issues: vec![issue],
+                ..BackupInventory::default()
+            };
+        }
+    };
+    let state = state_root(&native, platform);
+    backup_inventory_in(&state, |record| {
+        let target = record_target(record)?;
+        TargetContext::resolve_with(&target, &native, state.clone(), platform)
+    })
+}
+
+/// Read the inventory from one already-resolved state root. `resolve` maps a
+/// record to its exact target context; the public route resolves it from the
+/// current home, while tests supply a synthetic context.
+fn backup_inventory_in(
+    state: &Path,
+    resolve: impl Fn(&Record) -> Result<TargetContext, Issue>,
+) -> BackupInventory {
+    let store = Store::new(state);
+    let mut inventory = BackupInventory::default();
+    let records = match store.list_records() {
+        Ok(records) => records,
+        Err(issue) => {
+            inventory.issues.push(issue);
+            return inventory;
+        }
+    };
+    let pending = match store.pending_target_keys() {
+        Ok(pending) => pending,
+        Err(issue) => {
+            inventory.issues.push(issue);
+            return inventory;
+        }
+    };
+    for record in records {
+        if !record.is_applied() {
+            continue;
+        }
+        if let Some(entry) =
+            eligible_backup(&store, &record, &pending, &resolve, &mut inventory.issues)
+        {
+            inventory.backups.push(entry);
+        }
+    }
+    inventory.backups.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.client_id.cmp(&right.client_id))
+            .then_with(|| left.scope.cmp(&right.scope))
+    });
+    inventory
+}
+
+fn eligible_backup(
+    store: &Store,
+    record: &Record,
+    pending: &std::collections::BTreeSet<String>,
+    resolve: &impl Fn(&Record) -> Result<TargetContext, Issue>,
+    issues: &mut Vec<Issue>,
+) -> Option<EligibleBackup> {
+    let context = match resolve(record) {
+        Ok(context) => context,
+        Err(issue) => {
+            issues.push(issue);
+            return None;
+        }
+    };
+    if let Err(issue) = support_parts(&context.client, &context.scope) {
+        issues.push(issue);
+        return None;
+    }
+    if pending.contains(&record.target_key) {
+        issues.push(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "An unfinished change still owns this target; its backup is withheld.",
+        ));
+        return None;
+    }
+    if let Err(issue) = store.validate_record(&context, record) {
+        issues.push(issue);
+        return None;
+    }
+    match store.verify_eligible_baseline(record) {
+        Ok(true) => {}
+        Ok(false) => {
+            issues.push(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The retained backup no longer matches its record; it is withheld.",
+            ));
+            return None;
+        }
+        Err(issue) => {
+            issues.push(issue);
+            return None;
+        }
+    }
+    let path = record
+        .files
+        .iter()
+        .find_map(|file| file.backup.clone())
+        .or_else(|| record.rollback_dir.clone())
+        .unwrap_or_else(|| record.files[0].path.clone());
+    Some(EligibleBackup {
+        mutation_id: record.mutation_id.clone(),
+        client_id: record.client_id.clone(),
+        scope: record.scope.clone(),
+        path,
+        created_at: record.created_at,
+    })
+}
+
+fn record_target(record: &Record) -> Result<Target, Issue> {
+    let client = ClientId::parse(&record.client_id)?;
+    let scope = match record.scope.strip_prefix("wsl:") {
+        Some(distro) if !distro.is_empty() => Scope::Wsl {
+            distro: distro.to_owned(),
+        },
+        Some(_) => return Err(Issue::code(ErrorCode::UnsafePath)),
+        None => Scope::Native,
+    };
+    Ok(Target::new(client, scope))
+}
+
+/// Restore only the exact applied backups named by `references`.
+///
+/// Each reference is revalidated under its own state-root global lock and then
+/// its path locks: the recorded mutation id must still be the current applied
+/// record, the target must be supported, no unfinished mutation may own the
+/// target, and the baseline/credential proof must still pass. A stale, pending,
+/// ambiguous, or unsupported reference returns a scoped failure without any
+/// write and without falling back to another generation or to native.
+pub fn restore_selected(references: &[BackupRef]) -> Report {
+    if !SETUP_WRITES_AVAILABLE {
+        return writes_disabled("undo");
+    }
+    if !mutations_supported() {
+        return platform_read_only("undo");
+    }
+    if let Err(issue) = hosted_root_guard() {
+        return Report::failed("undo", issue);
+    }
+    restore_selected_with(references, TargetContext::resolve)
+}
+
+fn restore_selected_with(
+    references: &[BackupRef],
+    resolve: impl Fn(&Target) -> Result<TargetContext, Issue>,
+) -> Report {
+    let mut counts = std::collections::BTreeMap::new();
+    for reference in references {
+        *counts
+            .entry(target_identity(&reference.target))
+            .or_insert(0) += 1;
+    }
+    let mut rows = Vec::with_capacity(references.len());
+    for reference in references {
+        let target = &reference.target;
+        let row = |issue: Issue| {
+            Row::new(&target.client, &target.scope, RowState::Error).with_error(issue)
+        };
+        if !valid_mutation_id(&reference.mutation_id) {
+            rows.push(row(stale_backup()));
+            continue;
+        }
+        if counts
+            .get(&target_identity(target))
+            .is_some_and(|count| *count > 1)
+        {
+            rows.push(row(Issue::new(
+                ErrorCode::Conflict,
+                "The selection names more than one backup for the same target; nothing was changed.",
+            )));
+            continue;
+        }
+        let context = match resolve(target) {
+            Ok(context) => context,
+            Err(issue) => {
+                rows.push(row(issue));
+                continue;
+            }
+        };
+        if let Err(issue) = support_parts(&context.client, &context.scope) {
+            rows.push(row(issue));
+            continue;
+        }
+        let store = Store::for_context(&context);
+        // The global lock is taken before any record is selected or any path
+        // lock is added. A pending mutation is refused, not recovered: an exact
+        // restore has no other recovery side effects.
+        let mut lock = match super::lock::SetupLock::acquire(&context.state_root, Vec::new()) {
+            Ok(lock) => lock,
+            Err(issue) => {
+                rows.push(row(issue));
+                continue;
+            }
+        };
+        let pending = match store.pending_target_keys() {
+            Ok(pending) => pending,
+            Err(issue) => {
+                rows.push(row(issue));
+                continue;
+            }
+        };
+        if pending.contains(&context.key()) {
+            rows.push(row(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "An unfinished change still owns this target; nothing was changed.",
+            )));
+            continue;
+        }
+        let record = match store.load_record(&context.key()) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                rows.push(row(stale_backup()));
+                continue;
+            }
+            Err(issue) => {
+                rows.push(row(issue));
+                continue;
+            }
+        };
+        if record.mutation_id != reference.mutation_id || !record.is_applied() {
+            rows.push(row(stale_backup()));
+            continue;
+        }
+        if let Err(issue) = store.validate_record(&context, &record) {
+            rows.push(row(issue));
+            continue;
+        }
+        if let Err(issue) = lock.add_paths(record_paths(&record)) {
+            rows.push(row(issue));
+            continue;
+        }
+        // Re-read only after the path locks are held. The exact tuple must
+        // still name this current applied record.
+        let record = match store.load_record(&context.key()) {
+            Ok(Some(record))
+                if record.mutation_id == reference.mutation_id && record.is_applied() =>
+            {
+                record
+            }
+            Ok(_) => {
+                rows.push(row(stale_backup()));
+                continue;
+            }
+            Err(issue) => {
+                rows.push(row(issue));
+                continue;
+            }
+        };
+        match store.verify_eligible_baseline(&record) {
+            Ok(true) => {}
+            Ok(false) => {
+                rows.push(row(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The retained backup no longer matches its record; nothing was changed.",
+                )));
+                continue;
+            }
+            Err(issue) => {
+                rows.push(row(issue));
+                continue;
+            }
+        }
+        rows.push(undo_record_locked(&record, &context, &store));
+    }
+    Report::with_results("undo", rows)
+}
+
+fn target_identity(target: &Target) -> String {
+    format!("{}@{}", target.client.as_str(), target.scope.as_string())
+}
+
+fn valid_mutation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn stale_backup() -> Issue {
+    Issue::new(
+        ErrorCode::Conflict,
+        "The selected backup is no longer the current recorded change; nothing was changed.",
+    )
 }
 
 fn context_for_record(record: &Record) -> Result<TargetContext, Issue> {
@@ -2743,5 +3055,240 @@ mod tests {
             wsl.message,
             "WSL setup is not supported yet; the native target was not changed."
         );
+    }
+
+    // --- D4: exact backup inventory and selected restore ------------------
+
+    // These tests use only a synthetic temporary home/state root; every
+    // context is built explicitly and no ambient home or client directory is
+    // read or written.
+    fn synthetic_context(temp: &Path, client: &str) -> TargetContext {
+        let home = temp.join("home");
+        if client == "claude-code" {
+            std::fs::create_dir_all(home.join(".claude")).unwrap();
+            write_private_fixture(&home.join(".claude/settings.json"), b"{}\n");
+        } else {
+            std::fs::create_dir_all(home.join(".codex")).unwrap();
+            write_private_fixture(&home.join(".codex/config.toml"), b"model = \"old\"\n");
+        }
+        test_context(client, &home, &temp.join("state"), Platform::MacOs)
+    }
+
+    fn backup_ref(record: &Record) -> BackupRef {
+        BackupRef {
+            mutation_id: record.mutation_id.clone(),
+            target: Target::new(
+                ClientId::parse(&record.client_id).unwrap(),
+                match record.scope.strip_prefix("wsl:") {
+                    Some(distro) => Scope::Wsl {
+                        distro: distro.to_owned(),
+                    },
+                    None => Scope::Native,
+                },
+            ),
+        }
+    }
+
+    fn inventory_for(context: &TargetContext) -> BackupInventory {
+        let home = context.home.clone();
+        let state = context.state_root.clone();
+        let resolver_state = state.clone();
+        backup_inventory_in(&state, move |record| {
+            Ok(test_context(
+                &record.client_id,
+                &home,
+                &resolver_state,
+                Platform::MacOs,
+            ))
+        })
+    }
+
+    fn restore_for(context: &TargetContext, references: &[BackupRef]) -> Report {
+        let home = context.home.clone();
+        let state = context.state_root.clone();
+        restore_selected_with(references, move |target| {
+            Ok(test_context(
+                target.client.as_str(),
+                &home,
+                &state,
+                Platform::MacOs,
+            ))
+        })
+    }
+
+    fn configure_temp(context: &TargetContext) -> Record {
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let row = configure_one_at(&key, &catalog, context);
+        assert!(matches!(row.state, RowState::Configured), "{row:?}");
+        Store::for_context(context)
+            .load_record(&context.key())
+            .unwrap()
+            .expect("applied record")
+    }
+
+    #[test]
+    fn inventory_lists_only_eligible_applied_current_backups() {
+        let temp = test_tempdir();
+        let context = synthetic_context(temp.path(), "claude-code");
+        let record = configure_temp(&context);
+
+        let inventory = inventory_for(&context);
+
+        assert!(inventory.issues.is_empty(), "{:?}", inventory.issues);
+        assert_eq!(inventory.backups.len(), 1);
+        let entry = &inventory.backups[0];
+        assert_eq!(entry.client_id, "claude-code");
+        assert_eq!(entry.scope, "native");
+        assert_eq!(entry.mutation_id, record.mutation_id);
+        assert!(entry.created_at > 0);
+        assert_eq!(entry.reference().unwrap(), backup_ref(&record));
+    }
+
+    #[test]
+    fn inventory_withholds_a_pending_target_but_keeps_another_entry() {
+        let temp = test_tempdir();
+        let claude = synthetic_context(temp.path(), "claude-code");
+        let codex = synthetic_context(temp.path(), "codex");
+        let claude_record = configure_temp(&claude);
+        configure_temp(&codex);
+        // A synthetic unfinished mutation for the same target. Inventory must
+        // withhold that target without touching or recovering the journal.
+        Store::for_context(&claude)
+            .journal_begin(&claude_record)
+            .unwrap();
+
+        let inventory = inventory_for(&claude);
+
+        assert_eq!(inventory.backups.len(), 1, "{:?}", inventory.backups);
+        assert_eq!(inventory.backups[0].client_id, "codex");
+        assert_eq!(inventory.issues.len(), 1);
+        assert_eq!(inventory.issues[0].code, ErrorCode::RecoveryRequired);
+    }
+
+    #[test]
+    fn restore_rejects_a_stale_generation_without_writing() {
+        let temp = test_tempdir();
+        let context = synthetic_context(temp.path(), "claude-code");
+        let first = configure_temp(&context);
+        let first_ref = backup_ref(&first);
+        let current = configure_temp(&context);
+        assert_ne!(first.mutation_id, current.mutation_id);
+        let path = context.home.join(".claude/settings.json");
+        let before = std::fs::read(&path).unwrap();
+
+        let report = restore_for(&context, std::slice::from_ref(&first_ref));
+
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].state, RowState::Error);
+        assert_eq!(
+            report.results[0].error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::Conflict)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let stored = Store::for_context(&context)
+            .load_record(&context.key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.mutation_id, current.mutation_id);
+        assert!(stored.is_applied());
+    }
+
+    #[test]
+    fn restore_rejects_a_pending_mutation_without_recovering_it() {
+        let temp = test_tempdir();
+        let context = synthetic_context(temp.path(), "claude-code");
+        let record = configure_temp(&context);
+        Store::for_context(&context).journal_begin(&record).unwrap();
+        let path = context.home.join(".claude/settings.json");
+        let before = std::fs::read(&path).unwrap();
+
+        let report = restore_for(&context, &[backup_ref(&record)]);
+
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(
+            report.results[0].error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::RecoveryRequired)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            Store::for_context(&context)
+                .pending_target_keys()
+                .unwrap()
+                .contains(&context.key()),
+            "the pending journal entry must stay pending, not be recovered by the restore"
+        );
+    }
+
+    #[test]
+    fn restore_rejects_an_ambiguous_selection_without_writing() {
+        let temp = test_tempdir();
+        let context = synthetic_context(temp.path(), "claude-code");
+        let record = configure_temp(&context);
+        let path = context.home.join(".claude/settings.json");
+        let before = std::fs::read(&path).unwrap();
+        let mut other_generation = backup_ref(&record);
+        other_generation.mutation_id.push_str("-other");
+
+        let report = restore_for(&context, &[backup_ref(&record), other_generation]);
+
+        assert_eq!(report.results.len(), 2);
+        assert!(report.results.iter().all(|row| {
+            row.error.as_ref().map(|issue| issue.code) == Some(ErrorCode::Conflict)
+        }));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn restore_selected_restores_only_the_current_generation_and_leaves_other_records() {
+        let temp = test_tempdir();
+        let claude = synthetic_context(temp.path(), "claude-code");
+        let codex = synthetic_context(temp.path(), "codex");
+        configure_temp(&claude);
+        configure_temp(&codex);
+        let current = configure_temp(&claude);
+        let codex_record = Store::for_context(&codex)
+            .load_record(&codex.key())
+            .unwrap()
+            .unwrap();
+        let claude_path = claude.home.join(".claude/settings.json");
+        let codex_config = codex.home.join(".codex/config.toml");
+        let codex_auth = codex.home.join(".codex/auth.json");
+        let codex_before = (
+            std::fs::read(&codex_config).unwrap(),
+            std::fs::read(&codex_auth).unwrap(),
+        );
+
+        let report = restore_for(&claude, &[backup_ref(&current)]);
+
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].state, RowState::NotConfigured);
+        assert!(report.results[0].error.is_none());
+        assert_eq!(
+            std::fs::read(&claude_path).unwrap(),
+            b"{}\n",
+            "the selected generation restores its exact baseline bytes"
+        );
+        assert!(
+            Store::for_context(&claude)
+                .load_record(&claude.key())
+                .unwrap()
+                .is_none(),
+            "the restored generation is archived, not still current"
+        );
+        assert_eq!(
+            (
+                std::fs::read(&codex_config).unwrap(),
+                std::fs::read(&codex_auth).unwrap(),
+            ),
+            codex_before,
+            "an unselected client record is untouched"
+        );
+        let codex_after = Store::for_context(&codex)
+            .load_record(&codex.key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(codex_after.mutation_id, codex_record.mutation_id);
+        assert!(codex_after.is_applied());
     }
 }

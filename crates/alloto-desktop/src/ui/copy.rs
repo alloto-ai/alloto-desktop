@@ -21,7 +21,7 @@ use std::env;
 
 use alloto_credentials::{CredentialError, KeyIssue};
 
-use super::contract::{ClientId, ConfigureMethod, ErrorCode, Issue, Scope};
+use super::contract::{ClientId, ConfigureMethod, ErrorCode, Issue, Scope, Target};
 use super::credentials::{CredentialAvailability, KeyEntryStatus};
 use super::model::{ManualCopyUnavailable, Screen};
 
@@ -1453,6 +1453,62 @@ impl Copy {
 
     pub fn settings_backup_heading(self) -> &'static str {
         self.text("配置备份", "Configuration backups")
+    }
+
+    /// The exact scope of a listed backup. A WSL entry keeps its distribution
+    /// name and is never painted as native.
+    pub fn backup_scope_label(self, scope: &Scope) -> String {
+        match scope {
+            Scope::Native => self.text("本机", "This computer").to_owned(),
+            Scope::Wsl { distro } => format!("WSL · {distro}"),
+        }
+    }
+
+    /// The exact client + scope key used by a keyed restore result.
+    pub fn backup_target_label(self, target: &Target) -> String {
+        format!(
+            "{} · {}",
+            self.client_name(target.client),
+            self.backup_scope_label(&target.scope)
+        )
+    }
+
+    pub fn backup_restored(self, label: &str) -> String {
+        match self.language {
+            Language::Chinese => {
+                format!("已恢复所选备份：{label}。若客户端正在运行，重启后再确认。")
+            }
+            Language::English => format!(
+                "The selected backup for {label} was restored. Restart the client if it is running, then verify."
+            ),
+        }
+    }
+
+    pub fn backup_restore_failed(self, label: &str, issue: &Issue) -> String {
+        let error = self.error(issue).combined();
+        match self.language {
+            Language::Chinese => format!("{label} 的备份未恢复：{error}"),
+            Language::English => {
+                format!("The selected backup for {label} was not restored: {error}")
+            }
+        }
+    }
+
+    pub fn backup_restore_nothing(self, label: &str) -> String {
+        match self.language {
+            Language::Chinese => format!("{label} 没有可恢复的更改；状态未变。"),
+            Language::English => {
+                format!("The selected backup for {label} had nothing to restore; nothing changed.")
+            }
+        }
+    }
+
+    pub fn backup_refresh_failed(self, issue: &Issue) -> String {
+        let error = self.error(issue).combined();
+        match self.language {
+            Language::Chinese => format!("刷新备份列表失败：{error}"),
+            Language::English => format!("The backup list could not be refreshed: {error}"),
+        }
     }
 
     pub fn settings_language_heading(self) -> &'static str {
