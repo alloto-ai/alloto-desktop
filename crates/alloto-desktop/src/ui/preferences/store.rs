@@ -47,12 +47,13 @@
 //! temporary descriptor are checked before record bytes are written. On macOS
 //! the checks are ownership, mode and ACL grants, missing directories are
 //! created with `0700`, and every writer syncs their ancestors. On Windows the
-//! checks reject symlinks/reparse points and non-regular files; the record
-//! inherits the current user's profile ACLs. The temporary file is synced
-//! before it replaces the destination. A failed write before the rename leaves
-//! the previous file untouched and removes the temporary file. A failed macOS
-//! directory sync after the rename is reported as an uncertain commit, never
-//! as success. A read never writes.
+//! checks reject symlinks/reparse points and non-regular files, every directory
+//! in the checked chain is held open with sharing that denies delete/rename for
+//! the whole operation, and the record inherits the current user's profile
+//! ACLs. The temporary file is synced before it replaces the destination. A
+//! failed write before the rename leaves the previous file untouched and
+//! removes the temporary file. A failed macOS directory sync after the rename is
+//! reported as an uncertain commit, never as success. A read never writes.
 //!
 //! The backend supports absolute, symlink-free paths on local macOS APFS with
 //! ownership enforced, and absolute, reparse-point-free paths in the
@@ -380,7 +381,7 @@ impl FilePreferences {
             return Err(StoreError::UnsupportedPlatform);
         }
         changes.validate_submitted()?;
-        let directory =
+        let checked =
             checked_parent(&self.path, true, sync_ancestor)?.ok_or(StoreError::WriteFailed)?;
         let parent = self.path.parent().ok_or(StoreError::WriteFailed)?;
         let file_name = self.path.file_name().ok_or(StoreError::WriteFailed)?;
@@ -410,7 +411,7 @@ impl FilePreferences {
             parent,
             &rendered,
             |temporary, destination| fs::rename(temporary, destination),
-            |_| directory.sync_all(),
+            |directory_path| sync_parent_directory(directory_path, &checked.directory),
         )?;
         Ok(record.remember_key)
     }
@@ -975,12 +976,26 @@ where
     Ok(())
 }
 
+/// One validated directory chain for a store operation.
+///
+/// The immediate parent is retained so it cannot be removed while the lock and
+/// temporary file are in use. On Windows every directory in the chain is
+/// retained too, opened without following a reparse point and with sharing that
+/// denies delete/rename, so no checked level can be swapped for the whole
+/// operation.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+struct CheckedParent {
+    directory: File,
+    #[cfg(target_os = "windows")]
+    _ancestors: Vec<File>,
+}
+
 #[cfg(target_os = "macos")]
 fn checked_parent(
     path: &Path,
     write: bool,
     mut sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
-) -> Result<Option<File>, StoreError> {
+) -> Result<Option<CheckedParent>, StoreError> {
     use std::path::Component;
     let parent = path.parent().ok_or(StoreError::WriteFailed)?;
     if !path.is_absolute()
@@ -1021,7 +1036,7 @@ fn checked_parent(
         current = child;
         opened = file;
     }
-    Ok(Some(opened))
+    Ok(Some(CheckedParent { directory: opened }))
 }
 
 #[cfg(target_os = "windows")]
@@ -1029,8 +1044,8 @@ fn checked_parent(
     path: &Path,
     write: bool,
     _sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
-) -> Result<Option<File>, StoreError> {
-    use std::path::Component;
+) -> Result<Option<CheckedParent>, StoreError> {
+    use std::path::{Component, Prefix};
 
     let parent = path.parent().ok_or(StoreError::WriteFailed)?;
     if !path.is_absolute()
@@ -1042,27 +1057,38 @@ fn checked_parent(
         return Err(StoreError::WriteFailed);
     }
 
-    // A normal absolute Windows path has a prefix and a root. Refuse anything
-    // else instead of falling back to a path transformation.
+    // Only a normal absolute local disk path has a chain this store can pin.
+    // UNC, device and relative-prefix spellings would be resolved through a
+    // redirector that cannot be held, so they are refused rather than followed.
     let mut leading = parent.components();
-    if !matches!(leading.next(), Some(Component::Prefix(_)))
+    let Some(Component::Prefix(prefix)) = leading.next() else {
+        return Err(StoreError::WriteFailed);
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
         || !matches!(leading.next(), Some(Component::RootDir))
     {
         return Err(StoreError::WriteFailed);
     }
 
+    // Open and retain one handle per normal directory component, from the
+    // volume root down to the immediate parent. Each handle is opened without
+    // following a reparse point, validated from the handle itself, and held
+    // with sharing that denies delete/rename. Because every ancestor is pinned
+    // before its child is resolved, no checked level can be swapped while the
+    // lock and temporary file are in use.
     let mut current = PathBuf::new();
+    let mut handles: Vec<File> = Vec::new();
     for component in parent.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => {
                 current.push(component.as_os_str());
                 continue;
             }
-            Component::Normal(_) => current.push(component.as_os_str()),
+            Component::Normal(name) => current.push(name),
             _ => return Err(StoreError::WriteFailed),
         }
-        let metadata = match fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
+        let file = match windows::open_pinned_directory(&current) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if !write {
                     return Ok(None);
@@ -1072,21 +1098,27 @@ fn checked_parent(
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(_) => return Err(StoreError::WriteFailed),
                 }
-                fs::symlink_metadata(&current).map_err(|_| StoreError::WriteFailed)?
+                windows::open_pinned_directory(&current).map_err(|_| StoreError::WriteFailed)?
             }
             Err(_) => return Err(StoreError::WriteFailed),
         };
-        if !metadata.is_dir() || windows::is_reparse_point(&metadata) {
-            return Err(StoreError::WriteFailed);
-        }
+        windows::check_directory(&file)?;
+        handles.push(file);
     }
 
-    // Keep one handle on the final parent so the directory cannot be removed
-    // while the lock and temporary file are in use. The check opens the
-    // reparse point itself and rejects it rather than following it.
-    let directory = windows::open_directory(parent).map_err(|_| StoreError::WriteFailed)?;
-    windows::check_directory(&directory)?;
-    Ok(Some(directory))
+    // The volume root itself has no normal component. Open and validate it so
+    // the parent chain is still pinned when the record sits directly below it.
+    if handles.is_empty() {
+        let root = windows::open_pinned_directory(&current).map_err(|_| StoreError::WriteFailed)?;
+        windows::check_directory(&root)?;
+        handles.push(root);
+    }
+
+    let directory = handles.pop().ok_or(StoreError::WriteFailed)?;
+    Ok(Some(CheckedParent {
+        directory,
+        _ancestors: handles,
+    }))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1094,7 +1126,7 @@ fn checked_parent(
     _path: &Path,
     _write: bool,
     _sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
-) -> Result<Option<File>, StoreError> {
+) -> Result<Option<CheckedParent>, StoreError> {
     Err(StoreError::UnsupportedPlatform)
 }
 

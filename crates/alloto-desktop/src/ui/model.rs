@@ -705,6 +705,13 @@ impl UiSession {
     /// change the key. Cancelling or navigating away does not restore them;
     /// only a new successful validation does.
     pub fn change_key(&mut self) {
+        if let Some(entry) = &self.key_entry
+            && !entry.can_change_key()
+        {
+            // A save or remove of the fixed item is already in flight. Let it
+            // finish rather than withdrawing its result halfway through.
+            return;
+        }
         if let Some(entry) = &mut self.key_entry {
             entry.invalidate_validation();
         }
@@ -889,6 +896,12 @@ impl UiSession {
 
     pub fn key_entry_is_saving(&self) -> bool {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_saving)
+    }
+
+    /// Whether a credential write (save or remove) is in flight. Both kinds
+    /// serialize with the update restart/retry gate.
+    pub fn key_entry_is_writing(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::is_writing)
     }
 
     /// Whether the explicit Save action may replace the stored key. On a
@@ -1854,7 +1867,7 @@ impl UiSession {
     /// setup/rollback requests take priority over every new update step, and
     /// an accepted restart is terminal for this session.
     pub fn update_gate(&self) -> Option<UpdateGate> {
-        if self.key_entry_is_saving() {
+        if self.key_entry_is_writing() {
             Some(UpdateGate::KeyWrite)
         } else if self.setup_in_flight {
             Some(UpdateGate::Configure)

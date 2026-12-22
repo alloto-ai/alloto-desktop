@@ -410,10 +410,10 @@ impl KeyEntry {
     }
 
     /// Editing is allowed during a read so the read can be made stale, but not
-    /// during a write: a started store call must finish before the draft can
-    /// change or another write can overlap it.
+    /// during a write: a started store call (save or remove) must finish before
+    /// the draft can change or another write can overlap it.
     pub fn accepts_edits(&self) -> bool {
-        self.can_accept_input() && !self.is_saving()
+        self.can_accept_input() && !self.is_writing()
     }
 
     pub fn is_saving(&self) -> bool {
@@ -422,6 +422,20 @@ impl KeyEntry {
 
     pub fn is_removing(&self) -> bool {
         matches!(self.in_flight, Some(InFlight::Remove(_)))
+    }
+
+    /// True while either credential write (save or remove) is in flight.
+    pub fn is_writing(&self) -> bool {
+        self.is_saving() || self.is_removing()
+    }
+
+    /// Whether the explicit Change Key action may start.
+    ///
+    /// A save or remove already writing the fixed item must finish first, so a
+    /// navigation away cannot invalidate its result mid-flight or discard the
+    /// key state it is about to establish.
+    pub fn can_change_key(&self) -> bool {
+        !self.is_writing()
     }
 
     /// Whether the explicit Settings action may delete the saved fixed item.
@@ -588,7 +602,7 @@ impl KeyEntry {
         if !self.can_accept_input() {
             return self.reject(KeyIssue::Empty);
         }
-        if self.is_saving() {
+        if self.is_writing() {
             return self.busy();
         }
         if text.chars().any(char::is_control) {
@@ -639,7 +653,7 @@ impl KeyEntry {
         if !self.can_accept_input() {
             return self.reject(KeyIssue::Empty);
         }
-        if self.is_saving() {
+        if self.is_writing() {
             return self.busy();
         }
         #[cfg(feature = "test-endpoint")]
@@ -1705,6 +1719,57 @@ mod tests {
         assert!(!entry.has_draft());
         assert!(entry.has_active());
         assert!(entry.accepts_edits());
+    }
+
+    #[test]
+    fn a_started_remove_blocks_edits_and_change_key_until_the_result_returns() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-test-key")));
+        let mut entry = KeyEntry::new(api.clone());
+        let job = entry.begin_load().expect("load starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        assert!(entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read(),
+        }));
+
+        let job = entry.begin_remove().expect("remove starts");
+        let CredentialJob::Remove { generation, .. } = job else {
+            panic!("expected a remove job");
+        };
+        assert!(entry.is_removing());
+        assert!(entry.is_writing());
+        assert!(!entry.accepts_edits());
+        assert!(!entry.can_change_key());
+        assert_eq!(entry.append_text("x"), Err(KeyEditError::Busy));
+        assert_eq!(entry.paste_text("other-key"), Err(KeyEditError::Busy));
+        assert!(
+            entry.begin_save().is_none(),
+            "a save must wait for the remove"
+        );
+        assert!(
+            entry.begin_load().is_none(),
+            "a read must wait for the remove"
+        );
+        assert!(entry.begin_remove().is_none(), "no overlapping remove");
+        assert!(entry.begin_test(Arc::new(AcceptingValidator)).is_none());
+        assert!(entry.has_active());
+        assert!(!entry.has_draft());
+
+        // The failure still releases the write so editing can resume.
+        api.fail_next(CredentialError::AccessDenied);
+        assert!(entry.apply(CredentialOutcome::Remove {
+            generation,
+            result: api.remove(),
+        }));
+        assert_eq!(
+            entry.status(),
+            &KeyEntryStatus::Failed(CredentialError::AccessDenied)
+        );
+        assert!(entry.has_active());
+        assert!(entry.accepts_edits());
+        assert!(entry.can_change_key());
     }
 
     #[test]

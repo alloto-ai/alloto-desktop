@@ -10,7 +10,7 @@
 mod platform_path;
 
 use std::fs;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
