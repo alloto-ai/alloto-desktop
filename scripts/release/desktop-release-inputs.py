@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Non-signing staging and artifact-selection helper for desktop-release.yml.
 
-This tool never signs, notarizes, publishes, uploads, downloads from a network,
-or reads a credential. It only:
+This tool never signs, notarizes, publishes, uploads, or reads a signing or
+publishing credential. It only uses the workflow's read-only GitHub token to
+prove the same-run producer job and artifact, download that exact artifact ID
+over an authenticated same-origin request, verify its SHA-256 and size against
+the API digest before safe extraction, and:
 
-* finds the one fresh ``target/packager/<platform>-*`` attempt produced by the
+* find the one fresh ``target/packager/<platform>-*`` attempt produced by the
   existing packaging scripts,
 * packs/extracts one prepared macOS source slice with modes preserved,
-* records the exact producer run/attempt and bytes for a Windows installer,
+* records the exact producer run/attempt and bytes for a Windows installer and
+  proves the bundled ``alloto-desktop.exe`` architecture from the installer
+  bytes with 7-Zip (the NSIS launcher itself is the expected i386 stub),
 * selects the highest successful producer attempt for each target from the
-  artifacts already downloaded for the *same* workflow run (the consumer's own
-  ``GITHUB_RUN_ATTEMPT`` is deliberately not used),
+  artifacts of the *same* workflow run (the consumer's own
+  ``GITHUB_RUN_ATTEMPT`` is deliberately not used), preserving earlier-attempt
+  reuse when a higher attempt's job failed,
 * assembles the two macOS source directories for the sibling single-version
   sealer and verifies their recorded source manifests,
 * verifies the sealed installers and Windows installers, then builds the
@@ -34,11 +40,14 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -71,6 +80,13 @@ MANIFEST_NAME = "source-manifest.json"
 EXECUTABLE_REL = "Alloto.app/Contents/MacOS/alloto-desktop"
 APP_IDENTIFIER = "ai.alloto.desktop"
 MAX_INSTALLER_BYTES = 128 * 1024 * 1024
+MAX_ARTIFACT_ZIP_BYTES = 512 * 1024 * 1024
+MAX_ARTIFACT_EXTRACT_BYTES = 640 * 1024 * 1024
+MAX_ARTIFACT_MEMBERS = 4096
+MAX_NSIS_EXTRACT_BYTES = 512 * 1024 * 1024
+API_ORIGIN = "https://api.github.com"
+ARTIFACT_DIGEST = re.compile(r"^sha256:([0-9a-f]{64})$")
+USER_AGENT = "alloto-desktop-release-inputs/1"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -220,6 +236,18 @@ JOB_NAMES = {
 }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Leave redirects to the caller so credentials are rebuilt per hop."""
+
+    def http_error_301(self, request, fp, code, msg, headers):
+        return None
+
+    http_error_302 = http_error_301
+    http_error_303 = http_error_301
+    http_error_307 = http_error_301
+    http_error_308 = http_error_301
+
+
 class GitHubActionsClient:
     """Read-only job/artifact identity proof for the same workflow run."""
 
@@ -285,12 +313,24 @@ class GitHubActionsClient:
             fail(f"producer job {expected!r} has no numeric id")
         return {"id": job_id, "name": expected, "conclusion": "success"}
 
-    def prove_artifact(self, run_id: str, name: str) -> dict:
-        artifacts = self._pages(
+    def list_artifacts(self, run_id: str) -> list[dict]:
+        if RUN_MARKER.fullmatch(run_id) is None:
+            fail("run id must be an exact numeric identifier")
+        rows = self._pages(
             f"/repos/{self._repository}/actions/runs/{run_id}/artifacts",
             "artifacts",
         )
-        matches = [artifact for artifact in artifacts if artifact.get("name") == name]
+        return rows
+
+    def prove_artifact(self, run_id: str, name: str,
+                       artifacts: list[dict] | None = None) -> dict:
+        if artifacts is None:
+            artifacts = self.list_artifacts(run_id)
+        matches = [
+            require_mapping(artifact, f"artifact {name!r} row")
+            for artifact in artifacts
+            if isinstance(artifact, dict) and artifact.get("name") == name
+        ]
         if len(matches) != 1:
             fail(f"expected exactly one artifact named {name!r} in this run")
         artifact = matches[0]
@@ -303,12 +343,118 @@ class GitHubActionsClient:
         if isinstance(artifact_id, bool) or not isinstance(artifact_id, int):
             fail(f"artifact {name!r} has no numeric id")
         digest = artifact.get("digest")
-        if digest is not None and not isinstance(digest, str):
+        if digest is None:
+            fail(f"artifact {name!r} has no digest; refusing an unauthenticated archive")
+        if not isinstance(digest, str):
             fail(f"artifact {name!r} has a malformed digest")
+        match = ARTIFACT_DIGEST.fullmatch(digest)
+        if match is None:
+            fail(f"artifact {name!r} does not have a sha256 archive digest")
         size = artifact.get("size_in_bytes")
-        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
             fail(f"artifact {name!r} has a malformed size")
-        return {"id": artifact_id, "digest": digest, "size_in_bytes": size}
+        if size > MAX_ARTIFACT_ZIP_BYTES:
+            fail(f"artifact {name!r} archive exceeds the download bound")
+        return {
+            "id": artifact_id,
+            "name": name,
+            "digest": digest,
+            "sha256": match.group(1),
+            "size_in_bytes": size,
+        }
+
+    def _archive_request_headers(self, url: str) -> dict[str, str]:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            fail("artifact downloads require an absolute https URL")
+        if parsed.username is not None or parsed.password is not None:
+            fail("artifact download URLs must not contain userinfo")
+        if parsed.port not in (None, 443):
+            fail("artifact download URLs must use the default https port")
+        if parsed.hostname.lower() == "api.github.com":
+            return {
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._token}",
+                "User-Agent": USER_AGENT,
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+        return {
+            "Accept": "application/octet-stream",
+            "User-Agent": USER_AGENT,
+        }
+
+    def _open_archive(self, request: urllib.request.Request):
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        return opener.open(request, timeout=30)
+
+    def download_artifact(self, artifact_id: int, destination: Path, *, size: int) -> None:
+        if isinstance(artifact_id, bool) or not isinstance(artifact_id, int) or artifact_id < 1:
+            fail("artifact id must be a positive integer")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0 or size > MAX_ARTIFACT_ZIP_BYTES:
+            fail("artifact download size is out of bounds")
+        destination = require_new(Path(destination), "artifact download")
+        if destination.parent and not destination.parent.is_dir():
+            fail(f"artifact download parent is not a directory: {destination.parent}")
+        url = f"{self._api_url}/repos/{self._repository}/actions/artifacts/{artifact_id}/zip"
+        headers = self._archive_request_headers(url)
+        for hop in range(6):
+            request = urllib.request.Request(url, headers=headers)
+            try:
+                response = self._open_archive(request)
+            except urllib.error.HTTPError as error:
+                code = error.code
+                location = error.headers.get("Location") if error.headers is not None else None
+                try:
+                    error.close()
+                except OSError:
+                    pass
+                if code in (301, 302, 303, 307, 308) and location:
+                    if hop == 5:
+                        fail("too many redirects while downloading the artifact archive")
+                    url = urllib.parse.urljoin(url, location)
+                    headers = self._archive_request_headers(url)
+                    continue
+                fail(f"artifact download failed with HTTP {code}")
+            except (OSError, urllib.error.URLError) as error:
+                fail(f"artifact download failed: {error.__class__.__name__}")
+            try:
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = response.getcode()
+                if status != 200:
+                    fail(f"artifact download returned HTTP {status}")
+                descriptor = os.open(
+                    destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600
+                )
+                total = 0
+                try:
+                    with os.fdopen(descriptor, "wb") as stream:
+                        while True:
+                            chunk = response.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > size or total > MAX_ARTIFACT_ZIP_BYTES:
+                                fail("artifact download exceeds its recorded size")
+                            stream.write(chunk)
+                except BaseException:
+                    try:
+                        destination.unlink()
+                    except OSError:
+                        pass
+                    raise
+                if total != size:
+                    try:
+                        destination.unlink()
+                    except OSError:
+                        pass
+                    fail("artifact download size does not match the GitHub API")
+                return
+            finally:
+                close = getattr(response, "close", None)
+                if close is not None:
+                    close()
+        fail("artifact download did not finish")
 
 
 
@@ -578,32 +724,202 @@ def validate_source_manifest(data: dict, app_root: Path, *, version: str, ref: s
     return data
 
 
-def pe_arch(path: Path) -> str:
-    path = require_regular(path, "Windows installer")
+def pe_machine(path: Path, *, label: str = "PE executable") -> str:
+    path = require_regular(path, label)
     size = path.stat().st_size
     if size <= 0 or size > MAX_INSTALLER_BYTES:
-        fail(f"the Windows installer size is out of bounds: {size}")
+        fail(f"the {label} size is out of bounds: {size}")
     with path.open("rb") as stream:
         header = stream.read(0x40)
         if len(header) < 0x40 or header[:2] != b"MZ":
-            fail("the Windows installer is not an MZ executable")
+            fail(f"the {label} is not an MZ executable")
         offset = struct.unpack("<I", header[0x3C:0x40])[0]
         if offset < 0x40 or offset > 1024 * 1024:
-            fail("the Windows installer PE header offset is out of bounds")
+            fail(f"the {label} PE header offset is out of bounds")
         stream.seek(offset)
         pe = stream.read(24)
     if len(pe) < 24 or pe[:4] != b"PE\0\0":
-        fail("the Windows installer has no PE signature")
+        fail(f"the {label} has no PE signature")
     machine = struct.unpack("<H", pe[4:6])[0]
+    if machine == 0x14C:
+        return "i386"
     if machine == 0x8664:
         return "x86_64"
     if machine == 0xAA64:
         return "aarch64"
-    fail(f"the Windows installer has an unexpected PE machine: {machine:#x}")
+    fail(f"the {label} has an unexpected PE machine: {machine:#x}")
+
+
+def _safe_nsis_parts(raw: str, container: Path) -> tuple[str, ...]:
+    if not raw or "\x00" in raw:
+        fail(f"the NSIS listing {container} has an empty or malformed member path")
+    normalized = raw.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        fail(f"the NSIS listing {container} has an absolute member path: {raw!r}")
+    parts = tuple(normalized.split("/"))
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        fail(f"the NSIS listing {container} has an unsafe member path: {raw!r}")
+    if any(":" in part for part in parts):
+        fail(f"the NSIS listing {container} has an unsafe member path: {raw!r}")
+    return parts
+
+
+def _seven_zip_tool(seven_zip: Path) -> Path:
+    tool = require_regular(Path(seven_zip), "7-Zip executable")
+    if not os.access(tool, os.X_OK):
+        fail("the 7-Zip executable is not executable")
+    return tool
+
+
+def list_nsis_entries(seven_zip: Path, installer: Path) -> list[dict]:
+    tool = _seven_zip_tool(seven_zip)
+    installer = require_regular(Path(installer), "Windows installer")
+    try:
+        completed = subprocess.run(
+            [str(tool), "l", "-slt", str(installer.resolve())],
+            check=False,
+            capture_output=True,
+            timeout=180,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        fail(f"7-Zip could not list the NSIS installer: {error.__class__.__name__}")
+    if completed.returncode != 0:
+        fail(f"7-Zip failed to list the NSIS installer with exit code {completed.returncode}")
+    lines = completed.stdout.decode("utf-8", errors="replace").splitlines()
+    separator = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if len(stripped) >= 10 and set(stripped) == {"-"}:
+            separator = index
+            break
+    if separator is None:
+        fail("7-Zip did not return an NSIS entry listing")
+    blocks: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in lines[separator + 1:]:
+        if not line.strip():
+            if current:
+                blocks.append(current)
+                current = {}
+            continue
+        if " = " in line:
+            key, _, value = line.partition(" = ")
+            key = key.strip()
+            if key and key not in current:
+                current[key] = value.strip()
+    if current:
+        blocks.append(current)
+    entries = [block for block in blocks if "Path" in block]
+    if not entries:
+        fail("7-Zip reported no files inside the NSIS installer")
+    seen: set[tuple[str, ...]] = set()
+    total = 0
+    for entry in entries:
+        parts = _safe_nsis_parts(entry["Path"], installer)
+        key = tuple(part.casefold() for part in parts)
+        if key in seen:
+            fail(f"the NSIS installer has a duplicate member: {entry['Path']!r}")
+        seen.add(key)
+        if entry.get("Folder") == "+":
+            continue
+        size_text = entry.get("Size", "")
+        if not size_text.isdigit():
+            fail(f"the NSIS installer member has no valid size: {entry['Path']!r}")
+        total += int(size_text)
+        if total > MAX_NSIS_EXTRACT_BYTES:
+            fail("the NSIS installer payload exceeds the extraction bound")
+    return entries
+
+
+def _bundled_nsis_entry(entries: list[dict], installer: Path) -> dict:
+    matches = []
+    for entry in entries:
+        if entry.get("Folder") == "+":
+            continue
+        parts = _safe_nsis_parts(entry["Path"], installer)
+        if parts[-1].casefold() == "alloto-desktop.exe":
+            matches.append(entry)
+    if len(matches) != 1:
+        fail(f"the NSIS installer must contain exactly one alloto-desktop.exe, found {len(matches)}")
+    return matches[0]
+
+
+def inspect_windows_installer(installer: Path, seven_zip: Path) -> dict:
+    installer = require_regular(Path(installer), "Windows installer")
+    size = installer.stat().st_size
+    if size <= 0 or size > MAX_INSTALLER_BYTES:
+        fail(f"the Windows installer size is out of bounds: {size}")
+    launcher = pe_machine(installer, label="Windows installer")
+    if launcher != "i386":
+        fail(f"the Windows NSIS installer launcher is {launcher}, expected the 32-bit i386 stub")
+    tool = _seven_zip_tool(seven_zip)
+    entries = list_nsis_entries(tool, installer)
+    _bundled_nsis_entry(entries, installer)
+    extraction = Path(tempfile.mkdtemp(prefix="alloto-nsis-"))
+    try:
+        try:
+            os.chmod(extraction, 0o700)
+        except OSError:
+            pass
+        try:
+            completed = subprocess.run(
+                [str(tool), "x", "-y", "-aoa", f"-o{extraction}", str(installer.resolve())],
+                check=False,
+                capture_output=True,
+                timeout=300,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            fail(f"7-Zip could not extract the NSIS installer: {error.__class__.__name__}")
+        if completed.returncode not in (0, 1):
+            fail(f"7-Zip failed to extract the NSIS installer with exit code {completed.returncode}")
+        found: list[Path] = []
+        total = 0
+        for root_dir, dirs, files in os.walk(extraction, topdown=True, followlinks=False):
+            for name in dirs:
+                candidate = Path(root_dir) / name
+                info = candidate.lstat()
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    fail("the NSIS extraction produced an unsafe directory entry")
+            for name in files:
+                candidate = Path(root_dir) / name
+                info = candidate.lstat()
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                    fail("the NSIS extraction produced a link or special file")
+                total += info.st_size
+                if total > MAX_NSIS_EXTRACT_BYTES:
+                    fail("the extracted NSIS payload exceeds the bound")
+                if name.casefold() == "alloto-desktop.exe":
+                    found.append(candidate)
+        if len(found) != 1:
+            fail(f"the NSIS extraction must contain exactly one alloto-desktop.exe, found {len(found)}")
+        bundled = found[0]
+        root_resolved = extraction.resolve()
+        bundled_resolved = bundled.resolve(strict=True)
+        if root_resolved not in bundled_resolved.parents:
+            fail("the extracted alloto-desktop.exe escapes the extraction root")
+        bundled_arch = pe_machine(bundled, label="bundled alloto-desktop.exe")
+        if bundled_arch not in ("x86_64", "aarch64"):
+            fail(f"the bundled alloto-desktop.exe has unexpected architecture {bundled_arch}")
+        return {
+            "installer": {
+                "name": installer.name,
+                "sha256": sha256_file(installer),
+                "bytes": size,
+                "launcher_pe_arch": launcher,
+            },
+            "bundled": {
+                "name": "alloto-desktop.exe",
+                "sha256": sha256_file(bundled),
+                "bytes": bundled.stat().st_size,
+                "pe_arch": bundled_arch,
+            },
+        }
+    finally:
+        shutil.rmtree(extraction, ignore_errors=True)
 
 
 def windows_input(installer: Path, *, version: str, ref: str, sha: str,
-                  run_id: str, run_attempt: str, arch: str) -> dict:
+                  run_id: str, run_attempt: str, arch: str, seven_zip: Path) -> dict:
     validate_context(version=version, ref=ref, sha=sha, run_id=run_id, run_attempt=run_attempt)
     if arch not in WINDOWS_TARGETS.values():
         fail("Windows arch must be x86_64 or aarch64")
@@ -611,11 +927,11 @@ def windows_input(installer: Path, *, version: str, ref: str, sha: str,
     expected = f"alloto-desktop_{version}_{PACKAGE_ARCH[arch]}-setup.exe"
     if installer.name != expected:
         fail(f"the Windows installer must be named {expected!r}")
-    observed = pe_arch(installer)
-    if observed != arch:
-        fail(f"the Windows installer is {observed}, expected {arch}")
-    digest = sha256_file(installer)
-    size = installer.stat().st_size
+    observed = inspect_windows_installer(installer, seven_zip)
+    if observed["bundled"]["pe_arch"] != arch:
+        fail(f"the bundled alloto-desktop.exe is {observed['bundled']['pe_arch']}, expected {arch}")
+    digest = observed["installer"]["sha256"]
+    size = observed["installer"]["bytes"]
     return {
         "schema": WINDOWS_SCHEMA,
         "kind": WINDOWS_KIND,
@@ -628,7 +944,13 @@ def windows_input(installer: Path, *, version: str, ref: str, sha: str,
         "platform": "windows",
         "arch": arch,
         "files": [{"name": expected, "sha256": digest, "bytes": size}],
-        "installer": {"name": expected, "sha256": digest, "bytes": size, "pe_arch": observed},
+        "installer": {
+            "name": expected,
+            "sha256": digest,
+            "bytes": size,
+            "launcher_pe_arch": observed["installer"]["launcher_pe_arch"],
+            "bundled": observed["bundled"],
+        },
     }
 
 
@@ -662,28 +984,121 @@ def artifact_pattern(prefix: str) -> re.Pattern[str]:
     fail(f"unknown artifact prefix: {prefix!r}")
 
 
-def scan_artifacts(root: Path, prefix: str, *, run_id: str) -> dict[str, list[dict]]:
-    root = require_directory(Path(root), "downloaded artifact root")
-    pattern = artifact_pattern(prefix)
-    groups: dict[str, list[dict]] = {}
-    for entry in sorted(os.scandir(root), key=lambda item: item.name):
-        if not entry.is_dir(follow_symlinks=False):
-            continue
-        match = pattern.fullmatch(entry.name)
-        if match is None:
-            continue
-        if prefix == "desktop-native":
-            target, observed_run, attempt = match.groups()
-            if observed_run != run_id:
-                fail(f"artifact {entry.name} is not from this workflow run")
-        else:
-            observed_run, attempt = match.groups()
-            target = "stage"
-            if observed_run != run_id:
-                fail(f"artifact {entry.name} is not from this workflow run")
-        candidate = {"artifact": entry.name, "attempt": attempt, "dir": Path(entry.path)}
-        groups.setdefault(target, []).append(candidate)
-    return groups
+def _zip_member(info: zipfile.ZipInfo) -> tuple[tuple[str, ...], bool]:
+    name = info.filename
+    if not name or "\x00" in name:
+        fail("the artifact zip has an empty or malformed member")
+    if "\\" in name:
+        fail(f"the artifact zip has a backslash member path: {name!r}")
+    is_dir = name.endswith("/")
+    trimmed = name[:-1] if is_dir else name
+    if not trimmed or trimmed.startswith("/") or re.match(r"^[A-Za-z]:", trimmed):
+        fail(f"the artifact zip has an absolute member path: {name!r}")
+    parts = tuple(trimmed.split("/"))
+    if any(part in ("", ".", "..") for part in parts):
+        fail(f"the artifact zip has an unsafe member path: {name!r}")
+    if any(":" in part or "\x00" in part for part in parts):
+        fail(f"the artifact zip has an unsafe member path: {name!r}")
+    mode = (info.external_attr >> 16) & 0xFFFF
+    if mode:
+        kind = stat.S_IFMT(mode)
+        if kind == stat.S_IFLNK:
+            fail(f"the artifact zip contains a symlink: {name!r}")
+        if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+            fail(f"the artifact zip contains a special file: {name!r}")
+        if kind == stat.S_IFDIR:
+            is_dir = True
+        elif is_dir:
+            fail(f"the artifact zip has a malformed directory entry: {name!r}")
+    return parts, is_dir
+
+
+def extract_verified_zip(archive: Path, destination: Path) -> None:
+    archive = require_regular(Path(archive), "artifact archive")
+    destination = require_new(Path(destination), "artifact extraction")
+    size = archive.stat().st_size
+    if size <= 0 or size > MAX_ARTIFACT_ZIP_BYTES:
+        fail(f"the artifact archive size is out of bounds: {size}")
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            infos = bundle.infolist()
+            if not infos:
+                fail("the artifact archive is empty")
+            if len(infos) > MAX_ARTIFACT_MEMBERS:
+                fail("the artifact archive has too many members")
+            members: list[tuple[zipfile.ZipInfo, tuple[str, ...], bool]] = []
+            seen: dict[tuple[str, ...], tuple[str, ...]] = {}
+            directories: set[tuple[str, ...]] = set()
+            total = 0
+            for info in infos:
+                if info.flag_bits & 0x1:
+                    fail(f"the artifact zip member is encrypted: {info.filename!r}")
+                if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    fail(f"the artifact zip uses an unsupported compression method: {info.filename!r}")
+                parts, is_dir = _zip_member(info)
+                folded = tuple(part.casefold() for part in parts)
+                if folded in seen:
+                    fail(f"the artifact zip has a duplicate member: {info.filename!r}")
+                seen[folded] = parts
+                if is_dir:
+                    directories.add(folded)
+                else:
+                    if info.file_size < 0:
+                        fail(f"the artifact zip member has a negative size: {info.filename!r}")
+                    total += info.file_size
+                    if total > MAX_ARTIFACT_EXTRACT_BYTES:
+                        fail("the artifact zip expands beyond the extraction bound")
+                members.append((info, parts, is_dir))
+            for folded in seen:
+                for index in range(1, len(folded)):
+                    prefix = folded[:index]
+                    if prefix in seen and prefix not in directories:
+                        fail("the artifact zip has a file conflicting with a directory path")
+            destination.mkdir(mode=0o700, parents=False, exist_ok=False)
+            try:
+                total_written = 0
+                for info, parts, is_dir in members:
+                    target = destination.joinpath(*parts)
+                    if is_dir:
+                        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    descriptor = os.open(
+                        target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600
+                    )
+                    member_written = 0
+                    with os.fdopen(descriptor, "wb") as stream, bundle.open(info) as source:
+                        while True:
+                            chunk = source.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            member_written += len(chunk)
+                            total_written += len(chunk)
+                            if member_written > info.file_size or total_written > MAX_ARTIFACT_EXTRACT_BYTES:
+                                fail("artifact zip member exceeds its recorded size")
+                            stream.write(chunk)
+                    if member_written != info.file_size:
+                        fail("artifact zip member size does not match its directory entry")
+                    target.chmod(0o600)
+            except BaseException:
+                shutil.rmtree(destination, ignore_errors=True)
+                raise
+    except zipfile.BadZipFile as error:
+        fail(f"the artifact archive is not a readable zip: {error}")
+
+
+def _download_verified_zip(api: GitHubActionsClient, identity: dict, zip_path: Path,
+                           destination: Path) -> None:
+    expected_sha256 = require_digest(identity, "sha256", "artifact identity")
+    expected_size = require_size(identity, "size_in_bytes", "artifact identity")
+    if expected_size > MAX_ARTIFACT_ZIP_BYTES:
+        fail("the artifact archive exceeds the download bound")
+    api.download_artifact(identity["id"], zip_path, size=expected_size)
+    if zip_path.stat().st_size != expected_size:
+        fail("the downloaded artifact archive size does not match the GitHub API")
+    if sha256_file(zip_path) != expected_sha256:
+        fail("the downloaded artifact archive digest does not match the GitHub API")
+    extract_verified_zip(zip_path, destination)
 
 
 def verify_source_slice(slice_dir: Path, *, version: str, ref: str, sha: str,
@@ -712,58 +1127,105 @@ def verify_source_slice(slice_dir: Path, *, version: str, ref: str, sha: str,
 
 def select(root: Path, prefix: str, *, version: str, ref: str, sha: str, run_id: str,
            out: Path, api: GitHubActionsClient) -> dict:
-    groups = scan_artifacts(root, prefix, run_id=run_id)
+    artifact_rows = api.list_artifacts(run_id)
+    pattern = artifact_pattern(prefix)
+    groups: dict[str, list[dict]] = {}
+    names: set[str] = set()
+    for row in artifact_rows:
+        row = require_mapping(row, "GitHub artifact row")
+        name = row.get("name")
+        if not isinstance(name, str):
+            continue
+        match = pattern.fullmatch(name)
+        if match is None:
+            continue
+        if prefix == "desktop-native":
+            target, observed_run, attempt = match.groups()
+        else:
+            observed_run, attempt = match.groups()
+            target = "stage"
+        if observed_run != run_id:
+            fail(f"artifact {name} is not from this workflow run")
+        if name in names:
+            fail(f"multiple artifacts claim the name {name}")
+        names.add(name)
+        groups.setdefault(target, []).append(
+            {"artifact": name, "attempt": attempt, "row": row}
+        )
     expected = set(TARGETS) if prefix == "desktop-native" else {"stage"}
     if set(groups) != expected:
         missing = sorted(expected - set(groups))
         fail(f"missing successful producer artifacts for: {missing}")
+    root_path = require_new(Path(root), "downloaded artifact root")
+    root_path.mkdir(mode=0o700, parents=False, exist_ok=False)
     selected: dict[str, dict] = {}
-    for target, candidates in groups.items():
-        candidates.sort(key=lambda item: int(item["attempt"]), reverse=True)
-        chosen = None
-        seen_attempts: set[str] = set()
-        for candidate in candidates:
-            if candidate["attempt"] in seen_attempts:
-                fail(f"multiple artifacts claim the same attempt for {target}")
-            seen_attempts.add(candidate["attempt"])
-            try:
-                job = api.prove_job(run_id, candidate["attempt"], target)
-            except InputError:
-                # A failed/partial attempt may have uploaded before another
-                # step failed; the next lower successful attempt is the one to
-                # reuse. If no attempt proves success, this fails below.
-                continue
-            candidate["job"] = job
-            candidate["artifact_identity"] = api.prove_artifact(run_id, candidate["artifact"])
-            chosen = candidate
-            break
-        if chosen is None:
-            fail(f"no successful producer attempt for {target}")
-        if prefix == "desktop-native":
-            if target in MACOS_TARGETS:
-                wire_arch, signing_arch = MACOS_TARGETS[target]
-                meta = verify_source_slice(
-                    chosen["dir"], version=version, ref=ref, sha=sha,
-                    signing_arch=signing_arch, origin_main=sha,
+    try:
+        for target, candidates in groups.items():
+            candidates.sort(key=lambda item: int(item["attempt"]), reverse=True)
+            chosen = None
+            seen_attempts: set[str] = set()
+            for candidate in candidates:
+                if candidate["attempt"] in seen_attempts:
+                    fail(f"multiple artifacts claim the same attempt for {target}")
+                seen_attempts.add(candidate["attempt"])
+                try:
+                    job = api.prove_job(run_id, candidate["attempt"], target)
+                except InputError:
+                    # A failed/partial attempt may have uploaded before another
+                    # step failed; the next lower successful attempt is the one
+                    # to reuse. If no attempt proves success, this fails below.
+                    continue
+                if job.get("conclusion") != "success":
+                    continue
+                identity = api.prove_artifact(
+                    run_id, candidate["artifact"], artifacts=artifact_rows
                 )
-                if meta.get("run", {}).get("attempt") != chosen["attempt"]:
-                    fail("the source slice attempt does not match its artifact name")
+                name = candidate["artifact"]
+                zip_path = root_path / f".{name}.zip"
+                destination = root_path / name
+                try:
+                    _download_verified_zip(api, identity, zip_path, destination)
+                finally:
+                    try:
+                        if zip_path.exists() and not zip_path.is_symlink():
+                            zip_path.unlink()
+                    except OSError:
+                        pass
+                candidate["job"] = job
+                candidate["artifact_identity"] = identity
+                candidate["dir"] = destination
+                chosen = candidate
+                break
+            if chosen is None:
+                fail(f"no successful producer attempt for {target}")
+            if prefix == "desktop-native":
+                if target in MACOS_TARGETS:
+                    wire_arch, signing_arch = MACOS_TARGETS[target]
+                    meta = verify_source_slice(
+                        chosen["dir"], version=version, ref=ref, sha=sha,
+                        signing_arch=signing_arch, origin_main=sha,
+                    )
+                    if meta.get("run", {}).get("attempt") != chosen["attempt"]:
+                        fail("the source slice attempt does not match its artifact name")
+                else:
+                    meta = read_json(chosen["dir"] / "windows-input.json", "windows-input.json")
+                    verify_windows_input(meta, version=version, ref=ref,
+                                         sha=sha, run_id=run_id, attempt=chosen["attempt"],
+                                         arch=WINDOWS_TARGETS[target], installer_path=chosen["dir"])
+                chosen["meta"] = meta
             else:
-                meta = read_json(chosen["dir"] / "windows-input.json", "windows-input.json")
-                verify_windows_input(meta, version=version, ref=ref,
-                                     sha=sha, run_id=run_id, attempt=chosen["attempt"],
-                                     arch=WINDOWS_TARGETS[target], installer_path=chosen["dir"])
-            chosen["meta"] = meta
-        else:
-            records = require_directory(chosen["dir"] / "alloto-release-records", "stage records")
-            meta = read_json(records / "stage-manifest.json", "stage-manifest.json")
-            if meta.get("version") != version or meta.get("sha") != sha:
-                fail("the stage manifest does not match this release")
-            if meta.get("run", {}).get("id") != run_id:
-                fail("the stage manifest is not from this workflow run")
-            chosen["meta"] = meta
-        chosen["dir"] = str(chosen["dir"])
-        selected[target] = chosen
+                records = require_directory(chosen["dir"] / "alloto-release-records", "stage records")
+                meta = read_json(records / "stage-manifest.json", "stage-manifest.json")
+                if meta.get("version") != version or meta.get("sha") != sha:
+                    fail("the stage manifest does not match this release")
+                if meta.get("run", {}).get("id") != run_id:
+                    fail("the stage manifest is not from this workflow run")
+                chosen["meta"] = meta
+            chosen["dir"] = str(chosen["dir"])
+            selected[target] = chosen
+    except BaseException:
+        shutil.rmtree(root_path, ignore_errors=True)
+        raise
     document = {
         "schema": SELECTION_SCHEMA,
         "kind": SELECTION_KIND,
@@ -780,7 +1242,7 @@ def select(root: Path, prefix: str, *, version: str, ref: str, sha: str, run_id:
 
 def verify_windows_input(meta: dict, *, version: str, ref: str, sha: str,
                          run_id: str, attempt: str, arch: str,
-                         installer_path: Path) -> dict:
+                         installer_path: Path, seven_zip: Path | None = None) -> dict:
     if meta.get("schema") != WINDOWS_SCHEMA or meta.get("kind") != WINDOWS_KIND:
         fail("the Windows input metadata has the wrong schema")
     if meta.get("repository") != REPOSITORY:
@@ -806,13 +1268,46 @@ def verify_windows_input(meta: dict, *, version: str, ref: str, sha: str,
         fail("the Windows input must name exactly one installer file")
     entry = require_mapping(files[0], "Windows input file")
     name = require_string(entry, "name", "Windows input file")
+    expected_name = f"alloto-desktop_{version}_{PACKAGE_ARCH[arch]}-setup.exe"
+    if name != expected_name:
+        fail(f"the Windows input installer must be named {expected_name!r}")
     installer = require_regular(Path(installer_path) / name, "Windows installer")
-    if sha256_file(installer) != require_digest(entry, "sha256", "Windows input file"):
+    expected_digest = require_digest(entry, "sha256", "Windows input file")
+    expected_bytes = require_size(entry, "bytes", "Windows input file")
+    if sha256_file(installer) != expected_digest:
         fail("the Windows installer digest does not match its input")
-    if installer.stat().st_size != require_size(entry, "bytes", "Windows input file"):
+    if installer.stat().st_size != expected_bytes:
         fail("the Windows installer size does not match its input")
-    if pe_arch(installer) != arch:
-        fail("the Windows installer PE architecture does not match its target")
+    if pe_machine(installer, label="Windows installer") != "i386":
+        fail("the Windows NSIS installer launcher is not the expected 32-bit i386 stub")
+    record = require_mapping(meta.get("installer"), "Windows input installer")
+    if set(record) != {"name", "sha256", "bytes", "launcher_pe_arch", "bundled"}:
+        fail("the Windows input installer record has unexpected fields")
+    if (record.get("name") != name or record.get("sha256") != expected_digest
+            or record.get("bytes") != expected_bytes):
+        fail("the Windows input installer provenance does not match the installer file")
+    if record.get("launcher_pe_arch") != "i386":
+        fail("the Windows input launcher architecture is not the expected i386 NSIS stub")
+    bundled = require_mapping(record.get("bundled"), "Windows input bundled executable")
+    if set(bundled) != {"name", "sha256", "bytes", "pe_arch"}:
+        fail("the Windows input bundled executable record has unexpected fields")
+    if bundled.get("name") != "alloto-desktop.exe":
+        fail("the Windows input bundled executable has an unexpected name")
+    if bundled.get("pe_arch") != arch:
+        fail("the bundled alloto-desktop.exe architecture does not match its target")
+    require_digest(bundled, "sha256", "Windows input bundled executable")
+    require_size(bundled, "bytes", "Windows input bundled executable")
+    if seven_zip is not None:
+        observed = inspect_windows_installer(installer, seven_zip)
+        if observed["installer"]["launcher_pe_arch"] != "i386":
+            fail("the observed Windows launcher architecture is not the expected i386 stub")
+        if observed["bundled"] != {
+            "name": bundled["name"],
+            "sha256": bundled["sha256"],
+            "bytes": bundled["bytes"],
+            "pe_arch": bundled["pe_arch"],
+        }:
+            fail("the Windows input bundled executable record does not match the installer payload")
     return meta
 
 
@@ -1005,6 +1500,8 @@ def build_stage(sealed: Path, windows: Path, *, version: str, ref: str, sha: str
             "sha256": sha256_file(destination),
             "producer_attempt": meta["run"]["attempt"],
             "producer_run": meta["run"]["id"],
+            "launcher_pe_arch": meta["installer"]["launcher_pe_arch"],
+            "bundled_executable": meta["installer"]["bundled"],
         })
     document = {
         "schema": STAGE_SCHEMA,
@@ -1059,6 +1556,22 @@ def verify_stage(artifact: Path, *, version: str, sha: str, run_id: str) -> dict
             fail("the staged installer size does not match its manifest")
         if sha256_file(file_path) != require_digest(entry, "sha256", "stage file"):
             fail("the staged installer digest does not match its manifest")
+        if target in WINDOWS_TARGETS:
+            if entry.get("arch") != WINDOWS_TARGETS[target]:
+                fail("the staged Windows installer architecture does not match its target")
+            if entry.get("launcher_pe_arch") != "i386":
+                fail("the staged Windows installer launcher is not the expected i386 stub")
+            require_string(entry, "producer_attempt", "stage file")
+            require_string(entry, "producer_run", "stage file")
+            bundled = require_mapping(entry.get("bundled_executable"), "stage file bundled executable")
+            if set(bundled) != {"name", "sha256", "bytes", "pe_arch"}:
+                fail("the staged Windows bundled executable record has unexpected fields")
+            if bundled.get("name") != "alloto-desktop.exe":
+                fail("the staged Windows bundled executable has an unexpected name")
+            if bundled.get("pe_arch") != WINDOWS_TARGETS[target]:
+                fail("the staged Windows bundled executable architecture does not match its target")
+            require_digest(bundled, "sha256", "stage file bundled executable")
+            require_size(bundled, "bytes", "stage file bundled executable")
     if seen != set(TARGETS):
         fail("the stage manifest is missing a target")
     actual = {
@@ -1169,6 +1682,7 @@ def command_windows_input(args: argparse.Namespace) -> int:
     document = windows_input(
         Path(args.installer), version=args.version, ref=args.ref, sha=args.sha,
         run_id=args.run_id, run_attempt=args.run_attempt, arch=args.arch,
+        seven_zip=Path(args.seven_zip),
     )
     write_json(Path(args.out), document)
     return 0
@@ -1248,6 +1762,8 @@ def build_parser() -> argparse.ArgumentParser:
     windows.add_argument("--run-id", required=True)
     windows.add_argument("--run-attempt", required=True)
     windows.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
+    windows.add_argument("--seven-zip", required=True,
+                         help="7-Zip executable used to inspect the bundled alloto-desktop.exe")
     windows.add_argument("--out", required=True)
     windows.set_defaults(func=command_windows_input)
 

@@ -1,9 +1,10 @@
 # Formal tag-only desktop release, with a manual main-only rehearsal.
 #
 # Formal trigger: push of a stable `v<semver>` tag. The workflow peels the tag,
-# proves it is the exact current `origin/main` commit, and proves the tag
-# version is exactly both `[workspace.package].version` and both cargo-packager
-# versions. There are no version overrides.
+# proves it is on the fetched `origin/main` history (its peeled commit is an
+# ancestor of current `origin/main`) and is the dispatch commit, and proves the
+# tag version is exactly both `[workspace.package].version` and both
+# cargo-packager versions. There are no version overrides.
 #
 # Manual trigger: `workflow_dispatch` from main only. It uses the same four
 # native builders and the same protected `macos-signing` sealer, then verifies
@@ -112,8 +113,8 @@ jobs:
               git fetch --force origin main
               PEELED="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
               ORIGIN_MAIN="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
-              [ "$PEELED" = "$ORIGIN_MAIN" ] ||
-                fail "peeled tag $TAG is not the exact current origin/main commit"
+              git merge-base --is-ancestor "$PEELED" "$ORIGIN_MAIN" ||
+                fail "peeled tag $TAG is not on the current origin/main history"
               [ "$PEELED" = "$SHA" ] ||
                 fail "the checked-out commit is not the peeled tag commit"
               ;;
@@ -476,6 +477,29 @@ jobs:
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
             throw "expected Windows installer is missing: $installer"
           }
+          $sevenZip = $null
+          $sevenZipCommand = Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($sevenZipCommand) { $sevenZip = $sevenZipCommand.Source }
+          if (-not $sevenZip) {
+            $candidates = @(
+              (Join-Path $env:ProgramFiles "7-Zip\7z.exe")
+            )
+            if (${env:ProgramFiles(x86)}) {
+              $candidates += (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe")
+            }
+            if ($env:LOCALAPPDATA) {
+              $candidates += (Join-Path $env:LOCALAPPDATA "Programs\7-Zip\7z.exe")
+            }
+            foreach ($candidate in $candidates) {
+              if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                $sevenZip = $candidate
+                break
+              }
+            }
+          }
+          if (-not $sevenZip -or -not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
+            throw "7-Zip is required to inspect the bundled alloto-desktop.exe architecture"
+          }
           Copy-Item -LiteralPath $installer -Destination (Join-Path $nativeRoot (Split-Path -Leaf $installer))
           & python -B scripts/release/desktop-release-inputs.py windows-input `
             --installer $installer `
@@ -485,6 +509,7 @@ jobs:
             --run-id $env:RUN_ID `
             --run-attempt $env:RUN_ATTEMPT `
             --arch $env:WIRE_ARCH `
+            --seven-zip $sevenZip `
             --out (Join-Path $nativeRoot "windows-input.json")
           if ($LASTEXITCODE -ne 0) { throw "Windows installer input failed" }
 
@@ -583,13 +608,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Download this run's unsigned native attempts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: desktop-native-*
-          path: ${{ runner.temp }}/alloto-native-artifacts
-
-      - name: Select the highest successful producer attempt
+      - name: Download and select the highest successful producer attempt
         shell: bash
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
@@ -821,20 +840,21 @@ jobs:
           TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
           git fetch --force --tags origin
           git fetch --force origin main
-          [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$SHA" ]
-          [ "$(git rev-parse --verify "refs/tags/${TAG}^{commit}")" = "$SHA" ]
-          [ "$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')" = "$SHA" ]
-          [ -z "$(git status --porcelain)" ]
+          [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$SHA" ] ||
+            fail "publish HEAD is not the preflight commit"
+          PEELED="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          [ "$PEELED" = "$SHA" ] ||
+            fail "the remote tag does not peel to the preflight commit"
+          ORIGIN_MAIN="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+          git merge-base --is-ancestor "$PEELED" "$ORIGIN_MAIN" ||
+            fail "the tag commit is not on the current origin/main history"
+          [ -z "$(git status --porcelain)" ] ||
+            fail "the publish working tree is dirty"
 
-      - name: Download the same-run signed stage attempt
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: desktop-release-stage-*
-          path: ${{ runner.temp }}/alloto-stage-artifacts
-
-      - name: Select and verify the four verified installers
+      - name: Download, select, and verify the four verified installers
         id: stage
         shell: bash
         env:
@@ -901,14 +921,35 @@ jobs:
 
       - name: Build the existing update signer only when a key is present
         if: steps.key.outputs.present == 'true'
+        id: signer
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p alloto-updater --bin alloto-update-sign
-          signer="$GITHUB_WORKSPACE/target/debug/alloto-update-sign"
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          signer_root="$(umask 077; mktemp -d "$RUNNER_TEMP/alloto-update-signer.XXXXXX")"
+          [ -d "$signer_root" ] && [ ! -L "$signer_root" ] ||
+            fail "the signer target root is not a private directory"
+          [ "$(stat -f '%u' "$signer_root")" = "$(id -u)" ] ||
+            fail "the signer target root is not owned by the runner user"
+          [ "$(stat -f '%Lp' "$signer_root")" = "700" ] ||
+            fail "the signer target root is not 0700"
+          complete=false
+          cleanup_failed() {
+            if [ "$complete" != "true" ]; then
+              rm -rf -- "$signer_root"
+            fi
+          }
+          trap cleanup_failed EXIT
+          # crates/alloto-updater is its own workspace and declares no features.
+          cargo build --locked \
+            --manifest-path crates/alloto-updater/Cargo.toml \
+            --bin alloto-update-sign \
+            --target-dir "$signer_root/target"
+          signer="$signer_root/target/debug/alloto-update-sign"
           test -x "$signer"
           echo "signer=$signer" >> "$GITHUB_OUTPUT"
-        id: signer
+          echo "signer_root=$signer_root" >> "$GITHUB_OUTPUT"
+          complete=true
 
       - name: Publish the four verified installers
         shell: bash
@@ -919,6 +960,7 @@ jobs:
           STAGE: ${{ steps.stage.outputs.stage }}
           KEY_PRESENT: ${{ steps.key.outputs.present }}
           SIGNER: ${{ steps.signer.outputs.signer }}
+          SIGNER_ROOT: ${{ steps.signer.outputs.signer_root }}
           UPDATE_SIGNING_KEY_MATERIAL: ${{ secrets.UPDATE_SIGNING_KEY }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -928,21 +970,55 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
           test -d "$STAGE/desktop"
+          key_root=""
           key_file=""
+          signer_root=""
           cleanup_key() {
             if [ -n "$key_file" ]; then
               rm -f -- "$key_file"
+            fi
+            if [ -n "$key_root" ]; then
+              case "$key_root" in
+                "$RUNNER_TEMP"/alloto-update-signing.*) rm -rf -- "$key_root" ;;
+              esac
+            fi
+            if [ -n "$signer_root" ]; then
+              case "$signer_root" in
+                "$RUNNER_TEMP"/alloto-update-signer.*) rm -rf -- "$signer_root" ;;
+              esac
             fi
           }
           trap cleanup_key EXIT
           args=(--stage "$STAGE" --tag "$TAG" --commit "$SHA")
           if [ "$KEY_PRESENT" = "true" ]; then
+            test -n "$UPDATE_SIGNING_KEY_MATERIAL" ||
+              fail "the update signing key secret is empty"
+            signer_root="$SIGNER_ROOT"
+            case "$SIGNER_ROOT" in
+              "$RUNNER_TEMP"/alloto-update-signer.*) ;;
+              *) fail "the signer target root is not an owned temporary directory" ;;
+            esac
+            [ "$SIGNER" = "$SIGNER_ROOT/target/debug/alloto-update-sign" ] ||
+              fail "the signer path is not inside its owned target directory"
             test -x "$SIGNER"
-            test -n "$UPDATE_SIGNING_KEY_MATERIAL"
-            key_file="$RUNNER_TEMP/alloto-update-signing.key"
+            key_root="$(umask 077; mktemp -d "$RUNNER_TEMP/alloto-update-signing.XXXXXX")"
+            [ -d "$key_root" ] && [ ! -L "$key_root" ] ||
+              fail "the signing key directory is not a private directory"
+            [ "$(stat -f '%u' "$key_root")" = "$(id -u)" ] ||
+              fail "the signing key directory is not owned by the runner user"
+            [ "$(stat -f '%Lp' "$key_root")" = "700" ] ||
+              fail "the signing key directory is not 0700"
+            key_file="$key_root/key"
             test ! -e "$key_file"
-            (umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY_MATERIAL" > "$key_file")
+            (umask 077; set -C; printf '%s\n' "$UPDATE_SIGNING_KEY_MATERIAL" > "$key_file")
+            unset UPDATE_SIGNING_KEY_MATERIAL
+            chmod 600 "$key_file"
+            [ "$(stat -f '%u' "$key_file")" = "$(id -u)" ] ||
+              fail "the signing key file is not owned by the runner user"
+            [ "$(stat -f '%Lp' "$key_file")" = "600" ] ||
+              fail "the signing key file is not 0600"
             export UPDATE_SIGNING_KEY="$key_file"
             args+=(--signer "$SIGNER")
           fi

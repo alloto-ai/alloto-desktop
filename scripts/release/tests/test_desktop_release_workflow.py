@@ -136,9 +136,70 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         for pin in ("3d3c42e5aac5ba805825da76410c181273ba90b1",
                     "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
                     "6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
-                    "ea165f8d65b6e75b540449e92b4886f43607fa02",
-                    "d3f86a106a0bac45b974a628896c90dbdf5c8093"):
+                    "ea165f8d65b6e75b540449e92b4886f43607fa02"):
             self.assertIn(pin, self.text)
+        # The ZIP-extracting download-artifact action is replaced by the helper,
+        # which authenticates the exact artifact ID and digest before extraction.
+        self.assertNotIn("d3f86a106a0bac45b974a628896c90dbdf5c8093", self.text)
+
+    def test_artifact_downloads_are_authenticated_by_the_helper(self):
+        seal = section(self.text, "macos-seal")
+        publish = section(self.text, "publish")
+        for body, prefix in ((seal, "desktop-native"), (publish, "desktop-release-stage")):
+            self.assertIn("desktop-release-inputs.py select", body)
+            self.assertIn(f"--prefix {prefix}", body)
+            self.assertIn("GITHUB_TOKEN: ${{ github.token }}", body)
+        self.assertNotIn("d3f86a106a0bac45b974a628896c90dbdf5c8093", self.text)
+
+    def test_tag_ancestry_uses_fetched_history_and_manual_stays_current_main(self):
+        preflight = section(self.text, "preflight")
+        self.assertIn('git merge-base --is-ancestor "$PEELED" "$ORIGIN_MAIN"', preflight)
+        self.assertNotIn('[ "$PEELED" = "$ORIGIN_MAIN" ]', preflight)
+        self.assertIn('[ "$PEELED" = "$SHA" ]', preflight)
+        self.assertIn('[ "$SHA" = "$ORIGIN_MAIN" ]', preflight)
+        self.assertIn('refs/tags/${TAG}^{commit}', preflight)
+        publish = section(self.text, "publish")
+        self.assertIn('git merge-base --is-ancestor "$PEELED" "$ORIGIN_MAIN"', publish)
+        self.assertIn('[ "$PEELED" = "$SHA" ]', publish)
+        self.assertNotIn(
+            "[ \"$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')\" = \"$SHA\" ]",
+            publish,
+        )
+
+    def test_update_signer_builds_its_own_workspace_in_an_owned_target_dir(self):
+        publish = section(self.text, "publish")
+        signer = publish.split("Build the existing update signer", 1)[1]
+        signer = signer.split("Publish the four verified installers", 1)[0]
+        self.assertIn("cargo build --locked", signer)
+        self.assertIn("--manifest-path crates/alloto-updater/Cargo.toml", signer)
+        self.assertIn("--bin alloto-update-sign", signer)
+        self.assertIn('--target-dir "$signer_root/target"', signer)
+        self.assertIn('mktemp -d "$RUNNER_TEMP/alloto-update-signer.XXXXXX"', signer)
+        self.assertIn("= \"700\"", signer)
+        self.assertNotIn("-p alloto-updater", publish)
+        self.assertNotIn("--features", signer)
+
+    def test_update_signing_key_is_private_0600_and_trap_cleaned(self):
+        publish = section(self.text, "publish")
+        step = publish.split("Publish the four verified installers", 1)[1]
+        step = step.split("Record that publication ran", 1)[0]
+        self.assertIn('mktemp -d "$RUNNER_TEMP/alloto-update-signing.XXXXXX"', step)
+        self.assertIn('key_file="$key_root/key"', step)
+        self.assertIn('stat -f \'%Lp\' "$key_root"', step)
+        self.assertIn('= "700"', step)
+        self.assertIn('stat -f \'%Lp\' "$key_file"', step)
+        self.assertIn('= "600"', step)
+        self.assertIn("trap cleanup_key EXIT", step)
+        self.assertIn("unset UPDATE_SIGNING_KEY_MATERIAL", step)
+        self.assertNotIn('echo "$UPDATE_SIGNING_KEY_MATERIAL"', step)
+        self.assertNotIn('echo $UPDATE_SIGNING_KEY_MATERIAL', step)
+        self.assertNotIn('printf \'%s\\n\' "$UPDATE_SIGNING_KEY_MATERIAL"\n', step)
+
+    def test_windows_native_uses_7zip_to_prove_bundled_executable_arch(self):
+        native = section(self.text, "native")
+        self.assertIn("--seven-zip $sevenZip", native)
+        self.assertIn("7z.exe", native)
+        self.assertIn("bundled alloto-desktop.exe architecture", native)
 
 
 if __name__ == "__main__":
