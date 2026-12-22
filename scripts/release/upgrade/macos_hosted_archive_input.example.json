@@ -19,6 +19,13 @@
   "new": {
     "version": "0.1.72",
     "commit": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+    "dmg": {
+      "file_name": "Alloto-new-0.1.72-0a8c74bd95e7-aarch64.dmg",
+      "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "size": 100000001,
+      "executable_sha256": "2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d",
+      "artifact_arch": "aarch64"
+    },
     "archive": {
       "file_name": "Alloto_0.1.72_aarch64.app.tar.gz",
       "sha256": "3e0236dfda0d93f9c7ac2ca397768eac278a4517fec228db14f9905ae1de9009",
