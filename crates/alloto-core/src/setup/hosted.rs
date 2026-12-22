@@ -23,8 +23,9 @@
 //! `RUNNER_TEMP` is absolute and canonical (no symlink component). `$R` is an
 //! owned direct child named exactly by the fixture prefix plus six alphanumeric
 //! characters. On macOS `$R`, `HOME` and `TMPDIR` are owner-only and the
-//! app-state directories are owned with no group or other write and no ACL; the
-//! Windows synthetic profile directories carry the same owner-only proof. No
+//! app-state directories are owned with no group or other write and no ACL; on
+//! Windows the synthetic profile's `AppData` root and both resolved `Local` and
+//! `Roaming` children carry that same owned proof. No
 //! `CLAUDE_CONFIG_DIR` or `CODEX_HOME` override may be supplied. The effective
 //! Core state directory is derived from the synthetic home only:
 //! `$HOME/Library/Application Support/Alloto/desktop` on macOS and
@@ -76,6 +77,10 @@ const XDG: [(&str, &str); 4] = [
     ("XDG_DATA_HOME", "data"),
     ("XDG_STATE_HOME", "state"),
 ];
+
+/// The two AppData children `LOCALAPPDATA` and `APPDATA` resolve to on the
+/// Windows synthetic profile.
+const WINDOWS_APPDATA_CHILDREN: [&str; 2] = ["Local", "Roaming"];
 
 /// A validated hosted acceptance root. Created only by [`HostedRoot::validate`]
 /// or [`HostedRoot::verify`]; every field is an exact, checked path.
@@ -314,7 +319,15 @@ impl HostedRoot {
         super::fsops::verify_private_directory(&self.home)?;
         super::fsops::verify_private_directory(&self.temp)?;
         super::fsops::verify_owned_directory(&self.app_state)?;
-        if self.platform != Platform::Windows {
+        if self.platform == Platform::Windows {
+            // `LOCALAPPDATA` and `APPDATA` above were pinned to these exact
+            // children. Prove both are present, owned and closed to foreign
+            // writes through the same no-reparse directory check before any
+            // hosted Configure, Undo, or state access resolves a path.
+            for child in WINDOWS_APPDATA_CHILDREN {
+                super::fsops::verify_owned_directory(&self.app_state.join(child))?;
+            }
+        } else {
             for (_, child) in XDG {
                 super::fsops::verify_owned_directory(&self.app_state.join(child))?;
             }
@@ -464,6 +477,13 @@ mod tests {
         format!("{RUNNER}/alloto-installed-smoke-Ab12cd")
     }
 
+    // The macOS layout is spelled with POSIX absolute paths. A Windows host
+    // cannot present one: a drive path carries a prefix the macOS branch
+    // refuses, and `\runner` is rooted but not absolute. These fixtures and the
+    // assertions that consume them therefore compile only on a host that can
+    // represent the macOS layout. The Windows layout and its local-drive
+    // refusal rules below still run on every host.
+    #[cfg(not(windows))]
     fn valid() -> BTreeMap<String, OsString> {
         let root = fixture_root();
         BTreeMap::from([
@@ -493,6 +513,7 @@ mod tests {
         ])
     }
 
+    #[cfg(not(windows))]
     fn layout(map: &BTreeMap<String, OsString>) -> Result<HostedRoot, Issue> {
         HostedRoot::from_env(Platform::MacOs, &mut |name| map.get(name).cloned())
     }
@@ -513,6 +534,7 @@ mod tests {
         copy
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn accepts_the_exact_installed_smoke_layout() {
         let root = layout(&valid()).expect("the fixture layout is valid");
@@ -527,6 +549,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn accepts_an_optional_trailing_slash_on_tmpdir() {
         let root = fixture_root();
@@ -536,6 +559,7 @@ mod tests {
         assert!(layout(&map).is_ok());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn refuses_any_client_directory_override() {
         for name in CLIENT_OVERRIDES {
@@ -554,6 +578,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn refuses_missing_relative_or_traversing_paths() {
         for name in [
@@ -582,6 +607,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn refuses_a_home_outside_the_smoke_child() {
         let root = fixture_root();
@@ -599,6 +625,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn refuses_mismatched_or_redirected_roots() {
         let root = fixture_root();
@@ -678,14 +705,20 @@ mod tests {
     #[test]
     fn refuses_platforms_without_a_validated_hosted_layout() {
         // The effective platform is what the Core will actually use. Linux has
-        // no hosted layout and fails closed. The macOS-shaped map is not a
-        // Windows layout either, because USERPROFILE is missing.
-        let map = valid();
-        for platform in [Platform::Linux, Platform::Windows] {
-            let error = HostedRoot::from_env(platform, &mut |name| map.get(name).cloned())
-                .expect_err("an unsupported or mismatched platform is refused");
-            assert_eq!(error.code, ErrorCode::UnsafePath);
-        }
+        // no hosted layout and fails closed before reading a marker. A Windows
+        // layout is refused when its process profile marker is missing.
+        assert_eq!(
+            HostedRoot::from_env(Platform::Linux, &mut |_| None)
+                .expect_err("Linux has no hosted layout")
+                .code,
+            ErrorCode::UnsafePath
+        );
+        assert_eq!(
+            windows_layout(&without(&windows_valid(), "USERPROFILE"))
+                .expect_err("the Windows process profile is required")
+                .code,
+            ErrorCode::UnsafePath
+        );
     }
 
     fn windows_valid() -> BTreeMap<String, OsString> {
@@ -795,5 +828,110 @@ mod tests {
                 "{name} must be required on Windows"
             );
         }
+    }
+
+    /// The ordinary local spelling of a canonical fixture path. On Windows
+    /// `canonicalize` returns a verbatim `\\?\` path, which is never valid
+    /// caller input; the guard accepts the local-drive spelling and strips that
+    /// same prefix when it compares the canonical proof.
+    fn caller_spelling(path: &Path) -> OsString {
+        #[cfg(windows)]
+        {
+            let text = path.as_os_str().to_string_lossy();
+            if let Some(local) = text.strip_prefix(r"\\?\") {
+                return OsString::from(local);
+            }
+        }
+        path.as_os_str().to_os_string()
+    }
+
+    /// An inert Windows-shaped hosted fixture under a private temporary
+    /// directory. Only `prove` is exercised; no client, store, or stdin path is
+    /// touched. Every directory is created by the product's existing private
+    /// directory primitive, so the fixture carries the real platform ACLs.
+    fn windows_proof_fixture() -> (tempfile::TempDir, HostedRoot) {
+        let scratch = tempfile::tempdir().expect("private scratch directory");
+        let runner = scratch
+            .path()
+            .canonicalize()
+            .expect("canonical scratch directory");
+        let runner = PathBuf::from(caller_spelling(&runner));
+        let root = runner.join(format!("{SMOKE_PREFIX}Ab12cd"));
+        let home = root.join("home");
+        let temp = root.join("tmp");
+        let app_data = home.join("AppData");
+        let local = app_data.join("Local");
+        let roaming = app_data.join("Roaming");
+        for path in [&root, &home, &temp, &app_data, &local, &roaming] {
+            super::super::fsops::ensure_private_dirs(path)
+                .expect("create the private hosted fixture directory");
+        }
+        let map = BTreeMap::from([
+            ("RUNNER_TEMP".to_owned(), caller_spelling(&runner)),
+            ("USERPROFILE".to_owned(), home.clone().into_os_string()),
+            ("HOME".to_owned(), home.clone().into_os_string()),
+            ("LOCALAPPDATA".to_owned(), local.into_os_string()),
+            ("APPDATA".to_owned(), roaming.into_os_string()),
+            ("TEMP".to_owned(), temp.clone().into_os_string()),
+            ("TMP".to_owned(), temp.into_os_string()),
+        ]);
+        let hosted = windows_layout(&map).expect("the Windows fixture layout is valid");
+        (scratch, hosted)
+    }
+
+    #[cfg(unix)]
+    fn owner_only(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("set the fixture directory owner-only");
+    }
+
+    #[test]
+    fn windows_hosted_proof_requires_the_local_and_roaming_appdata_children() {
+        let (_scratch, hosted) = windows_proof_fixture();
+        hosted
+            .prove()
+            .expect("the complete Windows fixture is proven");
+
+        let app_data = hosted.app_state().to_path_buf();
+        for child in WINDOWS_APPDATA_CHILDREN {
+            let path = app_data.join(child);
+            std::fs::remove_dir(&path).expect("remove the AppData child");
+            assert!(
+                hosted.prove().is_err(),
+                "a missing AppData/{child} child must fail the hosted proof"
+            );
+            super::super::fsops::ensure_private_dirs(&path)
+                .expect("recreate the private AppData child");
+            hosted
+                .prove()
+                .expect("the restored Windows fixture is proven");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_hosted_proof_refuses_a_foreign_writable_or_linked_appdata_child() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (_scratch, hosted) = windows_proof_fixture();
+        let local = hosted.app_state().join("Local");
+
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o777))
+            .expect("make the Local child foreign-writable");
+        assert!(
+            hosted.prove().is_err(),
+            "a group/other-writable AppData child must fail the hosted proof"
+        );
+        owner_only(&local);
+        hosted.prove().expect("the owner-only child is proven");
+
+        std::fs::remove_dir(&local).expect("remove the Local child");
+        let roaming = hosted.app_state().join("Roaming");
+        symlink(&roaming, &local).expect("link the Local child");
+        assert!(
+            hosted.prove().is_err(),
+            "a linked AppData child must fail the hosted proof"
+        );
     }
 }
