@@ -1,8 +1,9 @@
 # Config-write tests — hosted runner standard (Round 5)
 
-The 25 ignored config-write cases run only as the last steps of the `macos-15`
-desktop job (`macos_suites` in `.github/workflows/desktop-probe.yml`), on a
-GitHub-hosted runner. A hosted runner is a disposable virtual machine; that is
+The 25 ignored config-write cases run only as the last steps of the required
+`macos-15-intel` desktop job (`macos_suites` in
+`.github/workflows/desktop-probe.yml`), on a GitHub-hosted runner. A hosted
+runner is a disposable virtual machine; that is
 the isolation standard for these tests. Tart, throwaway accounts, cold or offline builds, pinned source
 archives, trusted pins, and post-cancellation cleanup are not required and are
 not used by this standard.

@@ -184,8 +184,133 @@ if (unset GITHUB_ACTIONS; bash "$script" --mode unknown --screenshot "$work/disa
   >"$work/unknown-mode.txt" 2>&1; then
   fail "the script accepted an unknown mode"
 fi
-grep -q -- '--mode must be probe, ordinary, test-endpoint, or window-setup' "$work/unknown-mode.txt" ||
+grep -q -- '--mode must be probe, ordinary, test-endpoint, window-setup, or local-window-setup' "$work/unknown-mode.txt" ||
   fail "the unknown mode did not stop at argument parsing"
+# The release rehearsal reuses this exact ordinary entry point; valid arguments
+# must get past parsing and stop only at the hosted guard.
+if (unset GITHUB_ACTIONS; RUNNER_TEMP="$work" bash "$script" --mode ordinary \
+  --screenshot "$work/ordinary.png" --github-summary "$work/ordinary.md") \
+  >"$work/ordinary-mode.txt" 2>&1; then
+  fail "ordinary mode ran outside GitHub Actions"
+fi
+grep -q 'refusing to mount or launch a package outside GitHub Actions' "$work/ordinary-mode.txt" ||
+  fail "ordinary mode did not accept the regular --mode ordinary --screenshot CLI"
+
+# The manual lane is local-only: it refuses hosted markers, takes no screenshot
+# or CI summary, and its fixed port must match the checked Rust constant. These
+# checks stop before cargo or any launch.
+if (GITHUB_ACTIONS=true bash "$script" --mode local-window-setup \
+  --manual-binary /bin/true) >"$work/local-hosted.txt" 2>&1; then
+  fail "the manual lane accepted GitHub-hosted markers"
+fi
+grep -q 'refuses GitHub-hosted markers' "$work/local-hosted.txt" ||
+  fail "missing hosted-marker refusal for the manual lane"
+if (unset GITHUB_ACTIONS; bash "$script" --mode local-window-setup) \
+  >"$work/local-binary.txt" 2>&1; then
+  fail "the manual lane accepted a missing --manual-binary"
+fi
+grep -q -- '--manual-binary is required' "$work/local-binary.txt" ||
+  fail "missing --manual-binary requirement for the manual lane"
+if (unset GITHUB_ACTIONS; bash "$script" --mode local-window-setup \
+  --manual-binary /bin/true --screenshot "$work/local.png") >"$work/local-shot.txt" 2>&1; then
+  fail "the manual lane accepted a screenshot"
+fi
+grep -q -- '--screenshot is not used' "$work/local-shot.txt" ||
+  fail "missing screenshot refusal for the manual lane"
+manual_source=$(sed -n 's/^pub const MANUAL_WINDOW_PORT: u16 = \([0-9][0-9]*\);$/\1/p' \
+  "$repo_root/crates/alloto-desktop/src/ui/ordinary.rs")
+[ "$manual_source" = "$LOCAL_WINDOW_PORT" ] ||
+  fail "the manual lane port $LOCAL_WINDOW_PORT does not match the checked MANUAL_WINDOW_PORT '$manual_source'"
+grep -q -- '--manual-synthetic-home' "$repo_root/crates/alloto-desktop/src/ui/ordinary.rs" ||
+  fail "the manual opt-in is missing from the checked source"
+
+# 6b. The manual lane's pre-launch shape. A fixture binary stops immediately, so
+# no UI, real home, Keychain, or preference store is involved; the checks cover
+# the seeded 0600 files, the fixed loopback port, and the clean launch env.
+local_repo="$work/local-repo"
+mkdir -p "$local_repo/scripts/release" "$local_repo/scripts/client-verification" \
+  "$local_repo/crates/alloto-desktop/src/ui" "$local_repo/target/debug" "$work/local-temp" \
+  "$work/local-bin"
+cat >"$work/local-bin/strings" <<'FAKE_LOCAL_STRINGS'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 1 ] || exit 1
+cat "$1"
+FAKE_LOCAL_STRINGS
+chmod +x "$work/local-bin/strings"
+cp "$script" "$local_repo/scripts/release/smoke-installed-macos.sh"
+cp "$repo_root/scripts/client-verification/loopback_server.py" "$local_repo/scripts/client-verification/"
+printf '%s\n' 'pub const MANUAL_WINDOW_PORT: u16 = 47654;' \
+  >"$local_repo/crates/alloto-desktop/src/ui/ordinary.rs"
+cat >"$local_repo/target/debug/alloto-desktop" <<'FAKE_MANUAL_APP'
+#!/bin/bash
+# fixture markers for the binary-string check: --manual-synthetic-home ALLOTO_TEST_ENDPOINT_PORT
+printf '%s\n' "$@" >"$HOME/launch-argv.txt"
+/usr/bin/env | /usr/bin/sort >"$HOME/launch-env.txt"
+exit 3
+FAKE_MANUAL_APP
+chmod +x "$local_repo/target/debug/alloto-desktop"
+local_temp=$(cd "$work/local-temp" && pwd -P)
+if (
+  unset GITHUB_ACTIONS
+  TMPDIR="$local_temp" STRINGS="$work/local-bin/strings" \
+    bash "$local_repo/scripts/release/smoke-installed-macos.sh" \
+    --mode local-window-setup --manual-binary "$local_repo/target/debug/alloto-desktop"
+) >"$work/manual-lane.txt" 2>&1; then
+  fail "the manual lane accepted a fixture app that exited at startup"
+fi
+grep -q 'exited at startup' "$work/manual-lane.txt" ||
+  fail "missing manual-lane startup diagnostic"
+manual_root=""
+for candidate in "$local_temp"/alloto-installed-smoke-*; do
+  [ -d "$candidate" ] || continue
+  [ -z "$manual_root" ] || fail "the manual lane left more than one synthetic root"
+  manual_root=$candidate
+done
+[ -n "$manual_root" ] || fail "the manual lane left no synthetic root"
+lane_key=alloto-public-manual-window-fixture-not-a-credential
+[ "$(read_fixture_field "$manual_root/loopback-fixture.json" api_key)" = "$lane_key" ] ||
+  fail "the fixture did not publish the pinned key for the manual lane"
+grep -qF 'Public fixture key (copy it before clicking Paste):' "$work/manual-lane.txt" ||
+  fail "the manual lane did not print the public fixture key instruction"
+grep -qF "$lane_key" "$work/manual-lane.txt" ||
+  fail "the manual lane did not print the public fixture key"
+[ "$(wc -l <"$manual_root/home/launch-argv.txt" | tr -d ' ')" = "2" ] ||
+  fail "the manual lane passed more than the opt-in and the root to the app"
+if grep -qF "$lane_key" "$manual_root/home/launch-argv.txt"; then
+  fail "the manual lane passed the fixture key in argv"
+fi
+if grep -qF "$lane_key" "$manual_root/home/launch-env.txt"; then
+  fail "the manual lane passed the fixture key in the app environment"
+fi
+grep -qx -- '--manual-synthetic-home' "$manual_root/home/launch-argv.txt" ||
+  fail "the manual lane did not pass the manual opt-in"
+[ "$(sed -n '2p' "$manual_root/home/launch-argv.txt")" = "$manual_root" ] ||
+  fail "the manual lane did not pass the exact synthetic root"
+grep -qx "HOME=$manual_root/home" "$manual_root/home/launch-env.txt" ||
+  fail "the manual lane did not confine HOME to the synthetic root"
+grep -qx "CFFIXED_USER_HOME=$manual_root/home" "$manual_root/home/launch-env.txt" ||
+  fail "the manual lane did not confine CFFIXED_USER_HOME"
+grep -qx "RUNNER_TEMP=$local_temp" "$manual_root/home/launch-env.txt" ||
+  fail "the manual lane did not pin RUNNER_TEMP to the canonical parent"
+grep -qx "PATH=$manual_root/stub-bin" "$manual_root/home/launch-env.txt" ||
+  fail "the manual lane did not restrict PATH to the discovery stubs"
+if grep -qE '^(ALLOTO_TEST_ENDPOINT_PORT|CLAUDE_CONFIG_DIR|CODEX_HOME|GITHUB_ACTIONS|RUNNER_ARCH)=' \
+  "$manual_root/home/launch-env.txt"; then
+  fail "the manual lane passed a hosted marker or client override to the app"
+fi
+[ "$(stat -f '%Lp' "$manual_root/home/.claude/settings.json")" = "600" ] ||
+  fail "the seeded Claude settings are not private"
+[ "$(stat -f '%Lp' "$manual_root/home/.codex/config.toml")" = "600" ] ||
+  fail "the seeded Codex TOML is not private"
+[ "$(stat -f '%Lp' "$manual_root/home/.codex/auth.json")" = "600" ] ||
+  fail "the seeded Codex auth is not private"
+grep -q 'model = "gpt-5"' "$manual_root/home/.codex/config.toml" ||
+  fail "the seeded Codex TOML lost its unrelated model"
+grep -q '^\[model_providers.keep\]$' "$manual_root/home/.codex/config.toml" ||
+  fail "the seeded Codex TOML lost its unrelated provider table"
+[ -x "$manual_root/stub-bin/claude" ] && [ -x "$manual_root/stub-bin/codex" ] ||
+  fail "the manual lane did not seed both discovery stubs"
 
 # 7. End-to-end fixture run with fake mount/copy/capture tools. No DMG, app,
 # installer, or network is real; the fixture app only writes the D0 marker.

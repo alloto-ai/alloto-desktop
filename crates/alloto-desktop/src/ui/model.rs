@@ -475,11 +475,13 @@ pub struct UiSession {
 /// Whether Settings must show the native-Windows manual-load note instead of a
 /// disabled remember-key switch.
 ///
-/// A native Windows build persists the key in Credential Manager but has no
-/// preferences provider, so `remember_key_available` is false even though the
-/// key is saved. Showing the generic disabled switch there would wrongly imply
-/// the key is not retained. macOS and builds without a credential store keep
-/// the existing remember-key behavior.
+/// A native Windows build persists the key in Credential Manager. If its
+/// preferences provider could not be bound (for example the LocalAppData
+/// known-folder lookup failed), `remember_key_available` is false even though
+/// the key is saved. Showing the generic disabled switch there would wrongly
+/// imply the key is not retained, so Settings explains the explicit Load step
+/// instead. A bound store shows the normal remember switch. macOS and builds
+/// without a credential store keep the existing remember-key behavior.
 fn native_windows_manual_load(
     windows: bool,
     preferences_available: bool,
@@ -581,6 +583,12 @@ impl UiSession {
     /// with the platform credential API; preview sessions deliberately do not.
     pub fn with_key_entry(mut self, api: std::sync::Arc<dyn CredentialApi>) -> Self {
         self.key_entry = Some(KeyEntry::new(api));
+        self
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    pub(super) fn with_manual_fixture_key_entry(mut self) -> Self {
+        self.key_entry = Some(KeyEntry::manual_fixture());
         self
     }
 
@@ -719,6 +727,13 @@ impl UiSession {
     /// change the key. Cancelling or navigating away does not restore them;
     /// only a new successful validation does.
     pub fn change_key(&mut self) {
+        if let Some(entry) = &self.key_entry
+            && !entry.can_change_key()
+        {
+            // A save or remove of the fixed item is already in flight. Let it
+            // finish rather than withdrawing its result halfway through.
+            return;
+        }
         if let Some(entry) = &mut self.key_entry {
             entry.invalidate_validation();
         }
@@ -905,6 +920,12 @@ impl UiSession {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_saving)
     }
 
+    /// Whether a credential write (save or remove) is in flight. Both kinds
+    /// serialize with the update restart/retry gate.
+    pub fn key_entry_is_writing(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::is_writing)
+    }
+
     /// Whether the explicit Save action may replace the stored key. On a
     /// persistent platform this needs a successful Test of the current draft
     /// revision; Session-only input is not gated on Test.
@@ -1021,9 +1042,9 @@ impl UiSession {
     ///
     /// This is allowed only when the loaded remember-key preference is on and
     /// the platform persists keys. A missing or unreadable preference record,
-    /// an explicit off, and a build without a loaded preference store (such as
-    /// Windows today) all prevent the read. The caller runs it on the
-    /// background executor; a failure never retries by itself.
+    /// an explicit off, and a build without a loaded preference store all
+    /// prevent the read. The caller runs it on the background executor; a
+    /// failure never retries by itself.
     pub fn begin_startup_key_load(&mut self) -> Option<CredentialJob> {
         if !self.remember_key_on() {
             return None;
@@ -1047,10 +1068,33 @@ impl UiSession {
         job
     }
 
+    /// Whether Settings may offer the explicit remove action for the saved key.
+    ///
+    /// This is true only when the platform has a persistent store, a key is
+    /// active, and no draft or credential/validation/sync operation is in
+    /// flight. It never causes a native call by itself.
+    pub fn can_remove_saved_key(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::can_remove)
+    }
+
+    /// Start one explicit removal of the saved fixed item on the background
+    /// executor. A removal is a write, so it honors the same restart gate as a
+    /// save.
+    pub fn begin_key_remove(&mut self) -> Option<CredentialJob> {
+        if self.refuse_restart_write() {
+            return None;
+        }
+        let before = self.key_entry_revision();
+        let job = self.key_entry.as_mut().and_then(KeyEntry::begin_remove);
+        self.sync_key_entry_revision(before);
+        job
+    }
+
     /// Apply a background result. Returns false when a newer request or edit
-    /// made it stale. Any accepted save/load result also clears evidence that
-    /// belonged to an earlier Test, because the key-entry revision moved.
+    /// made it stale. Any accepted save/load/remove result also clears evidence
+    /// that belonged to an earlier Test, because the key-entry revision moved.
     pub fn apply_key_outcome(&mut self, outcome: CredentialOutcome) -> bool {
+        let removed = matches!(&outcome, CredentialOutcome::Remove { .. });
         let applied = self
             .key_entry
             .as_mut()
@@ -1058,6 +1102,14 @@ impl UiSession {
         if applied {
             self.withdraw_validation_evidence();
             self.state.key_state = KeyState::Missing;
+            if removed {
+                let notice = if matches!(self.key_entry_status(), Some(KeyEntryStatus::Missing)) {
+                    self.copy().settings_key_removed()
+                } else {
+                    self.copy().settings_key_remove_failed()
+                };
+                self.state.settings.notice = Some(notice.to_owned());
+            }
         }
         applied
     }
@@ -1855,7 +1907,7 @@ impl UiSession {
     /// setup/rollback requests take priority over every new update step, and
     /// an accepted restart is terminal for this session.
     pub fn update_gate(&self) -> Option<UpdateGate> {
-        if self.key_entry_is_saving() {
+        if self.key_entry_is_writing() {
             Some(UpdateGate::KeyWrite)
         } else if self.setup_in_flight {
             Some(UpdateGate::Configure)
@@ -2469,9 +2521,9 @@ impl UiSession {
     }
 
     /// True when this native Windows build saves the key for the current
-    /// Windows account but has no preference provider for an automatic
-    /// remember choice. Settings then shows a manual Load note, not a disabled
-    /// switch whose wording would contradict the saved key.
+    /// Windows account but could not bind its preference provider, so there is
+    /// no automatic remember choice. Settings then shows a manual Load note,
+    /// not a disabled switch whose wording would contradict the saved key.
     pub fn native_windows_manual_load(&self) -> bool {
         native_windows_manual_load(
             cfg!(target_os = "windows"),

@@ -33,6 +33,28 @@ Inputs are exactly ``APPLE_CERTIFICATE`` (base64 p12), ``APPLE_CERTIFICATE_PASSW
 output is captured and sanitized; raw tool spew and secrets never reach public
 logs. ``--plan`` and ``--verify-source`` are inert and touch no secret, keychain,
 or Apple tool.
+
+Opt-in single-version mode (tag or main rehearsal)::
+
+    seal.py --single-version VERSION --source DIR --out OUT --scratch TMP --execute
+
+``DIR`` holds exactly ``arm64/`` and ``x86_64/``, each with an unsigned
+``Alloto.app`` and its ``source-manifest.json`` (the
+``alloto-macos-signing-source-single/v1`` contract). Before any secret is read,
+the sealer verifies both records, the repository, the tag-or-main ref/SHA, both
+producer runs against this exact ``GITHUB_RUN_ID`` (an earlier attempt of this
+run is allowed, a cross-run input is refused), the reviewed version/target,
+every digest, and both thin Mach-O executables against their own recorded arch.
+One positive hosted native sealer proves its own arch; it never executes a
+built product and never assumes the runner's arch for the foreign target.
+Identity, subject, name and Team ID are redacted purely in memory with the
+existing scrubber; single-version mode emits no raw ``::add-mask::`` line and
+prints no certificate value, and summaries and failure messages are scrubbed
+too. It signs, notarizes, staples and verifies each target app and DMG into an
+owned private sibling staging root, confirms cleanup, writes both
+``sealed-manifest.json`` documents there, and only then publishes both targets
+as one atomic rename to the previously absent ``--out``. The paired mode above
+is unchanged.
 """
 
 from __future__ import annotations
@@ -48,6 +70,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -319,6 +342,49 @@ def bind_source_run(environ: dict, source: dict, expected_arch: str) -> dict[str
     return {"github_sha": sha, "github_ref": HOSTED_REF}
 
 
+def bind_single_version(environ: dict, source: dict, version: str) -> dict[str, str]:
+    """Bind both single-version records to this dispatch, run, ref and SHA.
+
+    The producer runs are earlier and independent: each record carries its own
+    hosted native producer identity, validated by the contract. The sealer still
+    binds the tag-or-main ref and SHA to this exact dispatch so a main rehearsal
+    and a tag release can never be confused. Both producer runs must be from this
+    exact ``GITHUB_RUN_ID``; an earlier attempt of the same run is allowed
+    (the workflow proves that attempt succeeded through its job/artifact API),
+    and a different run is rejected even when the ref and SHA match.
+    """
+    if source["version"] != version:
+        raise contract.GuardError(
+            "the requested --single-version does not match the source manifest")
+    ref = environ.get("GITHUB_REF") or ""
+    if ref != source["ref"]:
+        raise contract.GuardError(
+            "the source manifest ref is not this exact dispatch ref")
+    sha = environ.get("GITHUB_SHA") or ""
+    if contract.COMMIT_RE.fullmatch(sha) is None:
+        raise contract.GuardError("GITHUB_SHA must be a full commit SHA")
+    if source["sha"] != sha:
+        raise contract.GuardError(
+            "the source manifest commit is not the dispatched GITHUB_SHA")
+    run_id = environ.get("GITHUB_RUN_ID") or ""
+    run_attempt = environ.get("GITHUB_RUN_ATTEMPT") or ""
+    if contract.RUN_MARKER_RE.fullmatch(run_id) is None:
+        raise contract.GuardError("GITHUB_RUN_ID must be an exact numeric run identifier")
+    if contract.RUN_MARKER_RE.fullmatch(run_attempt) is None:
+        raise contract.GuardError(
+            "GITHUB_RUN_ATTEMPT must be an exact numeric run attempt")
+    for arch in contract.SINGLE_TARGETS:
+        run = source["targets"][arch]["manifest"]["run"]
+        if run["id"] != run_id:
+            raise contract.GuardError(
+                "a source manifest is not from this exact run; cross-run inputs are refused")
+        if int(run["attempt"]) > int(run_attempt):
+            raise contract.GuardError(
+                "a source manifest attempt is newer than this run attempt")
+    return {"github_sha": sha, "github_ref": ref,
+            "github_run_id": run_id, "github_run_attempt": run_attempt}
+
+
 def guard_hosted_path(path: Path, environ: dict, label: str, *,
                       must_exist: bool, must_not_exist: bool) -> Path:
     """Require one unlinked path strictly inside the disposable temp topology."""
@@ -402,6 +468,17 @@ def verify_source_executables(runner: Runner, root: Path, expected_arch: str) ->
     for name in contract.PROBE_NAMES:
         verify_regular_executable(runner, root / "bin" / name, expected_arch,
                                   f"bin/{name}")
+
+
+def verify_single_source_executables(runner: Runner, root: Path) -> None:
+    """Prove each target's thin Mach-O matches its own record, never the runner's."""
+    for arch in contract.SINGLE_TARGETS:
+        bundle = contract.require_directory(root / arch / contract.SINGLE_APP_NAME,
+                                            f"{arch} app bundle")
+        verify_regular_executable(
+            runner, bundle / "Contents" / "MacOS" / contract.EXECUTABLE_NAME,
+            arch, f"{arch} app executable")
+        check_signature_status(runner, bundle, f"{arch} app bundle")
 
 
 # --------------------------------------------------------------------------- #
@@ -779,8 +856,16 @@ def _write_sealed_manifest(out: Path, document: dict) -> None:
         raise
 
 
+def _path_identity(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
 def _cleanup_sealing(runner: Runner, keychain: SigningKeychain | None,
-                     prior_default: str | None, scratch: Path) -> list[str]:
+                     prior_default: str | None, scratch: Path, *,
+                     strict_scratch: bool = False) -> list[str]:
     """Independent cleanup attempts; every step runs even if another fails."""
     problems: list[str] = []
     if keychain is not None:
@@ -803,10 +888,12 @@ def _cleanup_sealing(runner: Runner, keychain: SigningKeychain | None,
         except OSError:
             problems.append(f"could not remove {name}")
     try:
-        shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=not strict_scratch)
+        if strict_scratch and _path_identity(scratch) is not None:
+            problems.append("the private scratch tree still exists")
     except Exception:
         problems.append("could not remove the private scratch tree")
-    if scratch.exists():
+    if not strict_scratch and scratch.exists():
         problems.append("the private scratch tree still exists")
     return problems
 
@@ -971,6 +1058,221 @@ def execute(source_root: Path, out: Path, scratch: Path) -> dict:
     return document
 
 
+def _discard_single_staging(staging: Path, owned: os.stat_result | None) -> None:
+    message = "could not verify cleanup of the private sealing staging tree"
+    try:
+        current = _path_identity(staging)
+        if current is None:
+            return
+        if owned is not None and os.path.samestat(owned, current):
+            shutil.rmtree(staging)
+            if _path_identity(staging) is None:
+                return
+    except OSError:
+        raise contract.GuardError(message) from None
+    raise contract.GuardError(message)
+
+
+def _publish_single(staging: Path, owned: os.stat_result, out: Path) -> None:
+    """Publish both staged targets as one atomic directory rename."""
+    current = _path_identity(staging)
+    if current is None or not os.path.samestat(owned, current):
+        raise contract.GuardError("could not verify ownership of the private sealing staging tree")
+    with os.scandir(staging) as entries:
+        if {entry.name for entry in entries} != set(contract.SINGLE_TARGETS):
+            raise contract.GuardError("the staged sealed tree is incomplete")
+    if _path_identity(out) is not None:
+        raise contract.GuardError(
+            "--out appeared before the sealed artifacts could be published")
+    try:
+        os.replace(staging, out)
+    except OSError:
+        raise contract.GuardError(
+            "could not atomically publish the sealed artifacts") from None
+
+
+def execute_single(version: str, source_root: Path, out: Path, scratch: Path,
+                   logger: Logger | None = None) -> dict:
+    """Seal one reviewed version for both targets; separate per-arch provenance.
+
+    Nothing is written into ``--out`` while signing: both targets are signed,
+    verified, notarized and stapled into an owned private sibling staging root,
+    cleanup is confirmed, both manifests are written there, and only then is the
+    whole root published as one atomic rename to the previously absent ``--out``.
+    """
+    contract.semver_key(version)
+    logger = logger or Logger()
+    environ = os.environ
+    # Provenance and input hygiene are proven *before* any secret is read.
+    hosted = hosted_platform(environ)
+    require_runner_account()
+    source_root = guard_hosted_path(source_root, environ, "--source",
+                                    must_exist=True, must_not_exist=False)
+    out = guard_hosted_path(out, environ, "--out",
+                            must_exist=False, must_not_exist=True)
+    scratch = guard_hosted_path(scratch, environ, "--scratch",
+                                must_exist=False, must_not_exist=True)
+    if scratch == out or scratch in out.parents or out in scratch.parents:
+        raise contract.GuardError("--out and --scratch must be distinct fresh directories")
+    if directory_within(out.parent, source_root) or directory_within(scratch.parent, source_root):
+        raise contract.GuardError("--out and --scratch must not be inside --source")
+    # Both records, both app trees, both digests, the tag-or-main ref/SHA, the
+    # producer run id/attempt and the recorded hosted native identity are all
+    # checked before any secret read.
+    source = contract.load_single_version(source_root, version)
+    binding = bind_single_version(environ, source, version)
+
+    child_env = build_child_env(environ)
+    child_env.update(HOME=str(HOSTED_RUNNER_HOME), TMPDIR=str(HOSTED_RUNNER_TEMP), LC_ALL="C")
+    runner = Runner(logger, child_env)
+    verify_single_source_executables(runner, source_root)
+
+    secrets_env = validate_env(environ)
+    for name in contract.SECRET_ENV:
+        logger.register(secrets_env[name])
+
+    prior_default: str | None = None
+    keychain: SigningKeychain | None = None
+    documents: dict[str, dict] = {}
+    staging: Path | None = None
+    staging_stat: os.stat_result | None = None
+    scratch.mkdir(mode=0o700, parents=False)
+
+    try:
+        try:
+            staging = Path(tempfile.mkdtemp(prefix=".alloto-seal-", dir=out.parent))
+            staging_stat = staging.lstat()
+            runner.base_env["TMPDIR"] = str(scratch)
+            certificate = scratch / "certificate.p12"
+            private_key = scratch / "notary-key.p8"
+            _write_secret(certificate, decode_certificate(secrets_env["APPLE_CERTIFICATE"]))
+            _write_secret(private_key, decode_private_key(secrets_env["APPLE_API_KEY_P8"]))
+
+            prior_default = read_default_keychain(runner)
+            keychain = SigningKeychain(
+                directory=scratch / "keychain",
+                path=scratch / "keychain" / "signing.keychain-db",
+                password=secrets.token_urlsafe(32),
+            )
+            logger.register(keychain.password)
+            keychain.create(runner, certificate, secrets_env["APPLE_CERTIFICATE_PASSWORD"])
+
+            identity = discover_identity(runner, keychain.path)
+            subject = discover_subject(runner, keychain.path, identity)
+            # Register every sensitive identity token with the in-memory scrubber
+            # first. Single-version mode emits no raw add-mask/certificate values.
+            for token in sensitive_tokens(identity, subject):
+                logger.register(token)
+            logger.info("resolved exactly one Developer ID Application identity "
+                        "(redacted in memory)")
+
+            key_id = secrets_env["APPLE_API_KEY_ID"]
+            issuer = secrets_env["APPLE_API_ISSUER"]
+            notarize_zip_root = scratch / "notarize"
+            notarize_zip_root.mkdir(mode=0o700)
+            dmg_stage_root = scratch / "dmg"
+            dmg_stage_root.mkdir(mode=0o700)
+
+            signed_apps: dict[str, Path] = {}
+            for arch in contract.SINGLE_TARGETS:
+                arch_out = staging / arch
+                arch_out.mkdir(mode=0o700)
+                signed_app = arch_out / contract.SINGLE_APP_NAME
+                runner.run([DITTO, str(source_root / arch / contract.SINGLE_APP_NAME),
+                            str(signed_app)], label=f"ditto {arch} app")
+                sign_app(runner, identity, keychain.path, signed_app)
+                app_zip = notarize_zip_root / f"{arch}.zip"
+                runner.run([DITTO, "-c", "-k", "--keepParent", str(signed_app), str(app_zip)],
+                           label=f"ditto {arch} app zip")
+                notarize(runner, app_zip, private_key, key_id, issuer)
+                staple(runner, signed_app)
+                signed_apps[arch] = signed_app
+
+            for arch in contract.SINGLE_TARGETS:
+                arch_tag = contract.ARCH_TAG[arch]
+                arch_out = staging / arch
+                signed_app = signed_apps[arch]
+                stage_root = dmg_stage_root / arch
+                stage_root.mkdir(mode=0o700)
+                dmg = arch_out / f"Alloto_{version}_{arch_tag}.dmg"
+                repack_dmg(runner, signed_app, stage_root, dmg)
+                sign_dmg(runner, identity, keychain.path, dmg)
+                notarize(runner, dmg, private_key, key_id, issuer)
+                staple(runner, dmg)
+
+                tarball = arch_out / f"Alloto_{version}_{arch_tag}.app.tar.gz"
+                repack_tarball(runner, signed_app, tarball)
+                record = source["targets"][arch]["manifest"]
+                documents[arch] = {
+                    "schema": contract.SINGLE_SEALED_SCHEMA,
+                    "kind": contract.SINGLE_SEALED_KIND,
+                    "version": version,
+                    "arch": arch,
+                    "source_manifest_sha256": source["targets"][arch]["sha256"],
+                    "source": {
+                        "repository": source["repository"],
+                        "ref": source["ref"],
+                        "sha": source["sha"],
+                        "run": {
+                            "id": record["run"]["id"],
+                            "attempt": record["run"]["attempt"],
+                            "arch": record["run"]["arch"],
+                        },
+                        "producer": {
+                            "hosted": record["producer"]["hosted"],
+                            "native": record["producer"]["native"],
+                            "arch": record["producer"]["arch"],
+                        },
+                    },
+                    "provenance": {
+                        "runner_environment": HOSTED_ENVIRONMENT,
+                        "runner_arch": hosted["runner_arch"],
+                        "native_arch": hosted["arch"],
+                        **binding,
+                    },
+                    "identity_masked": True,
+                    "app_notarized_and_stapled": True,
+                    "app_executable_sha256": contract.digest_file(
+                        signed_app / "Contents" / "MacOS" / contract.EXECUTABLE_NAME),
+                    "dmg": dmg.name,
+                    "dmg_bytes": dmg.stat().st_size,
+                    "dmg_sha256": contract.digest_file(dmg),
+                    "archive": tarball.name,
+                    "archive_bytes": tarball.stat().st_size,
+                    "archive_sha256": contract.digest_file(tarball),
+                    "non_claims": [
+                        "The signed artifacts and this manifest are local scratch only; "
+                        "nothing was uploaded or released.",
+                        "No built binary was installed, launched, mounted, or executed.",
+                        "Gatekeeper/TCC were not modified; code/data separation is unchanged.",
+                        "This sealer proves its own hosted runner architecture; each "
+                        "target rests on its own recorded hosted producer attempt.",
+                        "Probes are not part of the single-version handoff.",
+                    ],
+                }
+        finally:
+            problems = _cleanup_sealing(runner, keychain, prior_default, scratch,
+                                        strict_scratch=True)
+            for problem in problems:
+                logger.info(f"cleanup: {problem}")
+
+        # Cleanup is confirmed before either manifest or the final path exists.
+        if problems:
+            raise contract.GuardError(
+                "sealing cleanup was not verified: " + "; ".join(problems))
+        if set(documents) != set(contract.SINGLE_TARGETS):
+            raise contract.GuardError("sealing did not produce both target documents")
+        for arch in contract.SINGLE_TARGETS:
+            _write_sealed_manifest(staging / arch, documents[arch])
+        # One rename publishes both targets; --out never existed before this.
+        _publish_single(staging, staging_stat, out)
+    except BaseException:
+        if staging is not None:
+            _discard_single_staging(staging, staging_stat)
+        raise
+    return documents
+
+
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
@@ -994,6 +1296,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, help="new directory for signed artifacts")
     parser.add_argument("--scratch", type=Path,
                         help="new private scratch directory (strict RUNNER_TEMP descendant on GitHub)")
+    parser.add_argument("--single-version", metavar="VERSION",
+                        help="opt-in single-version mode: seal DIR/{arm64,x86_64} "
+                             "for one reviewed VERSION (requires --execute)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan", action="store_true",
                       help="print the masked plan and touch nothing")
@@ -1006,7 +1311,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    single_logger: Logger | None = None
     try:
+        if args.single_version is not None:
+            if not args.execute:
+                raise contract.GuardError(
+                    "--single-version is an --execute-only mode")
+            if args.out is None or args.scratch is None:
+                raise contract.GuardError("--single-version --execute requires --out and --scratch")
+            single_logger = Logger()
+            documents = execute_single(args.single_version, args.source, args.out,
+                                       args.scratch, single_logger)
+            summary = json.dumps({
+                "version": args.single_version,
+                "targets": sorted(documents),
+                "sealed_manifests": [
+                    str(args.out / arch / "sealed-manifest.json") for arch in documents
+                ],
+            }, indent=2, sort_keys=True)
+            # The in-memory scrubber also covers the summary, never a raw value.
+            print(single_logger.sanitize(summary))
+            return 0
         if args.verify_source:
             print_source_summary(contract.load_source(args.source))
             return 0
@@ -1028,10 +1353,20 @@ def main(argv: list[str] | None = None) -> int:
         }, indent=2, sort_keys=True))
         return 0
     except contract.PendingHandoff as exc:
-        print(f"PENDING: {exc}", file=sys.stderr)
+        message = single_logger.sanitize(str(exc)) if single_logger else str(exc)
+        print(f"PENDING: {message}", file=sys.stderr)
         return 3
     except contract.GuardError as exc:
-        print(f"FAIL: {exc}", file=sys.stderr)
+        message = single_logger.sanitize(str(exc)) if single_logger else str(exc)
+        print(f"FAIL: {message}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        if single_logger is None:
+            raise
+        # Raw exception text can contain unregistered path components or tool data.
+        reason = "a filesystem or OS error" if isinstance(exc, OSError) else "an unexpected error"
+        print(single_logger.sanitize(f"FAIL: single-version sealing encountered {reason}"),
+              file=sys.stderr)
         return 2
 
 

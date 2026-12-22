@@ -1,10 +1,11 @@
-//! The file store must be explicitly unavailable outside macOS.
+//! The file store must be explicitly unavailable outside macOS and Windows.
 //!
-//! Windows replacement and inherited ACLs have not been tested, so the store
-//! must refuse every operation instead of exposing a write path that only
-//! looks atomic. This test runs only where that contract applies.
+//! The two supported platforms have durable stores with their own platform
+//! checks. Every other target must refuse every operation instead of exposing
+//! a write path that only looks atomic. This test runs only where that
+//! contract applies.
 
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", target_os = "windows")))]
 
 use std::fs;
 use std::path::PathBuf;

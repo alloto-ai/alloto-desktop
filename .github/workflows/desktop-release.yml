@@ -1,0 +1,1323 @@
+# Formal tag-only desktop release, with a manual main-only rehearsal.
+#
+# Formal trigger: push of a stable `v<semver>` tag. The workflow peels the tag,
+# proves it is on the fetched `origin/main` history (its peeled commit is an
+# ancestor of current `origin/main`) and is the dispatch commit, and proves the
+# tag version is exactly both `[workspace.package].version` and both
+# cargo-packager versions. There are no version overrides.
+#
+# Manual trigger: `workflow_dispatch` from main only. It uses the same four
+# native builders and the same protected `macos-signing` sealer, then verifies
+# both signed macOS DMGs and both Windows installers, runs the existing #116
+# offline rehearsal (`--downloads-out` then `--downloads-check`), and uploads no
+# signed artifact at all. It never uses the `release` environment or any
+# publish secret.
+#
+# Four free hosted builders use the existing packaging scripts. Both macOS
+# targets are built on the true X64 `macos-15-intel` host: the ARM target is a
+# regular thin cross build with an explicitly installed `aarch64-apple-darwin`
+# target, and the Intel target remains the default host build. The Windows jobs
+# stay on windows-2022 (x64) and windows-11-arm (ARM64). Their unsigned source
+# artifacts are retained for the same run only. This workflow adds no packaging,
+# signing, updater, or publisher logic of its own; the sibling
+# `prepare-source.py --single-version`, `seal.py --single-version`, and
+# `publish-desktop.py` own those contracts.
+#
+# A separate manual-main-only `macos-arm-smoke` job depends on the native matrix.
+# The native ARM row also uploads one rehearsal-only, unsigned DMG companion;
+# optional staging, upload, and reporting run only if their time caps fit
+# with grace before the native deadline. The smoke stages the exact same
+# successful producer attempt's source slice and companion under
+# `target/packager/macos-arm-rehearsal/out` and runs
+# the existing `--mode ordinary` installed smoke on a true `macos-15` ARM64
+# host. It never rebuilds on ARM, never runs for a tag, and neither the sealer
+# nor the publisher depends on it. The smoke runs on a disposable hosted ARM64
+# runner with no user personal configs or credentials provisioned and no signing
+# secret injected. The regular app's macOS default remember-Key path may
+# noninteractively query the runner-local Keychain; this lane makes no absolute
+# no-Keychain or no-local-preferences claim.
+#
+# Artifact resolution is by successful producer attempt from this same run. A
+# rerun of one failed job reuses an earlier successful attempt for every other
+# target; the consumer's own `github.run_attempt` is never substituted. Missing,
+# stale, or digest-mismatched bytes fail closed before any secret is read.
+#
+# The only job that receives R2/publish secrets is the formal-only macOS
+# `release` environment job. It verifies the four installers again before it
+# references any secret. The sealer receives only the five Apple secrets, scoped
+# to the one sealing step, and removes temporary signed files with a trap on
+# every path.
+
+name: desktop-release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RELEASE_REPOSITORY: alloto-ai/alloto-desktop
+
+# One release at a time: GitHub serializes the group, and a running release is
+# never cancelled.
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: release preflight
+    if: >-
+      github.repository == 'alloto-ai/alloto-desktop' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.context.outputs.version }}
+      tag: ${{ steps.context.outputs.tag }}
+      ref: ${{ steps.context.outputs.ref }}
+      sha: ${{ steps.context.outputs.sha }}
+      is_release: ${{ steps.context.outputs.is_release }}
+      arm_preflight_epoch: ${{ steps.context.outputs.arm_preflight_epoch }}
+    steps:
+      - name: Check out the exact dispatch commit and full tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Peel the tag, prove origin/main, and prove every version
+        id: context
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+
+          [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] || fail "the release preflight needs a github-hosted runner"
+          [ "$REPOSITORY" = "alloto-ai/alloto-desktop" ] || fail "unexpected repository: $REPOSITORY"
+          case "$WORKFLOW_REF" in
+            "alloto-ai/alloto-desktop/.github/workflows/desktop-release.yml@"*) ;;
+            *) fail "unexpected workflow ref: $WORKFLOW_REF" ;;
+          esac
+
+          case "$EVENT_NAME" in
+            push)
+              case "$REF" in
+                refs/tags/v*) ;;
+                *) fail "a push release must be a v* tag, got $REF" ;;
+              esac
+              TAG="${REF#refs/tags/}"
+              IS_RELEASE=true
+              git fetch --force --tags origin
+              git fetch --force origin main
+              PEELED="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+              ORIGIN_MAIN="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+              git merge-base --is-ancestor "$PEELED" "$ORIGIN_MAIN" ||
+                fail "peeled tag $TAG is not on the current origin/main history"
+              [ "$PEELED" = "$SHA" ] ||
+                fail "the checked-out commit is not the peeled tag commit"
+              ;;
+            workflow_dispatch)
+              [ "$REF" = "refs/heads/main" ] || fail "manual rehearsal must run from refs/heads/main"
+              [ "$WORKFLOW_REF" = "alloto-ai/alloto-desktop/.github/workflows/desktop-release.yml@refs/heads/main" ] ||
+                fail "manual rehearsal must use the exact main workflow ref"
+              TAG=""
+              IS_RELEASE=false
+              git fetch --force origin main
+              ORIGIN_MAIN="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+              [ "$SHA" = "$ORIGIN_MAIN" ] ||
+                fail "manual rehearsal must dispatch the exact current origin/main commit"
+              ;;
+            *)
+              fail "unsupported event: $EVENT_NAME"
+              ;;
+          esac
+
+          [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$SHA" ] ||
+            fail "checked-out HEAD is not the dispatch commit"
+          [ -z "$(git status --porcelain)" ] || fail "the checked-out tree is dirty"
+
+          VERSION="$(python3 - <<'PY'
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          def load(path):
+              with Path(path).open("rb") as stream:
+                  return tomllib.load(stream)
+
+          workspace = load("Cargo.toml")
+          version = workspace.get("workspace", {}).get("package", {}).get("version")
+          if not isinstance(version, str):
+              sys.exit("Cargo.toml has no workspace.package.version")
+          for platform in ("macos", "windows"):
+              config = load(f"packaging/{platform}/Packager.toml")
+              if config.get("version") != version:
+                  sys.exit(f"packaging/{platform}/Packager.toml version != {version}")
+          print(version)
+          PY
+          )"
+          [ -n "$VERSION" ] || fail "workspace version is empty"
+          python3 - "$VERSION" <<'PY'
+          import re
+          import sys
+
+          value = sys.argv[1]
+          if re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value) is None:
+              sys.exit(f"not a stable ASCII SemVer: {value!r}")
+          PY
+          if [ "$IS_RELEASE" = true ]; then
+            [ "$TAG" = "v$VERSION" ] ||
+              fail "the stable tag $TAG must be exactly v + workspace version $VERSION"
+          fi
+
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "ref=$REF"
+            echo "sha=$SHA"
+            echo "is_release=$IS_RELEASE"
+          } >> "$GITHUB_OUTPUT"
+          echo "release context version=$VERSION tag=${TAG:-manual} sha=$SHA"
+          # This precedes the start of the native job even on a partial rerun.
+          if [ "$IS_RELEASE" = false ] && stamp=$(/bin/date +%s); then
+            printf 'arm_preflight_epoch=%s\n' "$stamp" >> "$GITHUB_OUTPUT" || true
+          fi
+
+  native:
+    name: native (${{ matrix.target }})
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            target: macos-aarch64
+            package_target: macos-arm64
+            platform: macos
+            wire_arch: aarch64
+            package_arch: ""
+            signing_arch: arm64
+            package_target_arch: arm64
+            runner_os: macOS
+            runner_arch: X64
+          - os: macos-15-intel
+            target: macos-x86_64
+            package_target: macos-x64
+            platform: macos
+            wire_arch: x86_64
+            package_arch: ""
+            signing_arch: x86_64
+            package_source_only: true
+            runner_os: macOS
+            runner_arch: X64
+          - os: windows-2022
+            target: windows-x86_64
+            package_target: windows-x64
+            platform: windows
+            wire_arch: x86_64
+            package_arch: x64
+            signing_arch: ""
+            runner_os: Windows
+            runner_arch: X64
+          - os: windows-11-arm
+            target: windows-aarch64
+            package_target: windows-arm64
+            platform: windows
+            wire_arch: aarch64
+            package_arch: arm64
+            signing_arch: ""
+            runner_os: Windows
+            runner_arch: ARM64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Guard event, runner, and secret-free build
+        id: native_guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUNNER_OS_VALUE: ${{ runner.os }}
+          RUNNER_ARCH_VALUE: ${{ runner.arch }}
+          EXPECTED_OS: ${{ matrix.runner_os }}
+          EXPECTED_ARCH: ${{ matrix.runner_arch }}
+          IS_RELEASE: ${{ needs.preflight.outputs.is_release }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PREFLIGHT_SHA: ${{ needs.preflight.outputs.sha }}
+          TARGET: ${{ matrix.target }}
+          ARM_PREFLIGHT_EPOCH: ${{ needs.preflight.outputs.arm_preflight_epoch }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] || fail "native builds require github-hosted runners"
+          [ "$REPOSITORY" = "alloto-ai/alloto-desktop" ] || fail "unexpected repository"
+          [ "$RUNNER_OS_VALUE" = "$EXPECTED_OS" ] || fail "unexpected runner OS: $RUNNER_OS_VALUE"
+          [ "$RUNNER_ARCH_VALUE" = "$EXPECTED_ARCH" ] || fail "unexpected runner architecture: $RUNNER_ARCH_VALUE"
+          case "$WORKFLOW_REF" in
+            "alloto-ai/alloto-desktop/.github/workflows/desktop-release.yml@"*) ;;
+            *) fail "unexpected workflow ref: $WORKFLOW_REF" ;;
+          esac
+          case "$IS_RELEASE" in
+            true)
+              case "$REF" in refs/tags/v*) ;; *) fail "release build has a non-tag ref: $REF" ;; esac
+              ;;
+            false)
+              [ "$EVENT_NAME" = "workflow_dispatch" ] || fail "manual build must be workflow_dispatch"
+              [ "$REF" = "refs/heads/main" ] || fail "manual build must run from main"
+              ;;
+            *) fail "missing preflight release mode" ;;
+          esac
+          [ "$SHA" = "$PREFLIGHT_SHA" ] || fail "dispatch SHA drifted from preflight"
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8 \
+                      APPLE_API_KEY_ID APPLE_API_ISSUER R2_ACCESS_KEY_ID \
+                      R2_SECRET_ACCESS_KEY UPDATE_SIGNING_KEY \
+                      CARGO_PACKAGER_SIGN_PRIVATE_KEY CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD \
+                      CARGO_BUILD_TARGET; do
+            [ -z "${!name:-}" ] || fail "$name must not be present in a native build"
+          done
+          [ -n "$VERSION" ] || fail "the preflight version is empty"
+          # Use preflight rather than the first native step as the bound: it
+          # charges queue/setup time and cannot give a late-starting guard extra time.
+          if [ "$IS_RELEASE" = false ] && [ "$TARGET" = macos-aarch64 ]; then
+            if cutoff=$(python3 -B - "$ARM_PREFLIGHT_EPOCH" 2>/dev/null <<'PY'
+          import sys
+          import time
+
+          # On macOS this clock advances even during sleep and ignores wall-clock jumps.
+          monotonic_now = time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+          age = time.time() - int(sys.argv[1])
+          # 120 min minus 5+5+2 min for stage/upload/log and 8 min for clock skew and runner wrap-up.
+          budget = (120 - 5 - 5 - 2 - 8) * 60
+          if not 0 <= age < budget:
+              sys.exit(1)
+          print(int(monotonic_now + budget - age))
+          PY
+            ); then
+              printf 'arm_companion_cutoff=%s\n' "$cutoff" >> "$GITHUB_OUTPUT" || true
+            fi
+          fi
+
+      - name: Check out the exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Bind checkout to the preflight commit
+        shell: bash
+        env:
+          SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$SHA" ]
+          [ -z "$(git status --porcelain)" ]
+
+      - name: Read pinned Rust toolchain (Unix)
+        id: rust-toolchain-unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Read pinned Rust toolchain (Windows)
+        id: rust-toolchain-windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) { throw "rust-toolchain.toml has no pinned channel" }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$($match.Groups[1].Value)" -Encoding ascii
+
+      - name: Setup Rust (Unix)
+        if: runner.os != 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain-unix.outputs.channel }}
+
+      - name: Add the aarch64 target for the Intel ARM cross build
+        if: matrix.target == 'macos-aarch64'
+        shell: bash
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain-unix.outputs.channel }}
+        run: |
+          set -euo pipefail
+          [ -n "$RUST_TOOLCHAIN_CHANNEL" ] || {
+            echo "FAIL: the pinned Rust toolchain channel is empty" >&2
+            exit 1
+          }
+          rustup target add aarch64-apple-darwin --toolchain "$RUST_TOOLCHAIN_CHANNEL"
+
+      - name: Setup Rust (Windows, native rustup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain-windows.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) { throw "pinned Rust toolchain channel is empty" }
+          rustup toolchain install $channel --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed for $channel" }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) { throw "pinned Rust toolchain $channel is not usable" }
+
+      - name: Pin the macOS deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-release
+          save-if: false
+
+      - name: Setup Python for the guarded packaging scripts
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Static packaging contract (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/release/check-packaging-config.py
+
+      - name: Static packaging contract (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/release/check-packaging-config.py
+          if ($LASTEXITCODE -ne 0) { throw "packaging config contract failed" }
+
+      - name: Install pinned cargo-packager (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          set -euo pipefail
+          cargo install cargo-packager --version '=0.11.8' --locked
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned cargo-packager (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo install cargo-packager --version '=0.11.8' --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo install cargo-packager failed" }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:CARGO_HOME "bin")
+
+      - name: Build the guarded macOS package
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+          PACKAGE_TARGET_ARCH: ${{ matrix.package_target_arch }}
+          PACKAGE_SOURCE_ONLY: ${{ matrix.package_source_only }}
+        run: |
+          set -euo pipefail
+          if [ "${PACKAGE_SOURCE_ONLY:-}" = "true" ]; then
+            bash scripts/release/package-macos.sh --source-only
+          elif [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then
+            bash scripts/release/package-macos.sh --target-arch "$PACKAGE_TARGET_ARCH"
+          else
+            bash scripts/release/package-macos.sh
+          fi
+
+      - name: Build the guarded Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          $ErrorActionPreference = "Stop"
+          pwsh -NoProfile -File scripts/release/package-windows.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed" }
+
+      - name: Record observed payload bytes
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release/check-packaging-config.py \
+            --verify-payload "${{ matrix.package_target }}" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Record observed payload bytes (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/release/check-packaging-config.py `
+            --verify-payload "${{ matrix.package_target }}" `
+            --github-summary "$env:GITHUB_STEP_SUMMARY"
+          if ($LASTEXITCODE -ne 0) { throw "payload verification failed" }
+
+      - name: Prepare and pack this macOS source slice
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SIGNING_ARCH: ${{ matrix.signing_arch }}
+        run: |
+          set -euo pipefail
+          native_root="$RUNNER_TEMP/alloto-native"
+          test ! -e "$native_root"
+          mkdir -p "$native_root"
+          chmod 700 "$native_root"
+          attempt="$(python3 -B scripts/release/desktop-release-inputs.py find-attempt \
+            --repo "$GITHUB_WORKSPACE" --platform macos --version "$VERSION")"
+          slice="$RUNNER_TEMP/alloto-source-slice"
+          test ! -e "$slice"
+          python3 -B scripts/release/macos-signing/prepare-source.py \
+            --single-version "$VERSION" \
+            --app "$attempt/out/Alloto.app" \
+            --arch "$SIGNING_ARCH" \
+            --out "$slice"
+          python3 -B scripts/release/desktop-release-inputs.py pack-slice \
+            --root "$slice" \
+            --archive "$native_root/source-slice.tar" \
+            --meta-out "$native_root/slice.json" \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --signing-arch "$SIGNING_ARCH"
+
+      - name: Record this Windows installer's exact bytes
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WIRE_ARCH: ${{ matrix.wire_arch }}
+          PACKAGE_ARCH: ${{ matrix.package_arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nativeRoot = Join-Path $env:RUNNER_TEMP "alloto-native"
+          if (Test-Path -LiteralPath $nativeRoot) { throw "native staging root already exists" }
+          New-Item -ItemType Directory -Path $nativeRoot -Force | Out-Null
+          $attempt = (& python -B scripts/release/desktop-release-inputs.py find-attempt `
+            --repo $env:GITHUB_WORKSPACE --platform windows --version $env:VERSION).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "could not find the packaging attempt" }
+          $installer = Join-Path $attempt "out/alloto-desktop_$($env:VERSION)_$($env:PACKAGE_ARCH)-setup.exe"
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "expected Windows installer is missing: $installer"
+          }
+          $sevenZip = $null
+          $sevenZipCommand = Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($sevenZipCommand) { $sevenZip = $sevenZipCommand.Source }
+          if (-not $sevenZip) {
+            $candidates = @(
+              (Join-Path $env:ProgramFiles "7-Zip\7z.exe")
+            )
+            if (${env:ProgramFiles(x86)}) {
+              $candidates += (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe")
+            }
+            if ($env:LOCALAPPDATA) {
+              $candidates += (Join-Path $env:LOCALAPPDATA "Programs\7-Zip\7z.exe")
+            }
+            foreach ($candidate in $candidates) {
+              if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                $sevenZip = $candidate
+                break
+              }
+            }
+          }
+          if (-not $sevenZip -or -not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
+            throw "7-Zip is required to inspect the bundled alloto-desktop.exe architecture"
+          }
+          Copy-Item -LiteralPath $installer -Destination (Join-Path $nativeRoot (Split-Path -Leaf $installer))
+          & python -B scripts/release/desktop-release-inputs.py windows-input `
+            --installer $installer `
+            --version $env:VERSION `
+            --ref $env:REF `
+            --sha $env:SHA `
+            --run-id $env:RUN_ID `
+            --run-attempt $env:RUN_ATTEMPT `
+            --arch $env:WIRE_ARCH `
+            --seven-zip $sevenZip `
+            --out (Join-Path $nativeRoot "windows-input.json")
+          if ($LASTEXITCODE -ne 0) { throw "Windows installer input failed" }
+
+      - name: Upload the unsigned native attempt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-native-${{ matrix.target }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/alloto-native/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Stage the rehearsal-only unsigned ARM DMG companion
+        id: companion
+        if: github.event_name == 'workflow_dispatch' && matrix.target == 'macos-aarch64'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ARM_COMPANION_CUTOFF: ${{ steps.native_guard.outputs.arm_companion_cutoff }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ARM_COMPANION_CUTOFF" ] || ! python3 -B -c \
+            'import sys, time; sys.exit(time.clock_gettime(time.CLOCK_MONOTONIC_RAW) >= int(sys.argv[1]))' \
+            "$ARM_COMPANION_CUTOFF"; then
+            echo '::notice::Skipping the optional ARM DMG companion: insufficient or unverified time before the native job deadline'
+            exit 0
+          fi
+          echo 'admitted=true' >> "$GITHUB_OUTPUT"
+          attempt="$(python3 -B scripts/release/desktop-release-inputs.py find-attempt \
+            --repo "$GITHUB_WORKSPACE" --platform macos --version "$VERSION")"
+          companion="$RUNNER_TEMP/alloto-dmg-companion"
+          test ! -e "$companion"
+          mkdir -m 700 "$companion"
+          dmg="$attempt/out/Alloto_${VERSION}_aarch64.dmg"
+          python3 -B scripts/release/desktop-release-inputs.py record-dmg \
+            --dmg "$dmg" \
+            --app "$attempt/out/Alloto.app" \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --producer-arch x86_64 \
+            --out "$companion/companion.json"
+          cp "$dmg" "$companion/"
+          chmod 600 "$companion/Alloto_${VERSION}_aarch64.dmg" "$companion/companion.json"
+
+      - name: Upload the rehearsal-only unsigned ARM DMG companion
+        id: companion_upload
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          matrix.target == 'macos-aarch64' &&
+          steps.companion.outputs.admitted == 'true' &&
+          steps.companion.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-rehearsal-dmg-macos-aarch64-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/alloto-dmg-companion/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Record the companion nonblocking scope
+        if: >-
+          !cancelled() && github.event_name == 'workflow_dispatch' &&
+          matrix.target == 'macos-aarch64' && steps.companion.outputs.admitted == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          COMPANION_OUTCOME: ${{ steps.companion.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.companion_upload.outcome }}
+        run: |
+          {
+            echo "### Rehearsal-only ARM DMG companion"
+            echo ""
+            echo "- manual-main only; never produced for a formal tag"
+            echo "- unsigned bytes only; the sealer and publisher do not consume or depend on it"
+            echo "- staging outcome: ${COMPANION_OUTCOME:-unknown}; upload outcome: ${UPLOAD_OUTCOME:-unknown}"
+            echo "- a failure here never gates signing or publication"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record this native attempt
+        if: always()
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OUTCOME: ${{ job.status }}
+        run: |
+          {
+            echo "### Native release build: $TARGET"
+            echo ""
+            echo "- outcome: $OUTCOME"
+            echo "- unsigned source attempt only; no signing, upload of signed bytes, or publication here"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  macos-arm-smoke:
+    name: installed ARM64 window rehearsal (macos-15)
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      needs.preflight.outputs.is_release == 'false'
+    needs:
+      - preflight
+      - native
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Guard manual main, ARM64 host, and no signing secrets
+        id: guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUNNER_OS_VALUE: ${{ runner.os }}
+          RUNNER_ARCH_VALUE: ${{ runner.arch }}
+          IS_RELEASE: ${{ needs.preflight.outputs.is_release }}
+          PREFLIGHT_SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] || fail "the ARM window rehearsal needs a github-hosted runner"
+          [ "$RUNNER_OS_VALUE" = "macOS" ] || fail "the ARM window rehearsal requires macOS"
+          [ "$RUNNER_ARCH_VALUE" = "ARM64" ] || fail "the ARM window rehearsal requires an ARM64 hosted runner"
+          [ "$REPOSITORY" = "alloto-ai/alloto-desktop" ] || fail "unexpected repository"
+          [ "$EVENT_NAME" = "workflow_dispatch" ] || fail "the ARM window rehearsal never runs for a tag"
+          [ "$REF" = "refs/heads/main" ] || fail "the ARM window rehearsal is manual-main only"
+          [ "$WORKFLOW_REF" = "alloto-ai/alloto-desktop/.github/workflows/desktop-release.yml@refs/heads/main" ] ||
+            fail "the ARM window rehearsal must use the exact main workflow ref"
+          [ "$IS_RELEASE" = "false" ] || fail "the ARM window rehearsal is not a formal release stage"
+          [ "$SHA" = "$PREFLIGHT_SHA" ] || fail "dispatch SHA drifted from preflight"
+          for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY UPDATE_SIGNING_KEY \
+                      APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8 \
+                      APPLE_API_KEY_ID APPLE_API_ISSUER CARGO_PACKAGER_SIGN_PRIVATE_KEY \
+                      CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD; do
+            [ -z "${!name:-}" ] || fail "$name must not be present in the ARM window rehearsal"
+          done
+
+      - name: Check out the exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Bind checkout to the preflight commit
+        shell: bash
+        env:
+          SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$SHA" ]
+          [ -z "$(git status --porcelain)" ]
+
+      - name: Setup Python for the staging helper and smoke
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Stage the same-attempt ARM source slice and unsigned DMG companion
+        id: stage
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/desktop-release-inputs.py stage-arm-rehearsal \
+            --repo "$GITHUB_WORKSPACE" \
+            --download-root "$RUNNER_TEMP/alloto-arm-rehearsal-artifacts" \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID"
+
+      - name: Run the existing installed ordinary-window smoke
+        id: smoke
+        shell: bash
+        env:
+          SMOKE_SCREENSHOT: ${{ runner.temp }}/alloto-arm-window-rehearsal.png
+        run: |
+          set -euo pipefail
+          bash scripts/release/smoke-installed-macos.sh \
+            --mode ordinary \
+            --screenshot "$SMOKE_SCREENSHOT" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the unsigned rehearsal staging even on failure
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in \
+            "$GITHUB_WORKSPACE/target/packager/macos-arm-rehearsal" \
+            "$RUNNER_TEMP/alloto-arm-rehearsal-artifacts"; do
+            case "$path" in
+              "$GITHUB_WORKSPACE"/target/packager/macos-arm-rehearsal|"$RUNNER_TEMP"/alloto-arm-rehearsal-artifacts)
+                rm -rf -- "$path" ;;
+              *) echo "refusing to clean unexpected path: $path" >&2; exit 1 ;;
+            esac
+          done
+          rm -f -- "$RUNNER_TEMP/alloto-arm-window-rehearsal.png"
+
+      - name: Record the manual ARM window rehearsal scope
+        if: always()
+        env:
+          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          STAGE_OUTCOME: ${{ steps.stage.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          {
+            echo "### Manual ARM64 installed window rehearsal"
+            echo ""
+            if [ "$GUARD_OUTCOME" = "success" ] && [ "$STAGE_OUTCOME" = "success" ] && [ "$SMOKE_OUTCOME" = "success" ]; then
+              echo "- Observed: the exact same-attempt Intel-produced ARM source slice and unsigned DMG companion were staged, then the regular installed app was launched with zero arguments on the true hosted ARM64 runner. The existing smoke proved the installed executable digest chain and the exact-PID frontmost window around two window-only captures."
+            else
+              echo "- Not proven: the guard, same-attempt staging, or installed ordinary-window smoke did not pass. No installed launch, window, or success is claimed."
+            fi
+            echo "- Manual main-only; this job never runs for a formal tag."
+            echo "- No rebuild on ARM64, no signing, notarization, or approval change; no screenshot, log, or installer upload."
+            echo "- Disposable hosted ARM64 runner: no user personal configs or credentials are provisioned and no signing secret is injected."
+            echo "- The macOS sealer and the publisher do not depend on this job; its failure cannot gate signing or publication."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  macos-seal:
+    name: seal, verify, and rehearse (macos-signing)
+    needs:
+      - preflight
+      - native
+    runs-on: macos-15-intel
+    environment: macos-signing
+    timeout-minutes: 180
+    steps:
+      - name: Guard release context before any secret
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUNNER_OS_VALUE: ${{ runner.os }}
+          RUNNER_ARCH_VALUE: ${{ runner.arch }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PREFLIGHT_SHA: ${{ needs.preflight.outputs.sha }}
+          IS_RELEASE: ${{ needs.preflight.outputs.is_release }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] || fail "the sealer requires a github-hosted runner"
+          [ "$RUNNER_OS_VALUE" = "macOS" ] || fail "the sealer requires macOS"
+          [ "$RUNNER_ARCH_VALUE" = "X64" ] || fail "the sealer requires an X64 hosted runner"
+          [ "$REPOSITORY" = "alloto-ai/alloto-desktop" ] || fail "unexpected repository"
+          case "$WORKFLOW_REF" in
+            "alloto-ai/alloto-desktop/.github/workflows/desktop-release.yml@"*) ;;
+            *) fail "unexpected workflow ref" ;;
+          esac
+          case "$IS_RELEASE" in
+            true)
+              case "$REF" in refs/tags/v*) ;; *) fail "release sealer requires a tag ref" ;; esac
+              ;;
+            false)
+              [ "$EVENT_NAME" = "workflow_dispatch" ] || fail "manual sealer requires workflow_dispatch"
+              [ "$REF" = "refs/heads/main" ] || fail "manual sealer requires main"
+              ;;
+            *) fail "missing preflight release mode" ;;
+          esac
+          [ "$SHA" = "$PREFLIGHT_SHA" ] || fail "dispatch SHA drifted from preflight"
+          [ -n "$VERSION" ] || fail "the release version is empty"
+          for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY UPDATE_SIGNING_KEY \
+                      APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8 \
+                      APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            [ -z "${!name:-}" ] || fail "$name must only be scoped to its one consuming step"
+          done
+
+      - name: Check out the exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Bind checkout to the preflight commit
+        shell: bash
+        env:
+          SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$SHA" ]
+          [ -z "$(git status --porcelain)" ]
+
+      - name: Setup Python for the signing tools
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download and select the highest successful producer attempt
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/desktop-release-inputs.py select \
+            --root "$RUNNER_TEMP/alloto-native-artifacts" \
+            --prefix desktop-native \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID" \
+            --out "$RUNNER_TEMP/alloto-native-selection.json"
+
+      - name: Assemble both macOS source slices and the Windows inputs
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/desktop-release-inputs.py materialize \
+            --selection "$RUNNER_TEMP/alloto-native-selection.json" \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID" \
+            --origin-main "$SHA" \
+            --mac-out "$RUNNER_TEMP/alloto-source" \
+            --windows-out "$RUNNER_TEMP/alloto-windows"
+
+      - name: Seal both thin slices, verify, stage, and rehearse
+        id: seal
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          IS_RELEASE: ${{ needs.preflight.outputs.is_release }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          SOURCE="$RUNNER_TEMP/alloto-source"
+          WINDOWS="$RUNNER_TEMP/alloto-windows"
+          SEALED="$RUNNER_TEMP/alloto-sealed"
+          SCRATCH="$RUNNER_TEMP/alloto-signing-secrets"
+          STAGE="$RUNNER_TEMP/alloto-release-stage"
+          RECORDS="$RUNNER_TEMP/alloto-release-records"
+          cleanup() {
+            rm -rf -- "$SOURCE" "$WINDOWS" "$SEALED" "$SCRATCH"
+            if [ "${IS_RELEASE:-false}" != "true" ]; then
+              rm -rf -- "$STAGE" "$RECORDS"
+            fi
+          }
+          trap cleanup EXIT
+
+          python3 -B scripts/release/macos-signing/seal.py \
+            --single-version "$VERSION" \
+            --source "$SOURCE" \
+            --out "$SEALED" \
+            --scratch "$SCRATCH" \
+            --execute
+
+          for arch in arm64 x86_64; do
+            dmg="$(python3 - "$SEALED/$arch/sealed-manifest.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          print(record["dmg"])
+          PY
+            )"
+            test -n "$dmg"
+            python3 -B scripts/release/macos-signing/verify.py \
+              --app "$SEALED/$arch/Alloto.app" \
+              --dmg "$SEALED/$arch/$dmg" | tee "$RUNNER_TEMP/alloto-verify-$arch.json"
+          done
+
+          python3 -B scripts/release/desktop-release-inputs.py build-stage \
+            --sealed "$SEALED" \
+            --windows "$WINDOWS" \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID" \
+            --source "$SOURCE" \
+            --selection "$RUNNER_TEMP/alloto-native-selection.json" \
+            --out "$STAGE" \
+            --records-out "$RECORDS"
+
+          if [ "$IS_RELEASE" != "true" ]; then
+            python3 -B scripts/release/desktop-release-inputs.py write-rehearsal-plan \
+              --stage "$STAGE" \
+              --manifest "$RECORDS/stage-manifest.json" \
+              --version "$VERSION" \
+              --ref "$REF" \
+              --sha "$SHA" \
+              --run-id "$RUN_ID" \
+              --published-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --out "$RUNNER_TEMP/alloto-rehearsal-plan.json"
+            python3 -B scripts/release/rehearse-release.py \
+              --plan "$RUNNER_TEMP/alloto-rehearsal-plan.json" \
+              --downloads-out "$RUNNER_TEMP/alloto-downloads.json"
+            python3 -B scripts/release/rehearse-release.py \
+              --plan "$RUNNER_TEMP/alloto-rehearsal-plan.json" \
+              --downloads-check "$RUNNER_TEMP/alloto-downloads.json"
+          fi
+
+          cleanup
+          trap - EXIT
+
+      - name: Transfer only the verified signed installers for a formal tag
+        if: needs.preflight.outputs.is_release == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-release-stage-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/alloto-release-stage
+            ${{ runner.temp }}/alloto-release-records
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove every temporary signed file even on failure
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in \
+            "$RUNNER_TEMP/alloto-source" \
+            "$RUNNER_TEMP/alloto-windows" \
+            "$RUNNER_TEMP/alloto-sealed" \
+            "$RUNNER_TEMP/alloto-signing-secrets" \
+            "$RUNNER_TEMP/alloto-release-stage" \
+            "$RUNNER_TEMP/alloto-release-records"; do
+            case "$path" in
+              "$RUNNER_TEMP"/alloto-*) rm -rf -- "$path" ;;
+              *) echo "refusing to clean unexpected path: $path" >&2; exit 1 ;;
+            esac
+          done
+
+      - name: Record the seal and rehearsal scope
+        if: always()
+        env:
+          SEAL_OUTCOME: ${{ steps.seal.outcome }}
+          IS_RELEASE: ${{ needs.preflight.outputs.is_release }}
+        run: |
+          {
+            echo "### macOS seal and rehearsal"
+            echo ""
+            echo "- seal/verify/stage outcome: ${SEAL_OUTCOME:-unknown}"
+            echo "- release mode: ${IS_RELEASE:-unknown}"
+            if [ "${IS_RELEASE:-}" = "true" ]; then
+              echo "- verified signed installers transferred as a one-day artifact"
+              echo "- not claimed: publication, R2 upload, tag creation, or release"
+            else
+              echo "- manual rehearsal only: no signed artifact was uploaded"
+              echo "- #116 rehearsal ran with --downloads-out and --downloads-check"
+              echo "- temporary signed bytes were removed by trap and by the always cleanup step"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: publish verified installers (release)
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/') &&
+      needs.preflight.outputs.is_release == 'true'
+    needs:
+      - preflight
+      - native
+      - macos-seal
+    runs-on: macos-15-intel
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 60
+    steps:
+      - name: Guard tag, origin/main, and the four-installer stage before any secret
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          PREFLIGHT_SHA: ${{ needs.preflight.outputs.sha }}
+          PREFLIGHT_REF: ${{ needs.preflight.outputs.ref }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          IS_RELEASE: ${{ needs.preflight.outputs.is_release }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] || fail "publish requires a github-hosted runner"
+          [ "$REPOSITORY" = "alloto-ai/alloto-desktop" ] || fail "unexpected repository"
+          [ "$EVENT_NAME" = "push" ] || fail "publish is formal-tag only"
+          [ "$IS_RELEASE" = "true" ] || fail "publish requires the formal tag preflight"
+          [ "$REF" = "$PREFLIGHT_REF" ] || fail "publish ref drifted from preflight"
+          [ "$SHA" = "$PREFLIGHT_SHA" ] || fail "publish SHA drifted from preflight"
+          [ "$TAG" = "v$VERSION" ] || fail "publish tag does not match the release version"
+          [ "$WORKFLOW_REF" = "alloto-ai/alloto-desktop/.github/workflows/desktop-release.yml@$REF" ] ||
+            fail "publish must use the exact tag workflow ref"
+
+      - name: Check out the exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Fetch and re-prove origin/main
+        shell: bash
+        env:
+          SHA: ${{ needs.preflight.outputs.sha }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          git fetch --force --tags origin
+          git fetch --force origin main
+          [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$SHA" ] ||
+            fail "publish HEAD is not the preflight commit"
+          PEELED="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          [ "$PEELED" = "$SHA" ] ||
+            fail "the remote tag does not peel to the preflight commit"
+          ORIGIN_MAIN="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+          git merge-base --is-ancestor "$PEELED" "$ORIGIN_MAIN" ||
+            fail "the tag commit is not on the current origin/main history"
+          [ -z "$(git status --porcelain)" ] ||
+            fail "the publish working tree is dirty"
+
+      - name: Download, select, and verify the four verified installers
+        id: stage
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/desktop-release-inputs.py select \
+            --root "$RUNNER_TEMP/alloto-stage-artifacts" \
+            --prefix desktop-release-stage \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID" \
+            --out "$RUNNER_TEMP/alloto-stage-selection.json"
+          artifact="$(python3 - "$RUNNER_TEMP/alloto-stage-selection.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          print(record["targets"]["stage"]["dir"])
+          PY
+          )"
+          test -n "$artifact"
+          python3 -B scripts/release/desktop-release-inputs.py verify-stage \
+            --artifact "$artifact" \
+            --version "$VERSION" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "stage=$artifact/alloto-release-stage" >> "$GITHUB_OUTPUT"
+
+      - name: Detect the update signing key
+        id: key
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -n "$UPDATE_SIGNING_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "No update signing key is configured; the publisher will publish downloads only."
+          fi
+
+      - name: Read pinned Rust toolchain
+        id: rust
+        if: steps.key.outputs.present == 'true'
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust for the optional update signer
+        if: steps.key.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+
+      - name: Build the existing update signer only when a key is present
+        if: steps.key.outputs.present == 'true'
+        id: signer
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          signer_root="$(umask 077; mktemp -d "$RUNNER_TEMP/alloto-update-signer.XXXXXX")"
+          [ -d "$signer_root" ] && [ ! -L "$signer_root" ] ||
+            fail "the signer target root is not a private directory"
+          [ "$(stat -f '%u' "$signer_root")" = "$(id -u)" ] ||
+            fail "the signer target root is not owned by the runner user"
+          [ "$(stat -f '%Lp' "$signer_root")" = "700" ] ||
+            fail "the signer target root is not 0700"
+          complete=false
+          cleanup_failed() {
+            if [ "$complete" != "true" ]; then
+              rm -rf -- "$signer_root"
+            fi
+          }
+          trap cleanup_failed EXIT
+          # crates/alloto-updater is its own workspace and declares no features.
+          cargo build --locked \
+            --manifest-path crates/alloto-updater/Cargo.toml \
+            --bin alloto-update-sign \
+            --target-dir "$signer_root/target"
+          signer="$signer_root/target/debug/alloto-update-sign"
+          test -x "$signer"
+          echo "signer=$signer" >> "$GITHUB_OUTPUT"
+          echo "signer_root=$signer_root" >> "$GITHUB_OUTPUT"
+          complete=true
+
+      - name: Publish the four verified installers
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          STAGE: ${{ steps.stage.outputs.stage }}
+          KEY_PRESENT: ${{ steps.key.outputs.present }}
+          SIGNER: ${{ steps.signer.outputs.signer }}
+          SIGNER_ROOT: ${{ steps.signer.outputs.signer_root }}
+          UPDATE_SIGNING_KEY_MATERIAL: ${{ secrets.UPDATE_SIGNING_KEY }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          test -d "$STAGE/desktop"
+          key_root=""
+          key_file=""
+          signer_root=""
+          cleanup_key() {
+            if [ -n "$key_file" ]; then
+              rm -f -- "$key_file"
+            fi
+            if [ -n "$key_root" ]; then
+              case "$key_root" in
+                "$RUNNER_TEMP"/alloto-update-signing.*) rm -rf -- "$key_root" ;;
+              esac
+            fi
+            if [ -n "$signer_root" ]; then
+              case "$signer_root" in
+                "$RUNNER_TEMP"/alloto-update-signer.*) rm -rf -- "$signer_root" ;;
+              esac
+            fi
+          }
+          trap cleanup_key EXIT
+          args=(--stage "$STAGE" --tag "$TAG" --commit "$SHA")
+          if [ "$KEY_PRESENT" = "true" ]; then
+            test -n "$UPDATE_SIGNING_KEY_MATERIAL" ||
+              fail "the update signing key secret is empty"
+            signer_root="$SIGNER_ROOT"
+            case "$SIGNER_ROOT" in
+              "$RUNNER_TEMP"/alloto-update-signer.*) ;;
+              *) fail "the signer target root is not an owned temporary directory" ;;
+            esac
+            [ "$SIGNER" = "$SIGNER_ROOT/target/debug/alloto-update-sign" ] ||
+              fail "the signer path is not inside its owned target directory"
+            test -x "$SIGNER"
+            key_root="$(umask 077; mktemp -d "$RUNNER_TEMP/alloto-update-signing.XXXXXX")"
+            [ -d "$key_root" ] && [ ! -L "$key_root" ] ||
+              fail "the signing key directory is not a private directory"
+            [ "$(stat -f '%u' "$key_root")" = "$(id -u)" ] ||
+              fail "the signing key directory is not owned by the runner user"
+            [ "$(stat -f '%Lp' "$key_root")" = "700" ] ||
+              fail "the signing key directory is not 0700"
+            key_file="$key_root/key"
+            test ! -e "$key_file"
+            (umask 077; set -C; printf '%s\n' "$UPDATE_SIGNING_KEY_MATERIAL" > "$key_file")
+            unset UPDATE_SIGNING_KEY_MATERIAL
+            chmod 600 "$key_file"
+            [ "$(stat -f '%u' "$key_file")" = "$(id -u)" ] ||
+              fail "the signing key file is not owned by the runner user"
+            [ "$(stat -f '%Lp' "$key_file")" = "600" ] ||
+              fail "the signing key file is not 0600"
+            export UPDATE_SIGNING_KEY="$key_file"
+            args+=(--signer "$SIGNER")
+          fi
+          python3 -B scripts/release/publish-desktop.py "${args[@]}"
+          cleanup_key
+          trap - EXIT
+
+      - name: Record that publication ran only for this formal tag
+        if: always()
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          {
+            echo "### Desktop release publication"
+            echo ""
+            echo "- formal tag only: ${TAG:-unknown}"
+            echo "- the publish job is the only job given R2/publish secrets"
+            echo "- the four installers were verified before those secrets were referenced"
+            echo "- no tag, release, environment, secret, or DNS change is made by this workflow file"
+          } >> "$GITHUB_STEP_SUMMARY"
