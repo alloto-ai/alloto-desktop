@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use alloto_core::models as model_api;
 
 use super::contract::{
-    ApiKey, AvailableUpdate, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue,
-    KeyValidation, NetworkState, Report, Scope, Selection, StagedUpdate, Target,
-    UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
+    ApiKey, AvailableUpdate, Backup, Capabilities, Catalog, ClientId, ClientStatus,
+    ConfigureMethod, CoreApi, Issue, KeyValidation, NetworkState, OutcomeStatus, Report, Scope,
+    Selection, StagedUpdate, Target, TargetOutcome, UpdateAvailability, UpdateBackend, UpdateCheck,
+    UpdateProgress, ValidatedEndpoint,
 };
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 use super::credentials::{
@@ -110,6 +111,16 @@ pub enum UpdateStep {
     Restart,
 }
 
+/// The outcome of one explicit Settings restore, keyed to the exact backup
+/// that was selected. The list may already have refreshed by the time the
+/// message is painted, so the feedback carries its own copy of the reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupRestoreFeedback {
+    pub backup: Backup,
+    pub restored: bool,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsState {
     pub sync_new_models: bool,
@@ -120,6 +131,10 @@ pub struct SettingsState {
     pub update: UpdateState,
     pub last_sync: Option<String>,
     pub notice: Option<String>,
+    /// The latest exact-backup restore result. It is separate from `notice` so
+    /// a later sync/update message cannot hide a genuine restore or refresh
+    /// error.
+    pub restore: Option<BackupRestoreFeedback>,
 }
 
 impl Default for SettingsState {
@@ -133,6 +148,7 @@ impl Default for SettingsState {
             update: UpdateState::Idle,
             last_sync: None,
             notice: None,
+            restore: None,
         }
     }
 }
@@ -916,6 +932,13 @@ impl UiSession {
         }
     }
 
+    /// The latest exact-backup restore result. Kept separate from the sync and
+    /// update notice so a refresh error cannot replace a genuine restore error
+    /// (or the reverse).
+    pub fn settings_restore(&self) -> Option<&BackupRestoreFeedback> {
+        self.state.settings.restore.as_ref()
+    }
+
     /// An uncertain write is independent of sync progress or results.
     pub fn settings_preferences_warning(&self) -> Option<&'static str> {
         self.preferences_write_uncertain.then(|| {
@@ -1161,12 +1184,9 @@ impl UiSession {
 
     fn init_selection_from_status(&mut self) {
         self.state.selected.clear();
-        // The preview core is a fixed demonstration and may present every
-        // target. The real setup core only pre-selects targets it can actually
-        // write: one unsupported row in the batch makes the configure route
-        // reject every valid row. Unsupported installed clients stay listed and
-        // remain manually selectable.
-        let auto_only_supported = !self.capabilities().demo_token;
+        // Default selection and Select All use the same capability predicate as
+        // direct toggles and submission. Each core answers for its own exact
+        // client + scope; the UI keeps no second allowlist.
         for client in self
             .state
             .status
@@ -1179,11 +1199,100 @@ impl UiSession {
                     client: client.client,
                     scope: scope.clone(),
                 };
-                if auto_only_supported && !auto_setup_supported(&target) {
-                    continue;
+                if self.is_setup_supported(&target) {
+                    self.state.selected.insert(target);
                 }
-                self.state.selected.insert(target);
             }
+        }
+    }
+
+    /// Whether this exact installed client + scope may be selected and sent to
+    /// a write. The core owns the support policy; the contract's manual-steps
+    /// method is also never an automatic target.
+    pub fn is_setup_supported(&self, target: &Target) -> bool {
+        self.capabilities().configure
+            && self.status_for(target.client).is_some_and(|status| {
+                status.installed
+                    && status.method != ConfigureMethod::Steps
+                    && status.scopes.contains(&target.scope)
+            })
+            && self.core.setup_supported(target)
+    }
+
+    /// Whether any installed row has a WSL2 scope to explain.
+    pub fn has_wsl_scopes(&self) -> bool {
+        self.installed_clients().iter().any(|status| {
+            status
+                .scopes
+                .iter()
+                .any(|scope| matches!(scope, Scope::Wsl { .. }))
+        })
+    }
+
+    /// Whether any listed WSL2 scope is a real write target. The footer and
+    /// row notes use this to promise a write only when the same policy would
+    /// actually allow one.
+    pub fn wsl_setup_selectable(&self) -> bool {
+        self.installed_clients().iter().any(|status| {
+            status.scopes.iter().any(|scope| {
+                matches!(scope, Scope::Wsl { .. })
+                    && self.is_setup_supported(&Target {
+                        client: status.client,
+                        scope: scope.clone(),
+                    })
+            })
+        })
+    }
+
+    /// Whether the client row has at least one selectable scope. A row with
+    /// only unsupported/WSL/manual scopes must not mount a checkbox or toggle.
+    pub fn client_has_setup_supported(&self, client: ClientId) -> bool {
+        self.status_for(client).is_some_and(|status| {
+            status.scopes.iter().any(|scope| {
+                self.is_setup_supported(&Target {
+                    client,
+                    scope: scope.clone(),
+                })
+            })
+        })
+    }
+
+    /// The method badge for a client row after the live write capability is
+    /// applied. Cursor and Cline keep their manual-steps label; every other row
+    /// says "not supported yet" unless one of its scopes is selectable.
+    pub fn client_method(&self, status: &ClientStatus) -> ConfigureMethod {
+        if status.method == ConfigureMethod::Steps {
+            return ConfigureMethod::Steps;
+        }
+        if self.client_has_setup_supported(status.client) {
+            if status.method == ConfigureMethod::Unsupported {
+                super::contract::configure_method(status.client)
+            } else {
+                status.method
+            }
+        } else {
+            ConfigureMethod::Unsupported
+        }
+    }
+
+    /// The method badge for one scope row. The native row is represented by
+    /// [`Self::client_method`]; WSL rows use this exact scope.
+    pub fn scope_method(&self, status: &ClientStatus, scope: &Scope) -> ConfigureMethod {
+        if status.method == ConfigureMethod::Steps {
+            return ConfigureMethod::Steps;
+        }
+        let target = Target {
+            client: status.client,
+            scope: scope.clone(),
+        };
+        if self.is_setup_supported(&target) {
+            if status.method == ConfigureMethod::Unsupported {
+                super::contract::configure_method(status.client)
+            } else {
+                status.method
+            }
+        } else {
+            ConfigureMethod::Unsupported
         }
     }
 
@@ -1257,12 +1366,18 @@ impl UiSession {
             .map(|status| status.scopes.clone())
             .unwrap_or_default();
         for scope in scopes {
-            self.state.selected.insert(Target { client, scope });
+            let target = Target { client, scope };
+            if self.is_setup_supported(&target) {
+                self.state.selected.insert(target);
+            }
         }
     }
 
     pub fn toggle_scope(&mut self, target: Target) {
-        if !self.state.selected.remove(&target) {
+        if self.state.selected.remove(&target) {
+            return;
+        }
+        if self.is_setup_supported(&target) {
             self.state.selected.insert(target);
         }
     }
@@ -1344,6 +1459,12 @@ impl UiSession {
                 self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
                 return false;
             }
+            if let Some(report) = self.reject_stale_selection(&targets) {
+                self.state.results = Some(report);
+                self.state.screen = Screen::Results;
+                self.state.notice = None;
+                return true;
+            }
             let Some(mut report) = self.core.configure_validated(&key, &catalog, &targets) else {
                 self.state.notice = Some(self.copy().no_key_guidance().to_owned());
                 return false;
@@ -1364,7 +1485,7 @@ impl UiSession {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return false;
         }
-        let Some(catalog) = self.state.catalog.as_ref() else {
+        let Some(catalog) = self.state.catalog.clone() else {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return false;
         };
@@ -1377,11 +1498,17 @@ impl UiSession {
             self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
             return false;
         }
+        if let Some(report) = self.reject_stale_selection(&targets) {
+            self.state.results = Some(report);
+            self.state.screen = Screen::Results;
+            self.state.notice = None;
+            return true;
+        }
 
         // The ordinary launch never reaches this path because configure is
         // disabled. Preview/test cores ignore the key value.
         let key = ApiKey::new(super::mock::DEMO_TOKEN);
-        let mut report = self.core.configure(&key, catalog, &targets);
+        let mut report = self.core.configure(&key, &catalog, &targets);
         // One row per client + scope keeps the summary and the detail equal.
         report.dedupe_outcomes();
         self.observe_network(report.network);
@@ -1389,6 +1516,37 @@ impl UiSession {
         self.state.screen = Screen::Results;
         self.state.notice = None;
         true
+    }
+
+    /// A selection may become stale between a toggle and submit. Recheck every
+    /// target before any route is reached. If any target is no longer
+    /// supported, return a failed report for the whole batch without asking the
+    /// core to write the still-valid subset. The selection itself is left
+    /// intact so the user can clear or choose again.
+    fn reject_stale_selection(&mut self, targets: &[Target]) -> Option<Report> {
+        let stale: Vec<Target> = targets
+            .iter()
+            .filter(|target| !self.is_setup_supported(target))
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return None;
+        }
+        let mut report = self.core.status();
+        report.outcomes = stale
+            .into_iter()
+            .map(|target| TargetOutcome {
+                target,
+                status: OutcomeStatus::Failed,
+                issue: Some(Issue::new(super::contract::ErrorCode::UnsupportedReplace)),
+                backup: None,
+                note: None,
+                can_undo: false,
+            })
+            .collect();
+        report.issue = None;
+        self.observe_network(report.network);
+        Some(report)
     }
 
     pub fn open_steps(&mut self, client: ClientId) {
@@ -1420,24 +1578,19 @@ impl UiSession {
     }
 
     fn retry_target_inner(&mut self, target: Target) {
+        if let Some(report) = self.reject_stale_selection(std::slice::from_ref(&target)) {
+            self.apply_retry_report(report);
+            return;
+        }
         if let Some((key, catalog)) = self.verified_handoff() {
-            let Some(mut report) =
+            let Some(report) =
                 self.core
                     .configure_validated(&key, &catalog, std::slice::from_ref(&target))
             else {
                 self.state.notice = Some(self.copy().no_key_guidance().to_owned());
                 return;
             };
-            report.dedupe_outcomes();
-            self.observe_network(report.network);
-            let issue = report.issue.clone();
-            if let Some(results) = self.state.results.as_mut() {
-                results.replace_outcomes(report);
-            } else {
-                self.state.results = Some(report);
-            }
-            // A request-level failure keeps every existing row and is shown once.
-            self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
+            self.apply_retry_report(report);
             return;
         }
 
@@ -1454,7 +1607,13 @@ impl UiSession {
             return;
         }
         let key = ApiKey::new(super::mock::DEMO_TOKEN);
-        let mut report = self.core.configure(&key, catalog, &[target]);
+        let report = self.core.configure(&key, catalog, &[target]);
+        self.apply_retry_report(report);
+    }
+
+    /// Replace only the retried rows and keep a request-level failure in one
+    /// notice, as the existing retry contract requires.
+    fn apply_retry_report(&mut self, mut report: Report) {
         report.dedupe_outcomes();
         self.observe_network(report.network);
         let issue = report.issue.clone();
@@ -1463,12 +1622,18 @@ impl UiSession {
         } else {
             self.state.results = Some(report);
         }
-        // A request-level failure keeps every existing row and is shown once.
         self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
     }
 
     pub fn back_to_results(&mut self) {
-        self.state.screen = Screen::Results;
+        // Manual steps can be opened from Clients before any configure report
+        // exists. Finishing there must not land on an empty Results screen;
+        // only a real report makes the results route meaningful.
+        self.state.screen = if self.state.results.is_some() {
+            Screen::Results
+        } else {
+            Screen::Clients
+        };
         self.state.notice = None;
     }
 
@@ -1521,6 +1686,66 @@ impl UiSession {
         };
     }
 
+    /// Restore exactly the backup selected in Settings.
+    ///
+    /// Success is claimed only when the core reports that same target as
+    /// undone after its journaled terminal verification. The list and report
+    /// are then refreshed from the core; a restore error and a refresh error
+    /// are both kept in the keyed feedback rather than one replacing the other.
+    pub fn restore_backup(&mut self, backup: Backup) {
+        if !self.capabilities().undo {
+            self.state.settings.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
+            return;
+        }
+        if !self.begin_setup_request() {
+            return;
+        }
+        self.restore_backup_inner(backup);
+        self.finish_setup_request();
+    }
+
+    fn restore_backup_inner(&mut self, backup: Backup) {
+        let reference = backup.reference.clone();
+        let target = reference.target.clone();
+        let report = self.core.undo(Selection::for_backups([reference]));
+        self.observe_network(report.network);
+        let issue = report.issue.clone().or_else(|| {
+            report
+                .outcome_for(&target)
+                .and_then(|outcome| outcome.issue.clone())
+        });
+        let outcome = report.outcome_for(&target).cloned();
+        let restored = outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.status == super::contract::OutcomeStatus::Undone);
+        if let Some(results) = self.state.results.as_mut()
+            && let Some(outcome) =
+                outcome.filter(|outcome| outcome.status == super::contract::OutcomeStatus::Undone)
+        {
+            // A restore from Settings changes only the matching results row.
+            let mut replacement = report.clone();
+            replacement.outcomes = vec![outcome];
+            results.replace_outcomes(replacement);
+        }
+
+        self.refresh_status();
+        let refresh_issue = self.state.status.issue.clone();
+        let label = self.copy().backup_target_label(&target);
+        let mut message = match (issue, restored) {
+            (Some(issue), _) => self.copy().backup_restore_failed(&label, &issue),
+            (None, true) => self.copy().backup_restored(&label),
+            (None, false) => self.copy().backup_restore_nothing(&label),
+        };
+        if let Some(issue) = refresh_issue {
+            message = format!("{message} {}", self.copy().backup_refresh_failed(&issue));
+        }
+        self.state.settings.restore = Some(BackupRestoreFeedback {
+            backup,
+            restored,
+            message,
+        });
+    }
+
     pub fn undo_all(&mut self) {
         if !self.capabilities().undo {
             self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
@@ -1555,22 +1780,9 @@ impl UiSession {
         let status = self.core.status();
         self.observe_network(status.network);
         self.state.status = status;
-        let available: BTreeSet<Target> = self
-            .state
-            .status
-            .clients
-            .iter()
-            .filter(|client| client.installed)
-            .flat_map(|client| {
-                client.scopes.iter().map(move |scope| Target {
-                    client: client.client,
-                    scope: scope.clone(),
-                })
-            })
-            .collect();
         self.state.selected = previous
             .into_iter()
-            .filter(|target| available.contains(target))
+            .filter(|target| self.is_setup_supported(target))
             .collect();
     }
 
@@ -2468,7 +2680,24 @@ impl UiSession {
                 } else {
                     lines.push(copy.installed_heading().to_owned());
                     for status in self.installed_clients() {
-                        lines.push(copy.client_name(status.client).to_owned());
+                        lines.push(format!(
+                            "{} — {}",
+                            copy.client_name(status.client),
+                            copy.method_badge(self.client_method(status))
+                        ));
+                        for scope in status
+                            .scopes
+                            .iter()
+                            .filter(|scope| matches!(scope, Scope::Wsl { .. }))
+                        {
+                            let method = self.scope_method(status, scope);
+                            lines.push(format!(
+                                "{} — {}",
+                                copy.scope_label(scope),
+                                copy.method_badge(method)
+                            ));
+                            lines.push(copy.scope_note(scope, method).to_owned());
+                        }
                     }
                 }
                 if !self.state.show_uninstalled {
@@ -2493,6 +2722,9 @@ impl UiSession {
                     self.selected_target_count(),
                     self.installed_clients().len(),
                 ));
+                if self.has_wsl_scopes() {
+                    lines.push(copy.wsl_note(self.wsl_setup_selectable()).to_owned());
+                }
                 if self.selected_target_count() == 0 {
                     lines.push(copy.no_selection_guidance().to_owned());
                 }
@@ -2633,11 +2865,18 @@ impl UiSession {
                 } else {
                     for backup in &self.state.status.backups {
                         lines.push(format!(
-                            "{} · {}",
-                            backup.client.as_str(),
-                            backup.created_at
+                            "{} · {} · {}",
+                            self.copy().backup_target_label(&backup.reference.target),
+                            backup.created_at,
+                            backup.path
                         ));
                     }
+                }
+                if let Some(feedback) = &self.state.settings.restore {
+                    lines.push(feedback.message.clone());
+                }
+                if let Some(issue) = &self.state.status.issue {
+                    lines.push(self.copy().error(issue).combined());
                 }
                 lines.push(copy.retained_files_note().to_owned());
                 lines.push(copy.settings_language_heading().to_owned());
@@ -2659,29 +2898,23 @@ pub fn scope_chips(status: &ClientStatus) -> Vec<Scope> {
     status.scopes.clone()
 }
 
-/// Whether automatic setup selection may pre-select this target.
-///
-/// It reuses the setup core's exported support policy, so pre-selection cannot
-/// drift from the configure route: a native Claude Code or Codex target passes,
-/// while a WSL scope or an unimplemented client is rejected. The route applies
-/// the same predicate, and rejects the whole batch if any row fails.
-fn auto_setup_supported(target: &Target) -> bool {
-    target.scope.is_native()
-        && alloto_core::setup::Target::native(target.client.as_str())
-            .is_ok_and(|target| alloto_core::setup::supported(&target).is_ok())
-}
-
 /// The completion time recorded only after a verified model-list response.
 ///
 /// The UI keeps this in memory for the session; no preference or user file is
 /// written. UTC keeps the label independent of the host timezone without adding
 /// a date-formatting dependency.
 fn utc_now_label() -> String {
-    let seconds = std::time::SystemTime::now()
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let days = (seconds / 86_400) as i64;
+        .as_nanos();
+    utc_label_from_unix_nanos(nanos)
+}
+
+/// Format one record's Unix nanosecond timestamp in UTC for display.
+pub(crate) fn utc_label_from_unix_nanos(nanos: u128) -> String {
+    let seconds = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX);
     let day_seconds = seconds % 86_400;
     let (year, month, day) = civil_from_days(days);
     let hour = day_seconds / 3_600;

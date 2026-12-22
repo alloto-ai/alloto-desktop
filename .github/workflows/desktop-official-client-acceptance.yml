@@ -494,10 +494,13 @@ jobs:
           (allow file-read-metadata (literal "/System") (literal "/usr"))
           (allow process-exec (literal (param "EXEC")))
           (allow process-info* (target self))
+          ; libc getpagesize() reads the legacy HW_PAGESIZE MIB by number,
+          ; whose XNU name is hw.pagesize_compat rather than hw.pagesize.
           (allow sysctl-read (sysctl-name "hw.ncpu" "hw.activecpu" "hw.logicalcpu"
             "hw.logicalcpu_max" "hw.physicalcpu" "hw.physicalcpu_max" "hw.memsize"
-            "hw.pagesize" "hw.cachelinesize" "hw.machine" "hw.cputype" "hw.cpusubtype"
-            "kern.osrelease" "kern.osversion" "kern.ostype" "kern.osproductversion"))
+            "hw.pagesize" "hw.pagesize_compat" "hw.cachelinesize" "hw.machine"
+            "hw.cputype" "hw.cpusubtype" "kern.osrelease" "kern.osversion"
+            "kern.ostype" "kern.osproductversion"))
           (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
           (allow file-read* (subpath (param "STATE")) (literal (param "WORK"))
             (literal (param "READONLY")))
@@ -638,6 +641,7 @@ jobs:
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
+          #include <sys/sysctl.h>
           #include <unistd.h>
 
           static void deny(int result) {
@@ -659,6 +663,13 @@ jobs:
 
           int main(int argc, char **argv) {
               assert(argc == 9);
+              long page_size = sysconf(_SC_PAGESIZE);
+              assert(page_size > 0 && (page_size & (page_size - 1)) == 0);
+              int maxproc = 0;
+              size_t maxproc_size = sizeof maxproc;
+              errno = 0;
+              assert(sysctlbyname("kern.maxproc", &maxproc, &maxproc_size, NULL, 0) == -1);
+              assert(errno == EPERM || errno == EACCES);
               void *lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW);
               assert(lib);
               int (*check)(pid_t, const char *, int, ...) = dlsym(lib, "sandbox_check");
@@ -729,6 +740,9 @@ jobs:
           set -euo pipefail
           umask 077
           log="$ALLOTO_CLI_SMOKE_ROOT/c-proof.steps"
+          # The step exports CLIENT; bind the lower-case name used below
+          # before configure, or `set -u` aborts before the first client run.
+          client="$CLIENT"
           phase=proof_preflight
           trap 'printf "%s\t%d\n" "$phase" "$?" >>"$log"' ERR
           test "${GITHUB_ACTIONS:-}" = "true"
@@ -1279,7 +1293,8 @@ jobs:
           import sys
           from pathlib import Path
 
-          root = sys.argv[1]
+          root = Path(sys.argv[1]) if sys.argv[1] else None
+          errors = []
           for part, expected in (
               ("build", "compile_preflight compile compile_verify"),
               ("install", "install_preflight npm_view_version npm_view_tarball npm_install artifact_resolve install_verify"),
@@ -1291,19 +1306,45 @@ jobs:
               ("undo", "undo undo_verify"),
           ):
               recorded = {}
-              log = Path(root) / f"c-{part}.steps"
-              if root and log.is_file():
-                  for line in log.read_text(encoding="ascii").splitlines():
-                      name, code, *pid = line.split("\t")
-                      recorded[name] = int(code), int(pid[0]) if pid else "—"
+              log = root / f"c-{part}.steps" if root else None
+              if log is None or not log.is_file():
+                  errors.append(f"missing ledger: c-{part}.steps")
+                  lines = []
+              else:
+                  try:
+                      lines = log.read_text(encoding="ascii").splitlines()
+                  except (OSError, UnicodeDecodeError):
+                      errors.append(f"unreadable ledger: {log.name}")
+                      lines = []
+              for line in lines:
+                  fields = line.split("\t")
+                  if len(fields) not in (2, 3) or not fields[0]:
+                      errors.append(f"{log.name}: malformed ledger line")
+                      continue
+                  try:
+                      code = int(fields[1])
+                  except ValueError:
+                      errors.append(f"{log.name}: malformed exit code")
+                      continue
+                  recorded[fields[0]] = code, fields[2] if len(fields) == 3 and fields[2] else "—"
               for name in expected.split():
                   if name in recorded:
                       code, pid = recorded[name]
-                      outcome = "pass" if code == 0 and name + "_timeout" not in recorded else "fail"
+                      timed_out = name + "_timeout" in recorded
+                      outcome = "pass" if code == 0 and not timed_out else "fail"
+                      if code != 0:
+                          errors.append(f"{part}: {name} exited {code}")
+                      elif timed_out:
+                          errors.append(f"{part}: {name} timed out")
                   elif name.endswith("_timeout"):
                       continue
                   else:
                       outcome, code, pid = "not executed", "—", "—"
+                      errors.append(f"{part}: {name} was not executed")
                   print(f"| `{name}` | {outcome} | {code} | {pid} |")
+          for error in errors:
+              print(f"::error::outcome ledger: {error}")
+          if errors:
+              raise SystemExit(1)
           PY
           } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -21,7 +21,7 @@ use std::env;
 
 use alloto_credentials::{CredentialError, KeyIssue};
 
-use super::contract::{ClientId, ConfigureMethod, ErrorCode, Issue, Scope};
+use super::contract::{ClientId, ConfigureMethod, ErrorCode, Issue, Scope, Target};
 use super::credentials::{CredentialAvailability, KeyEntryStatus};
 use super::model::{ManualCopyUnavailable, Screen};
 
@@ -294,6 +294,7 @@ impl Copy {
             ConfigureMethod::AutomaticRestart => self.text("需重启", "Restart needed"),
             ConfigureMethod::Confirm => self.text("需确认", "Confirm in app"),
             ConfigureMethod::Steps => self.text("照步骤", "Manual steps"),
+            ConfigureMethod::Unsupported => self.text("暂不支持", "Not supported yet"),
         }
     }
 
@@ -315,6 +316,10 @@ impl Copy {
                 "Alloto 不写配置，只显示步骤和要填的值。",
                 "Alloto does not write this client; it shows steps and values.",
             ),
+            ConfigureMethod::Unsupported => self.text(
+                "这个版本还不能自动配置该客户端，也不会改动它的文件。",
+                "This build cannot configure this client automatically and will not change its files.",
+            ),
         }
     }
 
@@ -325,16 +330,28 @@ impl Copy {
         }
     }
 
-    pub fn scope_note(self, scope: &Scope) -> &'static str {
+    pub fn scope_note(self, scope: &Scope, method: ConfigureMethod) -> &'static str {
         match scope {
             Scope::Native => self.text(
                 "写入当前系统的用户配置目录。",
                 "Writes to the current system's user configuration directory.",
             ),
-            Scope::Wsl { .. } => self.text(
-                "通过 \\\\wsl.localhost 写入该发行版内的配置。",
-                "Writes inside this distribution through \\\\wsl.localhost.",
-            ),
+            Scope::Wsl { .. } => match method {
+                ConfigureMethod::Steps => self.text(
+                    "Alloto 不写入该发行版；请按步骤在应用中手动填写。",
+                    "Alloto does not write inside this distribution; follow the steps in the app.",
+                ),
+                ConfigureMethod::Unsupported => self.text(
+                    "这个版本还不能配置该发行版，也不会改动它的文件。",
+                    "This build cannot configure this distribution and will not change its files.",
+                ),
+                ConfigureMethod::Automatic
+                | ConfigureMethod::AutomaticRestart
+                | ConfigureMethod::Confirm => self.text(
+                    "通过 \\\\wsl.localhost 写入该发行版内的配置。",
+                    "Writes inside this distribution through \\\\wsl.localhost.",
+                ),
+            },
         }
     }
 
@@ -799,11 +816,18 @@ impl Copy {
         self.text("WSL2 发行版", "WSL2 distributions")
     }
 
-    pub fn wsl_note(self) -> &'static str {
-        self.text(
-            "勾选发行版会一并配置装在 WSL2 里的命令行工具。",
-            "Selecting a distribution also configures the command-line tool installed inside WSL2.",
-        )
+    pub fn wsl_note(self, selectable: bool) -> &'static str {
+        if selectable {
+            self.text(
+                "勾选发行版会一并配置装在 WSL2 里的命令行工具。",
+                "Selecting a distribution also configures the command-line tool installed inside WSL2.",
+            )
+        } else {
+            self.text(
+                "这里只列出检测到的 WSL2 发行版；这个版本不会写入发行版内的配置。",
+                "WSL2 distributions are listed for reference; this build does not write inside them yet.",
+            )
+        }
     }
 
     /// Only the selected count: the list above already shows how many clients
@@ -1487,6 +1511,62 @@ impl Copy {
 
     pub fn settings_backup_heading(self) -> &'static str {
         self.text("配置备份", "Configuration backups")
+    }
+
+    /// The exact scope of a listed backup. A WSL entry keeps its distribution
+    /// name and is never painted as native.
+    pub fn backup_scope_label(self, scope: &Scope) -> String {
+        match scope {
+            Scope::Native => self.text("本机", "This computer").to_owned(),
+            Scope::Wsl { distro } => format!("WSL · {distro}"),
+        }
+    }
+
+    /// The exact client + scope key used by a keyed restore result.
+    pub fn backup_target_label(self, target: &Target) -> String {
+        format!(
+            "{} · {}",
+            self.client_name(target.client),
+            self.backup_scope_label(&target.scope)
+        )
+    }
+
+    pub fn backup_restored(self, label: &str) -> String {
+        match self.language {
+            Language::Chinese => {
+                format!("已恢复所选备份：{label}。若客户端正在运行，重启后再确认。")
+            }
+            Language::English => format!(
+                "The selected backup for {label} was restored. Restart the client if it is running, then verify."
+            ),
+        }
+    }
+
+    pub fn backup_restore_failed(self, label: &str, issue: &Issue) -> String {
+        let error = self.error(issue).combined();
+        match self.language {
+            Language::Chinese => format!("{label} 的备份未恢复：{error}"),
+            Language::English => {
+                format!("The selected backup for {label} was not restored: {error}")
+            }
+        }
+    }
+
+    pub fn backup_restore_nothing(self, label: &str) -> String {
+        match self.language {
+            Language::Chinese => format!("{label} 没有可恢复的更改；状态未变。"),
+            Language::English => {
+                format!("The selected backup for {label} had nothing to restore; nothing changed.")
+            }
+        }
+    }
+
+    pub fn backup_refresh_failed(self, issue: &Issue) -> String {
+        let error = self.error(issue).combined();
+        match self.language {
+            Language::Chinese => format!("刷新备份列表失败：{error}"),
+            Language::English => format!("The backup list could not be refreshed: {error}"),
+        }
     }
 
     pub fn settings_language_heading(self) -> &'static str {

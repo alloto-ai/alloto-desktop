@@ -98,6 +98,8 @@ pub enum ConfigureMethod {
     Confirm,
     /// Alloto only shows steps and values; it does not write.
     Steps,
+    /// This build or platform cannot configure the client yet.
+    Unsupported,
 }
 
 /// The method each client needs, independent of detection.
@@ -548,12 +550,28 @@ impl ClientStatus {
     }
 }
 
+/// An immutable reference to one exact applied backup generation.
+///
+/// The mutation id and the exact client + scope travel together, so a restore
+/// cannot silently pick another generation for the same client or fall back to
+/// native. The Settings list and the ordinary core carry this value unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BackupRef {
+    pub mutation_id: String,
+    pub target: Target,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Backup {
-    pub id: String,
-    pub client: ClientId,
+    pub reference: BackupRef,
     pub path: String,
     pub created_at: String,
+}
+
+impl Backup {
+    pub fn backup_ref(&self) -> BackupRef {
+        self.reference.clone()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,6 +603,10 @@ pub struct Selection {
     /// D1's `undo --all` means every recorded change, not only the rows the UI
     /// happens to be rendering. The adapter must honor this flag.
     pub all_recorded_changes: bool,
+    /// Exact applied backups requested from the Settings list. An adapter
+    /// restores only these recorded generations and rejects a stale one; it
+    /// never substitutes another generation for the same client.
+    pub backups: Vec<BackupRef>,
 }
 
 impl Selection {
@@ -592,6 +614,7 @@ impl Selection {
         Self {
             targets: targets.into_iter().collect(),
             all_recorded_changes: false,
+            backups: Vec::new(),
         }
     }
 
@@ -599,6 +622,15 @@ impl Selection {
         Self {
             targets: Vec::new(),
             all_recorded_changes: true,
+            backups: Vec::new(),
+        }
+    }
+
+    pub fn for_backups(backups: impl IntoIterator<Item = BackupRef>) -> Self {
+        Self {
+            targets: Vec::new(),
+            all_recorded_changes: false,
+            backups: backups.into_iter().collect(),
         }
     }
 }
@@ -743,6 +775,9 @@ impl ReportStats {
 ///   when the key changes; never pair a catalog with a different key.
 /// * [`Selection::all_recorded_changes`] is D1's `undo --all`: it means every
 ///   recorded change in D1's ownership records, not only the rendered rows.
+/// * A non-empty [`Selection::backups`] is an exact restore from Settings. The
+///   adapter must restore only those recorded generations and reject a stale
+///   one; it must never substitute the client's current or native record.
 pub trait CoreApi {
     fn status(&self) -> Report;
     fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue>;
@@ -767,6 +802,16 @@ pub trait CoreApi {
     }
 
     fn undo(&mut self, selection: Selection) -> Report;
+
+    /// Whether this exact client + scope may be offered as an automatic setup
+    /// target and routed to a write.
+    ///
+    /// The setup core owns this decision; the UI must not keep a second client
+    /// allowlist. The default is closed so a core that has not answered cannot
+    /// make an unsupported row selectable by accident.
+    fn setup_supported(&self, _target: &Target) -> bool {
+        false
+    }
 
     /// What this core can actually do. Every core states it explicitly so a
     /// not-yet-wired build cannot inherit a demo success by accident.
