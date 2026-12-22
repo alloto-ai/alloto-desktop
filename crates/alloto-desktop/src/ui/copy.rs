@@ -1371,6 +1371,16 @@ impl Copy {
         }
     }
 
+    /// Shown when a verified update is staged in the updater's private root but
+    /// this build has no product-owned handoff to activate it. It never claims
+    /// the update applies after a restart.
+    pub fn update_staged_handoff_pending(self) -> &'static str {
+        self.text(
+            "已下载并验证，安全暂存；此版本尚未启用安装或重启。",
+            "Downloaded, verified, and staged safely; installing or restarting is not enabled in this build.",
+        )
+    }
+
     fn update_downloading(
         self,
         version: &str,

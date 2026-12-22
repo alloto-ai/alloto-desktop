@@ -64,12 +64,19 @@
 //!
 //! # Integration status
 //!
-//! This crate is a standalone trial workspace so the in-flight D1/D2 changes do
-//! not collide with the repository root manifest. It is not yet a member of the
-//! root Cargo workspace and is not wired into `alloto-desktop`. The desktop
-//! workflow runs its locked tests inside this workspace, including the
-//! hosted-only native platform harness. Integration is a separate step after
-//! D1.
+//! This crate is a member of the root Cargo workspace and the root `Cargo.lock`
+//! is authoritative. The bounded macOS product slice in
+//! `alloto-desktop/src/updater.rs` attaches an `UpdateBackend` that uses
+//! [`check_update_persisted`] with the native architecture, the real running
+//! package version, and an updater-owned private state root, then
+//! [`fetch_verified_artifact_with_progress`] for the exact offered
+//! [`UpdatePlan`] and the install-trial staging seam. It reports a safe scoped
+//! staged state only: product-owned install, restart, rollback, and activation
+//! remain unimplemented. With no build-time key the desktop build attaches no
+//! backend and performs no update network, state, or staging work.
+//!
+//! The desktop workflow also runs this crate's locked tests, including the
+//! hosted-only native platform harness.
 
 mod catalog;
 mod digest;

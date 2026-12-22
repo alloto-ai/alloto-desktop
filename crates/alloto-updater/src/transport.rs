@@ -1391,7 +1391,8 @@ mod tests {
 
             let error = read_capped(&mut reader, limit, Some(&mut attempt))
                 .expect_err("a body one byte over the cap must be rejected");
-            drop(attempt);
+            // End the mutable borrow of `sink` before reading its observations.
+            let _ = attempt;
 
             assert!(
                 matches!(

@@ -5094,3 +5094,42 @@ fn non_windows_settings_keeps_the_remember_row_without_a_preference_store() {
             .any(|line| line == copy.settings_native_windows_load_note())
     );
 }
+
+#[test]
+fn deferred_restart_reports_the_staged_state_without_offering_restart() {
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.4.0".to_owned(),
+            })))
+            .with_download(Ok(StagedUpdate {
+                version: "1.4.0".to_owned(),
+            })),
+    );
+    let mut session = update_session(Arc::clone(&backend)).with_update_restart_deferred();
+    session.set_screen(Screen::Settings);
+    assert!(!session.update_restart_supported());
+
+    let check = session.begin_update_check().expect("check starts");
+    assert!(session.apply_update_outcome(check.execute()));
+    let download = session.begin_update_download().expect("download starts");
+    assert!(session.apply_update_outcome(download.execute()));
+
+    // The verified download is reported as safely staged, but the restart
+    // action is not offered and the backend is never asked to restart.
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Staged("1.4.0".to_owned())
+    );
+    assert!(session.begin_update_restart().is_none());
+    assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Staged("1.4.0".to_owned())
+    );
+    let notice = session.state.settings.notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("暂存") || notice.contains("staged"),
+        "staged copy must not promise a restart: {notice}"
+    );
+}

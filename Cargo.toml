@@ -4,6 +4,7 @@ members = [
     "crates/alloto-core",
     "crates/alloto-credentials",
     "crates/alloto-desktop",
+    "crates/alloto-updater",
 ]
 
 [workspace.package]

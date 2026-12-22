@@ -5,14 +5,6 @@ edition = "2024"
 publish = false
 description = "Signed update-catalog verification and artifact selection for Alloto Desktop"
 
-# Trial manifest for the D3 updater slice.
-#
-# This crate deliberately declares its own (empty) workspace so that it can be
-# developed beside the in-flight D1/D2 work without editing the repository
-# root Cargo.toml, Cargo.lock, or alloto-desktop/src/main.rs. Integration into
-# the root workspace is a separate, ordered step after D1; see README.md.
-[workspace]
-
 [dependencies]
 base64 = "0.22.1"
 ed25519-dalek = "2.2.0"

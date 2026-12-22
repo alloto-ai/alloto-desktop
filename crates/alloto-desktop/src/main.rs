@@ -210,7 +210,11 @@ fn arm_probe_shutdown(hold_seconds: u64) {
 fn ordinary_session() -> UiSession {
     // Real install evidence only. The demo token, fake status, and fake writes
     // stay in the explicitly marked preview example and the tests.
-    alloto_desktop::ui::ordinary::ordinary_session()
+    //
+    // The product updater attaches only when this build has a trusted key (or
+    // the explicitly gated hosted test seam does); otherwise the session is
+    // returned unchanged and every update control stays unavailable.
+    alloto_desktop::updater::attach_ordinary(alloto_desktop::ui::ordinary::ordinary_session())
 }
 
 fn ordinary_app() -> AllotoApp {
