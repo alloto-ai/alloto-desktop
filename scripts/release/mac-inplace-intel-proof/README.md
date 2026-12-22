@@ -82,9 +82,12 @@ The recognized source contract is:
 The old and new **app** binaries must carry the feature-only `ALLOTO_UPDATE_TEST_*`
 marks (including the typed artifact-integrity event) and window-readiness marks.
 The corresponding **helper** binaries are checked separately for the
-`ALLOTO_INPLACE_{COMMITTED,ROLLED_BACK,RECOVERY_REQUIRED,ERROR}` marks and
-`alloto-desktop-in-place-trial/v1` schema, not for app-only marks. The checks
-are repeated on the installed pair before launch.
+`ALLOTO_INPLACE_{COMMITTED,ROLLED_BACK,RECOVERY_REQUIRED,ERROR}` marks, not for
+app-only marks. The record schema is not a compiled-byte guard: the helper only
+compares it against `TXN_SCHEMA`, so the literal need not remain one contiguous
+string in the helper binary; it is bound from source and from the real
+`state.json` record instead. The checks are repeated on the installed pair
+before launch.
 
 ### Explicitly inert confined baseline mode
 

@@ -19,8 +19,9 @@ Proposed interface (the product owner confirms the exact names):
   every fixture launch, including the helper's product relaunch, must carry the
   fixture environment and stay on the synthetic, in-memory session with no
   ordinary preferences, Keychain, or network fallback; the fixture marker
-  strings and the ``alloto-desktop-in-place-trial/v1`` record schema must also
-  be compiled into the fixture executables,
+  strings must also be compiled into the fixture executables, and the
+  ``alloto-desktop-in-place-trial/v1`` record schema is bound from source and
+  the observed durable record,
 * an installed-app action driven only by
   ``ALLOTO_UPDATE_TEST_ROOT``, ``ALLOTO_UPDATE_TEST_PORT`` and
   ``ALLOTO_UPDATE_TEST_CASE=ready|no-ready|tampered`` that emits the sanitized

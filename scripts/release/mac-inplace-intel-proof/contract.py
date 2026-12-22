@@ -102,12 +102,17 @@ APP_COMPILED_MARKERS = (
     MARKER_WINDOW_READY,
     MARKER_WINDOW_READY_FAILED,
 )
+# Helper-owned sanitized marks. STATE_SCHEMA is deliberately not a byte guard:
+# the helper only compares `record.schema != TXN_SCHEMA`, an equality against a
+# constant that the optimizer folds into integer immediates, so the literal
+# need not survive as one contiguous string in the helper's bytes. The schema is
+# still bound from source (the `const TXN_SCHEMA` token above) and from the real
+# state.json record validated by the observer.
 HELPER_COMPILED_MARKERS = (
     MARKER_COMMITTED,
     MARKER_ROLLED_BACK,
     MARKER_RECOVERY_REQUIRED,
     MARKER_INPLACE_ERROR,
-    STATE_SCHEMA,
 )
 
 
