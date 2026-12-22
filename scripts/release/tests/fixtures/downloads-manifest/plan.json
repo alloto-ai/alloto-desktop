@@ -1,0 +1,92 @@
+{
+  "mode": "rehearsal",
+  "concurrency": {
+    "group": "desktop-release",
+    "cancel_in_progress": false
+  },
+  "downloads": {
+    "published_at": "2026-12-28T03:00:00Z",
+    "artifact_dir": "artifacts"
+  },
+  "events": [
+    {
+      "kind": "run-start",
+      "run": "downloads-sample",
+      "trigger": "tag",
+      "tag": "v0.1.0",
+      "version": "0.1.0"
+    },
+    {
+      "kind": "approval",
+      "run": "downloads-sample",
+      "environment": "release",
+      "approved": true
+    },
+    {
+      "kind": "artifact-upload",
+      "run": "downloads-sample",
+      "target": "macos-aarch64",
+      "version": "0.1.0",
+      "path": "v0.1.0/macos/aarch64/Alloto-0.1.0-aarch64.dmg"
+    },
+    {
+      "kind": "artifact-upload",
+      "run": "downloads-sample",
+      "target": "macos-x86_64",
+      "version": "0.1.0",
+      "path": "v0.1.0/macos/x86_64/Alloto-0.1.0-x86_64.dmg"
+    },
+    {
+      "kind": "artifact-upload",
+      "run": "downloads-sample",
+      "target": "windows-x86_64",
+      "version": "0.1.0",
+      "path": "v0.1.0/windows/x86_64/Alloto-0.1.0-x86_64-setup.exe"
+    },
+    {
+      "kind": "artifact-upload",
+      "run": "downloads-sample",
+      "target": "windows-aarch64",
+      "version": "0.1.0",
+      "path": "v0.1.0/windows/aarch64/Alloto-0.1.0-aarch64-setup.exe"
+    },
+    {
+      "kind": "publish-latest",
+      "run": "downloads-sample",
+      "version": "0.1.0",
+      "manifest": {
+        "version": "0.1.0",
+        "artifacts": [
+          {
+            "os": "macos",
+            "arch": "aarch64",
+            "version": "0.1.0",
+            "path": "v0.1.0/macos/aarch64/Alloto-0.1.0-aarch64.dmg"
+          },
+          {
+            "os": "macos",
+            "arch": "x86_64",
+            "version": "0.1.0",
+            "path": "v0.1.0/macos/x86_64/Alloto-0.1.0-x86_64.dmg"
+          },
+          {
+            "os": "windows",
+            "arch": "x86_64",
+            "version": "0.1.0",
+            "path": "v0.1.0/windows/x86_64/Alloto-0.1.0-x86_64-setup.exe"
+          },
+          {
+            "os": "windows",
+            "arch": "aarch64",
+            "version": "0.1.0",
+            "path": "v0.1.0/windows/aarch64/Alloto-0.1.0-aarch64-setup.exe"
+          }
+        ]
+      }
+    },
+    {
+      "kind": "run-complete",
+      "run": "downloads-sample"
+    }
+  ]
+}
