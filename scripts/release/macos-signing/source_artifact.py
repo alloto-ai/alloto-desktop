@@ -14,15 +14,19 @@ Subcommands::
 
 ``pack`` validates the source contract and the carried original prebuilt-tools
 manifest before writing one deterministic tar (regular files and directories
-only, no links, permissions preserved). ``extract`` refuses traversal, absolute
-names, links, devices, setuid/setgid/sticky modes, duplicate names, and an
-existing destination, accepts empty regular app-bundle resources while keeping
-the manifest, helpers, and main executable nonempty, then restores the recorded
-modes. ``verify`` re-binds the
-relocated tree to this exact run/attempt/reviewed SHA/architecture and checks
-the carried original ``bin/prebuilt-tools.json`` v2 manifest's fixed file
-names, digests, sizes, modes, source commit, and architecture. Trust is never
-regenerated from the downloaded bytes.
+only, no links, permissions preserved). It also accepts the opt-in
+single-version root (``arm64/`` and ``x86_64/``, each an ``Alloto.app`` beside
+its ``source-manifest.json``) and validates both target records first.
+``extract`` refuses traversal, absolute names, links, devices,
+setuid/setgid/sticky modes, duplicate names, and an existing destination,
+accepts empty regular app-bundle resources while keeping the manifest, helpers,
+and main executable nonempty, then restores the recorded modes. ``verify``
+re-binds the relocated pair tree to this exact run/attempt/reviewed
+SHA/architecture and checks the carried original ``bin/prebuilt-tools.json`` v2
+manifest's fixed file names, digests, sizes, modes, source commit, and
+architecture; a single-version tree is bound by ``seal.py --single-version``
+itself before any secret is read. Trust is never regenerated from the
+downloaded bytes.
 """
 
 from __future__ import annotations
@@ -61,6 +65,9 @@ def _top_level(root: Path) -> set[str]:
 def _validate_source(root: Path) -> dict:
     root = contract.require_directory(Path(root), "source root")
     observed = _top_level(root)
+    if observed == set(contract.SINGLE_TARGETS):
+        # Opt-in single-version handoff: both target records are validated.
+        return contract.load_single_version(root)
     if observed != EXPECTED_TOP_LEVEL:
         fail(f"the source root must contain exactly {sorted(EXPECTED_TOP_LEVEL)!r}, "
              f"got {sorted(observed)!r}")
@@ -166,7 +173,7 @@ def extract(archive: Path, destination: Path) -> None:
                         # manifest, helpers, and main executable nonempty.
                         empty_bundle_file = (
                             len(parts) >= 3
-                            and parts[0] in ("old", "new")
+                            and parts[0] in ("old", "new", *contract.SINGLE_TARGETS)
                             and parts[1] == "Alloto.app"
                             and parts[-3:] != ("Contents", "MacOS",
                                                contract.EXECUTABLE_NAME)

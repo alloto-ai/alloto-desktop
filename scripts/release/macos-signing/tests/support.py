@@ -153,6 +153,63 @@ def make_source(root: Path, *, regular: bool = True, test_endpoint: bool = False
     return manifest
 
 
+def single_record(target: Path, arch: str, version: str, *, ref: str = "refs/tags/v0.1.1",
+                  sha: str = NEW_COMMIT, run_id: str = "1234567890",
+                  attempt: str = "1") -> dict:
+    """One inert ``<arch>/source-manifest.json`` record for the single handoff."""
+    app = Path(target) / contract.SINGLE_APP_NAME
+    executable = app / "Contents" / "MacOS" / contract.EXECUTABLE_NAME
+    tree = contract.tree_digest(app)
+    return {
+        "schema": contract.SINGLE_SCHEMA,
+        "kind": contract.SINGLE_KIND,
+        "regular": True,
+        "test_endpoint": False,
+        "repository": contract.REPOSITORY,
+        "ref": ref,
+        "sha": sha,
+        "version": version,
+        "arch": arch,
+        "run": {"id": run_id, "attempt": attempt, "arch": arch},
+        "producer": {"hosted": True, "native": True, "conclusion": "success",
+                     "arch": arch},
+        "app": {
+            "bundle_identifier": contract.APP_IDENTIFIER,
+            "executable": f"{contract.SINGLE_APP_NAME}/{contract.EXECUTABLE_REL}",
+            "architectures": arch,
+            "executable_sha256": contract.digest_file(executable),
+            "executable_bytes": executable.stat().st_size,
+            "tree_sha256": tree["sha256"],
+            "tree_bytes": tree["bytes"],
+        },
+        "build": {"source_pair_manifest_sha256": "0" * 64,
+                  "origin_main": ORIGIN_MAIN, "secret_free": True},
+        "non_claims": ["inert fixture"],
+    }
+
+
+def make_single(root: Path, *, version: str = "0.1.1", ref: str = "refs/tags/v0.1.1",
+                sha: str = NEW_COMMIT, write_manifest: bool = True,
+                payloads: dict[str, bytes] | None = None) -> dict:
+    """Write the inert ``<root>/{arm64,x86_64}/`` single-version fixture."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    records: dict[str, dict] = {}
+    for arch in contract.SINGLE_TARGETS:
+        target = root / arch
+        target.mkdir(parents=True, exist_ok=True)
+        payload = (payloads or {}).get(
+            arch, MACHO_X86_64 if arch == "x86_64" else MACHO_ARM64)
+        write_app(target / contract.SINGLE_APP_NAME, version, payload=payload)
+        record = single_record(target, arch, version, ref=ref, sha=sha)
+        records[arch] = record
+        if write_manifest:
+            path = target / contract.SINGLE_MANIFEST_NAME
+            path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n",
+                            encoding="utf-8")
+    return records
+
+
 def make_pair(root: Path, *, old_version: str = "0.1.0", new_version: str = "0.1.1",
               old_commit: str = OLD_COMMIT, new_commit: str = NEW_COMMIT,
               old_attempt_suffix: str = "attempt-old",
