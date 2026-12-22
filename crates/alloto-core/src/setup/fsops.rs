@@ -2465,10 +2465,7 @@ fn postrename_moveback_between(
     }
 }
 
-#[cfg_attr(
-    any(not(any(target_os = "macos", target_os = "linux")), not(test)),
-    allow(dead_code)
-)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 fn opaque_postrename_moveback(
     parent: &PinnedParent,
     from: &std::ffi::OsStr,
@@ -2489,6 +2486,7 @@ fn opaque_postrename_moveback(
     )
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn opaque_postrename_moveback_between(
     from_parent: &PinnedParent,
@@ -3057,12 +3055,14 @@ fn move_opaque_impl(
         let retention = if source_chain == backup_chain {
             Retention::LegacySibling
         } else if check_retention {
+            #[cfg(not(windows))]
             verify_retention_eligible_in(&parent, from_name, false)?;
             Retention::PrivateDestination
         } else {
             Retention::PrivateSource
         };
-        rename_retained(
+        #[cfg(not(windows))]
+        let moved = rename_retained(
             &parent,
             from_name,
             &target,
@@ -3072,14 +3072,34 @@ fn move_opaque_impl(
                 device: expected.device,
                 inode: expected.inode,
             }),
-        )
-        .map_err(|mut issue| {
+        );
+        #[cfg(windows)]
+        let moved = {
+            match retention {
+                Retention::LegacySibling | Retention::PrivateSource => parent.verify_private()?,
+                Retention::PrivateDestination => {
+                    parent.verify_owned()?;
+                    target.verify_private()?;
+                }
+            }
+            parent.rename_opaque_to(
+                from_name,
+                &target,
+                to_name,
+                expected,
+                retention_owner_only(retention),
+            )
+        };
+        moved.map_err(|mut issue| {
             issue.message = format!(
                 "The opaque credential file could not be moved safely: {}",
                 issue.message
             );
             issue
         })?;
+        #[cfg(windows)]
+        return Ok(());
+        #[cfg(not(windows))]
         match target.file_identity(to_name) {
             Ok(Some(current)) if current == expected => {
                 parent.sync()?;
@@ -3712,9 +3732,15 @@ pub fn opaque_state_between(
     }
 }
 
-pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
+pub fn archive_noclobber(
+    from: &Path,
+    to: &Path,
+    validate: impl FnOnce(&[u8]) -> Result<(), Issue>,
+) -> Result<(), Issue> {
     check_path(from)?;
     check_path(to)?;
+    #[cfg(not(windows))]
+    validate(&read_private(from)?)?;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let from_parent = from
@@ -3731,12 +3757,17 @@ pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let from_pinned = PinnedParent::open(from_parent)?;
         let to_pinned = PinnedParent::open(to_parent)?;
-        from_pinned.rename_noclobber_to(from_name, &to_pinned, to_name, None)?;
-        from_pinned.sync()?;
-        if from_pinned.chain() != to_pinned.chain() {
-            to_pinned.sync()?;
+        #[cfg(windows)]
+        return from_pinned.archive_private_record_to(from_name, &to_pinned, to_name, validate);
+        #[cfg(not(windows))]
+        {
+            from_pinned.rename_noclobber_to(from_name, &to_pinned, to_name, None)?;
+            from_pinned.sync()?;
+            if from_pinned.chain() != to_pinned.chain() {
+                to_pinned.sync()?;
+            }
+            Ok(())
         }
-        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -3832,13 +3863,93 @@ pub(crate) fn open_private_lock_file(path: &Path) -> Result<File, Issue> {
     parent.open_or_create_private_rdwr(name)
 }
 
-/// The same pinned open for the setup journal. Read/write access is required so
-/// FlushFileBuffers is permitted; the caller appends at end of file under the
-/// global setup lock.
 #[cfg(windows)]
-pub(crate) fn open_private_journal_rdwr(path: &Path) -> Result<File, Issue> {
-    let (parent, name) = private_child_parent(path)?;
-    parent.open_or_create_private_rdwr(name)
+pub(super) struct PrivateJournal {
+    file: File,
+    parent: PinnedParent,
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl PrivateJournal {
+    /// Probe or recover an existing journal without creating it or its parent.
+    pub(super) fn open_existing(path: &Path, writable: bool) -> Result<Option<Self>, Issue> {
+        let directory = path
+            .parent()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let Some(parent) = PinnedParent::open_optional(directory)? else {
+            return Ok(None);
+        };
+        parent.verify_private()?;
+        Ok(parent
+            .open_existing_journal(name, writable)?
+            .map(|file| Self {
+                file,
+                parent,
+                path: path.to_path_buf(),
+            }))
+    }
+
+    pub(super) fn open_or_create(path: &Path) -> Result<Self, Issue> {
+        let (parent, name) = private_child_parent(path)?;
+        let file = parent.open_or_create_journal(name)?;
+        Ok(Self {
+            file,
+            parent,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub(super) fn read(&mut self) -> Result<(Vec<u8>, FileIdentity), Issue> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| Issue::io(&self.path, &error))?;
+        private_win32::read_private_version(&mut self.file, &self.path)
+    }
+
+    pub(super) fn discard_tail(
+        &self,
+        expected: FileIdentity,
+        complete: usize,
+    ) -> Result<(), Issue> {
+        self.verify_private()?;
+        let complete = complete as u64;
+        if private_win32::identity_from_handle(&self.file, &self.path)? != expected
+            || complete >= expected.size
+        {
+            return Err(
+                Issue::code(ErrorCode::RecoveryRequired).at_path(self.path.display().to_string())
+            );
+        }
+        self.file
+            .set_len(complete)
+            .map_err(|error| Issue::io(&self.path, &error))?;
+        self.sync()
+    }
+
+    pub(super) fn append(&mut self, bytes: &[u8]) -> Result<(), Issue> {
+        self.verify_private()?;
+        self.file
+            .seek(SeekFrom::End(0))
+            .and_then(|_| self.file.write_all(bytes))
+            .map_err(|error| Issue::io(&self.path, &error))?;
+        self.sync()
+    }
+
+    fn verify_private(&self) -> Result<(), Issue> {
+        self.parent.verify_private()?;
+        private_win32::verify_private_file(&self.file, &self.path)
+    }
+
+    fn sync(&self) -> Result<(), Issue> {
+        self.file
+            .sync_all()
+            .map_err(|error| Issue::io(&self.path, &error))?;
+        self.parent.sync()
+    }
 }
 
 pub fn read_private(path: &Path) -> Result<Vec<u8>, Issue> {
@@ -4871,14 +4982,21 @@ mod tests {
 
         let journal = state.join("journal.jsonl");
         {
-            let mut file = open_private_journal_rdwr(&journal).unwrap();
-            file.write_all(b"one\n").unwrap();
-            file.sync_all().unwrap();
+            let mut pinned = PrivateJournal::open_or_create(&journal).unwrap();
+            pinned.append(b"one\n").unwrap();
         }
         {
-            let mut file = open_private_journal_rdwr(&journal).unwrap();
-            file.seek(SeekFrom::End(0)).unwrap();
-            file.write_all(b"two\n").unwrap();
+            let mut pinned = PrivateJournal::open_existing(&journal, true)
+                .unwrap()
+                .unwrap();
+            let (_, mut stale) = pinned.read().unwrap();
+            stale.size += 1;
+            assert_eq!(
+                pinned.discard_tail(stale, 0).unwrap_err().code,
+                ErrorCode::RecoveryRequired
+            );
+            assert_eq!(pinned.read().unwrap().0, b"one\n");
+            pinned.append(b"two\n").unwrap();
         }
         assert_eq!(read_private(&journal).unwrap(), b"one\ntwo\n");
 
@@ -4919,7 +5037,9 @@ mod tests {
         let live = dir.path().join("client");
         ensure_private_dirs(&live).unwrap();
         let path = live.join("settings.json");
-        std::fs::write(&path, b"sk-synthetic-secret").unwrap();
+        private_win32::create_retention_fixture(&path, false)
+            .write_all(b"inert fixture payload")
+            .unwrap();
 
         ensure_retention_eligible(&path).unwrap();
         let error = ensure_legacy_retention_eligible(&path).unwrap_err();
@@ -4928,9 +5048,86 @@ mod tests {
         assert!(
             !serde_json::to_string(&error)
                 .unwrap()
-                .contains("sk-synthetic-secret")
+                .contains("inert fixture payload")
         );
-        assert_eq!(std::fs::read(&path).unwrap(), b"sk-synthetic-secret");
+        assert_eq!(std::fs::read(&path).unwrap(), b"inert fixture payload");
+
+        let writable = live.join("writable-fixture");
+        drop(private_win32::create_retention_fixture(&writable, true));
+        assert_eq!(
+            ensure_retention_eligible(&writable).unwrap_err().code,
+            ErrorCode::UnsafePath
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_opaque_rename_requires_the_expected_version_on_the_move_handle() {
+        use std::ffi::OsStr;
+
+        let dir = super::super::execute::test_tempdir();
+        let state = dir.path().join("state");
+        ensure_private_dirs(&state).unwrap();
+        let from = OsStr::new("a");
+        let to = OsStr::new("b");
+        let path = state.join(from);
+        write_private_bytes(&path, b"inert payload").unwrap();
+        let expected = identity(&path).unwrap();
+        let parent = PinnedParent::open(&state).unwrap();
+        let stale = FileIdentity {
+            size: expected.size + 1,
+            ..expected
+        };
+        assert_eq!(
+            parent
+                .rename_opaque_to(from, &parent, to, stale, true)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(identity(&path).unwrap(), expected);
+        assert!(!state.join(to).exists());
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(
+            parent
+                .rename_opaque_to(from, &parent, to, expected, true)
+                .unwrap_err()
+                .code,
+            ErrorCode::FileBusy
+        );
+        assert!(path.exists());
+        assert!(!state.join(to).exists());
+        drop(writer);
+        parent
+            .rename_opaque_to(from, &parent, to, expected, true)
+            .unwrap();
+        assert_eq!(identity(&state.join(to)).unwrap(), expected);
+        assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_archive_validates_the_record_before_moving_the_same_object() {
+        let dir = super::super::execute::test_tempdir();
+        let from = dir.path().join("active").join("record");
+        let to = dir.path().join("archive").join("record");
+        ensure_private_dirs(to.parent().unwrap()).unwrap();
+        write_private_bytes(&from, b"inert record").unwrap();
+        let expected = identity(&from).unwrap();
+        let error = archive_noclobber(&from, &to, |_| {
+            Err(Issue::code(ErrorCode::RecoveryRequired))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert!(from.exists());
+        assert!(!to.exists());
+        archive_noclobber(&from, &to, |bytes| {
+            assert_eq!(bytes, b"inert record");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(identity(&to).unwrap(), expected);
+        assert!(!from.exists());
     }
 
     #[cfg(windows)]

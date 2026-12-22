@@ -10,9 +10,8 @@
 use std::fs;
 #[cfg(not(windows))]
 use std::fs::OpenOptions;
+#[cfg(not(windows))]
 use std::io::Write;
-#[cfg(windows)]
-use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -890,9 +889,16 @@ impl Store {
     /// truncated or repaired here; CLI recovery keeps its own path.
     pub fn pending_target_keys(&self) -> Result<std::collections::BTreeSet<String>, Issue> {
         let path = self.journal_path();
+        #[cfg(not(windows))]
         let Some(bytes) = fsops::read_optional(&path)? else {
             return Ok(std::collections::BTreeSet::new());
         };
+        #[cfg(windows)]
+        let Some(mut journal) = fsops::PrivateJournal::open_existing(&path, false)? else {
+            return Ok(std::collections::BTreeSet::new());
+        };
+        #[cfg(windows)]
+        let (bytes, _) = journal.read()?;
         let (unfinished, complete) = parse_journal(&bytes).map_err(|()| {
             Issue::new(
                 ErrorCode::RecoveryRequired,
@@ -987,13 +993,15 @@ impl Store {
     }
 
     fn archive_record(&self, undo: &Record) -> Result<(), Issue> {
-        let active = self.load_record(&undo.target_key)?.ok_or_else(recovery)?;
-        if !Self::matches_undo_source(undo, &active) {
-            return Err(recovery());
-        }
         fsops::archive_noclobber(
             &self.record_path(&undo.target_key),
             &self.undo_archive_path(undo),
+            |bytes| {
+                let active: Record = serde_json::from_slice(bytes).map_err(|_| recovery())?;
+                Self::matches_undo_source(undo, &active)
+                    .then_some(())
+                    .ok_or_else(recovery)
+            },
         )
     }
 
@@ -1125,14 +1133,12 @@ impl Store {
     }
 
     fn append_journal(&self, line: &JournalLine) -> Result<(), Issue> {
-        let mut bytes = serde_json::to_vec(line)
-            .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
-        bytes.push(b'\n');
-        super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &self.journal_path())?;
+        let bytes = journal_bytes(line)?;
         #[cfg(windows)]
-        fsops::verify_private_directory(&self.root)?;
+        return fsops::PrivateJournal::open_or_create(&self.journal_path())?.append(&bytes);
         #[cfg(not(windows))]
-        let mut file = {
+        {
+            super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &self.journal_path())?;
             let mut options = OpenOptions::new();
             options.create(true).append(true);
             #[cfg(unix)]
@@ -1140,27 +1146,18 @@ impl Store {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
-            options
+            let mut file = options
                 .open(self.journal_path())
-                .map_err(|error| Issue::io(&self.journal_path(), &error))?
-        };
-        #[cfg(windows)]
-        let mut file = {
-            let mut file = fsops::open_private_journal_rdwr(&self.journal_path())?;
-            // Appending is serialized by the global setup lock. Seek explicitly
-            // so a read/write handle cannot overwrite an earlier record.
-            file.seek(SeekFrom::End(0))
                 .map_err(|error| Issue::io(&self.journal_path(), &error))?;
-            file
-        };
-        file.write_all(&bytes)
-            .map_err(|error| Issue::io(&self.journal_path(), &error))?;
-        file.sync_all()
-            .map_err(|error| Issue::io(&self.journal_path(), &error))?;
-        fsops::sync_directory(&self.root)?;
-        Ok(())
+            file.write_all(&bytes)
+                .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+            file.sync_all()
+                .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+            fsops::sync_directory(&self.root)
+        }
     }
 
+    #[cfg(not(windows))]
     fn discard_journal_tail(&self, bytes: &[u8], complete: usize) -> Result<(), Issue> {
         fsops::replace_locked_state(
             &self.journal_path(),
@@ -1197,9 +1194,16 @@ impl Store {
         resolve: impl Fn(&Record) -> Result<TargetContext, Issue>,
     ) -> Result<RecoverReport, Issue> {
         let path = self.journal_path();
+        #[cfg(not(windows))]
         let Some(bytes) = fsops::read_optional(&path)? else {
             return Ok(RecoverReport::default());
         };
+        #[cfg(windows)]
+        let Some(mut journal) = fsops::PrivateJournal::open_existing(&path, true)? else {
+            return Ok(RecoverReport::default());
+        };
+        #[cfg(windows)]
+        let (bytes, version) = journal.read()?;
         let (unfinished, complete) = parse_journal(&bytes).map_err(|()| {
             Issue::new(
                 ErrorCode::RecoveryRequired,
@@ -1214,7 +1218,10 @@ impl Store {
             // those bytes so later appends start on a record boundary. A
             // complete but ambiguous entry is never rewritten: it is reported
             // per target below.
+            #[cfg(not(windows))]
             self.discard_journal_tail(&bytes, complete)?;
+            #[cfg(windows)]
+            journal.discard_tail(version, complete)?;
         }
         let mut report = RecoverReport::default();
         for (mutation_id, event) in unfinished {
@@ -1275,11 +1282,17 @@ impl Store {
                 self.try_finalize(&record, credential.as_deref())
             })();
             match outcome {
-                Ok(true) => {
-                    self.journal_commit(&mutation_id, &event.target_key)?;
-                }
-                Ok(false) => {
-                    self.journal_abort(&mutation_id, &event.target_key)?;
+                Ok(committed) => {
+                    let line = JournalLine {
+                        mutation_id,
+                        target_key: event.target_key,
+                        phase: if committed { "commit" } else { "abort" }.to_owned(),
+                        record: None,
+                    };
+                    #[cfg(not(windows))]
+                    self.append_journal(&line)?;
+                    #[cfg(windows)]
+                    journal.append(&journal_bytes(&line)?)?;
                 }
                 Err(issue) => {
                     report
@@ -1376,6 +1389,13 @@ impl Store {
         rollback_record(record, credential)?;
         Ok(false)
     }
+}
+
+fn journal_bytes(line: &JournalLine) -> Result<Vec<u8>, Issue> {
+    let mut bytes = serde_json::to_vec(line)
+        .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 /// Parse complete journal lines. Returns the unfinished mutations and the
@@ -2250,6 +2270,30 @@ mod tests {
 #[cfg(test)]
 mod journal_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_recovery_preserves_the_journal_object_when_discarding_a_torn_tail() {
+        let dir = crate::setup::execute::test_tempdir();
+        let store = Store::new(&dir.path().join("state"));
+        assert!(store.pending_target_keys().unwrap().is_empty());
+        assert!(!store.root.exists());
+        store.ensure_dirs().unwrap();
+        let path = store.journal_path();
+        let complete = commit("m1", "codex@native");
+        let torn = format!("{complete}{{");
+        fsops::write_private_bytes(&path, torn.as_bytes()).unwrap();
+        let before = fsops::identity(&path).unwrap();
+        assert_eq!(
+            store.pending_target_keys().unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+        assert_eq!(fs::read(&path).unwrap(), torn.as_bytes());
+        assert!(store.recover_all(|_| unreachable!()).unwrap().is_empty());
+        let after = fsops::identity(&path).unwrap();
+        assert_eq!((before.device, before.inode), (after.device, after.inode));
+        assert_eq!(fs::read(&path).unwrap(), complete.as_bytes());
+    }
 
     fn record(mutation: &str, target: &str) -> Record {
         Record {

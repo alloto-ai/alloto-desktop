@@ -4,7 +4,7 @@
 //! from the local volume device with `NtOpenFile` relative to the previous
 //! handle, refuses every reparse point, and then performs all creates, opens,
 //! deletes and renames relative to the retained directory handles. A rename is
-//! `SetFileInformationByHandle(FILE_RENAME_INFO)` on the opened source handle,
+//! `NtSetInformationFile(FileRenameInformation)` on the opened source handle,
 //! with the destination directory supplied as the root, so neither the source
 //! nor the destination is re-resolved by path between the proof and the move.
 //!
@@ -26,8 +26,8 @@ use std::sync::Arc;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtFlushBuffersFile,
-    NtOpenFile,
+    FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileRenameInformation, NtCreateFile, NtFlushBuffersFile, NtOpenFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS,
@@ -55,11 +55,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DELETE_CHILD, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_READ_EA, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileDispositionInfo,
-    FileDispositionInfoEx, FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle,
-    GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
-    WRITE_DAC, WRITE_OWNER,
+    FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, FILE_WRITE_EA, FileDispositionInfo, FileDispositionInfoEx, GetDriveTypeW,
+    GetFileInformationByHandle, GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE,
+    SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::{
@@ -75,7 +74,8 @@ const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const OBJECT_INHERIT_ACE: u8 = 0x01;
 const CONTAINER_INHERIT_ACE: u8 = 0x02;
 const INHERIT_ONLY_ACE: u8 = 0x08;
-const FILE_GENERIC_WRITE_MASK: u32 = 0x0012_0116;
+// READ_CONTROL and SYNCHRONIZE are shared by generic read and write. Neither
+// right grants mutation, so only test the actual write-specific rights.
 const WRITE_ACCESS_MASK: u32 = FILE_WRITE_DATA
     | FILE_APPEND_DATA
     | FILE_WRITE_EA
@@ -86,10 +86,12 @@ const WRITE_ACCESS_MASK: u32 = FILE_WRITE_DATA
     | WRITE_DAC
     | WRITE_OWNER
     | GENERIC_WRITE
-    | GENERIC_ALL
-    | FILE_GENERIC_WRITE_MASK;
+    | GENERIC_ALL;
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+// Exclude existing and future data writers (including writable mappings)
+// and delete handles throughout the checked operation.
+const SHARE_STABLE: u32 = FILE_SHARE_READ;
 const DIR_OPTIONS: u32 =
     FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
 const FILE_OPTIONS: u32 =
@@ -197,6 +199,13 @@ fn status_issue(path: &Path, status: NTSTATUS) -> Issue {
         .at_path(path.display().to_string())
 }
 
+fn missing(status: NTSTATUS) -> bool {
+    matches!(
+        status,
+        STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
+    )
+}
+
 fn rename_issue(path: &Path, error: &io::Error) -> Issue {
     let code = match error.raw_os_error() {
         Some(raw) if raw == ERROR_ALREADY_EXISTS as i32 || raw == ERROR_FILE_EXISTS as i32 => {
@@ -239,6 +248,16 @@ fn nt_open(
     access: u32,
     options: u32,
 ) -> Result<File, NTSTATUS> {
+    nt_open_shared(parent, name, access, options, SHARE_ALL)
+}
+
+fn nt_open_shared(
+    parent: Option<&File>,
+    name: &OsStr,
+    access: u32,
+    options: u32,
+    share: u32,
+) -> Result<File, NTSTATUS> {
     let (mut units, bytes) = match parent {
         Some(_) => {
             let Ok((units, bytes)) = nt_name(name, Path::new("")) else {
@@ -263,16 +282,7 @@ fn nt_open(
     };
     let mut handle = null_mut();
     let mut iosb = IO_STATUS_BLOCK::default();
-    let status = unsafe {
-        NtOpenFile(
-            &mut handle,
-            access,
-            &attributes,
-            &mut iosb,
-            SHARE_ALL,
-            options,
-        )
-    };
+    let status = unsafe { NtOpenFile(&mut handle, access, &attributes, &mut iosb, share, options) };
     if status != STATUS_SUCCESS {
         return Err(status);
     }
@@ -289,6 +299,7 @@ fn nt_create(
     options: u32,
     disposition: u32,
     descriptor: *const windows_sys::Win32::Security::SECURITY_DESCRIPTOR,
+    share: u32,
 ) -> Result<File, NTSTATUS> {
     let Ok((mut units, bytes)) = nt_name(name, path) else {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
@@ -316,7 +327,7 @@ fn nt_create(
             &mut iosb,
             null(),
             file_attributes,
-            SHARE_ALL,
+            share,
             disposition,
             options,
             null(),
@@ -593,7 +604,26 @@ pub(super) fn retention_eligible(file: &File, path: &Path, private: bool) -> Res
     verify_handle_security(file, path, private)
 }
 
+pub(super) fn read_private_version(
+    file: &mut File,
+    path: &Path,
+) -> Result<(Vec<u8>, FileIdentity), Issue> {
+    verify_private_file(file, path)?;
+    let version = identity_from_handle(file, path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| Issue::io(path, &error))?;
+    if version.size != bytes.len() as u64 || version != identity_from_handle(file, path)? {
+        return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()));
+    }
+    Ok((bytes, version))
+}
+
 fn private_descriptor(user: &UserSid, inheritable: bool) -> Result<Local, Issue> {
+    descriptor(user, inheritable, "")
+}
+
+fn descriptor(user: &UserSid, inheritable: bool, extra_ace: &str) -> Result<Local, Issue> {
     let mut sid_string = null_mut();
     if unsafe { ConvertSidToStringSidW(user.sid(), &mut sid_string) } == 0 {
         return Err(denied("The process user could not be formatted."));
@@ -607,7 +637,7 @@ fn private_descriptor(user: &UserSid, inheritable: bool) -> Result<Local, Issue>
     // children created without an explicit descriptor (the journal and lock
     // files). Without inheritance those children would receive an empty DACL.
     let flags = if inheritable { "OICI" } else { "" };
-    let sddl: Vec<u16> = format!("O:{sid}D:P(A;{flags};FA;;;{sid})")
+    let sddl: Vec<u16> = format!("O:{sid}D:P(A;{flags};FA;;;{sid}){extra_ace}")
         .encode_utf16()
         .chain([0])
         .collect();
@@ -649,6 +679,7 @@ pub(super) fn create_private_directory(path: &Path) -> Result<(), Issue> {
         FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
         FILE_CREATE,
         descriptor.0.cast(),
+        SHARE_ALL,
     )
     .map_err(|status| {
         if status == STATUS_OBJECT_NAME_COLLISION {
@@ -712,34 +743,47 @@ fn rename_handle(
         return Err(unsafe_path(source));
     }
     let path = target.path.join(to);
-    let (mut units, bytes) = nt_name(to, &path)?;
-    let total = offset_of!(FILE_RENAME_INFO, FileName) + units.len() * size_of::<u16>();
+    if info.dwVolumeSerialNumber != handle_info(&target.dir)?.dwVolumeSerialNumber {
+        return Err(Issue::code(ErrorCode::UnsupportedReplace).at_path(path.display().to_string()));
+    }
+    let (units, bytes) = nt_name(to, &path)?;
+    // The NT API requires the full struct size plus the UTF-16 byte length,
+    // not just the offset of FileName plus the length.
+    let total = size_of::<FILE_RENAME_INFORMATION>() + bytes as usize;
     let words = total.div_ceil(size_of::<usize>());
     let mut buffer = vec![0usize; words];
-    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     // SAFETY: `buffer` is pointer-aligned and large enough for the fixed
     // header plus the name, which is copied into the FileName field below.
     unsafe {
-        (*info).Anonymous = FILE_RENAME_INFO_0 {
-            ReplaceIfExists: replace,
-        };
+        (*info).Anonymous.ReplaceIfExists = replace;
         (*info).RootDirectory = target.dir.as_raw_handle();
         (*info).FileNameLength = bytes as u32;
-        let name = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
-        std::ptr::copy_nonoverlapping(units.as_mut_ptr(), name, units.len());
+        let name = buffer
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(offset_of!(FILE_RENAME_INFORMATION, FileName))
+            .cast::<u16>();
+        std::ptr::copy_nonoverlapping(units.as_ptr(), name, units.len());
     }
-    let ok = unsafe {
-        SetFileInformationByHandle(
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        NtSetInformationFile(
             file.as_raw_handle(),
-            FileRenameInfo,
+            &mut iosb,
             buffer.as_ptr().cast(),
-            u32::try_from(total).unwrap_or(u32::MAX),
+            total as u32,
+            FileRenameInformation,
         )
     };
-    if ok != 0 {
+    if status == STATUS_SUCCESS {
         Ok(())
     } else {
-        Err(rename_issue(&path, &io::Error::last_os_error()))
+        let raw = unsafe { RtlNtStatusToDosError(status) };
+        Err(rename_issue(
+            &path,
+            &io::Error::from_raw_os_error(raw as i32),
+        ))
     }
 }
 
@@ -802,6 +846,10 @@ pub(super) struct PinnedParent {
 
 impl PinnedParent {
     pub(super) fn open(path: &Path) -> Result<Self, Issue> {
+        Self::open_optional(path)?.ok_or_else(|| status_issue(path, STATUS_OBJECT_PATH_NOT_FOUND))
+    }
+
+    pub(super) fn open_optional(path: &Path) -> Result<Option<Self>, Issue> {
         let Some((letter, root_path, relative)) = disk_path(path) else {
             return Err(unsafe_path(path));
         };
@@ -825,8 +873,11 @@ impl PinnedParent {
             let Component::Normal(name) = component else {
                 return Err(unsafe_path(path));
             };
-            let next = nt_open(Some(&dir), name, MAXIMUM_ALLOWED | SYNCHRONIZE, DIR_OPTIONS)
-                .map_err(|status| status_issue(path, status))?;
+            let next = match nt_open(Some(&dir), name, MAXIMUM_ALLOWED | SYNCHRONIZE, DIR_OPTIONS) {
+                Ok(next) => next,
+                Err(status) if missing(status) => return Ok(None),
+                Err(status) => return Err(status_issue(path, status)),
+            };
             let identity = directory_identity(path, &next)?;
             current.push(name);
             chain.push(DirectoryIdentity {
@@ -836,11 +887,11 @@ impl PinnedParent {
             });
             dir = next;
         }
-        Ok(Self {
+        Ok(Some(Self {
             dir,
             path: path.to_path_buf(),
             chain,
-        })
+        }))
     }
 
     pub(super) fn open_checked(chain: &[DirectoryIdentity]) -> Result<Self, Issue> {
@@ -899,6 +950,7 @@ impl PinnedParent {
             FILE_OPTIONS,
             FILE_CREATE,
             descriptor.0.cast(),
+            SHARE_ALL,
         ) {
             Ok(file) => file,
             Err(STATUS_OBJECT_NAME_COLLISION) => return Err(Issue::code(ErrorCode::Conflict)),
@@ -922,10 +974,35 @@ impl PinnedParent {
     /// protected descriptor. The returned handle is the one whose type, link
     /// count, ownership and DACL were verified; callers never reopen by path.
     pub(super) fn open_or_create_private_rdwr(&self, name: &OsStr) -> Result<File, Issue> {
-        self.open_or_create_private(name, FILE_READ_WRITE)
+        self.open_or_create_private(name, FILE_READ_WRITE, SHARE_ALL)
     }
 
-    fn open_or_create_private(&self, name: &OsStr, access: u32) -> Result<File, Issue> {
+    pub(super) fn open_or_create_journal(&self, name: &OsStr) -> Result<File, Issue> {
+        self.open_or_create_private(name, FILE_READ_WRITE & !DELETE, SHARE_STABLE)
+    }
+
+    pub(super) fn open_existing_journal(
+        &self,
+        name: &OsStr,
+        writable: bool,
+    ) -> Result<Option<File>, Issue> {
+        let path = self.path.join(name);
+        let access = if writable {
+            FILE_READ_WRITE & !DELETE
+        } else {
+            FILE_READ
+        };
+        match nt_open_shared(Some(&self.dir), name, access, FILE_OPTIONS, SHARE_STABLE) {
+            Ok(file) => {
+                verify_private_file(&file, &path)?;
+                Ok(Some(file))
+            }
+            Err(status) if missing(status) => Ok(None),
+            Err(status) => Err(status_issue(&path, status)),
+        }
+    }
+
+    fn open_or_create_private(&self, name: &OsStr, access: u32, share: u32) -> Result<File, Issue> {
         let path = self.path.join(name);
         let user = current_user_sid()?;
         let descriptor = private_descriptor(&user, false)?;
@@ -938,6 +1015,7 @@ impl PinnedParent {
             FILE_OPTIONS,
             FILE_OPEN_IF,
             descriptor.0.cast(),
+            share,
         )
         .map_err(|status| status_issue(&path, status))?;
         verify_private_file(&file, &path)?;
@@ -1099,6 +1177,91 @@ impl PinnedParent {
         rename_handle(&file, &path, to_parent, to, false)
     }
 
+    pub(super) fn rename_opaque_to(
+        &self,
+        from: &OsStr,
+        to_parent: &Self,
+        to: &OsStr,
+        expected: FileIdentity,
+        owner_only: bool,
+    ) -> Result<(), Issue> {
+        let path = self.path.join(from);
+        let changed = || {
+            Issue::new(
+                ErrorCode::Conflict,
+                "The opaque credential changed before the move.",
+            )
+            .at_path(path.display().to_string())
+        };
+        let file = nt_open_shared(
+            Some(&self.dir),
+            from,
+            FILE_METADATA | DELETE,
+            FILE_OPTIONS,
+            SHARE_STABLE,
+        )
+        .map_err(|status| {
+            if missing(status) {
+                changed()
+            } else {
+                status_issue(&path, status)
+            }
+        })?;
+        if identity_from_handle(&file, &path)? != expected {
+            return Err(changed());
+        }
+        verify_handle_security(&file, &path, owner_only)?;
+        rename_handle(&file, &path, to_parent, to, false)?;
+        let target = to_parent.path.join(to);
+        if identity_from_handle(&file, &target)? != expected {
+            return Err(
+                Issue::code(ErrorCode::RecoveryRequired).at_path(target.display().to_string())
+            );
+        }
+        self.sync()?;
+        to_parent.sync()
+    }
+
+    pub(super) fn archive_private_record_to(
+        &self,
+        from: &OsStr,
+        to_parent: &Self,
+        to: &OsStr,
+        validate: impl FnOnce(&[u8]) -> Result<(), Issue>,
+    ) -> Result<(), Issue> {
+        self.verify_private()?;
+        to_parent.verify_private()?;
+        let path = self.path.join(from);
+        let mut file = nt_open_shared(
+            Some(&self.dir),
+            from,
+            FILE_READ | DELETE,
+            FILE_OPTIONS,
+            SHARE_STABLE,
+        )
+        .map_err(|status| {
+            if missing(status) {
+                Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string())
+            } else {
+                status_issue(&path, status)
+            }
+        })?;
+        let (bytes, version) = read_private_version(&mut file, &path)?;
+        validate(&bytes)?;
+        verify_private_file(&file, &path)?;
+        if identity_from_handle(&file, &path)? != version {
+            return Err(
+                Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string())
+            );
+        }
+        rename_handle(&file, &path, to_parent, to, false)?;
+        self.sync()?;
+        if self.chain != to_parent.chain {
+            to_parent.sync()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn rename_replace_to(
         &self,
         from: &OsStr,
@@ -1110,6 +1273,31 @@ impl PinnedParent {
         self.verify_rename_source(&file, &path, expected)?;
         rename_handle(&file, &path, to_parent, to, true)
     }
+}
+
+// Give synthetic fixtures an explicit token owner and a known non-owner ACE;
+// the runner's defaults need not match the current token's user/DACL.
+#[cfg(test)]
+pub(super) fn create_retention_fixture(path: &Path, writable_by_others: bool) -> File {
+    let parent = PinnedParent::open(path.parent().unwrap()).unwrap();
+    let extra_ace = if writable_by_others {
+        "(A;;FW;;;WD)"
+    } else {
+        "(A;;FR;;;WD)"
+    };
+    let security = descriptor(&current_user_sid().unwrap(), false, extra_ace).unwrap();
+    nt_create(
+        &parent.dir,
+        path.file_name().unwrap(),
+        path,
+        FILE_READ_WRITE,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_OPTIONS,
+        FILE_CREATE,
+        security.0.cast(),
+        SHARE_ALL,
+    )
+    .unwrap()
 }
 
 #[cfg(test)]
