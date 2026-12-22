@@ -92,6 +92,7 @@ use crate::ui::contract::{
 use crate::ui::model::UiSession;
 
 /// Durable catalog acceptance record inside the updater-owned root.
+#[cfg(any(target_os = "macos", feature = "update-test"))]
 const STATE_FILE: &str = "catalog-state.json";
 /// Scoped staging root. It is a child of the updater-owned root, never the
 /// installed application bundle or a user configuration directory.
