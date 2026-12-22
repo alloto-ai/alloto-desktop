@@ -242,19 +242,19 @@ jobs:
           }
           $root = Join-Path $env:RUNNER_TEMP "alloto-official-windows-${{ github.run_id }}-$($env:CLIENT)"
           if (Test-Path -LiteralPath $root) { throw "private install root already exists" }
-          $home = Join-Path $root 'home'
-          $roaming = Join-Path $home 'AppData\Roaming'
-          $local = Join-Path $home 'AppData\Local'
+          $fixtureHome = Join-Path $root 'home'
+          $roaming = Join-Path $fixtureHome 'AppData\Roaming'
+          $local = Join-Path $fixtureHome 'AppData\Local'
           $temp = Join-Path $root 'tmp'
           $cache = Join-Path $root 'npm-cache'
           $config = Join-Path $root 'npm-config'
           $clients = Join-Path $root 'clients'
-          $null = New-Item -ItemType Directory -Force -Path $home, $roaming, $local, $temp, $cache, $config, $clients
+          $null = New-Item -ItemType Directory -Force -Path $fixtureHome, $roaming, $local, $temp, $cache, $config, $clients
           $userConfig = Join-Path $config 'user.npmrc'
           $globalConfig = Join-Path $config 'global.npmrc'
           $null = New-Item -ItemType File -Force -Path $userConfig, $globalConfig
-          $env:HOME = $home
-          $env:USERPROFILE = $home
+          $env:HOME = $fixtureHome
+          $env:USERPROFILE = $fixtureHome
           $env:APPDATA = $roaming
           $env:LOCALAPPDATA = $local
           $env:TEMP = $temp

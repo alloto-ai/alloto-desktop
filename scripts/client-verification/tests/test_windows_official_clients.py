@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -557,6 +558,31 @@ class CodexEventPolicyTests(unittest.TestCase):
 
 
 class WorkflowContractTests(unittest.TestCase):
+    @staticmethod
+    def _powershell_steps(text: str) -> list[str]:
+        steps: list[str] = []
+        lines = text.splitlines()
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            stripped = line.lstrip()
+            if not stripped.startswith("- "):
+                index += 1
+                continue
+            indent = len(line) - len(stripped)
+            end = index + 1
+            while end < len(lines):
+                candidate = lines[end]
+                candidate_stripped = candidate.lstrip()
+                if candidate_stripped and len(candidate) - len(candidate_stripped) <= indent:
+                    break
+                end += 1
+            block = "\n".join(lines[index:end])
+            if re.search(r"(?im)^\s*shell:\s*(?:pwsh|powershell)\s*$", block):
+                steps.append(block)
+            index = end
+        return steps
+
     def test_manual_workflow_keeps_the_reviewed_boundary(self) -> None:
         workflow = (
             VERIFY_DIR.parents[1]
@@ -589,6 +615,38 @@ class WorkflowContractTests(unittest.TestCase):
             "PROFILE_OUTCOME: ${{ steps.profile-after.outcome }}", workflow
         )
         self.assertIn("$env:PROFILE_OUTCOME -eq 'success'", workflow)
+
+    def test_powershell_steps_avoid_readonly_home_and_install_uses_fixture_home(self) -> None:
+        workflow_dir = VERIFY_DIR.parents[1] / ".github" / "workflows"
+        home_assignment = re.compile(
+            r"(?i)\$(?:(?:global|script|local|private):)?(?:home\b|\{home\})\s*"
+            r"(?:[+\-*/%]?=)(?!=)"
+        )
+        checked = 0
+        for path in sorted(workflow_dir.glob("*.yml")):
+            for step in self._powershell_steps(path.read_text(encoding="utf-8")):
+                checked += 1
+                self.assertIsNone(
+                    home_assignment.search(step),
+                    f"{path.name}: PowerShell step assigns read-only $HOME",
+                )
+        self.assertGreater(checked, 0)
+
+        workflow = (
+            workflow_dir / "desktop-official-windows-client-acceptance.yml"
+        ).read_text(encoding="utf-8")
+        install = next(
+            step
+            for step in self._powershell_steps(workflow)
+            if "- name: Select and install the latest official win32 client" in step
+        )
+        self.assertIn("$fixtureHome = Join-Path $root 'home'", install)
+        self.assertIn("$roaming = Join-Path $fixtureHome 'AppData\\Roaming'", install)
+        self.assertIn("$local = Join-Path $fixtureHome 'AppData\\Local'", install)
+        self.assertIn("-Path $fixtureHome, $roaming, $local", install)
+        self.assertIn("$env:HOME = $fixtureHome", install)
+        self.assertIn("$env:USERPROFILE = $fixtureHome", install)
+        self.assertNotRegex(install, r"(?i)\$home\b")
 
 
 class ReportTests(unittest.TestCase):
