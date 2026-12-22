@@ -7,6 +7,8 @@ and only read repository text.
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import re
 import subprocess
@@ -275,6 +277,192 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
         finally:
             server.stop()
 
+    def test_manual_window_lane_is_local_only_and_fixed(self) -> None:
+        text = SMOKE.read_text(encoding="utf-8")
+        self.assertIn("--mode local-window-setup", text)
+        self.assertIn("LOCAL_WINDOW_PORT=47654", text)
+        self.assertIn("MANUAL_HOME_ARG=--manual-synthetic-home", text)
+        start = text.index("run_local_window_setup()")
+        end = text.index("write_summary()", start)
+        lane = text[start:end]
+        # The lane refuses hosted markers, takes the checked binary explicitly,
+        # launches only the manual opt-in, and never passes the hosted port or
+        # marker variables to the app.
+        self.assertIn("refuses GitHub-hosted markers", lane)
+        self.assertIn("--manual-binary is required", text)
+        self.assertIn('"$MANUAL_HOME_ARG" "$root"', lane)
+        self.assertIn("Public fixture key (copy it before clicking Paste):", lane)
+        self.assertNotIn("PBCOPY", lane, "the lane must not overwrite the clipboard")
+        self.assertNotIn("pbcopy", lane)
+        self.assertIn('local_monitor phases "$home" "$origin" "$model" "$evidence" "$originals" "$APP_PID"', lane)
+        self.assertIn("local_monitor check-restored", lane)
+        self.assertIn('local_monitor check-restored "$home" "$origin" "$model" "$evidence" "$originals" ""', lane)
+        self.assertNotIn('local_monitor phases "$home" "$origin" "$key"', lane)
+        # No kill of the app after Configure; the window must exit normally and
+        # only failure cleanup may stop the scoped PID.
+        self.assertNotIn('kill "$APP_PID"', lane)
+        self.assertIn('while kill -0 "$APP_PID" 2>/dev/null; do', lane)
+        self.assertIn("the window exited abnormally", lane)
+        self.assertIn("not executed or failed", lane)
+        self.assertIn('import tomllib', text)
+        for label in ("Paste", "Test key", "Clients", "Configure selected", "Undo"):
+            self.assertIn(label, lane)
+        self.assertIn('"RUNNER_TEMP=$parent"', lane)
+        self.assertNotIn("ALLOTO_TEST_ENDPOINT_PORT", lane)
+        self.assertNotIn("GITHUB_ACTIONS=true", lane)
+        self.assertNotIn("RUNNER_ENVIRONMENT=", lane)
+        self.assertNotIn("RUNNER_ARCH=", lane)
+
+    def test_manual_fixture_authenticates_only_the_public_key_pinned_in_rust(self) -> None:
+        public_key = "alloto-public-manual-window-fixture-not-a-credential"
+        script_env = dict(os.environ, PYTHON=sys.executable)
+        driver = r'''
+set -euo pipefail
+. "$1"
+trap 'stop_loopback_fixture "$3"' EXIT
+start_loopback_fixture "$2" "$3" 0 manual
+read_fixture_field "$3/loopback-fixture.json" url
+read_fixture_field "$3/loopback-fixture.json" api_key
+read -r _
+'''
+        with tempfile.TemporaryDirectory() as root, subprocess.Popen(
+            ["/bin/bash", "--noprofile", "--norc", "-c", driver, "_", str(SMOKE), str(REPO_ROOT), root],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=script_env,
+        ) as fixture:
+            try:
+                assert fixture.stdout is not None
+                origin, key = (fixture.stdout.readline().strip() for _ in range(2))
+                self.assertEqual(key, public_key)
+                self.assertRegex(ORDINARY.read_text(encoding="utf-8"),
+                                 rf'MANUAL_WINDOW_FIXTURE_KEY: &str =\s*"{re.escape(public_key)}";')
+                self.assertRegex(SMOKE.read_text(encoding="utf-8"),
+                                 rf'(?m)^LOCAL_WINDOW_PUBLIC_KEY={re.escape(public_key)}$')
+                for candidate, status in ((public_key, 200),
+                                          ("fixture-bearer-token-not-a-credential", 401)):
+                    connection = http.client.HTTPConnection("127.0.0.1", int(origin.rsplit(":", 1)[1]), timeout=5)
+                    try:
+                        connection.request("GET", "/v1/models", headers={"Authorization": f"Bearer {candidate}"})
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, status)
+                        response.read()
+                    finally:
+                        connection.close()
+            finally:
+                fixture.communicate("stop\n", timeout=20)
+            self.assertEqual(fixture.returncode, 0)
+
+    def _local_monitor_source(self) -> str:
+        text = SMOKE.read_text(encoding="utf-8")
+        start = text.index("local_monitor()")
+        py_start = text.index("<<'PY'", start) + len("<<'PY'\n")
+        py_end = text.index("\nPY\n", py_start)
+        return text[py_start:py_end]
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib requires Python 3.11+")
+    def test_manual_monitor_parses_codex_toml_and_rejects_counterfeits(self) -> None:
+        source = self._local_monitor_source()
+        self.assertIn("tomllib.load", source)
+        key = "alloto-public-manual-window-fixture-not-a-credential"
+        origin = "http://127.0.0.1:47654"
+        model = "alloto-loopback-fixture-model"
+        originals = {
+            "claude-settings.json": '{"env":{"KEEP":"original"},"permissions":{"allow":["Read"]}}\n',
+            "codex-config.toml": (
+                "# synthetic local acceptance fixture\n"
+                'model = "gpt-5"\n'
+                'approval_policy = "on-request"\n\n'
+                "[model_providers.keep]\n"
+                'name = "Keep"\n'
+                'base_url = "https://keep.example/v1"\n'
+            ),
+            "codex-auth.json": '{"OPENAI_API_KEY":"placeholder"}\n',
+        }
+        good_config = (
+            "# synthetic local acceptance fixture\n"
+            f'model = "{model}"\n'
+            f'openai_base_url = "{origin}/v1"\n'
+            'approval_policy = "on-request"\n\n'
+            "[model_providers.keep]\n"
+            'name = "Keep"\n'
+            'base_url = "https://keep.example/v1"\n'
+        )
+        good_claude = json.dumps({
+            "env": {
+                "KEEP": "original",
+                "ANTHROPIC_BASE_URL": origin,
+                "ANTHROPIC_AUTH_TOKEN": key,
+                "ALLOTO_MANAGED": "1",
+            },
+            "permissions": {"allow": ["Read"]},
+        })
+        good_auth = json.dumps({"OPENAI_API_KEY": key}) + "\n"
+
+        def run_probe(mode: str, config: str, auth: str, claude=good_claude) -> subprocess.CompletedProcess:
+            with tempfile.TemporaryDirectory(prefix="alloto-manual-probe-") as temp:
+                root = Path(temp)
+                home = root / "home"
+                (home / ".claude").mkdir(parents=True)
+                (home / ".codex").mkdir()
+                original_dir = root / "originals"
+                original_dir.mkdir()
+                for name, content in originals.items():
+                    path = original_dir / name
+                    path.write_text(content, encoding="utf-8")
+                    os.chmod(path, 0o600)
+                safe = [
+                    (home / ".claude/settings.json", claude),
+                    (home / ".codex/config.toml", config),
+                    (home / ".codex/auth.json", auth),
+                ]
+                for path, content in safe:
+                    path.write_text(content, encoding="utf-8")
+                    os.chmod(path, 0o600)
+                evidence = root / "loopback-evidence.json"
+                evidence.write_text('{"loopback_only": true, "requests": []}', encoding="utf-8")
+                return subprocess.run(
+                    [
+                        sys.executable, "-B", "-c", source,
+                        str(home), origin, model, str(evidence),
+                        str(original_dir), "1", mode, key,
+                    ],
+                    capture_output=True, text=True, timeout=30,
+                )
+
+        self.assertEqual(run_probe("probe-configured", good_config, good_auth).returncode, 0)
+        # A nested `openai_base_url` under the preserved table must not stand in
+        # for the true top-level managed field (the old line search accepted it).
+        nested = (
+            "# synthetic local acceptance fixture\n"
+            f'model = "{model}"\n'
+            'approval_policy = "on-request"\n\n'
+            "[model_providers.keep]\n"
+            'name = "Keep"\n'
+            'base_url = "https://keep.example/v1"\n'
+            f'openai_base_url = "{origin}/v1"\n'
+        )
+        self.assertEqual(run_probe("probe-configured", nested, good_auth).returncode, 1)
+        # Removed preserved key in model_providers.keep fails.
+        removed = good_config.replace('name = "Keep"\n', "")
+        self.assertEqual(run_probe("probe-configured", removed, good_auth).returncode, 1)
+        # Changed auth fixture semantics fails.
+        self.assertEqual(
+            run_probe("probe-configured", good_config, '{"OPENAI_API_KEY":"other"}\n').returncode,
+            1,
+        )
+        # Restored probe requires original bytes and modes (the synthetic good
+        # state is configured, not restored).
+        self.assertEqual(run_probe("probe-restored", good_config, good_auth).returncode, 1)
+        self.assertEqual(run_probe("probe-restored", originals["codex-config.toml"], good_auth, claude=originals["claude-settings.json"]).returncode, 1)
+        self.assertEqual(
+            run_probe(
+                "probe-restored",
+                originals["codex-config.toml"],
+                originals["codex-auth.json"],
+                claude=originals["claude-settings.json"],
+            ).returncode,
+            0,
+        )
+
     def test_packaging_switch_builds_only_the_feature_package(self) -> None:
         checker = CHECKER.read_text(encoding="utf-8")
         self.assertIn('"alloto-desktop/test-endpoint"', checker)
@@ -288,7 +476,10 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
     def test_smoke_mode_accepts_only_a_bare_decimal_port(self) -> None:
         text = SMOKE.read_text(encoding="utf-8")
         self.assertIn("--test-endpoint-port", text)
-        self.assertIn("--mode must be probe, ordinary, test-endpoint, or window-setup", text)
+        self.assertIn(
+            "--mode must be probe, ordinary, test-endpoint, window-setup, or local-window-setup",
+            text,
+        )
         self.assertIn("--test-endpoint-port must be a bare decimal port", text)
         self.assertIn("ALLOTO_TEST_ENDPOINT_PORT=$endpoint_port", text)
         # The ordinary and test-endpoint launches share the deny-all profile.

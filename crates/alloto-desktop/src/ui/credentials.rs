@@ -53,6 +53,8 @@ use super::contract::{ApiKey as UiApiKey, Issue as UiIssue, KeyValidation, KeyVa
 use super::credential_recovery::{
     RecoveryAction, RecoveryOperation, RecoveryPolicy, RecoveryReadKind,
 };
+#[cfg(feature = "test-endpoint")]
+use super::ordinary::MANUAL_WINDOW_FIXTURE_KEY;
 
 /// The fixed mask drawn for any non-empty key. Its length never reveals the
 /// secret's length or any of its characters.
@@ -102,6 +104,8 @@ pub enum KeyEntryStatus {
     Unavailable,
     /// The candidate was rejected before any store call.
     Invalid(KeyIssue),
+    /// The manual acceptance window rejected input outside its public fixture.
+    ManualFixtureOnly,
     /// A save failed. The previous active and stored key are unchanged, and the
     /// masked draft is retained for an explicit retry.
     Unsaved(CredentialError),
@@ -116,6 +120,7 @@ pub enum KeyEntryStatus {
 pub enum KeyEditError {
     /// The candidate was empty, too long, or contained a control character.
     Invalid(KeyIssue),
+    ManualFixtureOnly,
     /// A save is in flight. Writing must finish before the draft can change, so
     /// the UI cannot create overlapping or stale write results.
     Busy,
@@ -323,6 +328,8 @@ pub struct KeyEntry {
     availability: CredentialAvailability,
     draft: SecretBuffer,
     active: Option<ApiKey>,
+    #[cfg(feature = "test-endpoint")]
+    manual_fixture_only: bool,
     status: KeyEntryStatus,
     recovery: RecoveryPolicy,
     generation: u64,
@@ -344,6 +351,8 @@ impl KeyEntry {
             availability,
             draft: SecretBuffer::new(),
             active: None,
+            #[cfg(feature = "test-endpoint")]
+            manual_fixture_only: false,
             status: if availability == CredentialAvailability::Unavailable {
                 KeyEntryStatus::Unavailable
             } else {
@@ -357,6 +366,14 @@ impl KeyEntry {
             validation_in_flight: false,
             sync_request: 0,
             sync_in_flight: false,
+        }
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    pub(super) fn manual_fixture() -> Self {
+        Self {
+            manual_fixture_only: true,
+            ..Self::new(Arc::new(SessionOnlyCredentials))
         }
     }
 
@@ -419,7 +436,7 @@ impl KeyEntry {
             && self.in_flight.is_none()
             && !self.validation_in_flight
             && !self.sync_in_flight
-            && (self.has_draft() || self.active.is_some())
+            && (self.has_usable_draft() || (!self.has_draft() && self.has_active()))
     }
 
     /// Whether the explicit Save action may start.
@@ -430,10 +447,18 @@ impl KeyEntry {
     /// no stored item, so it is not gated on Test. The Test itself never writes,
     /// and a failed, stale, or still-running Test leaves this `false`.
     pub fn can_save(&self) -> bool {
-        if !self.accepts_edits() || self.in_flight.is_some() || !self.has_draft() {
+        if !self.accepts_edits() || self.in_flight.is_some() || !self.has_usable_draft() {
             return false;
         }
         self.availability == CredentialAvailability::SessionOnly || self.draft_is_validated()
+    }
+
+    fn has_usable_draft(&self) -> bool {
+        #[cfg(feature = "test-endpoint")]
+        if self.manual_fixture_only {
+            return self.draft.value == MANUAL_WINDOW_FIXTURE_KEY;
+        }
+        self.has_draft()
     }
 
     fn draft_is_validated(&self) -> bool {
@@ -514,6 +539,13 @@ impl KeyEntry {
         Err(KeyEditError::Invalid(issue))
     }
 
+    #[cfg(feature = "test-endpoint")]
+    fn reject_non_fixture(&mut self) -> Result<(), KeyEditError> {
+        self.edit_started();
+        self.status = KeyEntryStatus::ManualFixtureOnly;
+        Err(KeyEditError::ManualFixtureOnly)
+    }
+
     pub fn append_text(&mut self, text: &str) -> Result<(), KeyEditError> {
         if !self.can_accept_input() {
             return self.reject(KeyIssue::Empty);
@@ -529,6 +561,14 @@ impl KeyEntry {
         }
         if text.is_empty() {
             return Ok(());
+        }
+        #[cfg(feature = "test-endpoint")]
+        if self.manual_fixture_only
+            && !MANUAL_WINDOW_FIXTURE_KEY
+                .strip_prefix(self.draft.value.as_str())
+                .is_some_and(|remaining| remaining.starts_with(text))
+        {
+            return self.reject_non_fixture();
         }
         self.edit_started();
         self.draft.push(text);
@@ -563,6 +603,10 @@ impl KeyEntry {
         }
         if self.is_saving() {
             return self.busy();
+        }
+        #[cfg(feature = "test-endpoint")]
+        if self.manual_fixture_only && text != MANUAL_WINDOW_FIXTURE_KEY {
+            return self.reject_non_fixture();
         }
         if text.trim().is_empty() {
             return self.reject(KeyIssue::Empty);
@@ -748,7 +792,8 @@ impl KeyEntry {
     /// and never stores it in the session or any cloneable state.
     pub(crate) fn test_candidate(&self) -> Option<UiApiKey> {
         if self.has_draft() {
-            Some(UiApiKey::new(self.draft.candidate()))
+            self.has_usable_draft()
+                .then(|| UiApiKey::new(self.draft.candidate()))
         } else {
             self.active
                 .as_ref()

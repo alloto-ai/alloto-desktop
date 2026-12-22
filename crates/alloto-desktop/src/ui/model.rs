@@ -562,6 +562,12 @@ impl UiSession {
         self
     }
 
+    #[cfg(feature = "test-endpoint")]
+    pub(super) fn with_manual_fixture_key_entry(mut self) -> Self {
+        self.key_entry = Some(KeyEntry::manual_fixture());
+        self
+    }
+
     /// Attach a durable settings-preferences store and load the saved values.
     ///
     /// Without a store the two settings switches stay off and disabled: an

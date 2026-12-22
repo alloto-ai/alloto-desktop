@@ -110,6 +110,24 @@ class LoopbackBindingTests(unittest.TestCase):
         self.assertEqual(host, "127.0.0.1")
         self.assertEqual(server.server_name, "127.0.0.1")
 
+    def test_a_caller_may_pin_one_nonzero_literal_loopback_port(self) -> None:
+        # The manual window lane needs the app's fixed endpoint to match. The
+        # host is still the literal loopback address and the command line still
+        # exposes no port override.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+            holder.bind(("127.0.0.1", 0))
+            pinned = holder.getsockname()[1]
+        server = loopback.LoopbackServer(pinned)
+        server.start()
+        self.addCleanup(server.stop)
+        self.assertEqual(server.server_address, ("127.0.0.1", pinned))
+        self.assertEqual(server.origin, f"http://127.0.0.1:{pinned}")
+
+    def test_refuses_unusable_port_values(self) -> None:
+        for value in (-1, 65536, "47654", True):
+            with self.assertRaises(ValueError):
+                loopback.LoopbackServer(value)
+
     def test_fixture_config_matches_the_fixed_local_values_and_adapter_bases(
         self,
     ) -> None:
@@ -465,10 +483,12 @@ class SafetyTests(unittest.TestCase):
 
     def test_binding_and_limits_are_fixed_constants(self) -> None:
         # The fixture address, key, model, output, limits, and timeout are
-        # constants. Only the loopback host and the ephemeral port exist in the
-        # runtime configuration; the constructor takes no host or port.
+        # constants. The constructor accepts only an optional literal loopback
+        # port (default ephemeral); no host is configurable.
         self.assertEqual(loopback.HOST, "127.0.0.1")
-        self.assertEqual(list(inspect.signature(loopback.LoopbackServer).parameters), [])
+        self.assertEqual(
+            list(inspect.signature(loopback.LoopbackServer).parameters), ["port"]
+        )
         self.assertGreater(loopback.MAX_HEADER_BYTES, 0)
         self.assertGreater(loopback.MAX_BODY_BYTES, 0)
         self.assertGreater(loopback.REQUEST_TIMEOUT_SECONDS, 0)
