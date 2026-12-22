@@ -115,6 +115,8 @@ class SignedArchiveLaneTests(unittest.TestCase):
         self.assertIn("missing screenshot or OCR", tail)
         self.assertIn("Not a live or production update", tail)
         self.assertIn("reported separately and is not native evidence", tail)
+        self.assertIn("window_evidence_lines", tail)
+        self.assertIn("not a language pass", tail)
         self.assertIn("Not attempted", tail)
         self.assertIn("not attempted", tail)
         self.assertIn("not proven", tail)
@@ -147,11 +149,61 @@ class SignedArchiveLaneTests(unittest.TestCase):
         self.assertIn("runs-on: ${{ matrix.runner }}", self.text)
         self.assertNotRegex(self.text, r"runs-on:\s*self-hosted")
         self.assertNotRegex(self.text, r"runs-on:\s*\S*xlarge")
-        for forbidden in ("secrets.", "environment:", "actions/upload",
+        for forbidden in ("secrets.", "environment:",
                           "gh release", "aws s3", "notarize",
                           "loopback_server", "127.0.0.1", "test-endpoint",
                           "ALLOTO_TEST_ENDPOINT_PORT", "sudo"):
             self.assertNotIn(forbidden, self.job)
+
+    def test_only_the_scoped_intel_window_evidence_artifact_is_uploaded(self) -> None:
+        upload = (
+            "actions/upload-artifact@"
+            "ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2"
+        )
+        self.assertEqual(self.job.count(upload), 1)
+        self.assertNotIn("actions/upload-artifact@v4", self.job)
+        block = self.job.split(
+            "- name: Upload the Intel PID-bound window evidence", 1
+        )[1].split("- name:", 1)[0]
+        self.assertIn(
+            "if: matrix.arch == 'x86_64' && steps.trial.outcome == 'success'",
+            block,
+        )
+        self.assertIn("retention-days: 7", block)
+        self.assertIn("if-no-files-found: error", block)
+        self.assertIn(
+            "${{ runner.temp }}/alloto-hosted-intel-window-evidence/manifest.json",
+            block,
+        )
+        for key in (
+            "success_old_bootstrap", "success_new_apply",
+            "failure_old_bootstrap", "failure_restored_old",
+            "manual_overlay_old_bootstrap", "manual_overlay_new_apply",
+        ):
+            self.assertIn(
+                "${{ runner.temp }}/alloto-hosted-intel-window-evidence/"
+                f"screenshots/{key}.png",
+                block,
+            )
+        self.assertNotIn("*", block.split("path: |", 1)[1].split(
+            "if-no-files-found:", 1)[0])
+        for forbidden in (
+            "*.dmg", "*.app.tar.gz", "trial-state", "hosted-archive-pair",
+            "screenshots/*.ocr.json", "*.log", "scratch",
+        ):
+            self.assertNotIn(forbidden, block)
+
+    def test_the_intel_trial_opts_into_the_export_and_arm64_does_not(self) -> None:
+        trial = self.job.split(
+            "- name: Run the independent signed apply and exit-23 failure lanes", 1
+        )[1].split("- name:", 1)[0]
+        self.assertIn("ARCH: ${{ matrix.arch }}", trial)
+        self.assertIn('if [ "${ARCH}" = "x86_64" ]; then', trial)
+        self.assertEqual(trial.count("--window-evidence-dir"), 1)
+        self.assertIn(
+            "$RUNNER_TEMP/alloto-hosted-intel-window-evidence", trial
+        )
+        self.assertIn("run_trial | tee \"$result\"", trial)
 
 
 class SignedArchiveSummaryTests(unittest.TestCase):
@@ -162,12 +214,13 @@ class SignedArchiveSummaryTests(unittest.TestCase):
         after = self.job.split(marker, 1)[1].split("\n", 1)[1]
         self.script = textwrap.dedent(after.split("\n          PY\n", 1)[0])
 
-    def render(self, result: dict | None, **outcomes: str) -> str:
+    def render(self, result: dict | None, arch: str = "arm64",
+               **outcomes: str) -> str:
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "result.json"
             if result is not None:
                 path.write_text(json.dumps(result), encoding="utf-8")
-            env = dict(os.environ, RESULT_PATH=str(path))
+            env = dict(os.environ, RESULT_PATH=str(path), ARCH=arch)
             for name in ("guard", "verify", "contract", "packager", "pair",
                          "input", "trial"):
                 env[f"{name.upper()}_OUTCOME"] = outcomes.get(name, "success")
@@ -271,6 +324,73 @@ class SignedArchiveSummaryTests(unittest.TestCase):
         self.assertIn("ocr=proven", summary)
         self.assertIn("no Settings-edit", summary)
         self.assertIn("Not a live or production update", summary)
+
+    def window_evidence(self) -> dict:
+        phases = {
+            "success_old_bootstrap": ("bootstrap", "old-bootstrap", "0.1.0", 101),
+            "success_new_apply": ("apply", "new-apply", "0.1.1", 102),
+            "failure_old_bootstrap": ("bootstrap", "old-bootstrap", "0.1.0", 201),
+            "failure_restored_old": ("fail", "restored-old", "0.1.0", 202),
+            "manual_overlay_old_bootstrap":
+                ("bootstrap", "old-bootstrap", "0.1.0", 301),
+            "manual_overlay_new_apply": ("apply", "new-apply", "0.1.1", 302),
+        }
+        return {
+            "schema": "alloto-macos-window-evidence/v1",
+            "arch": "x86_64",
+            "mode": "transient-test-signing",
+            "retention_mode": "seeded-native-preferences-no-click",
+            "commit": "a" * 40,
+            "windows": {
+                key: {
+                    "mode": "seeded-native-preferences-no-click",
+                    "role": role,
+                    "phase": phase,
+                    "version": version,
+                    "pid": pid,
+                    "pid_bound": True,
+                    "status": "exported",
+                    "sha256": "b" * 64,
+                    "file": f"screenshots/{key}.png",
+                }
+                for key, (phase, role, version, pid) in phases.items()
+            },
+        }
+
+    def test_intel_window_evidence_is_not_a_language_pass(self) -> None:
+        report = self.ready()
+        report["window_evidence"] = self.window_evidence()
+        summary = self.render(report, arch="x86_64")
+        self.assertIn("exported=6/6", summary)
+        self.assertIn("Artifact existence is not a language pass", summary)
+        for key, record in report["window_evidence"]["windows"].items():
+            self.assertIn(
+                f"{key}: mode={record['mode']} role={record['role']} "
+                f"phase={record['phase']} version={record['version']} "
+                f"pid={record['pid']} exported sha256={record['sha256']}",
+                summary,
+            )
+        self.assertIn("manual_overlay_old_bootstrap", summary)
+        self.assertIn("manual_overlay_new_apply", summary)
+
+        report["window_evidence"]["windows"]["failure_restored_old"] = {
+            "phase": "fail",
+            "status": "missing",
+            "reason": "no PID-bound capture",
+        }
+        summary = self.render(report, arch="x86_64")
+        self.assertIn("exported=5/6", summary)
+        self.assertIn("failure_restored_old: missing", summary)
+
+        report["window_evidence"]["windows"]["success_new_apply"]["mode"] = "wrong"
+        summary = self.render(report, arch="x86_64")
+        self.assertIn("success_new_apply: not proven: incomplete phase record",
+                      summary)
+        self.assertIn("exported=4/6", summary)
+
+        report.pop("window_evidence")
+        summary = self.render(report, arch="x86_64")
+        self.assertIn("not proven: the six exported phase records", summary)
 
     def test_an_unproven_ocr_phase_is_reported_without_a_lane_pass(self) -> None:
         report = self.ready()
