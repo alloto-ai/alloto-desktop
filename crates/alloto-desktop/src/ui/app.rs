@@ -912,7 +912,8 @@ impl AllotoApp {
                     .surface(
                         theme,
                         8.,
-                        (!selected).then_some(theme.active_bg),
+                        // Only the page that is open has a fill here.
+                        None,
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.open_screen(screen, cx);
                         }),
