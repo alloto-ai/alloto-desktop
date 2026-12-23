@@ -1,6 +1,6 @@
-//! Windows-host state and staging seams: owner-only private roots, atomic
-//! replacement, exclusive locking, reparse refusal, and explicit handoff-only
-//! Windows staging.
+//! Windows-host state and staging seams: reparse refusal and fail-closed
+//! durable storage until non-elevated directory-entry durability has a hosted
+//! native proof.
 //!
 //! These tests run only on Windows hosts. They use isolated temporary roots and
 //! never touch a real application directory, installer, or executable.
@@ -12,123 +12,87 @@ mod support;
 use std::fs;
 
 use alloto_updater::{
-    Arch, CatalogStateStore, InstallTrial, LastAcceptedCatalog, Os, RecordedState, Sha256Digest,
-    StageOutcome, StateError, Target, TrialError, UpdateTrust, VerifiedUpdate, WINDOWS_MINIMUM,
-    select_update, verify_catalog,
+    CatalogStateStore, InstallTrial, LastAcceptedCatalog, Sha256Digest, StateError, TrialError,
 };
-use support::{
-    TempRoot, artifact_signed_with, envelope, payload, release, signing_key, update_key, version,
-};
+use support::TempRoot;
 
 fn acceptance(generation: u64, bytes: &[u8]) -> LastAcceptedCatalog {
     LastAcceptedCatalog::new(generation, Sha256Digest::of(bytes))
 }
 
-fn verified_windows_update(release_version: &str) -> VerifiedUpdate {
-    let bytes = format!("inert Windows NSIS installer bytes for {release_version}").into_bytes();
-    let parsed = version(release_version);
-    let artifact = artifact_signed_with(
-        Os::Windows,
-        Arch::X86_64,
-        WINDOWS_MINIMUM,
-        &parsed,
-        "Alloto-windows-x86_64.exe",
-        &bytes,
-        &signing_key(),
-    );
-    let catalog = verify_catalog(
-        &envelope(&payload(7, vec![release(parsed, vec![artifact])])),
-        &update_key(),
-    )
-    .expect("valid single-release test catalog");
-    let plan = select_update(
-        &catalog,
-        Target::new(Os::Windows, Arch::X86_64, WINDOWS_MINIMUM),
-        &UpdateTrust::new(version("0.1.0"), None),
-    )
-    .expect("selection succeeds")
-    .expect("an update exists");
-    VerifiedUpdate::new(plan, bytes, &update_key()).expect("verified handoff")
-}
-
 #[test]
-fn windows_host_state_store_records_atomically_and_reopens_privately() {
+fn windows_host_state_store_fails_closed_without_proven_directory_durability() {
     let root = TempRoot::new("windows-state");
     let store = CatalogStateStore::new(root.join("state.json"));
     assert_eq!(store.load().expect("missing state loads as None"), None);
 
     let record = acceptance(3, b"first accepted catalog");
-    assert_eq!(
-        store.record(record).expect("first record succeeds"),
-        RecordedState::Recorded
+    let error = store
+        .record(record)
+        .expect_err("durable state recording must fail closed");
+    assert!(
+        matches!(
+            error,
+            StateError::Io(ref source)
+                if source.kind() == std::io::ErrorKind::Unsupported
+        ),
+        "{error:?}"
     );
-    let loaded = store.load().expect("state reloads").expect("state exists");
-    assert_eq!(loaded.generation(), 3);
-    assert_eq!(loaded.payload_sha256(), record.payload_sha256);
-    assert_eq!(
-        store.record(record).expect("exact retry is idempotent"),
-        RecordedState::AlreadyAccepted
+    assert!(
+        !root.join("state.json").exists(),
+        "no state file may be written without proven directory durability"
     );
-    assert!(matches!(
-        store.record(acceptance(2, b"older")),
-        Err(StateError::Stale { .. })
-    ));
-    assert!(matches!(
-        store.record(acceptance(3, b"different")),
-        Err(StateError::Conflict { .. })
-    ));
+    assert!(
+        !root.join(".state.json.lock").exists(),
+        "no lock side effect may be created without proven directory durability"
+    );
 
     let private_store = CatalogStateStore::new_private(root.join("updater").join("state.json"));
-    private_store
+    let error = private_store
         .create_private_root()
-        .expect("create owner-only private root");
-    assert_eq!(
-        private_store
-            .record(record)
-            .expect("private record succeeds"),
-        RecordedState::Recorded
+        .expect_err("private root creation must fail closed");
+    assert!(
+        matches!(
+            error,
+            StateError::Io(ref source)
+                if source.kind() == std::io::ErrorKind::Unsupported
+        ),
+        "{error:?}"
     );
-    assert_eq!(
-        private_store
-            .load()
-            .expect("private state reloads")
-            .expect("private state exists")
-            .generation(),
-        3
+    assert!(
+        !root.join("updater").exists(),
+        "no private root may be created without proven directory durability"
+    );
+    let error = private_store
+        .prepare_private_root()
+        .expect_err("private root preparation must fail closed");
+    assert!(
+        matches!(
+            error,
+            StateError::Io(ref source)
+                if source.kind() == std::io::ErrorKind::Unsupported
+        ),
+        "{error:?}"
     );
 }
 
 #[test]
-fn windows_host_trial_stages_as_handoff_only_and_locks_its_root() {
+fn windows_host_trial_staging_fails_closed_without_proven_directory_durability() {
     let root = TempRoot::new("windows-trial");
     let trial_root = root.join("trial");
-    let mut trial = InstallTrial::create(&trial_root).expect("create trial root");
-    let update = verified_windows_update("0.4.0");
-
-    let StageOutcome::HandoffOnly(handoff) = trial.stage(&update).expect("stage windows update")
-    else {
-        panic!("Windows staging must remain an explicit handoff only");
-    };
-    assert_eq!(handoff.os, Os::Windows);
-    assert_eq!(handoff.version, version("0.4.0"));
-    assert_eq!(
-        fs::read(&handoff.payload_path).expect("read staged payload"),
-        update.bytes()
+    let error = InstallTrial::create(&trial_root).expect_err("staging must fail closed");
+    assert!(
+        matches!(
+            error,
+            TrialError::Io(ref source)
+                if source.kind() == std::io::ErrorKind::Unsupported
+        ),
+        "{error:?}"
     );
-    assert!(matches!(
-        trial.confirm_startup(),
-        Err(TrialError::PlatformTransactionsUnproven {
-            os: Os::Windows,
-            ..
-        })
-    ));
-    assert!(trial.state().active.is_none());
-
-    let error = InstallTrial::open(&trial_root).expect_err("second handle must be locked out");
-    assert!(matches!(error, TrialError::Locked { .. }), "{error:?}");
-    drop(trial);
-    let reopened = InstallTrial::open(&trial_root).expect("lock releases when the handle drops");
-    assert!(reopened.state().pending.is_some());
+    assert!(
+        !trial_root.exists(),
+        "no trial root may be created without proven directory durability"
+    );
 }
 
 #[test]

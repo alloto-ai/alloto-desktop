@@ -17,11 +17,13 @@
 //! 3. macOS: [`InstallTrial::rollback_failed_startup`] clears the pending
 //!    install and leaves the active version exactly as it was, so the same
 //!    verified update can be retried.
-//! 4. For Windows targets on a supported storage host (Unix or Windows),
-//!    staging writes the verified bytes and returns an [`ExplicitHandoff`]
-//!    only. Startup confirmation and rollback are not proven for that target,
-//!    so both operations fail with
-//!    [`TrialError::PlatformTransactionsUnproven`] instead of claiming support.
+//! 4. For Windows targets on a supported storage host, staging writes the
+//!    verified bytes and returns an [`ExplicitHandoff`] only. Startup
+//!    confirmation and rollback are not proven for that target, so both
+//!    operations fail with [`TrialError::PlatformTransactionsUnproven`]
+//!    instead of claiming support. On Windows hosts, durable scoped writes
+//!    fail closed with `Unsupported` until non-elevated directory-entry
+//!    durability has a hosted native proof.
 //!
 //! # Serialization
 //!
@@ -43,12 +45,16 @@
 //! Unix scoped I/O uses the locked directory descriptor and resolves one
 //! component at a time without following links. Windows scoped I/O opens
 //! retained NT directory handles from the local fixed volume's device root
-//! without following reparse points, creates owner-only protected DACLs, and
-//! performs atomic temp-write/flush/handle-relative rename plus directory
-//! flush. Other hosts where scoped storage is not implemented return
-//! `Unsupported`; [`VerifiedUpdate`] still provides the inert, verified bytes
-//! in memory. A failed startup keeps the failed payload so the update can be
-//! retried.
+//! without following reparse points, pins local NTFS with persistent ACLs, and
+//! creates owner-only protected DACLs. The atomic temp-write/flush/handle-
+//! relative rename plus post-rename directory flush and parent-entry flush for
+//! new directories are implemented but gated fail-closed: public Windows
+//! documentation does not establish non-elevated directory-entry durability,
+//! so durable writes return `Unsupported` on Windows hosts until a hosted
+//! native proof is recorded. Other hosts where scoped storage is not
+//! implemented also return `Unsupported`; [`VerifiedUpdate`] still provides
+//! the inert, verified bytes in memory. A failed startup keeps the failed
+//! payload so the update can be retried.
 //!
 //! The trial never touches the catalog acceptance record. Rolling back or
 //! dropping an install therefore cannot clear the durable manifest identity, and

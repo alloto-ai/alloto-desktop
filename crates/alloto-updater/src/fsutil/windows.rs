@@ -13,6 +13,17 @@
 //! Atomic replacement writes and flushes a private temporary file in the same
 //! directory, renames it relative to the retained directory handle, and then
 //! flushes the directory.
+//!
+//! # Durability fail-closed
+//!
+//! Directory-entry durability is only claimed on a pinned local NTFS volume
+//! with a checked successful `NtFlushBuffersFile`, including the parent entry
+//! flush for newly created private directories and the post-rename flush.
+//! Public Windows documentation does not establish a supported non-elevated
+//! directory-flush/parent-entry durability contract, so production durable
+//! writes fail closed with `Unsupported` until a hosted native Windows proof
+//! is recorded and [`DIRECTORY_DURABILITY_PROVEN`] is enabled. Unsupported
+//! flush statuses are errors, never coerced to success.
 
 use std::{
     ffi::{OsStr, OsString, c_void},
@@ -44,9 +55,8 @@ use windows_sys::{
             CloseHandle, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
             GENERIC_ALL, GENERIC_WRITE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE,
             OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_ACCESS_DENIED,
-            STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_DEVICE_REQUEST, STATUS_NO_MORE_FILES,
-            STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
-            STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+            STATUS_FILE_IS_A_DIRECTORY, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
+            STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
             STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SUCCESS,
             UNICODE_STRING,
         },
@@ -137,6 +147,20 @@ const WRITE_ACCESS_MASK: u32 = FILE_WRITE_DATA
 
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
+/// The only local filesystem whose directory flush semantics this backend
+/// pins. Other filesystems are refused before any durable write.
+const SUPPORTED_FILESYSTEM: &str = "NTFS";
+
+/// Whether a hosted native Windows proof and documented non-elevated contract
+/// establish that the directory flushes below make replay-state and
+/// parent-entry publication durable. Public Microsoft documentation does not
+/// define a supported non-administrative directory-flush/parent-entry sequence
+/// (`FlushFileBuffers` requires `GENERIC_WRITE`; MS-FSA does not scope parent
+/// name bindings), and no hosted Windows proof is recorded in this tree.
+/// Keeping this false makes production fail closed with `Unsupported` rather
+/// than claim durability from a best-effort directory flush.
+const DIRECTORY_DURABILITY_PROVEN: bool = false;
+
 /// One directory handle opened without following reparse points. All child
 /// operations are relative to this handle.
 #[derive(Debug)]
@@ -180,6 +204,7 @@ impl ScopedDir {
             check_directory(&next)?;
             directory = next;
         }
+        require_supported_filesystem(&directory)?;
         Ok(Self(directory))
     }
 
@@ -191,6 +216,9 @@ impl ScopedDir {
         };
         if relative.as_os_str().is_empty() {
             return Err(invalid("private storage requires a named directory"));
+        }
+        if mode != PrivateRoot::Existing {
+            ensure_directory_durability_supported()?;
         }
         let device_root = local_volume(letter)
             .ok_or_else(|| invalid("private storage requires a local fixed disk volume"))?;
@@ -213,23 +241,26 @@ impl ScopedDir {
         let count = components.len();
         for (index, name) in components.iter().enumerate() {
             let last = index + 1 == count;
-            let next = if last && mode == PrivateRoot::Fresh {
+            let (next, created) = if last && mode == PrivateRoot::Fresh {
                 let user = current_user_sid()?;
                 let descriptor = private_descriptor(&user, true)?;
-                nt_create(
-                    &directory,
-                    name,
-                    DIR_ACCESS,
-                    FILE_ATTRIBUTE_NORMAL,
-                    DIR_OPTIONS,
-                    FILE_CREATE,
-                    descriptor.0.cast(),
-                    SHARE_PIN,
+                (
+                    nt_create(
+                        &directory,
+                        name,
+                        DIR_ACCESS,
+                        FILE_ATTRIBUTE_NORMAL,
+                        DIR_OPTIONS,
+                        FILE_CREATE,
+                        descriptor.0.cast(),
+                        SHARE_PIN,
+                    )
+                    .map_err(status_error)?,
+                    true,
                 )
-                .map_err(status_error)?
             } else {
                 match open_existing_directory(&directory, name) {
-                    Ok(next) => next,
+                    Ok(next) => (next, false),
                     Err(status) if is_missing(status) && mode == PrivateRoot::CreateMissing => {
                         let user = current_user_sid()?;
                         let descriptor = private_descriptor(&user, true)?;
@@ -243,10 +274,11 @@ impl ScopedDir {
                             descriptor.0.cast(),
                             SHARE_PIN,
                         ) {
-                            Ok(next) => next,
-                            Err(STATUS_OBJECT_NAME_COLLISION) => {
-                                open_existing_directory(&directory, name).map_err(status_error)?
-                            }
+                            Ok(next) => (next, true),
+                            Err(STATUS_OBJECT_NAME_COLLISION) => (
+                                open_existing_directory(&directory, name).map_err(status_error)?,
+                                false,
+                            ),
                             Err(status) => return Err(status_error(status)),
                         }
                     }
@@ -255,6 +287,12 @@ impl ScopedDir {
             };
             check_directory(&next)?;
             verify_handle_security(&next, last)?;
+            if created {
+                // A new child name is an entry in the parent directory; the
+                // parent handle must be flushed before the creation is
+                // treated as durable.
+                flush_directory(&directory)?;
+            }
             directory = next;
         }
         Ok(Self(directory))
@@ -282,6 +320,8 @@ impl ScopedDir {
 
     pub(crate) fn create_child(&self, name: &OsStr) -> io::Result<Self> {
         let name = component(name)?;
+        ensure_directory_durability_supported()?;
+        require_supported_filesystem(&self.0)?;
         let user = current_user_sid()?;
         let descriptor = private_descriptor(&user, true)?;
         let directory = nt_create(
@@ -297,6 +337,8 @@ impl ScopedDir {
         .map_err(status_error)?;
         check_directory(&directory)?;
         verify_handle_security(&directory, true)?;
+        // The new child name lives in the parent directory entry table.
+        flush_directory(&self.0)?;
         Ok(Self(directory))
     }
 
@@ -309,17 +351,14 @@ impl ScopedDir {
     }
 
     pub(crate) fn sync(&self) -> io::Result<()> {
-        let mut iosb = IO_STATUS_BLOCK::default();
-        let status = unsafe { NtFlushBuffersFile(self.0.as_raw_handle(), &mut iosb) };
-        match status {
-            STATUS_SUCCESS | STATUS_INVALID_DEVICE_REQUEST | STATUS_NOT_SUPPORTED => Ok(()),
-            _ => Err(status_error(status)),
-        }
+        flush_directory(&self.0)
     }
 
     pub(crate) fn open_regular(&self, name: &OsStr, lock: bool) -> io::Result<File> {
         let name = component(name)?;
         let file = if lock {
+            ensure_directory_durability_supported()?;
+            require_supported_filesystem(&self.0)?;
             let user = current_user_sid()?;
             let descriptor = private_descriptor(&user, false)?;
             nt_create(
@@ -369,6 +408,8 @@ impl ScopedDir {
 
     pub(crate) fn write_atomic(&self, name: &OsStr, contents: &[u8]) -> io::Result<()> {
         let name = component(name)?;
+        ensure_directory_durability_supported()?;
+        require_supported_filesystem(&self.0)?;
         self.check_regular_or_missing(name)?;
         for _ in 0..8 {
             let temporary = format!(
@@ -410,6 +451,8 @@ impl ScopedDir {
     /// into anything beneath the version directory.
     pub(crate) fn remove_payload_directory(&self, name: &OsStr) -> io::Result<()> {
         let name = component(name)?;
+        ensure_directory_durability_supported()?;
+        require_supported_filesystem(&self.0)?;
         let directory = match nt_open(
             Some(&self.0),
             name,
@@ -437,6 +480,79 @@ impl ScopedDir {
 
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+fn ensure_directory_durability_supported() -> io::Result<()> {
+    if DIRECTORY_DURABILITY_PROVEN {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows directory-entry durability is not proven for non-elevated storage; durable Windows storage is unavailable",
+        ))
+    }
+}
+
+fn require_supported_filesystem(file: &File) -> io::Result<()> {
+    let mut flags = 0_u32;
+    let mut name = [0_u16; 32];
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & FILE_PERSISTENT_ACLS == 0 {
+        return Err(invalid(
+            "updater storage is not on a volume with persistent ACLs",
+        ));
+    }
+    let length = name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(name.len());
+    let filesystem = String::from_utf16(&name[..length])
+        .map_err(|_| invalid("updater storage filesystem name is invalid"))?;
+    if filesystem != SUPPORTED_FILESYSTEM {
+        return Err(invalid(
+            "updater storage requires a pinned supported local filesystem (NTFS)",
+        ));
+    }
+    Ok(())
+}
+
+fn flush_status_succeeded(status: NTSTATUS, iosb_status: NTSTATUS) -> bool {
+    status == STATUS_SUCCESS && iosb_status == STATUS_SUCCESS
+}
+
+fn flush_directory(file: &File) -> io::Result<()> {
+    require_supported_filesystem(file)?;
+    ensure_directory_durability_supported()?;
+    // The retained directory handle is opened with FILE_ADD_FILE and
+    // FILE_ADD_SUBDIRECTORY (the directory forms of write/append access), so
+    // this is a writable directory handle. Both the returned NTSTATUS and the
+    // I/O status block must report success; unsupported statuses are errors.
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let status = unsafe { NtFlushBuffersFile(file.as_raw_handle(), &mut iosb) };
+    // SAFETY: `iosb` was initialized by `NtFlushBuffersFile` before reading
+    // the status union member.
+    let iosb_status = unsafe { iosb.Anonymous.Status };
+    if flush_status_succeeded(status, iosb_status) {
+        Ok(())
+    } else if status != STATUS_SUCCESS {
+        Err(status_error(status))
+    } else {
+        Err(status_error(iosb_status))
+    }
 }
 
 /// Open an existing directory for a private-root walk. Write access is wanted
@@ -922,23 +1038,6 @@ fn security_info(file: &File) -> Option<SecurityInfo> {
     })
 }
 
-fn volume_has_persistent_acls(file: &File) -> bool {
-    let mut flags = 0;
-    unsafe {
-        GetVolumeInformationByHandleW(
-            file.as_raw_handle(),
-            null_mut(),
-            0,
-            null_mut(),
-            null_mut(),
-            &mut flags,
-            null_mut(),
-            0,
-        ) != 0
-            && flags & FILE_PERSISTENT_ACLS != 0
-    }
-}
-
 fn matches_well_known_sid(sid: PSID, kind: WELL_KNOWN_SID_TYPE) -> bool {
     // A SID is 4-byte aligned; keep the stack buffer aligned for ARM64.
     let mut buffer = [0u32; SECURITY_MAX_SID_SIZE.div_ceil(4) as usize];
@@ -1063,11 +1162,7 @@ fn is_owner_controlled(security: &SecurityInfo, user: &UserSid) -> bool {
 
 fn verify_handle_security(file: &File, private: bool) -> io::Result<()> {
     check_directory(file)?;
-    if !volume_has_persistent_acls(file) {
-        return Err(invalid(
-            "updater storage is not on a volume with persistent ACLs",
-        ));
-    }
+    require_supported_filesystem(file)?;
     let user = current_user_sid()?;
     let Some(security) = security_info(file) else {
         return Err(invalid("updater storage security could not be read"));
@@ -1120,9 +1215,30 @@ fn private_descriptor(user: &UserSid, inheritable: bool) -> io::Result<Local> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
-
     use super::*;
+
+    #[test]
+    fn unsupported_directory_flush_statuses_are_never_success() {
+        use windows_sys::Win32::Foundation::{STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_SUPPORTED};
+
+        assert!(flush_status_succeeded(STATUS_SUCCESS, STATUS_SUCCESS));
+        assert!(!flush_status_succeeded(
+            STATUS_INVALID_DEVICE_REQUEST,
+            STATUS_SUCCESS
+        ));
+        assert!(!flush_status_succeeded(
+            STATUS_SUCCESS,
+            STATUS_INVALID_DEVICE_REQUEST
+        ));
+        assert!(!flush_status_succeeded(
+            STATUS_NOT_SUPPORTED,
+            STATUS_SUCCESS
+        ));
+        assert!(!flush_status_succeeded(
+            STATUS_SUCCESS,
+            STATUS_NOT_SUPPORTED
+        ));
+    }
 
     #[test]
     fn scoped_paths_require_a_local_drive_and_normal_components() {
@@ -1154,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_scoped_storage_round_trips_privately_and_exclusively() {
+    fn windows_scoped_storage_fails_closed_without_proven_directory_durability() {
         let parent = std::env::temp_dir().join(format!(
             "alloto-updater-windows-scoped-{}-{}",
             std::process::id(),
@@ -1170,60 +1286,29 @@ mod tests {
         }
         let _cleanup = Cleanup(parent.clone());
 
-        let root = ScopedDir::open(&parent).expect("open temporary parent");
-        let child = root
+        let root = ScopedDir::open(&parent).expect("open temporary parent on pinned NTFS");
+        let error = root
             .create_child(OsStr::new("trial"))
-            .expect("create child");
-        child
-            .write_atomic(OsStr::new("state.json"), b"{\"ok\":true}\n")
-            .expect("atomic write");
-        let mut file = child
-            .open_regular(OsStr::new("state.json"), false)
-            .expect("open state");
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).expect("read state");
-        assert_eq!(bytes, b"{\"ok\":true}\n");
+            .expect_err("child creation must fail closed without proven directory durability");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error:?}");
+        assert!(!parent.join("trial").exists());
 
-        let first = child
-            .open_regular(OsStr::new("lock"), true)
-            .expect("lock file");
-        first.try_lock().expect("first lock is exclusive");
-        let second = child
-            .open_regular(OsStr::new("lock"), true)
-            .expect("second handle");
-        assert!(matches!(
-            second.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        drop(second);
-        drop(first);
+        let error = root
+            .write_atomic(OsStr::new("state.json"), b"{}")
+            .expect_err("atomic writes must fail closed without proven directory durability");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error:?}");
+        assert!(!parent.join("state.json").exists());
 
-        let payloads = child
-            .create_child(OsStr::new("payloads"))
-            .expect("payloads");
-        let version = payloads.create_child(OsStr::new("0.4.0")).expect("version");
-        version
-            .write_atomic(OsStr::new("Alloto.exe"), b"MZ inert installer")
-            .expect("payload write");
-        drop(version);
-        payloads
-            .remove_payload_directory(OsStr::new("0.4.0"))
-            .expect("remove payload directory");
-        assert!(!parent.join("trial").join("payloads").join("0.4.0").exists());
+        let error = root
+            .open_regular(OsStr::new(".lock"), true)
+            .expect_err("lock-file creation must fail closed without proven durability");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error:?}");
+        assert!(!parent.join(".lock").exists());
 
         let private_path = parent.join("private");
-        let private = ScopedDir::open_private(&private_path, PrivateRoot::Fresh)
-            .expect("create private root");
-        private
-            .verify_private(&private_path)
-            .expect("private root proves owner-only DACL");
-        private
-            .write_atomic(OsStr::new("state.json"), b"{}")
-            .expect("private atomic write");
-        let existing = ScopedDir::open_private(&private_path, PrivateRoot::Existing)
-            .expect("reopen private root");
-        existing
-            .verify_private(&private_path)
-            .expect("reopened private root proves owner-only DACL");
+        let error = ScopedDir::open_private(&private_path, PrivateRoot::Fresh)
+            .expect_err("private root creation must fail closed without proven durability");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error:?}");
+        assert!(!private_path.exists());
     }
 }

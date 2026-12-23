@@ -25,25 +25,41 @@
 //!
 //! The signed payload names the stable release version, Windows architecture,
 //! exact catalog artifact path, exact installer size and SHA-256, and the
-//! SHA-256 of the installed executable the installer is expected to replace.
-//! Binding succeeds only when all of those equal the selected [`UpdatePlan`],
-//! the exact [`VerifiedUpdate`] bytes, and the caller-supplied digest of the
-//! installed executable. A missing descriptor or a non-Windows target is
+//! SHA-256 of the **expected new target-version executable** the NSIS
+//! installer must leave at the installed path. It is not the digest of the
+//! currently installed executable; proving the pre-install current path and
+//! version is a separate helper-stage obligation that this descriptor does not
+//! represent. Binding succeeds only when the descriptor fields equal the
+//! selected [`UpdatePlan`] and exact [`VerifiedUpdate`] bytes, and when the
+//! descriptor, the verified update, and the caller all name the same pinned
+//! [`UpdateKey`] identity. A missing descriptor or a non-Windows target is
 //! explicitly unavailable, never an unbound install path.
 //!
-//! This module performs no I/O, launches no process, and never executes an
-//! installer. The future app-owned helper stage must still prove the installed
-//! executable digest itself, hand process handles without a shell or elevation,
-//! run NSIS with `/S /NS`, verify a same-path relaunch, and fall back to the
-//! manual download path on any ambiguity.
+//! The verified binding carries the expected installed-EXE digest as metadata
+//! and offers a post-install check over exact bytes or an already-open handle
+//! ([`VerifiedWindowsUpdate::verify_installed_executable`]), refusing old or
+//! substituted bytes. That check is not a pre-install capability.
+//!
+//! This module performs no path-based I/O, launches no process, and never
+//! executes an installer. The future app-owned helper stage must separately
+//! prove the exact current executable path/version, hand process handles
+//! without a shell or elevation, run NSIS with `/S /NS`, verify the post-install
+//! executable through a handle with this check, verify a same-path relaunch,
+//! and fall back to the manual download path on any ambiguity.
+
+use std::{
+    fs::File,
+    io::{Read as _, Seek as _, SeekFrom},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use semver::Version;
 use serde::{Deserialize, Deserializer};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
-    Arch, Error, MAX_ARTIFACT_BYTES, Os, Sha256Digest, UpdateKey, UpdatePlan, VerifiedUpdate,
-    catalog::validate_artifact_path, wire::deserialize_object,
+    Arch, Error, KeyIdentity, MAX_ARTIFACT_BYTES, Os, Sha256Digest, UpdateKey, UpdatePlan,
+    VerifiedUpdate, catalog::validate_artifact_path, wire::deserialize_object,
 };
 
 /// Exact schema string required in the binding envelope.
@@ -162,6 +178,7 @@ pub struct WindowsUpdateBinding {
     installer_size: u64,
     installer_sha256: Sha256Digest,
     installed_exe_sha256: Sha256Digest,
+    key_identity: KeyIdentity,
 }
 
 impl WindowsUpdateBinding {
@@ -190,27 +207,28 @@ impl WindowsUpdateBinding {
         self.installer_sha256
     }
 
-    /// SHA-256 of the installed executable the installer is expected to
-    /// replace.
-    pub fn installed_exe_sha256(&self) -> Sha256Digest {
+    /// SHA-256 of the expected new target-version executable the NSIS
+    /// installer must leave at the installed path. This is not the digest of
+    /// the currently installed executable.
+    pub fn expected_installed_exe_sha256(&self) -> Sha256Digest {
         self.installed_exe_sha256
     }
 
-    /// Bind this authenticated descriptor to an already verified update and
-    /// the digest of the installed executable.
+    /// Bind this authenticated descriptor to an already verified update.
     ///
-    /// The plan, its exact verified bytes, and the caller's installed-EXE
-    /// digest must all match the descriptor. Any mismatch is refused.
-    pub fn bind(
-        self,
-        update: VerifiedUpdate,
-        installed_exe_sha256: Sha256Digest,
-    ) -> Result<VerifiedWindowsUpdate, Error> {
+    /// The plan, its exact verified bytes, and the pinned verifier identity
+    /// must all match the descriptor. The descriptor's expected installed-EXE
+    /// digest is carried as verified metadata for the later post-install
+    /// check; it is never compared with the current executable here.
+    pub fn bind(self, update: VerifiedUpdate) -> Result<VerifiedWindowsUpdate, Error> {
         let plan = update.plan();
         let artifact = plan.artifact();
 
         if artifact.os != Os::Windows {
             return Err(Error::WindowsBindingUnsupportedTarget);
+        }
+        if self.key_identity != update.key_identity() {
+            return Err(Error::WindowsBindingKeyMismatch);
         }
         if plan.version() != &self.version {
             return Err(Error::WindowsBindingVersionMismatch {
@@ -239,14 +257,10 @@ impl WindowsUpdateBinding {
         {
             return Err(Error::WindowsBindingInstallerMismatch);
         }
-        if installed_exe_sha256 != self.installed_exe_sha256 {
-            return Err(Error::WindowsBindingInstalledExeMismatch);
-        }
 
         Ok(VerifiedWindowsUpdate {
             update,
             binding: self,
-            installed_exe_sha256,
         })
     }
 }
@@ -255,14 +269,15 @@ impl WindowsUpdateBinding {
 /// the authenticated installed-EXE binding check.
 ///
 /// This value is still not an installer capability: nothing here stages or
-/// launches a process. The future app-owned helper stage must re-prove the
-/// installed executable digest and own process handles, relaunch verification,
-/// and manual fallback.
+/// launches a process. It carries the expected new target-version executable
+/// digest as verified metadata and can check post-install bytes through an
+/// already-open handle. The future app-owned helper stage must separately
+/// prove the pre-install current executable path/version, own process handles,
+/// relaunch verification, and manual fallback.
 #[derive(Clone, Debug)]
 pub struct VerifiedWindowsUpdate {
     update: VerifiedUpdate,
     binding: WindowsUpdateBinding,
-    installed_exe_sha256: Sha256Digest,
 }
 
 impl VerifiedWindowsUpdate {
@@ -278,8 +293,51 @@ impl VerifiedWindowsUpdate {
         &self.binding
     }
 
-    pub fn installed_exe_sha256(&self) -> Sha256Digest {
-        self.installed_exe_sha256
+    /// SHA-256 of the expected new target-version executable after NSIS.
+    pub fn expected_installed_exe_sha256(&self) -> Sha256Digest {
+        self.binding.expected_installed_exe_sha256()
+    }
+
+    /// Post-install check over exact executable bytes.
+    ///
+    /// Refuses the old executable, a truncated file, or any other substituted
+    /// bytes. This does not prove the pre-install current executable or that
+    /// the bytes came from the installed path; the caller must obtain them
+    /// from the exact installed handle after NSIS.
+    pub fn verify_installed_executable_bytes(&self, bytes: &[u8]) -> Result<(), Error> {
+        if Sha256Digest::of(bytes) != self.expected_installed_exe_sha256() {
+            return Err(Error::WindowsBindingInstalledExeMismatch);
+        }
+        Ok(())
+    }
+
+    /// Post-install check over an already-open executable handle.
+    ///
+    /// Rewinds the caller-supplied handle to byte zero, reads the exact bytes
+    /// from that handle (never by path), hashes them with bounded memory, and
+    /// compares them with the expected new target-version executable digest.
+    /// Refuses the old executable or any other substituted bytes.
+    pub fn verify_installed_executable(&self, file: &File) -> Result<(), Error> {
+        let mut reader = file;
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(Error::WindowsInstalledExeRead)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .map_err(Error::WindowsInstalledExeRead)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != *self.expected_installed_exe_sha256().as_bytes() {
+            return Err(Error::WindowsBindingInstalledExeMismatch);
+        }
+        Ok(())
     }
 
     pub fn update(&self) -> &VerifiedUpdate {
@@ -303,8 +361,9 @@ pub enum WindowsBindingUnavailable {
 /// Result of resolving the authenticated Windows binding for an update.
 #[derive(Clone, Debug)]
 pub enum WindowsBindingOutcome {
-    /// The installer, target, version, architecture, and installed-EXE digest
-    /// all match one authenticated binding descriptor.
+    /// The installer, target, version, architecture, pinned verifier identity,
+    /// and expected target-version installed-EXE digest all match one
+    /// authenticated binding descriptor.
     Verified(Box<VerifiedWindowsUpdate>),
     /// No binding is available; the update must not be staged as a bound
     /// Windows update.
@@ -360,10 +419,13 @@ pub fn verify_windows_update_binding(
 
     let payload: BindingPayloadWire =
         serde_json::from_slice(&payload).map_err(Error::WindowsBindingPayloadJson)?;
-    validate_binding_payload(payload)
+    validate_binding_payload(payload, key.identity())
 }
 
-fn validate_binding_payload(payload: BindingPayloadWire) -> Result<WindowsUpdateBinding, Error> {
+fn validate_binding_payload(
+    payload: BindingPayloadWire,
+    key_identity: KeyIdentity,
+) -> Result<WindowsUpdateBinding, Error> {
     if payload.schema != WINDOWS_BINDING_SCHEMA {
         return Err(Error::WindowsBindingPayloadSchema);
     }
@@ -396,6 +458,7 @@ fn validate_binding_payload(payload: BindingPayloadWire) -> Result<WindowsUpdate
         installer_size: payload.size,
         installer_sha256,
         installed_exe_sha256,
+        key_identity,
     })
 }
 
@@ -409,10 +472,11 @@ fn validate_binding_payload(payload: BindingPayloadWire) -> Result<WindowsUpdate
 ///   [`WindowsBindingUnavailable::DescriptorMissing`]; it never falls back to
 ///   an unbound install path.
 /// * A present but invalid, untrusted, or mismatched descriptor is an error.
+/// * The key must be the exact pinned verifier identity that authenticated
+///   the update; a mixed or unpinned key is refused.
 pub fn bind_windows_update(
     update: VerifiedUpdate,
     descriptor: Option<&[u8]>,
-    installed_exe_sha256: Sha256Digest,
     key: &UpdateKey,
 ) -> Result<WindowsBindingOutcome, Error> {
     if update.plan().artifact().os != Os::Windows {
@@ -425,8 +489,11 @@ pub fn bind_windows_update(
             WindowsBindingUnavailable::DescriptorMissing,
         ));
     };
+    if update.key_identity() != key.identity() {
+        return Err(Error::WindowsBindingKeyMismatch);
+    }
     let binding = verify_windows_update_binding(descriptor, key)?;
     binding
-        .bind(update, installed_exe_sha256)
+        .bind(update)
         .map(|bound| WindowsBindingOutcome::Verified(Box::new(bound)))
 }

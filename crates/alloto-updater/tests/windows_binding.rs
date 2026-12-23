@@ -18,16 +18,21 @@ use alloto_updater::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::Signer as _;
 use serde_json::json;
-#[cfg(unix)]
 use support::TempRoot;
 use support::{
     artifact_signed_with, binding_envelope, binding_envelope_signed_by,
-    binding_envelope_with_signature, envelope, envelope_from_bytes, other_signing_key, payload,
-    release, sha256_hex, sign_catalog, signing_key, update_key, version,
+    binding_envelope_with_signature, envelope, envelope_from_bytes, other_signing_key,
+    other_update_key, payload, release, sha256_hex, sign_catalog, signing_key, update_key, version,
 };
 
 const INSTALLER_BYTES: &[u8] = b"MZ inert Windows NSIS installer bytes for Alloto 0.4.0";
-const INSTALLED_EXE_BYTES: &[u8] = b"MZ inert installed Alloto executable bytes 0.3.0";
+/// The currently installed (old) executable that must never satisfy the
+/// post-install check for the target version.
+const OLD_INSTALLED_EXE_BYTES: &[u8] =
+    b"MZ inert currently installed Alloto executable bytes 0.3.0";
+/// The expected new target-version executable NSIS must leave after install.
+const NEW_INSTALLED_EXE_BYTES: &[u8] =
+    b"MZ inert expected target-version Alloto executable bytes 0.4.0";
 
 fn verified_update_for(
     os: Os,
@@ -86,7 +91,7 @@ fn binding_value(release_version: &str, arch: Arch) -> serde_json::Value {
         "path": binding_path(release_version, arch),
         "size": INSTALLER_BYTES.len() as u64,
         "sha256": sha256_hex(INSTALLER_BYTES),
-        "installedExeSha256": sha256_hex(INSTALLED_EXE_BYTES),
+        "installedExeSha256": sha256_hex(NEW_INSTALLED_EXE_BYTES),
     })
 }
 
@@ -99,7 +104,7 @@ fn binding_payload_value(value: &serde_json::Value) -> Vec<u8> {
 }
 
 #[test]
-fn authenticated_binding_accepts_the_exact_windows_installer_and_installed_exe() {
+fn authenticated_binding_accepts_the_exact_windows_installer_and_expected_new_exe() {
     let update = windows_update("0.4.0", Arch::X86_64);
     let payload_bytes = binding_payload("0.4.0", Arch::X86_64);
     let descriptor = binding_envelope(&payload_bytes);
@@ -115,24 +120,26 @@ fn authenticated_binding_accepts_the_exact_windows_installer_and_installed_exe()
         Sha256Digest::of(INSTALLER_BYTES)
     );
     assert_eq!(
-        binding.installed_exe_sha256(),
-        Sha256Digest::of(INSTALLED_EXE_BYTES)
+        binding.expected_installed_exe_sha256(),
+        Sha256Digest::of(NEW_INSTALLED_EXE_BYTES)
+    );
+    assert_ne!(
+        Sha256Digest::of(OLD_INSTALLED_EXE_BYTES),
+        Sha256Digest::of(NEW_INSTALLED_EXE_BYTES),
+        "the test must use differentiated old and new executable bytes"
     );
 
-    let installed_exe_sha256 = Sha256Digest::of(INSTALLED_EXE_BYTES);
-    let outcome = bind_windows_update(
-        update,
-        Some(&descriptor),
-        installed_exe_sha256,
-        &update_key(),
-    )
-    .expect("matching binding is accepted");
+    let outcome = bind_windows_update(update, Some(&descriptor), &update_key())
+        .expect("matching binding is accepted");
     let WindowsBindingOutcome::Verified(bound) = outcome else {
         panic!("a matching Windows binding must be verified: {outcome:?}");
     };
     assert_eq!(bound.version(), &version("0.4.0"));
     assert_eq!(bound.binding(), &binding);
-    assert_eq!(bound.installed_exe_sha256(), installed_exe_sha256);
+    assert_eq!(
+        bound.expected_installed_exe_sha256(),
+        Sha256Digest::of(NEW_INSTALLED_EXE_BYTES)
+    );
     assert_eq!(bound.update().bytes(), INSTALLER_BYTES);
     assert_eq!(
         bound.plan().artifact().sha256,
@@ -143,45 +150,118 @@ fn authenticated_binding_accepts_the_exact_windows_installer_and_installed_exe()
 }
 
 #[test]
-fn a_direct_binding_requires_the_exact_installed_exe_digest() {
+fn a_direct_binding_carries_expected_new_exe_and_refuses_old_bytes_post_install() {
     let payload_bytes = binding_payload("0.4.0", Arch::X86_64);
     let binding = verify_windows_update_binding(&binding_envelope(&payload_bytes), &update_key())
         .expect("binding verifies");
 
     let bound = binding
         .clone()
-        .bind(
-            windows_update("0.4.0", Arch::X86_64),
-            Sha256Digest::of(INSTALLED_EXE_BYTES),
-        )
-        .expect("exact installed EXE digest binds");
+        .bind(windows_update("0.4.0", Arch::X86_64))
+        .expect("binding carries the expected target-version EXE digest");
     assert_eq!(
-        bound.installed_exe_sha256(),
-        Sha256Digest::of(INSTALLED_EXE_BYTES)
+        bound.expected_installed_exe_sha256(),
+        Sha256Digest::of(NEW_INSTALLED_EXE_BYTES)
     );
 
-    let error = binding
-        .bind(
-            windows_update("0.4.0", Arch::X86_64),
-            Sha256Digest::of(b"a different installed executable"),
-        )
-        .expect_err("a different installed EXE must not bind");
+    bound
+        .verify_installed_executable_bytes(NEW_INSTALLED_EXE_BYTES)
+        .expect("exact new target-version bytes pass the post-install check");
+    let error = bound
+        .verify_installed_executable_bytes(OLD_INSTALLED_EXE_BYTES)
+        .expect_err("the old current executable must be refused post-install");
     assert!(
         matches!(error, Error::WindowsBindingInstalledExeMismatch),
+        "{error:?}"
+    );
+    let error = bound
+        .verify_installed_executable_bytes(b"a different or truncated installed executable")
+        .expect_err("substituted bytes must be refused post-install");
+    assert!(
+        matches!(error, Error::WindowsBindingInstalledExeMismatch),
+        "{error:?}"
+    );
+
+    let root = TempRoot::new("windows-post-install-check");
+    let old_path = root.join("old-Alloto.exe");
+    std::fs::write(&old_path, OLD_INSTALLED_EXE_BYTES).expect("write old fixture");
+    let old_file = std::fs::File::open(&old_path).expect("open old fixture");
+    let error = bound
+        .verify_installed_executable(&old_file)
+        .expect_err("the old handle bytes must be refused post-install");
+    assert!(
+        matches!(error, Error::WindowsBindingInstalledExeMismatch),
+        "{error:?}"
+    );
+
+    let new_path = root.join("new-Alloto.exe");
+    std::fs::write(&new_path, NEW_INSTALLED_EXE_BYTES).expect("write new fixture");
+    let mut new_file = std::fs::File::open(&new_path).expect("open new fixture");
+    use std::io::{Seek as _, SeekFrom};
+    new_file
+        .seek(SeekFrom::End(0))
+        .expect("leave the handle at the end before the post-install check");
+    bound
+        .verify_installed_executable(&new_file)
+        .expect("exact new target-version handle bytes pass the post-install check");
+}
+
+#[test]
+fn mixed_verifier_keys_are_refused() {
+    let payload_bytes = binding_payload("0.4.0", Arch::X86_64);
+    let descriptor = binding_envelope_signed_by(&payload_bytes, &other_signing_key());
+    let other_binding = verify_windows_update_binding(&descriptor, &other_update_key())
+        .expect("the other key verifies its own descriptor");
+
+    let error = other_binding
+        .clone()
+        .bind(windows_update("0.4.0", Arch::X86_64))
+        .expect_err("a descriptor verified under another key must not bind");
+    assert!(
+        matches!(error, Error::WindowsBindingKeyMismatch),
+        "{error:?}"
+    );
+
+    let error = bind_windows_update(
+        windows_update("0.4.0", Arch::X86_64),
+        Some(&descriptor),
+        &other_update_key(),
+    )
+    .expect_err("the update verifier and descriptor verifier must be the same key");
+    assert!(
+        matches!(error, Error::WindowsBindingKeyMismatch),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn one_pinned_key_is_borrowed_for_catalog_artifact_and_descriptor() {
+    let pinned = update_key();
+    let descriptor = binding_envelope(&binding_payload("0.4.0", Arch::X86_64));
+    let outcome = bind_windows_update(
+        windows_update("0.4.0", Arch::X86_64),
+        Some(&descriptor),
+        &pinned,
+    )
+    .expect("the same pinned key verifies the catalog, artifact, and descriptor");
+    assert!(matches!(outcome, WindowsBindingOutcome::Verified(_)));
+
+    let error = bind_windows_update(
+        windows_update("0.4.0", Arch::X86_64),
+        Some(&descriptor),
+        &other_update_key(),
+    )
+    .expect_err("borrowing a different pinned key must be refused");
+    assert!(
+        matches!(error, Error::WindowsBindingKeyMismatch),
         "{error:?}"
     );
 }
 
 #[test]
 fn missing_descriptor_or_non_windows_target_is_unavailable() {
-    let installed_exe_sha256 = Sha256Digest::of(INSTALLED_EXE_BYTES);
-    let outcome = bind_windows_update(
-        windows_update("0.4.0", Arch::X86_64),
-        None,
-        installed_exe_sha256,
-        &update_key(),
-    )
-    .expect("a missing descriptor is unavailable, not a trust bypass");
+    let outcome = bind_windows_update(windows_update("0.4.0", Arch::X86_64), None, &update_key())
+        .expect("a missing descriptor is unavailable, not a trust bypass");
     assert!(
         matches!(
             outcome,
@@ -197,13 +277,8 @@ fn missing_descriptor_or_non_windows_target_is_unavailable() {
         "0.4.0",
         b"inert macOS payload that has no Windows binding",
     );
-    let outcome = bind_windows_update(
-        macos,
-        Some(&descriptor),
-        installed_exe_sha256,
-        &update_key(),
-    )
-    .expect("a non-Windows target has no binding and is unavailable");
+    let outcome = bind_windows_update(macos, Some(&descriptor), &update_key())
+        .expect("a non-Windows target has no binding and is unavailable");
     assert!(
         matches!(
             outcome,
@@ -214,21 +289,7 @@ fn missing_descriptor_or_non_windows_target_is_unavailable() {
 }
 
 #[test]
-fn mismatched_installed_exe_or_installer_identity_is_refused() {
-    let descriptor = binding_envelope(&binding_payload("0.4.0", Arch::X86_64));
-
-    let error = bind_windows_update(
-        windows_update("0.4.0", Arch::X86_64),
-        Some(&descriptor),
-        Sha256Digest::of(b"another installed EXE"),
-        &update_key(),
-    )
-    .expect_err("installed EXE mismatch must be refused");
-    assert!(
-        matches!(error, Error::WindowsBindingInstalledExeMismatch),
-        "{error:?}"
-    );
-
+fn mismatched_installer_identity_is_refused() {
     // A self-consistent descriptor for different installer bytes must not bind
     // to the catalog's verified installer.
     let mut value = binding_value("0.4.0", Arch::X86_64);
@@ -237,7 +298,6 @@ fn mismatched_installed_exe_or_installer_identity_is_refused() {
     let error = bind_windows_update(
         windows_update("0.4.0", Arch::X86_64),
         Some(&other_descriptor),
-        Sha256Digest::of(INSTALLED_EXE_BYTES),
         &update_key(),
     )
     .expect_err("installer digest mismatch must be refused");
@@ -252,7 +312,6 @@ fn mismatched_installed_exe_or_installer_identity_is_refused() {
     let error = bind_windows_update(
         windows_update("0.4.0", Arch::X86_64),
         Some(&wrong_size),
-        Sha256Digest::of(INSTALLED_EXE_BYTES),
         &update_key(),
     )
     .expect_err("installer size mismatch must be refused");
@@ -264,13 +323,10 @@ fn mismatched_installed_exe_or_installer_identity_is_refused() {
 
 #[test]
 fn mismatched_version_arch_and_path_are_refused() {
-    let installed = Sha256Digest::of(INSTALLED_EXE_BYTES);
-
     let older_binding = binding_envelope(&binding_payload("0.4.0", Arch::X86_64));
     let error = bind_windows_update(
         windows_update("0.5.0", Arch::X86_64),
         Some(&older_binding),
-        installed,
         &update_key(),
     )
     .expect_err("version mismatch must be refused");
@@ -287,7 +343,6 @@ fn mismatched_version_arch_and_path_are_refused() {
     let error = bind_windows_update(
         windows_update("0.4.0", Arch::X86_64),
         Some(&wrong_arch),
-        installed,
         &update_key(),
     )
     .expect_err("arch mismatch must be refused");
@@ -302,7 +357,6 @@ fn mismatched_version_arch_and_path_are_refused() {
     let error = bind_windows_update(
         windows_update("0.4.0", Arch::X86_64),
         Some(&wrong_path),
-        installed,
         &update_key(),
     )
     .expect_err("path mismatch must be refused");
@@ -412,7 +466,7 @@ fn malformed_or_unsupported_descriptors_fail_closed() {
     assert!(matches!(error, Error::WindowsBindingSha256), "{error:?}");
 
     let mut value = valid.clone();
-    value["installedExeSha256"] = json!(sha256_hex(INSTALLED_EXE_BYTES).to_uppercase());
+    value["installedExeSha256"] = json!(sha256_hex(NEW_INSTALLED_EXE_BYTES).to_uppercase());
     let error = verify_windows_update_binding(
         &binding_envelope(&binding_payload_value(&value)),
         &update_key(),
@@ -458,7 +512,7 @@ fn malformed_or_unsupported_descriptors_fail_closed() {
         binding_path("0.4.0", Arch::X86_64),
         INSTALLER_BYTES.len() as u64,
         sha256_hex(INSTALLER_BYTES),
-        sha256_hex(INSTALLED_EXE_BYTES),
+        sha256_hex(NEW_INSTALLED_EXE_BYTES),
     ]);
     let error = verify_windows_update_binding(
         &binding_envelope(&binding_payload_value(&positional)),
@@ -489,7 +543,7 @@ fn malformed_or_unsupported_descriptors_fail_closed() {
         binding_path("0.4.0", Arch::X86_64),
         INSTALLER_BYTES.len(),
         sha256_hex(INSTALLER_BYTES),
-        sha256_hex(INSTALLED_EXE_BYTES),
+        sha256_hex(NEW_INSTALLED_EXE_BYTES),
     );
     let duplicate_signature =
         support::sign_windows_binding(duplicate_payload.as_bytes(), &signing_key());
@@ -565,7 +619,7 @@ fn v1_catalog_does_not_accept_an_unsigned_installed_exe_field() {
     let catalog = payload(7, vec![release(parsed, vec![artifact])]);
     let mut value = serde_json::to_value(&catalog).expect("payload value");
     value["releases"][0]["artifacts"][0]["installedExeSha256"] =
-        json!(sha256_hex(INSTALLED_EXE_BYTES));
+        json!(sha256_hex(NEW_INSTALLED_EXE_BYTES));
     let bytes = serde_json::to_vec(&value).expect("payload bytes");
 
     let error = verify_catalog(&envelope_from_bytes(&bytes), &update_key())
@@ -578,13 +632,8 @@ fn v1_catalog_does_not_accept_an_unsigned_installed_exe_field() {
 fn a_bound_windows_update_still_stages_as_an_explicit_handoff_only() {
     let update = windows_update("0.4.0", Arch::X86_64);
     let descriptor = binding_envelope(&binding_payload("0.4.0", Arch::X86_64));
-    let bound = match bind_windows_update(
-        update,
-        Some(&descriptor),
-        Sha256Digest::of(INSTALLED_EXE_BYTES),
-        &update_key(),
-    )
-    .expect("binding verifies")
+    let bound = match bind_windows_update(update, Some(&descriptor), &update_key())
+        .expect("binding verifies")
     {
         WindowsBindingOutcome::Verified(bound) => bound,
         other => panic!("expected verified binding: {other:?}"),

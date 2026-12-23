@@ -3,6 +3,8 @@
 //! Callers may render these to logs, but they must not be treated as
 //! user-facing localisation strings.
 
+use std::io;
+
 use thiserror::Error;
 
 use crate::{Arch, Os, OsVersion};
@@ -160,7 +162,7 @@ pub enum Error {
     WindowsBindingSha256,
 
     #[error(
-        "Windows update binding installed EXE SHA-256 must be 64 lowercase hexadecimal characters"
+        "Windows update binding expected installed EXE SHA-256 must be 64 lowercase hexadecimal characters"
     )]
     WindowsBindingInstalledExeSha256,
 
@@ -182,8 +184,16 @@ pub enum Error {
     )]
     WindowsBindingInstallerMismatch,
 
-    #[error("installed executable SHA-256 does not match the authenticated Windows update binding")]
+    #[error(
+        "Windows update binding was verified with a different update key than the verified update"
+    )]
+    WindowsBindingKeyMismatch,
+
+    #[error("post-install executable bytes do not match the authenticated Windows update binding")]
     WindowsBindingInstalledExeMismatch,
+
+    #[error("could not read the post-install executable for verification: {0}")]
+    WindowsInstalledExeRead(#[source] io::Error),
 
     #[error("downloaded artifact size mismatch: expected {expected}, got {actual}")]
     ArtifactSizeMismatch { expected: u64, actual: u64 },

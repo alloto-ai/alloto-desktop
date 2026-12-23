@@ -34,20 +34,26 @@
 //! * a durable, locked, atomically replaced record of the highest accepted
 //!   catalog generation and authenticated manifest identity, with exact-retry
 //!   idempotency and fail-closed corrupt-state handling; Unix uses
-//!   descriptor-relative no-symlink I/O and Windows uses handle-relative
-//!   no-reparse I/O with owner-only DACLs; the record is independent of the
+//!   descriptor-relative no-symlink I/O, and Windows pins local NTFS with
+//!   handle-relative no-reparse I/O and owner-only DACLs but fails closed
+//!   (`Unsupported`) for durable writes until non-elevated directory-entry
+//!   durability has a hosted native proof; the record is independent of the
 //!   installed application version, so it survives an app rollback;
-//! * a guarded [`VerifiedUpdate`] handoff and an install-trial seam that stages
-//!   verified bytes into a scoped root on Unix and Windows hosts, retains the
+//! * a guarded [`VerifiedUpdate`] handoff that retains the exact pinned key
+//!   identity which authenticated its bytes, and an install-trial seam that
+//!   stages verified bytes into a scoped root on Unix hosts, retains the
 //!   previous macOS version until a verified startup, and models a startup
 //!   failure/rollback. Windows targets are handoff-only: startup confirmation
-//!   and rollback remain unproven;
+//!   and rollback remain unproven, and Windows-host durable staging also fails
+//!   closed until the hosted native durability proof is recorded;
 //! * a draft authenticated Windows installed-EXE binding descriptor
 //!   ([`WindowsUpdateBinding`]) verified with the trusted key and a disjoint
 //!   signing context; it binds the exact verified NSIS installer bytes,
-//!   target, version, architecture, and expected installed-EXE SHA-256 without
-//!   changing the V1 catalog schema. Missing descriptors or non-Windows targets
-//!   are unavailable, never an unbound install path;
+//!   target, version, architecture, one pinned key identity, and the expected
+//!   new target-version installed-EXE SHA-256 (never the current EXE) without
+//!   changing the V1 catalog schema, and offers a post-install exact-byte or
+//!   open-handle check that refuses old bytes. Missing descriptors or
+//!   non-Windows targets are unavailable, never an unbound install path;
 //! * build-time-only trust availability; this trial ships no production public
 //!   key, so updates report unavailable and there is no runtime override.
 //!
@@ -95,6 +101,7 @@ mod fsutil;
 mod handoff;
 mod install_trial;
 mod key;
+pub(crate) use key::KeyIdentity;
 mod proxy;
 mod select;
 mod sources;

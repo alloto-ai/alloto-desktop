@@ -10,7 +10,7 @@
 
 use semver::Version;
 
-use crate::{CheckOutcome, Error, UpdateKey, UpdatePlan, verify_artifact};
+use crate::{CheckOutcome, Error, KeyIdentity, UpdateKey, UpdatePlan, verify_artifact};
 
 /// The result of turning a completed check into a handoff.
 ///
@@ -38,6 +38,10 @@ pub enum HandoffOutcome {
 pub struct VerifiedUpdate {
     plan: UpdatePlan,
     bytes: Vec<u8>,
+    /// Exact pinned key that authenticated these bytes. Private and set only
+    /// after verification, so later roles can prove one-key binding without
+    /// accepting an unpinned or mixed-key handoff.
+    key_identity: KeyIdentity,
 }
 
 impl VerifiedUpdate {
@@ -49,7 +53,16 @@ impl VerifiedUpdate {
     /// the seam safe if a caller assembles the pair itself.
     pub fn new(plan: UpdatePlan, bytes: Vec<u8>, key: &UpdateKey) -> Result<Self, Error> {
         verify_artifact(&plan, &bytes, key)?;
-        Ok(Self { plan, bytes })
+        Ok(Self {
+            plan,
+            bytes,
+            key_identity: key.identity(),
+        })
+    }
+
+    /// Exact pinned verifier identity that authenticated these bytes.
+    pub(crate) fn key_identity(&self) -> KeyIdentity {
+        self.key_identity
     }
 
     /// Convert a completed check into a handoff.

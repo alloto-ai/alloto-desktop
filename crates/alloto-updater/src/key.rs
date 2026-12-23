@@ -12,6 +12,15 @@ use crate::{
     Error, catalog::CATALOG_SIGNING_CONTEXT, windows_binding::WINDOWS_BINDING_SIGNING_CONTEXT,
 };
 
+/// Exact raw public-key bytes identifying the pinned verifier.
+///
+/// This is the literal public-key label already carried by [`UpdateKey`], not
+/// a new fingerprint or cryptographic construction. It lets verification
+/// results from different roles prove they were authenticated by one exact
+/// pinned key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyIdentity([u8; 32]);
+
 /// A trusted Ed25519 public key used for both the catalog envelope and
 /// detached artifact signatures.
 #[derive(Clone, Debug)]
@@ -40,6 +49,11 @@ impl UpdateKey {
     /// Standard-base64 wire form of the public key.
     pub fn to_base64(&self) -> String {
         STANDARD.encode(self.verifying_key.to_bytes())
+    }
+
+    /// Exact public-key identity of this pinned verifier.
+    pub(crate) fn identity(&self) -> KeyIdentity {
+        KeyIdentity(self.verifying_key.to_bytes())
     }
 
     /// Verify a catalog envelope signature.

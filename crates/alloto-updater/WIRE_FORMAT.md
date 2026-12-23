@@ -333,13 +333,18 @@ is written under an exclusive advisory lock and replaced atomically. On Unix
 the record uses descriptor-relative I/O with no symlink traversal, and flushes
 the file and directory entry. On Windows it uses retained NT directory handles
 opened from the local fixed volume's device root with `OBJ_DONT_REPARSE`: UNC,
-redirected, stream, and reparse-point components are refused; a temporary file
-in the same directory is written, flushed, renamed relative to the retained
-directory handle, and the directory is flushed. Private roots and created
-directories/temporary files carry an owner-only protected DACL, and existing
-private roots must prove that DACL through the opened handle. Corrupt state
-fails closed. The callback-based `check_and_download_update` remains available
-for callers that already own a durable store.
+redirected, stream, and reparse-point components are refused, local NTFS with
+persistent ACLs is pinned, private roots and created directories/temporary
+files carry an owner-only protected DACL, and existing private roots must
+prove that DACL through the opened handle. The atomic sequence writes a
+temporary file, flushes it, renames relative to the retained directory handle,
+flushes the directory after the rename, and flushes the parent entry for a new
+private directory; unsupported directory-flush statuses are errors, never
+success. Public Windows documentation does not establish non-elevated
+directory-entry durability, so durable Windows-host writes fail closed with
+`Unsupported` until a hosted native proof is recorded. Corrupt state fails
+closed. The callback-based `check_and_download_update` remains available for
+callers that already own a durable store.
 
 V1 defines **no expiry, "not after", or wall-clock freshness field**. Staleness
 is decided only by the generation and authenticated payload identity; the client
@@ -361,8 +366,10 @@ handles without following links (Unix) or without following reparse points
 (Windows). A failed state flush is never treated as success based on readable
 files, and cleanup needs a confirmed clear before deletion. Windows targets are
 explicit handoffs only: staging writes the verified bytes into the scoped root
-on Unix and Windows hosts, but startup confirmation and rollback remain
-unproven and fail with `PlatformTransactionsUnproven`. The seam never executes
+on Unix hosts, while Windows-host durable staging fails closed with
+`Unsupported` until the hosted native directory-durability proof is recorded;
+startup confirmation and rollback remain unproven and fail with
+`PlatformTransactionsUnproven`. The seam never executes
 an installer or activates a release.
 
 ## 5. Rejection matrix
@@ -478,7 +485,7 @@ Payload (object-only, unknown/duplicate fields rejected, at most 4096 bytes):
   "path": "v0.4.0/windows/x86_64/Alloto-windows-x86_64.exe",
   "size": 12345678,
   "sha256": "<64 lowercase hex of the exact installer bytes>",
-  "installedExeSha256": "<64 lowercase hex of the expected installed EXE>"
+  "installedExeSha256": "<64 lowercase hex of the expected NEW target-version EXE after NSIS>"
 }
 ```
 
@@ -489,25 +496,40 @@ Rules:
 - `path` obeys the V1 artifact path rules (under `v<version>/`, ASCII, safe
   components, unique spelling) and its final component must end in `.exe`;
 - `size` is 1 to 4 GiB; `sha256` and `installedExeSha256` are 64 lowercase hex;
+- `installedExeSha256` is the SHA-256 of the **expected new target-version
+  executable** that the NSIS installer must leave at the installed path. It is
+  not the digest of the currently installed executable;
 - the payload signature is verified over the exact decoded bytes before parsing,
   with the binding context above.
 
 Binding an update succeeds only when the selected `UpdatePlan` is a Windows
 target and its version, architecture, path, size, and installer SHA-256 equal
 the descriptor, the exact `VerifiedUpdate` bytes also match the installer size
-and SHA-256, and the caller-supplied SHA-256 of the installed executable equals
-`installedExeSha256`. A missing descriptor or a non-Windows target is
-`WindowsBindingUnavailable` (`DescriptorMissing` / `UnsupportedTarget`), never
-an unbound install path; an invalid, untrusted, or mismatched descriptor is an
-error. The verified binding is a value only: it stages nothing and launches
-nothing.
+and SHA-256, and the descriptor, update, and caller name the same exact pinned
+`UpdateKey` identity (the literal raw public-key bytes; a mixed key is
+refused). The expected new installed-EXE digest is carried as verified metadata
+and is never compared with the current executable at bind time. A missing
+descriptor or a non-Windows target is `WindowsBindingUnavailable`
+(`DescriptorMissing` / `UnsupportedTarget`), never an unbound install path; an
+invalid, untrusted, mismatched, or mixed-key descriptor is an error. The
+verified binding is a value only: it stages nothing and launches nothing.
+
+The verified binding offers a post-install check over exact bytes or an
+already-open handle; it compares them with `installedExeSha256` and refuses the
+old current executable or any substituted/truncated bytes. The check reads no
+path. Proving the exact current executable path and version **before** running
+the installer is a separate helper-stage obligation that this descriptor does
+not represent.
 
 Handoff to the later app-owned helper stage (not implemented in this slice):
 
-- the helper re-proves the installed EXE digest before running the installer;
+- the helper separately proves the exact pre-install current executable path
+  and version before running the installer;
 - the app hands process handles, never a shell command string; no shell, no
   elevation, no UAC prompt, and no `cmd`/PowerShell wrapper;
 - NSIS runs with `/S /NS` against the exact verified installer bytes;
+- the post-install executable is checked through an open handle against the
+  expected new target-version digest before success is claimed;
 - relaunch is verified on the exact same installed path after the helper
   reports success;
 - any ambiguity (digest, path, helper result, or relaunch) falls back to the
