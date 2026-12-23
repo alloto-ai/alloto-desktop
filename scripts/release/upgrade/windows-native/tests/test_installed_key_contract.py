@@ -326,7 +326,8 @@ class HelperOutcomeTests(unittest.TestCase):
     def test_only_exact_stdout_lines_are_accepted(self) -> None:
         self.assertEqual(contract.canonical_helper_outcome("preflight", "preflight=missing\n"), "missing")
         self.assertEqual(
-            contract.canonical_helper_outcome("seed", "seed=stored-and-verified\n"), "seeded"
+            contract.canonical_helper_outcome("seed", "seed=stored-and-verified\n"),
+            "stored-and-verified",
         )
         self.assertEqual(contract.canonical_helper_outcome("verify-a", "verify-a=match\n"), "match")
         self.assertEqual(

@@ -100,6 +100,14 @@ PLACEHOLDER_MAX_CLUSTER_WIDTH = 20.0
 PLACEHOLDER_MAX_TOTAL_WIDTH = 90.0
 PLACEHOLDER_MIN_INK = 15
 HELPER_MIN_INK_PER_AREA = 12.0
+# A helper line is a small amount of text, not a solid bar or opaque block.
+HELPER_MAX_COVERAGE = 0.30
+HELPER_MAX_ROW_FRACTION = 0.75
+HELPER_MIN_COLUMN_CLUSTERS = 6
+HELPER_MAX_CLUSTER_WIDTH = 28.0
+HELPER_MIN_VERTICAL_SPAN = 4.0
+HELPER_MAX_VERTICAL_SPAN = 18.0
+HELPER_MAX_ROW_BANDS = 2
 
 VERDICTS = ("loaded", "blank", "unproven")
 
@@ -458,15 +466,21 @@ def _classify_value(
     return {"pattern": "unclassified", "metrics": metrics}
 
 
-def _helper_ink(
+def _helper_metrics(
     bitmap: dict[str, Any],
     theme: dict[str, tuple[int, int, int]],
     region: tuple[int, int, int, int],
-) -> int:
+) -> dict[str, Any]:
+    """Measure helper-line ink and reject solid bars or opaque blocks."""
     bgra: bytes = bitmap["bgra"]
     width = int(bitmap["width"])
+    scale = float(bitmap["scale"])
     background = theme["app_bg"]
     x0, y0, x1, y1 = region
+    region_width = x1 - x0 + 1
+    region_height = y1 - y0 + 1
+    columns = [0] * region_width
+    rows = [0] * region_height
     ink = 0
     for yy in range(y0, y1 + 1):
         row_base = yy * width
@@ -478,7 +492,30 @@ def _helper_ink(
                 or abs(bgra[offset] - background[2]) >= INK_THRESHOLD
             ):
                 ink += 1
-    return ink
+                columns[xx - x0] += 1
+                rows[yy - y0] += 1
+    clusters = _clusters(columns)
+    widths = [(end - start + 1) / scale for start, end in clusters]
+    inked_rows = [index for index, count in enumerate(rows) if count > 0]
+    vertical_span = (
+        (inked_rows[-1] - inked_rows[0] + 1) / scale if inked_rows else 0.0
+    )
+    row_bands = 0
+    previous_inked = False
+    for count in rows:
+        if count > 0 and not previous_inked:
+            row_bands += 1
+        previous_inked = count > 0
+    area = region_width * region_height
+    return {
+        "ink": ink,
+        "coverage": ink / area if area else 0.0,
+        "column_clusters": len(clusters),
+        "max_cluster_width": max(widths) if widths else 0.0,
+        "vertical_span": vertical_span,
+        "row_bands": row_bands,
+        "max_row_fraction": max(rows) / region_width if region_width else 0.0,
+    }
 
 
 def classify_client(bitmap: dict[str, Any]) -> dict[str, Any]:
@@ -502,6 +539,10 @@ def classify_client(bitmap: dict[str, Any]) -> dict[str, Any]:
         or not (0.75 <= scale <= 3.0)
     ):
         return _unproven("invalid_bitmap")
+    if bitmap.get("foreground") is not True:
+        return _unproven("window_not_foreground")
+    if bitmap.get("covered") is not False:
+        return _unproven("window_occluded")
 
     origin_x = float(origin_x)
     origin_y = float(origin_y)
@@ -614,16 +655,40 @@ def classify_client(bitmap: dict[str, Any]) -> dict[str, Any]:
             value_pattern=value["pattern"],
             metrics=value["metrics"],
         )
-    helper_ink = _helper_ink(bitmap, theme, helper_region)
+    helper = _helper_metrics(bitmap, theme, helper_region)
     metrics = dict(value["metrics"])
-    metrics["helper_ink_pixels"] = helper_ink
+    metrics["helper_ink_pixels"] = helper["ink"]
+    metrics["helper_coverage"] = round(helper["coverage"], 4)
+    metrics["helper_column_clusters"] = helper["column_clusters"]
+    metrics["helper_max_cluster_width_logical"] = round(helper["max_cluster_width"], 2)
+    metrics["helper_vertical_span_logical"] = round(helper["vertical_span"], 2)
+    metrics["helper_row_bands"] = helper["row_bands"]
+    metrics["helper_max_row_fraction"] = round(helper["max_row_fraction"], 3)
     metrics["field_height_logical"] = round(field_height, 2)
     metrics["background_samples_total"] = total
 
-    helper_ok = helper_ink >= HELPER_MIN_INK_PER_AREA * scale * scale
-    if not helper_ok:
+    ink_floor = HELPER_MIN_INK_PER_AREA * scale * scale
+    if helper["ink"] < ink_floor:
         return _unproven(
             "helper_missing",
+            theme=theme_name,
+            border_state=border_state,
+            value_pattern=value["pattern"],
+            metrics=metrics,
+        )
+    helper_ok = (
+        helper["coverage"] <= HELPER_MAX_COVERAGE
+        and helper["column_clusters"] >= HELPER_MIN_COLUMN_CLUSTERS
+        and helper["max_cluster_width"] <= HELPER_MAX_CLUSTER_WIDTH
+        and HELPER_MIN_VERTICAL_SPAN
+        <= helper["vertical_span"]
+        <= HELPER_MAX_VERTICAL_SPAN
+        and helper["row_bands"] <= HELPER_MAX_ROW_BANDS
+        and helper["max_row_fraction"] <= HELPER_MAX_ROW_FRACTION
+    )
+    if not helper_ok:
+        return _unproven(
+            "helper_obstructed",
             theme=theme_name,
             border_state=border_state,
             value_pattern=value["pattern"],

@@ -39,6 +39,10 @@ def make_client(
     field_state: str = "loaded",
     value: str = "mask",
     helper: bool = True,
+    helper_bar: float = 0.0,
+    helper_bar_height: float = 10.0,
+    foreground: bool = True,
+    covered: bool = False,
     visible: tuple[float, float, float, float] | None = None,
     override_bg: tuple[int, int, int] | None = None,
     placeholder_clusters: int = 6,
@@ -140,6 +144,10 @@ def make_client(
         for index in range(26):
             x = left + 8.0 + index * 9.0
             fill_rect(x, top, x + 1.6, top + 9.0, helper_color)
+    if helper_bar > 0.0:
+        top = FIELD_TOP + FIELD_HEIGHT + visual.HELPER_GAP + 4.0
+        bar_left = left + 8.0
+        fill_rect(bar_left, top, bar_left + helper_bar, top + helper_bar_height, colors["text"])
 
     return {
         "width": width,
@@ -148,6 +156,8 @@ def make_client(
         "logical_origin": (origin_x, origin_y),
         "logical_size": (logical_width, HEIGHT),
         "bgra": bytes(bgra),
+        "foreground": foreground,
+        "covered": covered,
     }
 
 
@@ -280,6 +290,34 @@ class ClassifierTests(unittest.TestCase):
         bar["bgra"] = bytes(bgra)
         result_bar = visual.classify_client(bar)
         self.assertEqual(result_bar["verdict"], "unproven")
+
+    def test_non_foreground_or_covered_capture_is_unproven(self) -> None:
+        for kwargs, reason in (
+            ({"foreground": False}, "window_not_foreground"),
+            ({"covered": True}, "window_occluded"),
+        ):
+            with self.subTest(kwargs=kwargs):
+                result = visual.classify_client(make_client("light", **kwargs))
+                self.assertEqual(result["verdict"], "unproven", result)
+                self.assertEqual(result["reason"], reason)
+        for field in ("foreground", "covered"):
+            with self.subTest(missing=field):
+                bitmap = make_client("light")
+                del bitmap[field]
+                result = visual.classify_client(bitmap)
+                self.assertEqual(result["verdict"], "unproven", result)
+
+    def test_solid_bar_or_block_in_helper_region_is_unproven(self) -> None:
+        full_bar = visual.classify_client(make_client("light", helper_bar=WIDTH))
+        self.assertEqual(full_bar["verdict"], "unproven", full_bar)
+        self.assertEqual(full_bar["reason"], "helper_obstructed")
+        for width, height in ((120.0, 10.0), (40.0, 10.0), (10.0, 20.0)):
+            with self.subTest(width=width, height=height):
+                block = visual.classify_client(
+                    make_client("light", helper_bar=width, helper_bar_height=height)
+                )
+                self.assertEqual(block["verdict"], "unproven", block)
+                self.assertEqual(block["reason"], "helper_obstructed")
 
     def test_missing_helper_line_is_unproven(self) -> None:
         result = visual.classify_client(

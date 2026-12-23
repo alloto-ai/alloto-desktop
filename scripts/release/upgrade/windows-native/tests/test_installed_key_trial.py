@@ -55,6 +55,12 @@ class FakeBackend:
         self.fail_unproven = fail_unproven
         self.next_pid = 4000
         self.active_pids: list[int] = []
+        self.firewall_rules: set[str] = set()
+        self.add_egress_error: Exception | None = None
+        self.remove_egress_error: Exception | None = None
+        self.witness_error: Exception | None = None
+        self.stop_error: Exception | None = None
+        self.unstoppable_pids: set[int] = set()
 
     def os_info(self) -> dict:
         return {"platform": "Windows", "machine": "AMD64"}
@@ -116,6 +122,9 @@ class FakeBackend:
 
     def add_egress_block(self, program: str, rule_name: str) -> dict:
         self.events.append(("egress_add", rule_name, program))
+        self.firewall_rules.add(rule_name)
+        if self.add_egress_error is not None:
+            raise self.add_egress_error
         return {
             "rule_name": rule_name,
             "program": program,
@@ -125,8 +134,11 @@ class FakeBackend:
             "verified": True,
         }
 
-    def remove_egress_block(self, rule_name: str) -> dict:
-        self.events.append(("egress_remove", rule_name))
+    def remove_egress_block(self, rule_name: str, program: str) -> dict:
+        self.events.append(("egress_remove", rule_name, program))
+        if self.remove_egress_error is not None:
+            raise self.remove_egress_error
+        self.firewall_rules.discard(rule_name)
         return {"removed": True, "verified_absent": True}
 
     def ensure_preferences_root(self, data_root) -> None:
@@ -166,25 +178,37 @@ class FakeBackend:
         return {"exists": True, "sha256": sha256(self.prefs), "bytes": len(self.prefs)}
 
     def run_helper(self, helper_path: Path, command: str) -> dict:
+        """Emit the fixture helper's exact stdout and adapt it like the backend."""
+        stdout = ""
         if command == "preflight":
-            outcome = "missing" if not self.seeded else "present"
-            exit_code = 0 if outcome == "missing" else 1
+            if not self.seeded:
+                stdout, exit_code = "preflight=missing\n", 0
+            else:
+                exit_code = 1
         elif command == "seed":
             if self.seeded:
-                outcome, exit_code = None, 1
+                exit_code = 1
             else:
                 self.seeded = True
-                outcome, exit_code = "stored-and-verified", 0
+                stdout, exit_code = "seed=stored-and-verified\n", 0
         elif command == "verify-a":
-            outcome, exit_code = ("match", 0) if self.seeded else (None, 1)
+            if self.seeded:
+                stdout, exit_code = "verify-a=match\n", 0
+            else:
+                exit_code = 1
         elif command == "delete-if-a":
             if self.seeded:
                 self.seeded = False
-                outcome, exit_code = "removed-and-missing", 0
+                stdout, exit_code = "delete-if-a=removed-and-missing\n", 0
             else:
-                outcome, exit_code = "already-missing", 0
+                stdout, exit_code = "delete-if-a=already-missing\n", 0
         else:
-            outcome, exit_code = None, 2
+            exit_code = 2
+        outcome = (
+            contract.canonical_helper_outcome(command, stdout)
+            if exit_code == 0
+            else None
+        )
         self.events.append(("helper", command, outcome))
         return {"command": command, "exit_code": exit_code, "outcome": outcome}
 
@@ -204,6 +228,8 @@ class FakeBackend:
         }
 
     def observe_startup_witness(self, pid: int, hwnd: int, title: str) -> dict:
+        if self.witness_error is not None:
+            raise self.witness_error
         if self.fail_unproven:
             verdict, reason, border, value = (
                 "unproven",
@@ -256,8 +282,14 @@ class FakeBackend:
         }
 
     def stop_ordinary(self, pid: int) -> dict:
+        if self.stop_error is not None:
+            self.events.append(("stop", pid, None))
+            raise self.stop_error
+        if pid in self.unstoppable_pids:
+            self.events.append(("stop", pid, False))
+            return {"terminated": False, "exit_code": None}
         self.active_pids.remove(pid)
-        self.events.append(("stop", pid))
+        self.events.append(("stop", pid, True))
         return {"terminated": True, "exit_code": 1}
 
 
@@ -371,6 +403,25 @@ class RunnerFlowTests(unittest.TestCase):
             ),
         ]
 
+    def _run(
+        self,
+        repo_root: Path,
+        manifest_path: Path,
+        observation_path: Path,
+        backend: FakeBackend,
+        temp_root: Path,
+    ) -> tuple[dict, list[str]]:
+        patches = self._patches(temp_root)
+        for patcher in patches:
+            patcher.start()
+        try:
+            return runner.run_trial(
+                repo_root, REVIEWED, manifest_path, observation_path, backend
+            )
+        finally:
+            for patcher in reversed(patches):
+                patcher.stop()
+
     def test_happy_path_runner_and_independent_verdict(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             temp = Path(os.path.realpath(temporary))
@@ -451,6 +502,92 @@ class RunnerFlowTests(unittest.TestCase):
             self.assertTrue(observation["cleanup"]["egress_rule_removed"])
             self.assertTrue(observation["cleanup"]["credential_deleted_only_if_a"])
 
+    def test_egress_verification_failure_still_removes_owned_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(os.path.realpath(temporary))
+            repo_root, manifest_path, observation_path, backend = self._setup(temp)
+            backend.add_egress_error = runner.TrialRefused(
+                "egress block verification failed"
+            )
+            observation, errors = self._run(
+                repo_root, manifest_path, observation_path, backend, temp / "temp"
+            )
+            names = [event[0] for event in backend.events]
+            self.assertIn("egress_add", names)
+            self.assertIn("egress_remove", names)
+            self.assertNotIn("start", names)
+            remove_event = next(
+                event for event in backend.events if event[0] == "egress_remove"
+            )
+            self.assertEqual(remove_event[1], "alloto-installed-key-startup-12345-1")
+            self.assertEqual(remove_event[2], DEFAULT_ROOT + r"\alloto-desktop.exe")
+            self.assertEqual(backend.firewall_rules, set())
+            self.assertTrue(observation["cleanup"]["egress_rule_removed"])
+            self.assertTrue(
+                any("egress block verification failed" in error for error in errors),
+                errors,
+            )
+
+    def test_witness_failure_stops_owned_pid_before_egress_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(os.path.realpath(temporary))
+            repo_root, manifest_path, observation_path, backend = self._setup(temp)
+            backend.witness_error = RuntimeError("capture boom")
+            observation, errors = self._run(
+                repo_root, manifest_path, observation_path, backend, temp / "temp"
+            )
+            names = [event[0] for event in backend.events]
+            self.assertIn("stop", names)
+            self.assertLess(names.index("stop"), names.index("egress_remove"))
+            self.assertEqual(backend.active_pids, [])
+            self.assertEqual(backend.firewall_rules, set())
+            self.assertTrue(observation["cleanup"]["egress_rule_removed"])
+            self.assertTrue(any("capture boom" in error for error in errors), errors)
+
+    def test_unproven_stop_retains_egress_block_until_teardown(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(os.path.realpath(temporary))
+            repo_root, manifest_path, observation_path, backend = self._setup(temp)
+            backend.unstoppable_pids.add(4001)
+            observation, errors = self._run(
+                repo_root, manifest_path, observation_path, backend, temp / "temp"
+            )
+            names = [event[0] for event in backend.events]
+            self.assertNotIn("egress_remove", names)
+            self.assertIn("alloto-installed-key-startup-12345-1", backend.firewall_rules)
+            self.assertEqual(backend.active_pids, [4001])
+            self.assertFalse(observation["egress_block"]["removed_after"])
+            self.assertFalse(observation["egress_block"]["removed_verified"])
+            self.assertFalse(observation["cleanup"]["egress_rule_removed"])
+            self.assertTrue(
+                any(
+                    "not confirmed stopped" in error or "retained" in error
+                    for error in errors
+                ),
+                errors,
+            )
+
+    def test_stop_exception_retains_egress_block_until_teardown(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(os.path.realpath(temporary))
+            repo_root, manifest_path, observation_path, backend = self._setup(temp)
+            backend.stop_error = RuntimeError("stop failed")
+            observation, errors = self._run(
+                repo_root, manifest_path, observation_path, backend, temp / "temp"
+            )
+            names = [event[0] for event in backend.events]
+            self.assertNotIn("egress_remove", names)
+            self.assertEqual(backend.active_pids, [4001])
+            self.assertIn("alloto-installed-key-startup-12345-1", backend.firewall_rules)
+            self.assertFalse(observation["cleanup"]["egress_rule_removed"])
+            self.assertTrue(
+                any(
+                    "not confirmed stopped" in error or "retained" in error
+                    for error in errors
+                ),
+                errors,
+            )
+
     def test_precondition_failure_refuses_before_any_write(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             temp = Path(os.path.realpath(temporary))
@@ -472,6 +609,140 @@ class RunnerFlowTests(unittest.TestCase):
             self.assertTrue(observation_path.is_file())
             written = json.loads(observation_path.read_text(encoding="utf-8"))
             self.assertIn("precondition failed", written["aborted"])
+
+
+class BackendAdapterTests(unittest.TestCase):
+    def test_add_egress_block_creates_and_verifies_owned_exact_app_rule(self) -> None:
+        backend = runner.InstalledKeyBackend()
+        program = r"C:\Users\trial\AppData\Local\Alloto\alloto-desktop.exe"
+        parsed = {
+            "rule_name": "alloto-installed-key-startup-1-1",
+            "rule_count": 1,
+            "direction": "Outbound",
+            "action": "Block",
+            "enabled": "True",
+            "description": runner.EGRESS_RULE_DESCRIPTION,
+            "program": program,
+            "filter_count": 1,
+        }
+        with mock.patch.object(
+            backend, "_pwsh_json", return_value=parsed
+        ) as powershell:
+            result = backend.add_egress_block(
+                program, "alloto-installed-key-startup-1-1"
+            )
+        self.assertTrue(result["verified"])
+        script, env_extra, _label = powershell.call_args.args
+        self.assertEqual(
+            env_extra,
+            {
+                "ALLOTO_EGRESS_RULE": "alloto-installed-key-startup-1-1",
+                "ALLOTO_EGRESS_PROGRAM": program,
+            },
+        )
+        self.assertIn('if ($existing.Count -ne 0) { throw "rule already exists" }', script)
+        self.assertIn(
+            f'-Description "{runner.EGRESS_RULE_DESCRIPTION}"', script
+        )
+        self.assertIn("-Direction Outbound", script)
+        self.assertIn("-Action Block", script)
+
+    def test_real_run_helper_adapter_maps_seed_stdout_to_runner_token(self) -> None:
+        backend = runner.InstalledKeyBackend()
+        completed = mock.Mock(
+            returncode=0,
+            stdout="seed=stored-and-verified\n",
+            stderr="",
+        )
+        with mock.patch.object(runner.subprocess, "run", return_value=completed):
+            record = backend.run_helper(Path("helper.exe"), "seed")
+        self.assertEqual(record["exit_code"], 0)
+        self.assertEqual(record["outcome"], "stored-and-verified")
+
+    def test_remove_egress_block_only_targets_the_owned_exact_program_rule(self) -> None:
+        backend = runner.InstalledKeyBackend()
+        program = r"C:\Users\trial\AppData\Local\Alloto\alloto-desktop.exe"
+        calls: list[tuple[str, dict[str, str], str]] = []
+
+        def fake_powershell(script: str, env_extra: dict[str, str], label: str) -> dict:
+            calls.append((script, env_extra, label))
+            return {
+                "rule_name": "alloto-installed-key-startup-1-1",
+                "program": program,
+                "owned_found": 1,
+                "removed": True,
+                "verified_absent": True,
+                "foreign_rules_untouched": 0,
+            }
+
+        with mock.patch.object(
+            backend, "_pwsh_json", side_effect=fake_powershell
+        ):
+            result = backend.remove_egress_block(
+                "alloto-installed-key-startup-1-1", program
+            )
+        self.assertEqual(result["verified_absent"], True)
+        script, env_extra, _label = calls[0]
+        self.assertEqual(
+            env_extra,
+            {
+                "ALLOTO_EGRESS_RULE": "alloto-installed-key-startup-1-1",
+                "ALLOTO_EGRESS_PROGRAM": program,
+            },
+        )
+        self.assertIn("Get-NetFirewallApplicationFilter", script)
+        self.assertIn("Remove-NetFirewallRule", script)
+        self.assertNotIn("Remove-NetFirewallRule -DisplayName", script)
+        self.assertIn("foreign_rules_untouched", script)
+        self.assertIn(runner.EGRESS_RULE_DESCRIPTION, script)
+
+    def test_remove_egress_block_reports_foreign_same_name_rule_without_touching(self) -> None:
+        backend = runner.InstalledKeyBackend()
+        program = r"C:\Users\trial\AppData\Local\Alloto\alloto-desktop.exe"
+        parsed = {
+            "rule_name": "alloto-installed-key-startup-1-1",
+            "program": program,
+            "owned_found": 0,
+            "removed": False,
+            "verified_absent": True,
+            "foreign_rules_untouched": 1,
+        }
+        with mock.patch.object(
+            backend, "_pwsh_json", return_value=parsed
+        ):
+            with self.assertRaises(runner.TrialRefused):
+                backend.remove_egress_block("alloto-installed-key-startup-1-1", program)
+
+
+class CaptureIntegrityTests(unittest.TestCase):
+    def test_capture_requires_exact_hwnd_foreground_and_no_covering_window(self) -> None:
+        self.assertIsNone(runner.capture_integrity_reason(7001, [7001] * 25, 7001))
+        self.assertEqual(
+            runner.capture_integrity_reason(7002, [7001] * 25, 7001),
+            "window_not_foreground",
+        )
+        self.assertEqual(
+            runner.capture_integrity_reason(7001, [7001, 7002], 7001),
+            "window_occluded",
+        )
+        self.assertEqual(runner.capture_integrity_reason(7001, [], 7001), "window_occluded")
+
+    def test_capture_source_checks_foreground_and_cover_before_and_after_bitblt(self) -> None:
+        import inspect
+
+        source = inspect.getsource(runner.InstalledKeyBackend.capture_client_pixels)
+        for required in (
+            "GetForegroundWindow",
+            "WindowFromPoint",
+            "GetAncestor",
+            "capture_integrity_reason",
+            '"foreground": True',
+            '"covered": False',
+        ):
+            self.assertIn(required, source)
+        bitblt = source.index("gdi32.BitBlt(")
+        self.assertLess(source.index("surface_reason()"), bitblt)
+        self.assertGreater(source.rindex("surface_reason()"), bitblt)
 
 
 if __name__ == "__main__":

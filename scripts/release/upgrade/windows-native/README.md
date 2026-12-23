@@ -328,8 +328,11 @@ main 上的原有打包原型保持不变。没有新增输入、没有 secrets/
   环境变量）。锁控场景由 harness 以 share mode 0 独占打开该文件并验证普通
   读被拒，使产品启动读取失败并回退空白。
 - **临时精确出站阻断**：在任何产品启动前，用 `New-NetFirewallRule` 为已装
-  `alloto-desktop.exe` 精确路径添加 Outbound Block 规则并核对 Program 路径，
-  所有启动结束后（含失败路径）删除并确认规则不存在。
+  `alloto-desktop.exe` 精确路径添加 Outbound Block 规则并核对 Program 路径；
+  规则归属在可能产生副作用的调用前记录，即使添加校验失败或超时也会在
+  `finally` 中只清理该精确程序匹配的自有规则并确认不存在，绝不改动同名其他
+  规则；必须先确认已启动 PID 全部停止才移除规则，若无法证明停止则保留规则
+  直到一次性 runner 销毁。
 - **被动内存像素见证**：`installed_key_visual.py` 只在内存中分析捕获的
   精确 PID 客户区 BGRA 位图（GDI `BitBlt`，不写 PNG、不上传图片）。它检查
   Key 屏幕字段边框状态（loaded=success 边框 / blank=input_line 边框，含

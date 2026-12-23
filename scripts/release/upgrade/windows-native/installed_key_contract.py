@@ -156,7 +156,7 @@ REQUIRED_PRECONDITIONS = (
 # Exact stdout lines emitted by the fixture-only Rust example on exit 0.
 HELPER_OUTCOMES: dict[str, dict[str, str]] = {
     "preflight": {"preflight=missing": "missing"},
-    "seed": {"seed=stored-and-verified": "seeded"},
+    "seed": {"seed=stored-and-verified": "stored-and-verified"},
     "verify-a": {"verify-a=match": "match"},
     "delete-if-a": {
         "delete-if-a=removed-and-missing": "removed-and-missing",

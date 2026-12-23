@@ -28,7 +28,10 @@ Safety rules enforced before any write:
 * never set ``LOCALAPPDATA``; the native known folder comes from
   ``SHGetKnownFolderPath(FOLDERID_LocalAppData)``;
 * the firewall rule blocks outbound traffic for the exact installed
-  ``alloto-desktop.exe`` path only and is removed afterwards;
+  ``alloto-desktop.exe`` path only; removal is attempted for the owned rule
+  even after a failed or timed-out add, never touches another rule, and is
+  withheld until every launched PID is confirmed stopped (or until runner
+  teardown when that stop cannot be proven);
 * the credential helper requires a missing product target before seed and
   deletes only when the stored value is exactly synthetic A;
 * the product is launched only with zero arguments as the ordinary window and
@@ -75,6 +78,8 @@ OPEN_EXISTING = 3
 FILE_ATTRIBUTE_NORMAL = 0x80
 FILE_SHARE_ALL = 0x1 | 0x2 | 0x4
 ERROR_SHARING_VIOLATION = 32
+GA_ROOT = 2
+EGRESS_RULE_DESCRIPTION = "alloto-installed-key-startup-owned"
 
 
 class TrialRefused(RuntimeError):
@@ -105,6 +110,17 @@ def _unproven_witness(reason: str, pid: Any = None, hwnd: Any = None) -> dict[st
         "value_pattern": "unclassified",
         "metrics": {},
     }
+
+
+def capture_integrity_reason(
+    foreground_hwnd: int, covering_roots: list[int], hwnd: int
+) -> str | None:
+    """Reject a capture unless the exact HWND is foreground and uncovered."""
+    if foreground_hwnd != hwnd:
+        return "window_not_foreground"
+    if not covering_roots or any(root != hwnd for root in covering_roots):
+        return "window_occluded"
+    return None
 
 
 class InstalledKeyBackend(overlay_runner.WindowsOverlayBackend):
@@ -317,15 +333,16 @@ $program = $env:ALLOTO_EGRESS_PROGRAM
 if ([string]::IsNullOrWhiteSpace($rule) -or [string]::IsNullOrWhiteSpace($program)) { throw "missing rule input" }
 $existing = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)
 if ($existing.Count -ne 0) { throw "rule already exists" }
-New-NetFirewallRule -DisplayName $rule -Direction Outbound -Program $program -Action Block -Profile Any -Enabled True -ErrorAction Stop | Out-Null
+New-NetFirewallRule -DisplayName $rule -Direction Outbound -Program $program -Action Block -Profile Any -Enabled True -Description "alloto-installed-key-startup-owned" -ErrorAction Stop | Out-Null
 $rules = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction Stop)
 $filters = @($rules | Get-NetFirewallApplicationFilter -ErrorAction Stop)
 $result = [ordered]@{
   rule_name = [string]$rule
   rule_count = $rules.Count
-  direction = [string]$rules[0].Direction
-  action = [string]$rules[0].Action
-  enabled = [string]$rules[0].Enabled
+  direction = if ($rules.Count -gt 0) { [string]$rules[0].Direction } else { "" }
+  action = if ($rules.Count -gt 0) { [string]$rules[0].Action } else { "" }
+  enabled = if ($rules.Count -gt 0) { [string]$rules[0].Enabled } else { "" }
+  description = if ($rules.Count -gt 0) { [string]$rules[0].Description } else { "" }
   program = if ($filters.Count -eq 1) { [string]$filters[0].Program } else { "" }
   filter_count = $filters.Count
 }
@@ -343,6 +360,7 @@ $result | ConvertTo-Json -Compress
             or parsed.get("direction") != "Outbound"
             or parsed.get("action") != "Block"
             or str(parsed.get("enabled")) not in ("True", "1")
+            or parsed.get("description") != EGRESS_RULE_DESCRIPTION
             or os.path.normcase(str(parsed.get("program", "")))
             != os.path.normcase(program)
         ):
@@ -356,20 +374,57 @@ $result | ConvertTo-Json -Compress
             "verified": True,
         }
 
-    def remove_egress_block(self, rule_name: str) -> dict[str, Any]:
+    def remove_egress_block(self, rule_name: str, program: str) -> dict[str, Any]:
         script = r'''
 $ErrorActionPreference = "Stop"
 $rule = $env:ALLOTO_EGRESS_RULE
-$existing = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)
-if ($existing.Count -ne 0) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction Stop }
-$still = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)
-$result = [ordered]@{ rule_name = [string]$rule; removed = ($still.Count -eq 0); verified_absent = ($still.Count -eq 0) }
+$program = $env:ALLOTO_EGRESS_PROGRAM
+if ([string]::IsNullOrWhiteSpace($rule) -or [string]::IsNullOrWhiteSpace($program)) { throw "missing rule input" }
+$owned = {
+  param($candidates)
+  $matched = @()
+  foreach ($candidate in $candidates) {
+    $filters = @($candidate | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue)
+    $candidateProgram = if ($filters.Count -eq 1) { [string]$filters[0].Program } else { "" }
+    if ([string]$candidate.Direction -eq "Outbound" -and [string]$candidate.Action -eq "Block" -and [string]$candidate.Description -eq "alloto-installed-key-startup-owned" -and $candidateProgram -ne "" -and $candidateProgram.ToLowerInvariant() -eq $program.ToLowerInvariant()) {
+      $matched += $candidate
+    }
+  }
+  return $matched
+}
+$all = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)
+$before = @(& $owned $all)
+if ($before.Count -ne 0) { $before | Remove-NetFirewallRule -ErrorAction Stop }
+$remaining = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)
+$after = @(& $owned $remaining)
+$result = [ordered]@{
+  rule_name = [string]$rule
+  program = [string]$program
+  owned_found = $before.Count
+  removed = ($before.Count -gt 0 -and $after.Count -eq 0)
+  verified_absent = ($after.Count -eq 0)
+  foreign_rules_untouched = ($all.Count - $before.Count)
+}
 $result | ConvertTo-Json -Compress
 '''
-        parsed = self._pwsh_json(script, {"ALLOTO_EGRESS_RULE": rule_name}, "egress block removal")
-        if parsed.get("rule_name") != rule_name or parsed.get("verified_absent") is not True:
+        parsed = self._pwsh_json(
+            script,
+            {"ALLOTO_EGRESS_RULE": rule_name, "ALLOTO_EGRESS_PROGRAM": program},
+            "egress block removal",
+        )
+        if (
+            parsed.get("rule_name") != rule_name
+            or os.path.normcase(str(parsed.get("program", "")))
+            != os.path.normcase(program)
+            or parsed.get("verified_absent") is not True
+            or parsed.get("foreign_rules_untouched", 0) != 0
+        ):
             raise TrialRefused(f"egress block removal could not be verified: {parsed!r}")
-        return {"removed": True, "verified_absent": True}
+        return {
+            "removed": True,
+            "verified_absent": True,
+            "foreign_rules_untouched": 0,
+        }
 
     # -- passive in-memory client capture ----------------------------------
 
@@ -437,6 +492,10 @@ $result | ConvertTo-Json -Compress
         user32.GetSystemMetrics.argtypes = [ctypes.c_int]
         user32.GetSystemMetrics.restype = ctypes.c_int
         user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.WindowFromPoint.argtypes = [POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
         if hasattr(user32, "GetDpiForWindow"):
             user32.GetDpiForWindow.argtypes = [wintypes.HWND]
             user32.GetDpiForWindow.restype = wintypes.UINT
@@ -521,6 +580,22 @@ $result | ConvertTo-Json -Compress
         width = right - left
         height = bottom - top
 
+        def surface_reason() -> str | None:
+            foreground_hwnd = int(user32.GetForegroundWindow() or 0)
+            covering_roots: list[int] = []
+            for index_x in range(5):
+                sample_x = left + (width - 1) * index_x // 4
+                for index_y in range(5):
+                    sample_y = top + (height - 1) * index_y // 4
+                    hit = int(user32.WindowFromPoint(POINT(sample_x, sample_y)) or 0)
+                    root = int(user32.GetAncestor(hit, GA_ROOT) or 0) if hit else 0
+                    covering_roots.append(root)
+            return capture_integrity_reason(foreground_hwnd, covering_roots, hwnd)
+
+        reason = surface_reason()
+        if reason is not None:
+            return {"captured": False, "reason": reason}
+
         screen_dc = user32.GetDC(None)
         if not screen_dc:
             raise TrialRefused("GetDC failed")
@@ -558,6 +633,9 @@ $result | ConvertTo-Json -Compress
             gdi32.DeleteDC(mem_dc)
             user32.ReleaseDC(None, screen_dc)
         assert_live()
+        reason = surface_reason()
+        if reason is not None:
+            return {"captured": False, "reason": reason}
         return {
             "captured": True,
             "width": width,
@@ -582,7 +660,8 @@ $result | ConvertTo-Json -Compress
             },
             "logical_size": (client_width / scale, client_height / scale),
             "logical_client_size": (client_width / scale, client_height / scale),
-            "foreground": user32.GetForegroundWindow() == hwnd,
+            "foreground": True,
+            "covered": False,
             "hwnd": hwnd,
             "pid": pid,
             "title": title,
@@ -626,6 +705,7 @@ $result | ConvertTo-Json -Compress
                         "height": bitmap["height"],
                         "scale": round(bitmap["scale"], 4),
                         "foreground": bitmap["foreground"],
+                        "covered": bitmap["covered"],
                     }
                     del bitmap
             verdicts.append(result["verdict"])
@@ -843,8 +923,10 @@ def run_trial(
             "created_before_first_launch": False,
             "verified": False,
             "active_during_all_launches": False,
+            "creation_attempted": False,
             "removed_after": False,
             "removed_verified": False,
+            "retained_for_unstopped_process": False,
             "safe_flags": dict(contract.SAFE_FLAGS),
         },
         "credential": {
@@ -887,12 +969,34 @@ def run_trial(
         f"alloto-installed-key-startup-{os.environ.get('GITHUB_RUN_ID', '0')}-"
         f"{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
     )
+    egress_attempted = False
     egress_installed = False
     egress_removed = False
+    egress_program: str | None = None
+    owned_pids: set[int] = set()
     lock_handle: int | None = None
     credential_commands: list[dict[str, Any]] = observation["credential"]["commands"]
     seeded = False
     credential_cleaned = False
+
+    def stop_owned(pid: int) -> dict[str, Any]:
+        try:
+            result = backend.stop_ordinary(pid)
+        except Exception as exc:
+            return {
+                "terminated": False,
+                "exit_code": None,
+                "error": type(exc).__name__,
+            }
+        if not isinstance(result, dict):
+            return {
+                "terminated": False,
+                "exit_code": None,
+                "error": "untyped stop result",
+            }
+        if result.get("terminated") is True:
+            owned_pids.discard(pid)
+        return result
 
     def record_command(phase: str, command: str, expected_outcome: str) -> dict[str, Any]:
         record = backend.run_helper(helper_path, command)
@@ -998,6 +1102,11 @@ def run_trial(
         exe_text = str(exe_path)
 
         # Temporary exact-program outbound block before any product launch.
+        # Ownership is recorded before the side-effecting call so cleanup still
+        # targets the unique rule after a verification failure or timeout.
+        egress_program = exe_text
+        egress_attempted = True
+        observation["egress_block"]["creation_attempted"] = True
         block = backend.add_egress_block(exe_text, egress_rule)
         egress_installed = True
         observation["egress_block"].update(block)
@@ -1048,6 +1157,9 @@ def run_trial(
 
             handle = backend.start_ordinary(exe_text)
             pid = handle.get("pid")
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                raise _Abort(f"{name}: launch did not return a positive PID")
+            owned_pids.add(pid)
             launch: dict[str, Any] = {
                 "pid": pid,
                 "exe_path": exe_text,
@@ -1065,7 +1177,7 @@ def run_trial(
                 )
             else:
                 witness = _unproven_witness("no_visible_window", pid, None)
-            stop = backend.stop_ordinary(pid)
+            stop = stop_owned(pid)
             if lock_handle is not None:
                 backend.unlock_preferences(lock_handle)
                 lock_handle = None
@@ -1121,23 +1233,45 @@ def run_trial(
         run_errors.append(f"trial aborted: {type(exc).__name__}: {exc}")
     finally:
         try:
-            cleanup_credential()
+            for owned_pid in sorted(owned_pids):
+                late_stop = stop_owned(owned_pid)
+                if late_stop.get("terminated") is not True:
+                    run_errors.append(
+                        f"launched PID {owned_pid} was not confirmed stopped: {late_stop!r}"
+                    )
         finally:
             try:
-                cleanup_preferences()
+                cleanup_credential()
             finally:
-                if egress_installed:
-                    try:
-                        removed = backend.remove_egress_block(egress_rule)
-                        egress_removed = removed.get("verified_absent") is True
-                        observation["egress_block"]["removed_after"] = True
-                        observation["egress_block"]["removed_verified"] = egress_removed
-                        observation["cleanup"]["egress_rule_removed"] = egress_removed
-                    except (TrialRefused, OSError) as exc:
-                        run_errors.append(f"egress block removal failed: {type(exc).__name__}")
-                trial._write_observation(observation_path, observation)
+                try:
+                    cleanup_preferences()
+                finally:
+                    if egress_attempted:
+                        if owned_pids:
+                            # Never allow egress again while an owned PID may still run.
+                            observation["egress_block"][
+                                "retained_for_unstopped_process"
+                            ] = True
+                            run_errors.append(
+                                "egress block retained until runner teardown because a "
+                                f"launched PID was not confirmed stopped: {sorted(owned_pids)}"
+                            )
+                        else:
+                            try:
+                                removed = backend.remove_egress_block(
+                                    egress_rule, egress_program or ""
+                                )
+                                egress_removed = removed.get("verified_absent") is True
+                                observation["egress_block"]["removed_after"] = True
+                                observation["egress_block"]["removed_verified"] = egress_removed
+                                observation["cleanup"]["egress_rule_removed"] = egress_removed
+                            except Exception as exc:
+                                run_errors.append(
+                                    f"egress block removal failed: {type(exc).__name__}: {exc}"
+                                )
+                    trial._write_observation(observation_path, observation)
 
-    if not egress_removed and egress_installed:
+    if not egress_removed and egress_attempted:
         run_errors.append("the temporary egress block was not confirmed removed")
     return observation, run_errors
 
