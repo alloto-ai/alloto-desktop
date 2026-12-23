@@ -34,8 +34,9 @@ Languages: `system`, `en`, `zh`.
 
 Only the `--scenario` preview shows the `演示数据` / `Demo data` badge. The
 ordinary `alloto-desktop` launch never uses this fixture: it shows the read-only
-install inventory and disables Key, configure, undo, sync, and update actions
-that are not wired yet.
+install inventory and the ordinary Key lifecycle; configuration writes and undo
+follow the platform/build gate, while automatic sync and update checks remain
+disabled.
 
 ## Headless tests
 

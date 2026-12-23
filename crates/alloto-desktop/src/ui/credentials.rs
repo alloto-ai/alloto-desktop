@@ -511,7 +511,7 @@ impl KeyEntry {
         if !self.accepts_edits() || self.in_flight.is_some() || !self.has_usable_draft() {
             return false;
         }
-        self.availability == CredentialAvailability::SessionOnly || self.draft_is_validated()
+        self.availability == CredentialAvailability::SessionOnly || self.current_is_validated()
     }
 
     fn has_usable_draft(&self) -> bool {
@@ -522,7 +522,10 @@ impl KeyEntry {
         self.has_draft()
     }
 
-    fn draft_is_validated(&self) -> bool {
+    /// Whether the current draft or active key already has an accepted Test
+    /// for this exact revision. Editing, clearing, or replacing the key moves
+    /// the revision, so older evidence never qualifies.
+    pub(crate) fn current_is_validated(&self) -> bool {
         !self.validation_in_flight && self.validated_revision == Some(self.generation)
     }
 

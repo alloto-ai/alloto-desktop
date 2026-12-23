@@ -365,6 +365,17 @@ fn draw<W: Render + 'static>(window: &WindowHandle<W>, cx: &mut TestAppContext) 
     cx.background_executor.run_until_parked();
 }
 
+/// Draw a real frame while a delayed background validation stays queued.
+#[cfg(target_os = "macos")]
+fn draw_without_parking(window: &WindowHandle<AllotoApp>, cx: &mut TestAppContext) {
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    cx.update_window(handle, |_, window, cx| {
+        let clear = window.draw(cx);
+        clear.clear(cx);
+    })
+    .expect("test window is open");
+}
+
 /// Deliver one frame's queued `on_next_frame` callbacks before drawing.
 fn next_frame(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> usize {
     let handle: gpui::AnyWindowHandle = (*window).into();
@@ -1406,6 +1417,45 @@ fn click(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>, selector: &'
     visual.simulate_click(bounds.center(), gpui::Modifiers::default());
 }
 
+/// Deliver the same visible button click without draining the queued
+/// background validation, so the test can exercise user actions while it is
+/// still pending.
+#[cfg(target_os = "macos")]
+fn click_without_parking(
+    cx: &mut TestAppContext,
+    window: &WindowHandle<AllotoApp>,
+    selector: &'static str,
+) {
+    use gpui::InputEvent as _;
+
+    let bounds = painted(cx, window, selector);
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(
+            gpui::MouseDownEvent {
+                position: bounds.center(),
+                modifiers: gpui::Modifiers::default(),
+                button: gpui::MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::MouseUpEvent {
+                position: bounds.center(),
+                modifiers: gpui::Modifiers::default(),
+                button: gpui::MouseButton::Left,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("test window is open");
+}
+
 #[cfg(target_os = "macos")]
 fn painted(
     cx: &TestAppContext,
@@ -1513,12 +1563,19 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
                     .iter()
                     .any(|line| line.contains("还没有接通 Key 输入和验证"))
             );
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|line| line.contains("配置写入和撤销还没有接通")),
+                "the ordinary launch must not deny reachable setup writes"
+            );
         })
         .expect("window update/read");
 
     #[cfg(target_os = "macos")]
     {
-        assert!(has_debug_bounds(cx, &window, "btn-continue-unavailable"));
+        assert!(has_debug_bounds(cx, &window, "btn-continue-key-disabled"));
+        assert!(!has_debug_bounds(cx, &window, "btn-continue-key"));
         assert!(has_debug_bounds(cx, &window, "btn-save-key-disabled"));
         assert!(has_debug_bounds(cx, &window, "btn-test-key-disabled"));
         assert!(!has_debug_bounds(cx, &window, "btn-test-key"));
@@ -1836,6 +1893,508 @@ async fn ordinary_key_paste_does_not_trust_a_lossy_clipboard_projection(cx: &mut
             })
             .expect("window read");
     }
+}
+
+fn harness_detection(installed: &[&str]) -> Detection {
+    Detection {
+        rows: alloto_core::CLIENTS
+            .iter()
+            .map(|client| alloto_core::install::ClientInstall {
+                client_id: client.id.to_owned(),
+                scope: alloto_core::install::SCOPE_NATIVE.to_owned(),
+                installed: installed.contains(&client.id),
+            })
+            .collect(),
+        issues: Vec::new(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_has(snapshot: &[String], expected: &str) -> bool {
+    snapshot.iter().any(|line| line == expected)
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let core = MixedSetupCore::new(
+        port,
+        harness_detection(&["claude-code"]),
+        configured.clone(),
+    );
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        HARNESS_LOOPBACK_KEY.to_owned(),
+    ));
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
+    draw(&window, cx);
+
+    // Empty Key: Continue is painted but not actionable.
+    assert!(has_debug_bounds(cx, &window, "btn-continue-key-disabled"));
+    assert!(!has_debug_bounds(cx, &window, "btn-continue-key"));
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().key_entry_can_continue());
+            assert!(!app.is_focus_mounted("btn-continue-key"));
+            assert!(app.session().masked_key().is_none());
+        })
+        .expect("window read");
+
+    // Visible Paste action fills the private draft; Continue becomes actionable.
+    click(cx, &window, "btn-paste-key");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.session().key_entry_has_draft());
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
+            assert!(app.session().key_entry_can_continue());
+            assert!(app.is_focus_mounted("btn-continue-key"));
+            assert!(
+                !app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
+            );
+        })
+        .expect("window read");
+    assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
+    assert!(!has_debug_bounds(cx, &window, "btn-continue-key-disabled"));
+
+    // First use: Continue runs the existing Test once and advances on success.
+    click(cx, &window, "btn-continue-key");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert_eq!(app.session().state.key_state, KeyState::Valid);
+            assert!(app.session().key_entry_current_verified());
+            assert!(
+                app.session().key_entry_has_draft(),
+                "validation does not save or clear the draft"
+            );
+            assert!(
+                api.calls().is_empty(),
+                "validation must not touch the store"
+            );
+            assert!(
+                !app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
+            );
+        })
+        .expect("window read");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // Client selection uses the visible row/checkbox action.
+    let target = Target::native(ui::ClientId::from_static("claude-code"));
+    settle(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().selected_targets(), vec![target.clone()]);
+            assert!(app.is_focus_mounted("btn-configure"));
+        })
+        .expect("window read");
+    click(cx, &window, "client-claude-code-check");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.session().selected_targets().is_empty());
+            assert!(!app.is_focus_mounted("btn-configure"));
+        })
+        .expect("window read");
+    assert!(has_debug_bounds(cx, &window, "btn-configure-disabled"));
+    click(cx, &window, "client-claude-code-check");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().selected_targets(), vec![target.clone()]);
+            assert!(app.is_focus_mounted("btn-configure"));
+        })
+        .expect("window read");
+
+    // Visible write action reaches the validated setup boundary.
+    click(cx, &window, "btn-configure");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Results);
+            let report = app.session().state.results.as_ref().expect("results");
+            assert_eq!(
+                report.outcome_for(&target).map(|outcome| outcome.status),
+                Some(OutcomeStatus::Configured)
+            );
+            let snapshot = app.session().text_snapshot();
+            assert!(snapshot.iter().any(|line| line.contains("已写入")));
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|line| line.contains("还没有接通配置写入"))
+            );
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
+            );
+        })
+        .expect("window read");
+    assert_eq!(*configured.borrow(), vec![target]);
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {}", HARNESS_LOOPBACK_KEY))
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn ordinary_key_continue_failure_stays_on_connection_with_redacted_reason(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![harness_response("401 Unauthorized", "")]);
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let core = MixedSetupCore::new(
+        port,
+        harness_detection(&["claude-code"]),
+        configured.clone(),
+    );
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        HARNESS_LOOPBACK_KEY.to_owned(),
+    ));
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
+    draw(&window, cx);
+
+    click(cx, &window, "btn-paste-key");
+    draw(&window, cx);
+    click(cx, &window, "btn-continue-key");
+    drain_background(cx, &window);
+
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            let KeyState::Invalid(issue) = &app.session().state.key_state else {
+                panic!(
+                    "expected an invalid Key state, got {:?}",
+                    app.session().state.key_state
+                );
+            };
+            assert_eq!(issue.code, ErrorCode::InvalidKey);
+            let expected = app.session().key_entry_error_text(issue);
+            assert!(snapshot_has(
+                &app.session().text_snapshot(),
+                &expected.title
+            ));
+            assert!(snapshot_has(
+                &app.session().text_snapshot(),
+                &expected.guidance
+            ));
+            assert!(app.session().key_entry_has_draft());
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
+            assert!(
+                app.session().key_entry_can_continue(),
+                "a failed Key stays on Connection for an explicit retry"
+            );
+            assert!(!app.session().key_entry_current_verified());
+            assert!(!app.session().key_entry_can_save());
+            let snapshot = app.session().text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("API Key 无效（401）"))
+            );
+            assert!(snapshot.iter().any(|line| line.contains("再点“继续”")));
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
+            );
+        })
+        .expect("window read");
+    assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
+    assert!(configured.borrow().is_empty());
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn ordinary_verified_key_continue_advances_without_a_second_probe(cx: &mut TestAppContext) {
+    let (port, count, handle) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"alpha"}]}"#,
+    )]);
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let core = MixedSetupCore::new(
+        port,
+        harness_detection(&["claude-code"]),
+        configured.clone(),
+    );
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        HARNESS_LOOPBACK_KEY.to_owned(),
+    ));
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
+    draw(&window, cx);
+
+    click(cx, &window, "btn-paste-key");
+    draw(&window, cx);
+    // The explicit Test verifies the current Key and stays on Connection.
+    click(cx, &window, "btn-test-key");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert_eq!(app.session().state.key_state, KeyState::Valid);
+            assert!(app.session().key_entry_current_verified());
+            assert!(app.session().key_entry_can_continue());
+        })
+        .expect("window read");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
+
+    // Continue advances without another probe.
+    click(cx, &window, "btn-continue-key");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert!(app.session().key_entry_current_verified());
+        })
+        .expect("window read");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // Returning to Connection and pressing Continue again still reuses the
+    // verified current Key.
+    click(cx, &window, "nav-key");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert!(app.session().key_entry_current_verified());
+            assert!(app.session().key_entry_can_continue());
+        })
+        .expect("window read");
+    assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
+    click(cx, &window, "btn-continue-key");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+        })
+        .expect("window read");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn ordinary_continue_departure_and_return_does_not_advance_on_delayed_success(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let core = MixedSetupCore::new(
+        port,
+        harness_detection(&["claude-code"]),
+        configured.clone(),
+    );
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        HARNESS_LOOPBACK_KEY.to_owned(),
+    ));
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
+    draw(&window, cx);
+    click(cx, &window, "btn-paste-key");
+    draw(&window, cx);
+
+    // Start Continue, then leave and return while the response is delayed.
+    click_without_parking(cx, &window, "btn-continue-key");
+    draw_without_parking(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert!(app.session().key_entry_is_validating());
+            assert!(!app.session().key_entry_can_continue());
+        })
+        .expect("window read");
+    assert!(has_debug_bounds(cx, &window, "btn-continue-key-disabled"));
+
+    click_without_parking(cx, &window, "nav-settings");
+    draw_without_parking(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Settings);
+        })
+        .expect("window read");
+
+    click_without_parking(cx, &window, "nav-key");
+    draw_without_parking(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert!(app.session().key_entry_is_validating());
+        })
+        .expect("window read");
+
+    // The delayed success lands after returning to Connection.
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().state.screen,
+                Screen::Key,
+                "leaving and returning must not rearm the automatic advance"
+            );
+            assert_eq!(app.session().state.key_state, KeyState::Valid);
+            assert!(app.session().key_entry_current_verified());
+            assert!(app.session().has_key(), "valid evidence must be retained");
+            assert!(app.session().state.catalog.is_some());
+            assert!(
+                !app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
+            );
+        })
+        .expect("window read");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(requests.len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &mut TestAppContext) {
+    let (port, count, handle) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let core = MixedSetupCore::new(
+        port,
+        harness_detection(&["claude-code", "codex"]),
+        configured.clone(),
+    );
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        HARNESS_LOOPBACK_KEY.to_owned(),
+    ));
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
+    draw(&window, cx);
+    click(cx, &window, "btn-paste-key");
+    draw(&window, cx);
+
+    // Start Continue, switch to Clients, and manually select Claude only.
+    click_without_parking(cx, &window, "btn-continue-key");
+    draw_without_parking(&window, cx);
+    click_without_parking(cx, &window, "nav-clients");
+    draw_without_parking(&window, cx);
+
+    let claude = Target::native(ui::ClientId::from_static("claude-code"));
+    let codex = Target::native(ui::ClientId::from_static("codex"));
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert!(app.session().key_entry_is_validating());
+            assert!(app.session().selected_targets().is_empty());
+            assert!(app.is_focus_mounted("client-row-claude-code"));
+            assert!(app.is_focus_mounted("client-row-codex"));
+        })
+        .expect("window read");
+
+    click_without_parking(cx, &window, "client-claude-code-check");
+    draw_without_parking(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().selected_targets(), vec![claude.clone()]);
+        })
+        .expect("window read");
+
+    // Delayed success must preserve the user's exact selection.
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert_eq!(app.session().state.key_state, KeyState::Valid);
+            assert!(app.session().key_entry_current_verified());
+            assert_eq!(
+                app.session().selected_targets(),
+                vec![claude.clone()],
+                "a touched selection must not reset to the default all-clients set"
+            );
+            assert!(
+                !app.session()
+                    .is_client_selected(ui::ClientId::from_static("codex"))
+            );
+            assert!(
+                !app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
+            );
+        })
+        .expect("window read");
+
+    // The visible write action receives only Claude Code, not Codex.
+    click(cx, &window, "btn-configure");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Results);
+            let report = app.session().state.results.as_ref().expect("results");
+            assert_eq!(
+                report.outcome_for(&claude).map(|outcome| outcome.status),
+                Some(OutcomeStatus::Configured)
+            );
+            assert_eq!(report.outcome_for(&codex), None);
+        })
+        .expect("window read");
+    assert_eq!(*configured.borrow(), vec![claude]);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(requests.len(), 1);
 }
 
 #[gpui::test]

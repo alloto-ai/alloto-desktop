@@ -502,7 +502,7 @@ fn setup_selection(selection: &Selection) -> Result<setup_api::Selection, Vec<Ta
     setup_targets(&selection.targets).map(setup_api::Selection::Targets)
 }
 
-/// A core whose credential and setup work is not wired yet.
+/// The ordinary launch core: real install evidence and the gated setup handoff.
 pub struct OrdinaryCore {
     /// A supplied read-only detection result, used by tests so they never probe
     /// this host. `None` means the real inventory is read on each status call.

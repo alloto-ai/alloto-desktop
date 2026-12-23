@@ -426,6 +426,16 @@ pub struct UiState {
     pub simulated_offline: bool,
 }
 
+/// Intent for the one in-flight validation started by Continue. It is consumed
+/// only when that exact request and key revision are accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingContinue {
+    /// Advance to Clients on success unless the user left the Key screen.
+    advance: bool,
+    /// The user changed the selection during this Continue; keep it as-is.
+    selection_touched: bool,
+}
+
 pub struct UiSession {
     pub state: UiState,
     /// Compiled platform in production; tests may inject the other platform
@@ -434,6 +444,7 @@ pub struct UiSession {
     manual: Option<ManualEvidence>,
     key_entry: Option<KeyEntry>,
     validator: Option<std::sync::Arc<dyn super::contract::KeyValidator>>,
+    pending_continue: Option<PendingContinue>,
     evidence_request: u64,
     preferences: Option<std::sync::Arc<dyn PreferenceApi>>,
     /// True only after a durable read succeeded. A failed read keeps the store
@@ -559,6 +570,7 @@ impl UiSession {
             manual: None,
             key_entry: None,
             validator,
+            pending_continue: None,
             evidence_request: 0,
             preferences: None,
             preferences_loaded: false,
@@ -689,6 +701,14 @@ impl UiSession {
     }
 
     pub fn set_screen(&mut self, screen: Screen) {
+        if self.state.screen == Screen::Key
+            && screen != Screen::Key
+            && let Some(pending) = self.pending_continue.as_mut()
+        {
+            // Leaving Connection cancels only the automatic advance. The
+            // in-flight validation and its eventual evidence stay intact.
+            pending.advance = false;
+        }
         self.state.screen = screen;
         self.state.notice = None;
     }
@@ -772,6 +792,7 @@ impl UiSession {
         if let Some(entry) = &mut self.key_entry {
             entry.invalidate_validation();
         }
+        self.pending_continue = None;
         self.withdraw_validation_evidence();
         self.state.key_input.clear();
         self.state.key_state = KeyState::Missing;
@@ -1014,6 +1035,33 @@ impl UiSession {
             .is_some_and(KeyEntry::can_start_test)
     }
 
+    /// Whether Continue may act on the ordinary Key screen: a non-empty,
+    /// actionable Key and no credential, validation, or sync request in flight.
+    pub fn key_entry_can_continue(&self) -> bool {
+        self.key_entry_can_test()
+    }
+
+    /// Whether the current Key already has a successful Test for its exact
+    /// revision, so Continue can advance without another model-list request.
+    pub fn key_entry_current_verified(&self) -> bool {
+        self.state.key_state == KeyState::Valid
+            && self
+                .key_entry
+                .as_ref()
+                .is_some_and(KeyEntry::current_is_validated)
+    }
+
+    /// Advance from Connection to Clients only for a verified current Key.
+    /// A stale, failed, or unverified Key stays on Connection.
+    pub fn advance_from_verified_key(&mut self) -> bool {
+        if self.state.screen != Screen::Key || !self.key_entry_current_verified() {
+            return false;
+        }
+        self.state.screen = Screen::Clients;
+        self.state.notice = None;
+        true
+    }
+
     pub fn key_entry_mask(&self) -> Option<&'static str> {
         self.key_entry.as_ref().and_then(KeyEntry::mask)
     }
@@ -1026,6 +1074,7 @@ impl UiSession {
     /// rejected input or a save/load result. A no-op edit changes nothing.
     fn sync_key_entry_revision(&mut self, before: Option<u64>) {
         if before != self.key_entry_revision() {
+            self.pending_continue = None;
             self.withdraw_validation_evidence();
             self.state.key_state = KeyState::Missing;
         }
@@ -1169,6 +1218,7 @@ impl UiSession {
             .as_mut()
             .is_some_and(|entry| entry.apply_with_quiet_startup(outcome, quiet_startup));
         if applied {
+            self.pending_continue = None;
             self.withdraw_validation_evidence();
             self.state.key_state = KeyState::Missing;
             if removed {
@@ -1191,16 +1241,33 @@ impl UiSession {
         self.evidence_request = 0;
     }
 
-    /// Start exactly one explicit Test check. The private draft is checked when
-    /// present; otherwise the explicitly loaded/active key is checked. No save
-    /// or native write is performed. Starting a second check before the first
-    /// lands returns `None`.
-    pub fn begin_key_test(&mut self) -> Option<KeyValidationJob> {
+    fn begin_key_test_request(&mut self) -> Option<KeyValidationJob> {
         let validator = self.validator.clone()?;
         let job = self.key_entry.as_mut()?.begin_test(validator)?;
         self.withdraw_validation_evidence();
         self.state.key_state = KeyState::Validating;
         self.state.notice = None;
+        Some(job)
+    }
+
+    /// Start exactly one explicit Test check. The private draft is checked when
+    /// present; otherwise the explicitly loaded/active key is checked. No save
+    /// or native write is performed. Starting a second check before the first
+    /// lands returns `None`.
+    pub fn begin_key_test(&mut self) -> Option<KeyValidationJob> {
+        let job = self.begin_key_test_request()?;
+        self.pending_continue = None;
+        Some(job)
+    }
+
+    /// Start the same explicit Test for Continue and arm its advance/selection
+    /// intent only when the request is actually accepted.
+    pub fn begin_key_continue(&mut self) -> Option<KeyValidationJob> {
+        let job = self.begin_key_test_request()?;
+        self.pending_continue = Some(PendingContinue {
+            advance: true,
+            selection_touched: false,
+        });
         Some(job)
     }
 
@@ -1214,6 +1281,7 @@ impl UiSession {
         else {
             return false;
         };
+        let pending = self.pending_continue.take();
         match accepted.result {
             Ok(validation) => {
                 let KeyValidation {
@@ -1231,13 +1299,22 @@ impl UiSession {
                 });
                 self.state.catalog = Some(catalog);
                 self.state.key_state = KeyState::Valid;
-                self.init_selection_from_status();
+                if !pending.is_some_and(|pending| pending.selection_touched) {
+                    self.init_selection_from_status();
+                }
                 self.state.notice = None;
             }
             Err(issue) => {
                 // A failed Test leaves no address, model, or copyable value.
                 self.state.key_state = KeyState::Invalid(issue);
             }
+        }
+        if pending.is_some_and(|pending| pending.advance)
+            && self.state.key_state == KeyState::Valid
+            && self.state.screen == Screen::Key
+        {
+            self.state.screen = Screen::Clients;
+            self.state.notice = None;
         }
         true
     }
@@ -1476,9 +1553,16 @@ impl UiSession {
         self.state.selected.contains(target)
     }
 
+    fn mark_selection_touched(&mut self) {
+        if let Some(pending) = self.pending_continue.as_mut() {
+            pending.selection_touched = true;
+        }
+    }
+
     pub fn toggle_client(&mut self, client: ClientId) {
         if self.is_client_selected(client) {
             self.state.selected.retain(|target| target.client != client);
+            self.mark_selection_touched();
             return;
         }
         let scopes = self
@@ -1486,28 +1570,35 @@ impl UiSession {
             .filter(|status| status.installed)
             .map(|status| status.scopes.clone())
             .unwrap_or_default();
+        let mut changed = false;
         for scope in scopes {
             let target = Target { client, scope };
             if self.is_setup_supported(&target) {
-                self.state.selected.insert(target);
+                changed |= self.state.selected.insert(target);
             }
+        }
+        if changed {
+            self.mark_selection_touched();
         }
     }
 
     pub fn toggle_scope(&mut self, target: Target) {
         if self.state.selected.remove(&target) {
+            self.mark_selection_touched();
             return;
         }
-        if self.is_setup_supported(&target) {
-            self.state.selected.insert(target);
+        if self.is_setup_supported(&target) && self.state.selected.insert(target) {
+            self.mark_selection_touched();
         }
     }
 
     pub fn clear_selection(&mut self) {
         self.state.selected.clear();
+        self.mark_selection_touched();
     }
 
     pub fn select_all_installed(&mut self) {
+        self.mark_selection_touched();
         self.init_selection_from_status();
     }
 

@@ -448,11 +448,11 @@ impl Copy {
 
     /// Shown on the ordinary Key screen. Saving does not make a network request;
     /// the explicit Test action validates the private draft (or the loaded key)
-    /// with one model-list request. Writes and undo stay unavailable.
+    /// with one model-list request.
     pub fn key_entry_guidance(self) -> &'static str {
         self.text(
-            "可以输入并保存这份 Key。保存不会联网；点“测试 Key”会用当前输入或已载入的 Key 请求一次模型清单；在会保存 Key 的平台上，当前输入测试成功后保存才会替换已保存的 Key。配置写入和撤销还没有接通。",
-            "You can enter and save this key. Saving makes no network request; Test key validates the current draft or loaded key with one model-list request; on a platform that saves the key, Save replaces the stored key only after the current draft has tested successfully. Configuration writes and undo are not wired yet.",
+            "可以输入并保存这份 Key。保存不会联网；点“测试 Key”会用当前输入或已载入的 Key 请求一次模型清单；在会保存 Key 的平台上，当前输入测试成功后保存才会替换已保存的 Key。",
+            "You can enter and save this key. Saving makes no network request; Test key validates the current draft or loaded key with one model-list request; on a platform that saves the key, Save replaces the stored key only after the current draft has tested successfully.",
         )
     }
 
@@ -971,19 +971,19 @@ impl Copy {
         )
     }
 
-    /// Shown when this build cannot write client configuration yet.
+    /// Shown when this platform or build cannot write client configuration.
     pub fn configure_unavailable_guidance(self) -> &'static str {
         self.text(
-            "这个版本还没有接通配置写入，选中项不会改动任何文件。",
-            "This build does not write client configuration yet; the selection changes nothing on disk.",
+            "当前平台或构建不支持配置写入，选中项不会改动任何文件。",
+            "This platform or build does not support writing client configuration; the selection changes nothing on disk.",
         )
     }
 
-    /// Shown when this build cannot restore a backup yet.
+    /// Shown when this platform or build cannot restore a backup.
     pub fn undo_unavailable_guidance(self) -> &'static str {
         self.text(
-            "这个版本还没有接通撤销，备份不会被恢复。",
-            "This build cannot undo a write yet; no backup is restored.",
+            "当前平台或构建不支持撤销，备份不会被恢复。",
+            "This platform or build does not support undo; no backup is restored.",
         )
     }
 
