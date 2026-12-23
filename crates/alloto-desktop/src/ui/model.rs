@@ -469,7 +469,18 @@ pub struct UiSession {
     /// re-entrant from this model today, but a pending request is still tracked
     /// so no update restart/retry can overlap one.
     setup_in_flight: bool,
+    /// Fixed launch-time notice painted on every screen after an actual
+    /// helper rollback or an uncertain activation that needs manual recovery.
+    update_launch_notice: Option<UpdateLaunchNotice>,
     core: Box<dyn CoreApi>,
+}
+
+/// Fixed visible update outcome painted at launch, independent of the current
+/// screen. It is set only from a durable terminal rollback or recovery record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateLaunchNotice {
+    RolledBack,
+    RecoveryRequired,
 }
 
 /// Whether Settings must show the native-Windows manual-load note instead of a
@@ -544,6 +555,7 @@ impl UiSession {
             update_handed_off: false,
             update_handoff_version: None,
             setup_in_flight: false,
+            update_launch_notice: None,
             core,
         }
     }
@@ -572,6 +584,36 @@ impl UiSession {
     pub fn with_update_restart_deferred(mut self) -> Self {
         self.update_restart_supported = false;
         self
+    }
+
+    /// Paint the fixed manual-recovery state left by an uncertain in-place
+    /// attempt. It never offers another restart and never touches a bundle.
+    pub fn with_update_recovery_notice(mut self) -> Self {
+        self.state.settings.update =
+            UpdateState::Failed(Issue::new(super::contract::ErrorCode::RecoveryRequired));
+        self.state.settings.notice = Some(self.copy().update_recovery_required().to_owned());
+        self.update_launch_notice = Some(UpdateLaunchNotice::RecoveryRequired);
+        self
+    }
+
+    /// Paint the fixed visible failure after the helper restored the previous
+    /// bundle. The next explicit check/download may retry; nothing starts now.
+    pub fn with_update_failure_notice(mut self) -> Self {
+        self.state.settings.update =
+            UpdateState::Failed(Issue::new(super::contract::ErrorCode::Unknown));
+        self.state.settings.notice = Some(self.copy().update_rolled_back().to_owned());
+        self.update_launch_notice = Some(UpdateLaunchNotice::RolledBack);
+        self
+    }
+
+    /// The fixed launch-time update outcome painted on every screen. It is
+    /// `None` for ordinary sessions and for a freshly spawned candidate that is
+    /// still inside its supervised readiness attempt.
+    pub fn update_launch_notice(&self) -> Option<&'static str> {
+        self.update_launch_notice.map(|notice| match notice {
+            UpdateLaunchNotice::RolledBack => self.copy().update_rolled_back(),
+            UpdateLaunchNotice::RecoveryRequired => self.copy().update_recovery_required(),
+        })
     }
 
     /// Whether this session may offer the explicit restart action.

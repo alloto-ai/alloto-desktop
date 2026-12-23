@@ -631,7 +631,7 @@ impl OrdinaryCore {
     /// Fail-closed test build with no model route. It never falls back to
     /// Production, so an absent or malformed test port cannot perform
     /// production I/O.
-    #[cfg(any(test, feature = "test-endpoint"))]
+    #[cfg(any(test, feature = "test-endpoint", feature = "update-test"))]
     fn test_endpoint_disabled() -> Self {
         Self {
             detection: Some(empty_detection()),
@@ -711,7 +711,7 @@ fn current_detection() -> Detection {
 
 /// A deterministic, I/O-free install snapshot for the explicit test build.
 /// The acceptance window must not probe the host inventory.
-#[cfg(any(test, feature = "test-endpoint"))]
+#[cfg(any(test, feature = "test-endpoint", feature = "update-test"))]
 fn empty_detection() -> Detection {
     Detection {
         rows: Vec::new(),
@@ -1187,7 +1187,7 @@ fn test_endpoint_session() -> UiSession {
 }
 
 /// The explicit test/acceptance session. It never binds a durable store.
-#[cfg(any(test, feature = "test-endpoint"))]
+#[cfg(any(test, feature = "test-endpoint", feature = "update-test"))]
 fn session_for_core(core: OrdinaryCore, language: Language) -> UiSession {
     // Legacy Keychain item creation can fall back to the default when an
     // explicit handle stops resolving. Leave both durable stores detached.
@@ -1259,9 +1259,14 @@ fn production_session(core: Box<dyn CoreApi>) -> UiSession {
 /// reads only `ALLOTO_TEST_ENDPOINT_PORT` and the four hosted runner markers. A
 /// default release build compiles no environment read at all.
 pub fn ordinary_session() -> UiSession {
-    #[cfg(feature = "test-endpoint")]
+    #[cfg(feature = "update-test")]
+    return session_for_core(
+        OrdinaryCore::test_endpoint_disabled(),
+        detect_system_language(),
+    );
+    #[cfg(all(not(feature = "update-test"), feature = "test-endpoint"))]
     return test_endpoint_session();
-    #[cfg(not(feature = "test-endpoint"))]
+    #[cfg(all(not(feature = "update-test"), not(feature = "test-endpoint")))]
     production_session(Box::new(OrdinaryCore::new()))
 }
 

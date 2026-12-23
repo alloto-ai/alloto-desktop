@@ -20,7 +20,13 @@ identifier = "ai.alloto.desktop"
 publisher = "Alloto"
 name = "alloto-desktop"
 
-binaries = [{ path = "alloto-desktop", main = true }]
+binaries = [
+  { path = "alloto-desktop", main = true },
+  # The self-contained in-place update helper is a second executable inside the
+  # signed bundle. Product code copies it to a private transaction root only for
+  # one activation; a staged bundle's helper is never used.
+  { path = "alloto-update-helper", main = false },
+]
 
 outDir = "out"
 binariesDir = "bin"

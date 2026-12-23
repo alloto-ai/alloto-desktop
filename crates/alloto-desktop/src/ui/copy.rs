@@ -1505,6 +1505,24 @@ impl Copy {
         )
     }
 
+    /// Shown after the helper restored the previous bundle because the new
+    /// version did not signal its first ordinary window.
+    pub fn update_rolled_back(self) -> &'static str {
+        self.text(
+            "更新后的窗口没有正常出现；已自动恢复上一版本。可以稍后重新检查并下载更新。",
+            "The updated window did not appear; the previous version was restored. Check and download again later.",
+        )
+    }
+
+    /// Shown when a prior in-place attempt left an uncertain durable record and
+    /// the app refuses to guess.
+    pub fn update_recovery_required(self) -> &'static str {
+        self.text(
+            "上一次更新留下不确定状态；已保留两个应用包和恢复记录，请手动恢复。",
+            "A previous update left an uncertain state; both app bundles and the recovery record were preserved. Manual recovery is required.",
+        )
+    }
+
     /// Shown when Restart or Retry is pressed while a credential write is pending.
     pub fn update_wait_for_key_write(self) -> &'static str {
         self.text(

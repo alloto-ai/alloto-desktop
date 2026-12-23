@@ -311,7 +311,14 @@ def check_common(label: str, cfg: dict[str, Any], workspace_version: str, result
         )
 
     binaries = cfg.get("binaries")
-    expected_binaries = [{"path": "alloto-desktop", "main": True}]
+    expected_binaries = (
+        [{"path": "alloto-desktop", "main": True}]
+        if label == "windows"
+        else [
+            {"path": "alloto-desktop", "main": True},
+            {"path": "alloto-update-helper", "main": False},
+        ]
+    )
     result.check(binaries == expected_binaries, f"{label}.binaries must be exactly {expected_binaries}")
 
     formats = cfg.get("formats")
@@ -626,7 +633,8 @@ def verify_macos_binary(exe: Path, machine: str, env: dict[str, str]) -> None:
     subprocess.run(["/bin/bash", REPO_ROOT / "scripts/check-macos-minimum.sh", exe], env=env, check=True)
 
 
-def stage_inputs(label: str, attempt: Path, built_exe: Path) -> tuple[Path, Path, Path]:
+def stage_inputs(label: str, attempt: Path, built_exe: Path,
+                 built_helper: Path | None = None) -> tuple[Path, Path, Path, Path | None]:
     attempt = checked_path(attempt, directory=True)
     source, _ = read_config(label, CONFIGS[label])
     config, out, binaries = attempt / "Packager.toml", attempt / "out", attempt / "bin"
@@ -637,13 +645,21 @@ def stage_inputs(label: str, attempt: Path, built_exe: Path) -> tuple[Path, Path
     exe = binaries / built_exe.name
     with checked_path(built_exe, directory=False).open("rb") as src, exe.open("xb") as dst:
         shutil.copyfileobj(src, dst)
+    helper = None
     if label == "macos":
         exe.chmod(0o700)
-    return config, out, exe
+        if built_helper is None:
+            raise ValueError("the macOS payload requires the update helper binary")
+        helper = binaries / built_helper.name
+        with checked_path(built_helper, directory=False).open("rb") as src, helper.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        helper.chmod(0o700)
+    return config, out, exe, helper
 
 
 def package(label: str, *, test_endpoint: bool = False,
-            target_arch: str | None = None, source_only: bool = False) -> None:
+            target_arch: str | None = None, source_only: bool = False,
+            inplace_test: bool = False) -> None:
     mac = label == "macos"
     if source_only:
         if not mac:
@@ -664,6 +680,14 @@ def package(label: str, *, test_endpoint: bool = False,
         raise ValueError(f"{label} packaging requires its native OS; use dry run elsewhere")
     if test_endpoint and not mac:
         raise ValueError("--test-endpoint is macOS-only")
+    if test_endpoint and inplace_test:
+        raise ValueError("--test-endpoint and --inplace-test are mutually exclusive")
+    if inplace_test and not mac:
+        raise ValueError("--inplace-test is macOS-only")
+    if inplace_test and source_only:
+        raise ValueError("--inplace-test cannot be combined with --source-only")
+    if inplace_test and target_arch is not None:
+        raise ValueError("--inplace-test cannot be combined with --target-arch")
     if not mac and sys.version_info < (3, 12, 4):
         raise ValueError("Windows packaging requires Python 3.12.4+ for private directory ACLs")
     tool = packager_executable()
@@ -724,10 +748,18 @@ def package(label: str, *, test_endpoint: bool = False,
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(build)
     env["CARGO_BUILD_BUILD_DIR"] = str(build)
-    features = ["--features", "alloto-desktop/test-endpoint"] if test_endpoint else []
+    if test_endpoint:
+        features = ["--features", "alloto-desktop/test-endpoint"]
+    elif inplace_test:
+        features = ["--features", "alloto-desktop/inplace-update-test"]
+    else:
+        features = []
     # Command-line choices take precedence over Cargo config in the repo, its parents, and CARGO_HOME.
+    bins = ["--bin", "alloto-desktop"]
+    if mac:
+        bins += ["--bin", "alloto-update-helper"]
     subprocess.run(
-        [executable("cargo"), "build", "--locked", "--release", "-p", "alloto-desktop", "--bin", "alloto-desktop",
+        [executable("cargo"), "build", "--locked", "--release", "-p", "alloto-desktop", *bins,
          *features,
          "--target", target, "--target-dir", build, "--config", f"build.build-dir={json.dumps(str(build), ensure_ascii=False)}"],
         cwd=REPO_ROOT, env=env, check=True,
@@ -736,13 +768,17 @@ def package(label: str, *, test_endpoint: bool = False,
     if not os.path.samestat(attempt_identity, attempt.lstat()):
         raise ValueError("staging directory was replaced during the build")
     built_exe = build / target / "release" / ("alloto-desktop" if mac else "alloto-desktop.exe")
-    config, out, exe = stage_inputs(label, attempt, built_exe)
+    built_helper = build / target / "release" / "alloto-update-helper" if mac else None
+    config, out, exe, helper = stage_inputs(label, attempt, built_exe, built_helper)
     binary_digest = digest(exe)
+    helper_digest = digest(helper) if helper is not None else None
     scratch = attempt / "tmp"
     scratch.mkdir(mode=0o700)
     env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
     if mac:
         verify_macos_binary(exe, machine, env)
+        assert helper is not None
+        verify_macos_binary(helper, machine, env)
         # The pinned tool uses HOME/Library/Caches for its DMG tools.
         env["HOME"] = str(attempt)
         (attempt / "Library").mkdir(mode=0o700)
@@ -759,7 +795,10 @@ def package(label: str, *, test_endpoint: bool = False,
     base = config.parent
     if (base != attempt or checked_path(base / cfg["outDir"], directory=True) != out
             or checked_path(base / cfg["binariesDir"] / exe.name, directory=False) != exe
-            or digest(exe) != binary_digest or any(out.iterdir())):
+            or (helper is not None and checked_path(base / cfg["binariesDir"] / helper.name, directory=False) != helper)
+            or digest(exe) != binary_digest
+            or (helper is not None and digest(helper) != helper_digest)
+            or any(out.iterdir())):
         raise ValueError("packager inputs or fresh output directory changed after build")
     if not mac:
         checked_path(cache, directory=True)
@@ -775,12 +814,18 @@ def package(label: str, *, test_endpoint: bool = False,
     if mac:
         app = out / "Alloto.app"
         payload = app / "Contents/MacOS/alloto-desktop"
+        helper_payload = app / "Contents/MacOS/alloto-update-helper"
         dmg = out / f"Alloto_{version}_{arch}.dmg"
         if not source_only:
             require_artifact(files, dmg, "DMG")
         require_artifact(files, payload, "app bundle executable")
+        require_artifact(files, helper_payload, "app bundle update helper")
         if digest(payload) != binary_digest:
             raise ValueError("the app bundle executable differs from the verified build")
+        if helper_digest is None or digest(helper_payload) != helper_digest:
+            raise ValueError("the app bundle update helper differs from the verified build")
+        if helper_payload.stat().st_mode & 0o777 != 0o700:
+            raise ValueError("the app bundle update helper is not owner-executable")
         if test_endpoint:
             # A test-endpoint build is not a release payload: keep the DMG
             # distinguishable and produce no updater archive.
@@ -844,6 +889,8 @@ def main() -> int:
     parser.add_argument("--require-tool", action="store_true", help="probe only the standalone executable's version")
     parser.add_argument("--test-endpoint", action="store_true",
                         help="build the macOS package with the explicit alloto-desktop/test-endpoint feature; produces no updater archive or release artifact")
+    parser.add_argument("--inplace-test", action="store_true",
+                        help="build the macOS package with the nondefault alloto-desktop/inplace-update-test fixture feature and still emit the ordinary updater archive")
     parser.add_argument("--target-arch", choices=tuple(EXPLICIT_MACOS_TARGETS),
                         help="explicit regular macOS cross target (requires --package macos; never with --test-endpoint)")
     parser.add_argument("--source-only", action="store_true",
@@ -853,6 +900,10 @@ def main() -> int:
         parser.error("--github-summary requires --verify-payload")
     if args.test_endpoint and args.package != "macos":
         parser.error("--test-endpoint requires --package macos")
+    if args.inplace_test and args.package != "macos":
+        parser.error("--inplace-test requires --package macos")
+    if args.test_endpoint and args.inplace_test:
+        parser.error("--test-endpoint and --inplace-test are mutually exclusive")
     if args.target_arch is not None and args.package != "macos":
         parser.error("--target-arch requires --package macos")
     if args.target_arch is not None and args.test_endpoint:
@@ -861,6 +912,10 @@ def main() -> int:
         parser.error("--source-only requires --package macos")
     if args.source_only and args.test_endpoint:
         parser.error("--source-only cannot be combined with --test-endpoint")
+    if args.inplace_test and args.source_only:
+        parser.error("--inplace-test cannot be combined with --source-only")
+    if args.inplace_test and args.target_arch is not None:
+        parser.error("--inplace-test cannot be combined with --target-arch")
     refuse_overrides()
     checked_path(STAGE_ROOT, directory=True, missing_ok=True)
     for label, path in CONFIGS.items():
@@ -870,7 +925,8 @@ def main() -> int:
         print(f"ok    cargo-packager {PACKAGER_VERSION}: {packager_executable()}")
     if args.package:
         package(args.package, test_endpoint=args.test_endpoint,
-                target_arch=args.target_arch, source_only=args.source_only)
+                target_arch=args.target_arch, source_only=args.source_only,
+                inplace_test=args.inplace_test)
     elif args.verify_payload:
         verify_payload(args.verify_payload, args.github_summary)
     elif args.dry_run:

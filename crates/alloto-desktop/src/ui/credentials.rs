@@ -234,10 +234,10 @@ fn read_outcome(
     }
 }
 
-#[cfg(any(test, feature = "test-endpoint"))]
+#[cfg(any(test, feature = "test-endpoint", feature = "update-test"))]
 pub(super) struct SessionOnlyCredentials;
 
-#[cfg(any(test, feature = "test-endpoint"))]
+#[cfg(any(test, feature = "test-endpoint", feature = "update-test"))]
 impl CredentialApi for SessionOnlyCredentials {
     fn availability(&self) -> CredentialAvailability {
         CredentialAvailability::SessionOnly

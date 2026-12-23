@@ -694,6 +694,25 @@ def codesign_identifier(runner: Runner, path: Path) -> str | None:
 
 
 def sign_app(runner: Runner, identity: DeveloperIdentity, keychain: Path, app: Path) -> None:
+    # Nested code is signed inside-out: the in-place update helper first, then
+    # the app bundle that seals it. The helper has its own stable identifier so
+    # the product can re-verify it after copying it to a private transaction
+    # root; it uses the same verified Developer ID Team as the app.
+    helper = app / "Contents" / "MacOS" / "alloto-update-helper"
+    if helper.exists():
+        if helper.is_symlink() or not helper.is_file():
+            raise contract.GuardError("the in-place update helper is not a regular file")
+        runner.run([CODESIGN, "--force", "--sign", identity.full,
+                    "--identifier", "ai.alloto.desktop.update-helper",
+                    "--options", "runtime", "--timestamp", "--keychain", str(keychain),
+                    str(helper)], label="codesign update helper")
+        runner.run([CODESIGN, "--verify", "--strict", "--verbose=2", str(helper)],
+                   label="codesign verify update helper")
+        helper_identifier = codesign_identifier(runner, helper)
+        if helper_identifier != "ai.alloto.desktop.update-helper":
+            raise contract.GuardError(
+                "the signed update helper does not have identifier "
+                "'ai.alloto.desktop.update-helper'")
     # codesign is verb-noun: --sign must precede --options or --options is ignored.
     runner.run([CODESIGN, "--force", "--sign", identity.full, "--options", "runtime",
                 "--timestamp", "--keychain", str(keychain), str(app)],
