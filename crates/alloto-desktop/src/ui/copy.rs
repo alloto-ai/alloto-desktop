@@ -29,12 +29,6 @@ pub enum Language {
     Chinese,
 }
 
-impl Language {
-    pub fn is_chinese(self) -> bool {
-        matches!(self, Self::Chinese)
-    }
-}
-
 /// Which native credential store's wording and startup policy apply.
 ///
 /// Production uses the compiled target. Tests may inject the other platform
@@ -143,7 +137,6 @@ button_labels! {
     CreateKey => "Create one", "去新建";
     ChangeKey => "Change", "更换";
     RemoveKey => "Remove", "删除";
-    UseDemoToken => "Use demo token", "使用演示令牌";
     Rescan => "Scan again", "重新检测";
     Retry => "Retry", "重试";
     Undo => "Undo", "撤销";

@@ -555,24 +555,6 @@ pub struct UiSession {
     core: Box<dyn CoreApi>,
 }
 
-/// Whether Settings must show the native-Windows storage note instead of a
-/// disabled remember-key switch.
-///
-/// A native Windows build persists the key in Credential Manager. When no
-/// loaded preference store can provide the remember switch (for example the
-/// LocalAppData known-folder lookup or the record read failed), a disabled
-/// switch would wrongly imply the key is not retained. Settings then shows the
-/// Windows storage heading and the disabled/unconfirmed storage copy because
-/// that unloaded state fails closed. A bound, loaded store shows the normal
-/// remember switch with the same copy.
-fn native_windows_storage_note(
-    windows: bool,
-    remember_available: bool,
-    availability: Option<CredentialAvailability>,
-) -> bool {
-    windows && !remember_available && availability == Some(CredentialAvailability::Persistent)
-}
-
 /// Classify the automatic key-load/save policy from the loaded preference.
 ///
 /// Both platforms fail closed when the preference choice cannot be loaded: an
@@ -3208,19 +3190,6 @@ impl UiSession {
         self.remember_key_available() && self.state.settings.remember_key
     }
 
-    /// True when this native Windows build saves the key for the current
-    /// Windows account but has no loaded preference store to show the remember
-    /// switch. Settings then shows the Windows storage heading and the
-    /// disabled/unconfirmed copy (since this state fails closed) instead of a
-    /// disabled switch whose wording would contradict the saved key.
-    pub fn native_windows_storage_note(&self) -> bool {
-        native_windows_storage_note(
-            self.platform == CopyPlatform::Windows,
-            self.remember_key_available(),
-            self.key_entry_availability(),
-        )
-    }
-
     pub fn toggle_remember_key(&mut self) {
         if self.refuse_restart_write() {
             return;
@@ -3617,40 +3586,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AutomaticKeyPolicy, CredentialAvailability, automatic_key_policy,
-        native_windows_storage_note, startup_key_load_allowed,
+        AutomaticKeyPolicy, CredentialAvailability, automatic_key_policy, startup_key_load_allowed,
     };
-
-    #[test]
-    fn native_windows_storage_note_only_replaces_the_disabled_switch_on_its_own_path() {
-        assert!(native_windows_storage_note(
-            true,
-            false,
-            Some(CredentialAvailability::Persistent)
-        ));
-        assert!(!native_windows_storage_note(
-            true,
-            true,
-            Some(CredentialAvailability::Persistent)
-        ));
-        assert!(!native_windows_storage_note(
-            true,
-            false,
-            Some(CredentialAvailability::SessionOnly)
-        ));
-        assert!(!native_windows_storage_note(
-            true,
-            false,
-            Some(CredentialAvailability::Unavailable)
-        ));
-        assert!(!native_windows_storage_note(true, false, None));
-        // macOS and builds without a native store keep the existing row.
-        assert!(!native_windows_storage_note(
-            false,
-            false,
-            Some(CredentialAvailability::Persistent)
-        ));
-    }
 
     #[test]
     fn startup_load_policy_fails_closed_and_keeps_windows_default_on_for_readable_unset() {
