@@ -19,9 +19,10 @@
 //! An installed build compiled with the explicit `test-endpoint` feature can
 //! point the same Key Test at the existing `Endpoint::test_loopback` through
 //! `ALLOTO_TEST_ENDPOINT_PORT`. That branch accepts only a bare nonzero port on
-//! a GitHub-hosted macOS ARM64 runner for the window, or the hosted macOS X64
-//! image for the test-feature setup CLI, and before it reads install inventory it
-//! also requires the shared Core proof of the disposable
+//! a GitHub-hosted macOS ARM64 runner or a native compiled Windows x86_64 runner
+//! presenting the hosted Windows X64 markers for the window, or the other hosted
+//! macOS and Windows images for the test-feature setup CLI, and before it reads
+//! install inventory it also requires the shared Core proof of the disposable
 //! `RUNNER_TEMP/alloto-installed-smoke-*` root. No ambient home or client
 //! directory override is accepted. Any other input fails closed to Disabled
 //! instead of Production. Neither test launch attaches preferences or a
@@ -1085,22 +1086,69 @@ fn hosted_runner_markers_from(mut value: impl FnMut(&str) -> Option<String>) -> 
         && value("RUNNER_ENVIRONMENT").as_deref() == Some("github-hosted")
 }
 
-/// The ordinary window accepts only the hosted macOS ARM64 image. The OS marker
-/// must agree with the compiled binary, so a Windows or Linux build cannot open
-/// the window route.
+/// The compiled targets that may open the ordinary hosted acceptance window.
+/// Every other platform or architecture fails closed without admitting markers.
 #[cfg(any(test, feature = "test-endpoint"))]
-fn hosted_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
-    hosted_runner_markers_from(&mut value)
-        && cfg!(target_os = "macos")
-        && value("RUNNER_OS").as_deref() == Some("macOS")
-        && value("RUNNER_ARCH").as_deref() == Some("ARM64")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostedWindowTarget {
+    /// The existing hosted macOS ARM64 image on a compiled macOS binary.
+    MacOs,
+    /// A native compiled Windows x86_64 binary on the hosted Windows X64 image.
+    WindowsX64,
+    /// Linux, Windows ARM64, and every other platform or architecture.
+    Unsupported,
+}
+
+#[cfg(any(test, feature = "test-endpoint"))]
+fn compiled_hosted_window_target() -> HostedWindowTarget {
+    if cfg!(target_os = "macos") {
+        HostedWindowTarget::MacOs
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        HostedWindowTarget::WindowsX64
+    } else {
+        HostedWindowTarget::Unsupported
+    }
+}
+
+/// The ordinary window accepts the hosted macOS ARM64 image and the native
+/// compiled Windows x86_64 image on exact hosted Windows X64 markers. The
+/// markers must agree with the compiled target, so a macOS build with Windows
+/// markers, a Windows ARM64 build, or a Linux build cannot open the window
+/// route.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn hosted_acceptance_from(value: impl FnMut(&str) -> Option<String>) -> bool {
+    hosted_acceptance_from_target(value, compiled_hosted_window_target())
+}
+
+/// Exact marker admission for one compiled target. It is pure so tests can
+/// prove the native Windows x86_64, macOS ARM64, and unsupported target matrix
+/// on any host.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn hosted_acceptance_from_target(
+    mut value: impl FnMut(&str) -> Option<String>,
+    target: HostedWindowTarget,
+) -> bool {
+    if target == HostedWindowTarget::Unsupported || !hosted_runner_markers_from(&mut value) {
+        return false;
+    }
+    let os = value("RUNNER_OS");
+    let arch = value("RUNNER_ARCH");
+    match target {
+        HostedWindowTarget::MacOs => {
+            os.as_deref() == Some("macOS") && arch.as_deref() == Some("ARM64")
+        }
+        HostedWindowTarget::WindowsX64 => {
+            os.as_deref() == Some("Windows") && arch.as_deref() == Some("X64")
+        }
+        HostedWindowTarget::Unsupported => false,
+    }
 }
 
 /// The test-feature setup CLI also runs on the hosted macOS X64 image and on the
-/// native Windows X64/ARM64 images, which have no ordinary-window acceptance
-/// lane. The `RUNNER_OS` marker must agree with the compiled binary, and a
-/// Windows `RUNNER_ARCH` must match the native architecture. The ordinary
-/// window above stays macOS ARM64-only.
+/// native Windows X64/ARM64 images. The `RUNNER_OS` marker must agree with the
+/// compiled binary, and a Windows `RUNNER_ARCH` must match the native
+/// architecture. The ordinary window above accepts only the hosted macOS ARM64
+/// image and native Windows x86_64 on the hosted Windows X64 markers.
 #[cfg(any(test, feature = "test-endpoint"))]
 fn hosted_cli_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
     if !hosted_runner_markers_from(&mut value) {
@@ -1175,16 +1223,35 @@ fn test_endpoint_session() -> UiSession {
         hosted_acceptance(),
     );
     let language = detect_system_language();
+    test_endpoint_session_from(
+        launch,
+        language,
+        alloto_core::setup::hosted::HostedRoot::validate,
+        current_detection,
+    )
+}
+
+/// Build the compiled hosted acceptance session from one admission decision.
+/// The root proof runs only after the markers and port are admitted, and only
+/// the exact validated root opens the guarded literal loopback route; any
+/// refusal is the same closed launch, never Production.
+#[cfg(feature = "test-endpoint")]
+fn test_endpoint_session_from(
+    launch: TestEndpointLaunch,
+    language: Language,
+    validate_root: impl FnOnce() -> Result<
+        alloto_core::setup::hosted::HostedRoot,
+        alloto_core::setup::Issue,
+    >,
+    detection: impl FnOnce() -> Detection,
+) -> UiSession {
     let TestEndpointLaunch::Hosted(port) = launch else {
         return session_for_core(OrdinaryCore::test_endpoint_disabled(), language);
     };
-    // The root proof runs before the inventory read. A failure is the same
-    // closed launch, never Production.
-    let Ok(root) = alloto_core::setup::hosted::HostedRoot::validate() else {
+    let Ok(root) = validate_root() else {
         return session_for_core(OrdinaryCore::test_endpoint_disabled(), language);
     };
-    let detection = current_detection();
-    let core = OrdinaryCore::with_validated_hosted_endpoint(detection, port, root)
+    let core = OrdinaryCore::with_validated_hosted_endpoint(detection(), port, root)
         .unwrap_or_else(|_| OrdinaryCore::test_endpoint_disabled());
     session_for_core(core, language)
 }
@@ -2318,6 +2385,19 @@ mod tests {
 
     use std::ffi::OsStr;
 
+    fn marker_lookup(values: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let owned: Vec<(String, String)> = values
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        move |name: &str| {
+            owned
+                .iter()
+                .find(|(candidate, _)| candidate == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
     #[test]
     fn test_endpoint_port_accepts_only_a_bare_nonzero_u16() {
         assert_eq!(
@@ -2451,11 +2531,214 @@ mod tests {
     }
 
     #[test]
+    fn hosted_window_admission_requires_native_macos_arm64_or_windows_x64_exactly() {
+        let macos = [
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "macOS"),
+            ("RUNNER_ARCH", "ARM64"),
+        ];
+        let windows = [
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "Windows"),
+            ("RUNNER_ARCH", "X64"),
+        ];
+        // Native compiled Windows x86_64 on the hosted Windows X64 image is
+        // admitted; the existing hosted macOS ARM64 admission stays exact.
+        assert!(hosted_acceptance_from_target(
+            marker_lookup(&windows),
+            HostedWindowTarget::WindowsX64
+        ));
+        assert!(hosted_acceptance_from_target(
+            marker_lookup(&macos),
+            HostedWindowTarget::MacOs
+        ));
+        // Markers from one supported image never open another target.
+        assert!(!hosted_acceptance_from_target(
+            marker_lookup(&windows),
+            HostedWindowTarget::MacOs
+        ));
+        assert!(!hosted_acceptance_from_target(
+            marker_lookup(&macos),
+            HostedWindowTarget::WindowsX64
+        ));
+        // Every other platform/architecture stays closed even with exact
+        // markers for a supported image.
+        for markers in [&macos, &windows] {
+            assert!(!hosted_acceptance_from_target(
+                marker_lookup(markers),
+                HostedWindowTarget::Unsupported
+            ));
+        }
+        // Missing or mismatching markers stay closed for the Windows X64
+        // target and for the compiled target on this host.
+        for index in 0..windows.len() {
+            let mut missing = windows.to_vec();
+            missing.remove(index);
+            assert!(
+                !hosted_acceptance_from_target(
+                    marker_lookup(&missing),
+                    HostedWindowTarget::WindowsX64
+                ),
+                "a missing {} must not admit the Windows window",
+                windows[index].0
+            );
+        }
+        for wrong in [
+            ("GITHUB_ACTIONS", "false"),
+            ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("RUNNER_OS", "macos"),
+            ("RUNNER_OS", "windows"),
+            ("RUNNER_OS", "Windows "),
+            ("RUNNER_OS", ""),
+            ("RUNNER_ARCH", "ARM64"),
+            ("RUNNER_ARCH", "x64"),
+            ("RUNNER_ARCH", "amd64"),
+            ("RUNNER_ARCH", "X86_64"),
+            ("RUNNER_ARCH", ""),
+        ] {
+            let mut values = windows.to_vec();
+            for entry in &mut values {
+                if entry.0 == wrong.0 {
+                    entry.1 = wrong.1;
+                }
+            }
+            assert!(
+                !hosted_acceptance_from_target(
+                    marker_lookup(&values),
+                    HostedWindowTarget::WindowsX64
+                ),
+                "{wrong:?} must not admit the Windows window"
+            );
+        }
+        // The compiled admission agrees with the native target on this host:
+        // macOS keeps ARM64-only markers; Windows x86_64 admits Windows X64.
+        assert_eq!(
+            hosted_acceptance_from(marker_lookup(&macos)),
+            compiled_hosted_window_target() == HostedWindowTarget::MacOs,
+            "hosted macOS ARM64 markers need a compiled macOS binary"
+        );
+        assert_eq!(
+            hosted_acceptance_from(marker_lookup(&windows)),
+            compiled_hosted_window_target() == HostedWindowTarget::WindowsX64,
+            "hosted Windows X64 markers need a native compiled Windows x86_64 binary"
+        );
+    }
+
+    #[test]
+    fn hosted_windows_window_launch_needs_matching_markers_and_a_valid_port() {
+        let windows = [
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "Windows"),
+            ("RUNNER_ARCH", "X64"),
+        ];
+        let admitted =
+            hosted_acceptance_from_target(marker_lookup(&windows), HostedWindowTarget::WindowsX64);
+        assert!(admitted);
+        assert_eq!(
+            test_endpoint_launch(Some(OsStr::new("47831")), admitted),
+            TestEndpointLaunch::Hosted(47831)
+        );
+        for port in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("00"),
+            Some("65536"),
+            Some("abc"),
+        ] {
+            assert_eq!(
+                test_endpoint_launch(port.map(OsStr::new), admitted),
+                TestEndpointLaunch::Closed,
+                "matching Windows markers with port {port:?} must fail closed"
+            );
+        }
+        let mut mismatched = windows;
+        mismatched[3].1 = "ARM64";
+        let refused = hosted_acceptance_from_target(
+            marker_lookup(&mismatched),
+            HostedWindowTarget::WindowsX64,
+        );
+        assert!(!refused);
+        assert_eq!(
+            test_endpoint_launch(Some(OsStr::new("47831")), refused),
+            TestEndpointLaunch::Closed,
+            "a mismatched marker with a valid port must fail closed"
+        );
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn hosted_window_requires_a_proved_root_before_opening_the_guarded_route() {
+        use crate::ui::credentials::CredentialAvailability;
+
+        let windows = [
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "Windows"),
+            ("RUNNER_ARCH", "X64"),
+        ];
+        let admitted =
+            hosted_acceptance_from_target(marker_lookup(&windows), HostedWindowTarget::WindowsX64);
+        let launch = test_endpoint_launch(Some(OsStr::new("47831")), admitted);
+        assert_eq!(launch, TestEndpointLaunch::Hosted(47831));
+
+        // Matching markers and a valid port still open only after the shared
+        // Core root proof succeeds. A refused root is the same closed session.
+        let mut proofed = 0;
+        let session = test_endpoint_session_from(
+            launch,
+            Language::English,
+            || {
+                proofed += 1;
+                Err(alloto_core::setup::Issue::new(
+                    alloto_core::setup::ErrorCode::UnsafePath,
+                    "synthetic hosted root refusal",
+                ))
+            },
+            || panic!("a refused root must not read the install inventory"),
+        );
+        assert_eq!(proofed, 1, "the admitted window proves its root once");
+        assert_eq!(
+            session.key_entry_availability(),
+            Some(CredentialAvailability::SessionOnly),
+            "the refused hosted launch must not bind the platform credential store"
+        );
+        assert!(!session.preferences_available());
+        assert!(!session.remember_key_available());
+        assert!(!session.capabilities().configure && !session.capabilities().undo);
+        assert!(session.state.results.is_none());
+
+        // Absent admission never reaches the root proof, even with a valid
+        // port and exact markers for another target.
+        let closed = test_endpoint_launch(
+            Some(OsStr::new("47831")),
+            hosted_acceptance_from_target(marker_lookup(&windows), HostedWindowTarget::MacOs),
+        );
+        assert_eq!(closed, TestEndpointLaunch::Closed);
+        let session = test_endpoint_session_from(
+            closed,
+            Language::English,
+            || panic!("a closed launch must not validate a hosted root"),
+            || panic!("a closed launch must not read the install inventory"),
+        );
+        assert_eq!(
+            session.key_entry_availability(),
+            Some(CredentialAvailability::SessionOnly)
+        );
+        assert!(!session.preferences_available());
+        assert!(!session.remember_key_available());
+        assert!(!session.capabilities().configure && !session.capabilities().undo);
+    }
+
+    #[test]
     fn setup_cli_guard_accepts_hosted_macos_and_windows_exactly() {
         // The setup CLI is the only lane that may run on the hosted macOS X64
         // image and on the native Windows X64/ARM64 images. Every marker value
         // is exact; no environment read can stand in for a marker, and the
-        // ordinary window keeps macOS ARM64 only.
+        // ordinary window keeps hosted macOS ARM64 and native Windows X64 only.
         let macos = [
             ("GITHUB_ACTIONS", "true"),
             ("RUNNER_ENVIRONMENT", "github-hosted"),
@@ -2502,9 +2785,10 @@ mod tests {
                 cfg!(windows) && native,
                 "hosted Windows {arch} needs the matching native Windows binary"
             );
-            assert!(
-                !hosted_acceptance_from(lookup(&values)),
-                "the ordinary window must stay macOS-only"
+            assert_eq!(
+                hosted_acceptance_from(lookup(&values)),
+                arch == "X64" && cfg!(all(target_os = "windows", target_arch = "x86_64")),
+                "the ordinary window accepts hosted Windows X64 only on native Windows x86_64"
             );
         }
         for complete in [&macos, &windows] {
@@ -2554,7 +2838,7 @@ mod tests {
         window[3].1 = "X64";
         assert!(
             !hosted_acceptance_from(lookup(&window)),
-            "the ordinary window must stay ARM64-only"
+            "the ordinary window must not accept macOS X64 markers"
         );
     }
 
