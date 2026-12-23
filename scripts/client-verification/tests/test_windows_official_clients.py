@@ -1633,6 +1633,94 @@ class AcceptanceOrchestrationTests(unittest.TestCase):
                     live = Path(result["root"]) / "home" / Path(relative)
                     self.assertEqual(live.read_bytes(), expected)
 
+    def test_codex_official_children_bind_only_the_fixture_codex_home(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cli = self._write(root / "alloto-fake.exe", _FAKE_CLI)
+            binary = self._write(root / "client-fake.exe", _FAKE_CLIENT)
+            runner_env = {
+                **self._env(root),
+                "CODEX_HOME": r"C:\real\.codex",
+                "CLAUDE_CONFIG_DIR": r"C:\real\.claude",
+            }
+            original_run_client = windows.run_client
+            original_run_cli = windows.run_product_cli
+            client_envs: dict[str, dict[str, str]] = {}
+            cli_envs: dict[str, dict[str, str]] = {}
+
+            def run_client(**kwargs):
+                client_envs[kwargs["label"]] = dict(kwargs["env"])
+                return original_run_client(**kwargs)
+
+            def run_cli(binary, argv, **kwargs):
+                cli_envs[argv[0]] = dict(kwargs["env"])
+                return original_run_cli(binary, argv, **kwargs)
+
+            with (
+                mock.patch.object(windows, "run_client", run_client),
+                mock.patch.object(windows, "run_product_cli", run_cli),
+            ):
+                result = windows.accept(
+                    client_id="codex",
+                    runner_temp=root,
+                    runner_env=runner_env,
+                    alloto_binary=cli,
+                    client_binary=binary,
+                    version="0.179.0",
+                    arch="x64",
+                )
+            fixture_root = Path(result["root"])
+            proof = fixture_root / "proof"
+            expected_codex_home = str(proof / "client-home" / ".codex")
+            self.assertTrue((Path(expected_codex_home) / "config.toml").is_file())
+            self.assertTrue((Path(expected_codex_home) / "auth.json").is_file())
+            for label in ("first", "restarted"):
+                self.assertEqual(
+                    client_envs[label].get("CODEX_HOME"), expected_codex_home
+                )
+                self.assertNotIn(r"C:\real\.codex", client_envs[label].values())
+            for label in ("configure", "undo"):
+                self.assertNotIn("CODEX_HOME", cli_envs[label])
+                self.assertNotIn("CLAUDE_CONFIG_DIR", cli_envs[label])
+            hosted = windows.HostedRoot.verify(root, fixture_root)
+            port = int(client_envs["first"]["ALLOTO_TEST_ENDPOINT_PORT"])
+            baseline = hosted.client_environment(
+                arch="x64",
+                endpoint_port=port,
+                source=runner_env,
+                home=proof / "client-home",
+                temp_dir=proof / "client-tmp",
+            )
+            for label in ("first", "restarted"):
+                self.assertEqual(
+                    {
+                        name: value
+                        for name, value in client_envs[label].items()
+                        if name != "CODEX_HOME"
+                    },
+                    baseline,
+                )
+            client_envs.clear()
+            cli_envs.clear()
+            with (
+                mock.patch.object(windows, "run_client", run_client),
+                mock.patch.object(windows, "run_product_cli", run_cli),
+            ):
+                windows.accept(
+                    client_id="claude-code",
+                    runner_temp=root,
+                    runner_env=runner_env,
+                    alloto_binary=cli,
+                    client_binary=binary,
+                    version="2.1.355",
+                    arch="x64",
+                )
+            for label in ("version", "first", "restarted"):
+                self.assertNotIn("CODEX_HOME", client_envs[label])
+                self.assertNotIn("CLAUDE_CONFIG_DIR", client_envs[label])
+            for label in ("configure", "undo"):
+                self.assertNotIn("CODEX_HOME", cli_envs[label])
+
     def test_acceptance_refuses_an_uncredited_post_after_the_last_check(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
