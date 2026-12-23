@@ -7,10 +7,12 @@ import copy
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -47,7 +49,31 @@ SETTINGS_PAYLOAD = overlay.settings_payload("0" * 32)
 SETTINGS_SHA = hashlib.sha256(SETTINGS_PAYLOAD).hexdigest()
 ACTUAL_PAYLOAD = overlay.actual_preferences_payload()
 ACTUAL_SHA = hashlib.sha256(ACTUAL_PAYLOAD).hexdigest()
-PNG_BYTES = b"\x89PNG\r\n\x1a\nsynthetic-crop-fixture"
+
+
+def make_png(width: int, height: int, *, idat_payload: bytes | None = None) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    raw = (b"\x00" + b"\x00" * (width * 4)) * height
+    compressed = zlib.compress(raw) if idat_payload is None else idat_payload
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", compressed)
+        + chunk(b"IEND", b"")
+    )
+
+
+PNG_WIDTH = 2
+PNG_HEIGHT = 2
+PNG_BYTES = make_png(PNG_WIDTH, PNG_HEIGHT)
 PNG_SHA = hashlib.sha256(PNG_BYTES).hexdigest()
 BRANCH_ENV = {
     "GITHUB_ACTIONS": "true",
@@ -298,10 +324,24 @@ def make_capture(arch: str = "x64", pid: int = 200, hwnd: int = 4242) -> dict:
         "png_sha256": PNG_SHA,
         "png_bytes": len(PNG_BYTES),
         "post_stop_sha256": PNG_SHA,
-        "width": 800,
-        "height": 600,
-        "rect": {"left": 100, "top": 100, "right": 900, "bottom": 700, "width": 800, "height": 600},
-        "window_rect": {"left": 100, "top": 100, "right": 900, "bottom": 700, "width": 800, "height": 600},
+        "width": PNG_WIDTH,
+        "height": PNG_HEIGHT,
+        "rect": {
+            "left": 100,
+            "top": 100,
+            "right": 100 + PNG_WIDTH,
+            "bottom": 100 + PNG_HEIGHT,
+            "width": PNG_WIDTH,
+            "height": PNG_HEIGHT,
+        },
+        "window_rect": {
+            "left": 100,
+            "top": 100,
+            "right": 100 + PNG_WIDTH,
+            "bottom": 100 + PNG_HEIGHT,
+            "width": PNG_WIDTH,
+            "height": PNG_HEIGHT,
+        },
         "virtual_screen": {"left": 0, "top": 0, "right": 1920, "bottom": 1080, "width": 1920, "height": 1080},
         "fully_onscreen": True,
         "hwnd": hwnd,
@@ -715,6 +755,12 @@ class VerdictTests(unittest.TestCase):
 
         self.assert_rejected(mutate, "strictly inside the data root")
 
+    def test_rejects_a_settings_path_nested_below_the_data_root(self) -> None:
+        def mutate(observation):
+            observation["settings"]["path"] = DATA_ROOT + r"\not-the-app-file\preferences"
+
+        self.assert_rejected(mutate, "exact native preferences path")
+
     def test_rejects_d_r_or_r_arguments(self) -> None:
         for args in (["/S", "/R"], ["/S", "/NS", "/D=C:\\elsewhere"], ["/S"]):
             with self.subTest(args=args):
@@ -797,6 +843,25 @@ class BranchVerdictTests(unittest.TestCase):
     def test_arm64_branch_observation_passes(self) -> None:
         errors, _facts, _notes = overlay.evaluate(
             make_branch_observation("arm64", "windows-arm64"),
+            CONFIG,
+            reviewed_sha=REVIEWED_SHA,
+            mode=overlay.MODE_PREFERENCES_KEY,
+        )
+        self.assertEqual(errors, [])
+
+    def test_branch_rejects_a_preferences_path_nested_below_the_native_data_root(self) -> None:
+        self.assert_rejected(
+            lambda o: o["settings"].__setitem__(
+                "path", DATA_ROOT + r"\not-the-app-file\preferences"
+            ),
+            "exact native preferences path",
+        )
+
+    def test_branch_accepts_case_normalized_exact_preferences_path(self) -> None:
+        observation = make_branch_observation()
+        observation["settings"]["path"] = (DATA_ROOT + r"\PREFERENCES").lower()
+        errors, _facts, _notes = overlay.evaluate(
+            observation,
             CONFIG,
             reviewed_sha=REVIEWED_SHA,
             mode=overlay.MODE_PREFERENCES_KEY,
@@ -964,15 +1029,26 @@ class BranchVerdictTests(unittest.TestCase):
 
 
 class EvidenceTests(unittest.TestCase):
-    def write_evidence(self, root: Path, observation: dict) -> Path:
+    def write_evidence(
+        self, root: Path, observation: dict, png_bytes: bytes = PNG_BYTES
+    ) -> Path:
         directory = root / "evidence"
         directory.mkdir()
-        (directory / overlay.WINDOW_CAPTURE_FILENAME).write_bytes(PNG_BYTES)
+        (directory / overlay.WINDOW_CAPTURE_FILENAME).write_bytes(png_bytes)
         (directory / overlay.EVIDENCE_FILENAME).write_text(
             json.dumps(overlay.build_evidence_metadata(observation), indent=2, sort_keys=True),
             encoding="utf-8",
         )
         return directory
+
+    def observation_with_png(self, png_bytes: bytes) -> dict:
+        observation = make_branch_observation()
+        capture = observation["steps"][3]["launch"]["window_capture"]
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        capture["png_sha256"] = digest
+        capture["post_stop_sha256"] = digest
+        capture["png_bytes"] = len(png_bytes)
+        return observation
 
     def test_metadata_is_allowlisted_and_verifies_exact_png_digest(self) -> None:
         observation = make_branch_observation()
@@ -987,6 +1063,29 @@ class EvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             evidence = self.write_evidence(Path(directory), observation)
             self.assertEqual(overlay.verify_evidence_dir(evidence, observation), [])
+
+    def test_rejects_unreadable_png_even_with_matching_digest(self) -> None:
+        cases = {
+            "magic_and_text": b"\x89PNG\r\n\x1a\nsynthetic-crop-fixture",
+            "bad_idat": make_png(
+                PNG_WIDTH, PNG_HEIGHT, idat_payload=b"not-a-zlib-stream"
+            ),
+        }
+        for label, png_bytes in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                observation = self.observation_with_png(png_bytes)
+                evidence = self.write_evidence(Path(directory), observation, png_bytes)
+                errors = overlay.verify_evidence_dir(evidence, observation)
+                self.assertTrue(any("decodable PNG" in error for error in errors), errors)
+
+    def test_rejects_valid_png_with_wrong_crop_dimensions(self) -> None:
+        for width, height in ((PNG_WIDTH + 1, PNG_HEIGHT), (PNG_WIDTH, PNG_HEIGHT + 1)):
+            with self.subTest(width=width, height=height), tempfile.TemporaryDirectory() as directory:
+                png_bytes = make_png(width, height)
+                observation = self.observation_with_png(png_bytes)
+                evidence = self.write_evidence(Path(directory), observation, png_bytes)
+                errors = overlay.verify_evidence_dir(evidence, observation)
+                self.assertTrue(any("dimensions" in error for error in errors), errors)
 
     def test_rejects_changed_digest_extra_png_or_extra_metadata_fields(self) -> None:
         observation = make_branch_observation()

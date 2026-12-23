@@ -31,6 +31,9 @@ from test_overlay_contract import (  # noqa: E402
     CONFIG,
     DEFAULT_ROOT,
     KNOWN,
+    PNG_BYTES,
+    PNG_HEIGHT,
+    PNG_WIDTH,
     REVIEWED_SHA,
     TRUSTED_ENV,
     make_external_build,
@@ -246,30 +249,30 @@ class FakeOverlayBackend:
         self.capture_calls.append((hwnd, pid, title, output_path))
         if self.capture_fails:
             raise trial.TrialRefused("simulated capture failure")
-        data = b"\x89PNG\r\n\x1a\nfake-cropped-window"
+        data = PNG_BYTES
         Path(output_path).write_bytes(data)
         return {
             "captured": True,
             "filename": Path(output_path).name,
             "png_sha256": _sha(data),
             "png_bytes": len(data),
-            "width": 800,
-            "height": 600,
+            "width": PNG_WIDTH,
+            "height": PNG_HEIGHT,
             "rect": {
                 "left": 100,
                 "top": 100,
-                "right": 900,
-                "bottom": 700,
-                "width": 800,
-                "height": 600,
+                "right": 100 + PNG_WIDTH,
+                "bottom": 100 + PNG_HEIGHT,
+                "width": PNG_WIDTH,
+                "height": PNG_HEIGHT,
             },
             "window_rect": {
                 "left": 100,
                 "top": 100,
-                "right": 900,
-                "bottom": 700,
-                "width": 800,
-                "height": 600,
+                "right": 100 + PNG_WIDTH,
+                "bottom": 100 + PNG_HEIGHT,
+                "width": PNG_WIDTH,
+                "height": PNG_HEIGHT,
             },
             "virtual_screen": {
                 "left": 0,

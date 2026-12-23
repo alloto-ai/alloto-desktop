@@ -51,6 +51,7 @@ import re
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +175,11 @@ CREDENTIAL_COMMANDS = (
 WINDOW_CAPTURE_FILENAME = "new-window.png"
 EVIDENCE_FILENAME = "evidence.json"
 WINDOW_CAPTURE_MECHANISM = "CopyFromScreen"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_CHANNELS = {0: 1, 2: 3, 4: 2, 6: 4}
+PNG_MAX_DIMENSION = 16384
+PNG_MAX_PIXELS = 33_554_432
+PNG_MAX_DECOMPRESSED_BYTES = 134_217_728
 HUMAN_REVIEW_PENDING = "pending"
 LANGUAGE_CLAIM_PENDING = "not-claimed-pending-human-review"
 
@@ -1020,8 +1026,154 @@ def build_evidence_metadata(observation: Any) -> dict[str, Any]:
     }
 
 
+def _png_dimensions(raw: bytes) -> tuple[int, int]:
+    """Sanity-decode one non-interlaced 8-bit PNG and return its dimensions.
+
+    Only the narrow PNG shape produced by the hosted Windows capture is
+    accepted, with explicit dimension and decompression bounds checked before
+    any IDAT data is inflated.
+    """
+    if not raw.startswith(PNG_SIGNATURE):
+        raise ValueError("missing PNG signature")
+    position = len(PNG_SIGNATURE)
+    width = height = None
+    row_bytes = expected_size = 0
+    color_type = None
+    saw_ihdr = saw_plte = saw_idat = saw_iend = False
+    idat_closed = False
+    idat_parts: list[bytes] = []
+    while position < len(raw):
+        if len(raw) - position < 12:
+            raise ValueError("truncated PNG chunk header")
+        length = struct.unpack_from(">I", raw, position)[0]
+        end = position + 12 + length
+        if length > 0x7FFFFFFF or end > len(raw):
+            raise ValueError("truncated PNG chunk data")
+        kind = raw[position + 4 : position + 8]
+        data = raw[position + 8 : position + 8 + length]
+        stored_crc = struct.unpack_from(">I", raw, position + 8 + length)[0]
+        if zlib.crc32(kind + data) & 0xFFFFFFFF != stored_crc:
+            raise ValueError(f"PNG chunk {kind!r} has an invalid CRC")
+        position = end
+        if not kind.isalpha():
+            raise ValueError(f"invalid PNG chunk type {kind!r}")
+        if not saw_ihdr and kind != b"IHDR":
+            raise ValueError("PNG must start with IHDR")
+        if kind == b"IHDR":
+            if saw_ihdr:
+                raise ValueError("duplicate IHDR chunk")
+            if length != 13:
+                raise ValueError("IHDR chunk has the wrong length")
+            (
+                width,
+                height,
+                bit_depth,
+                color_type,
+                compression,
+                filter_method,
+                interlace,
+            ) = struct.unpack(">IIBBBBB", data)
+            if bit_depth != 8:
+                raise ValueError(f"unsupported PNG bit depth {bit_depth}")
+            if color_type not in PNG_CHANNELS:
+                raise ValueError(f"unsupported PNG color type {color_type}")
+            if compression != 0 or filter_method != 0 or interlace != 0:
+                raise ValueError("unsupported PNG compression, filter, or interlace")
+            if width <= 0 or height <= 0:
+                raise ValueError("PNG dimensions must be positive")
+            if width > PNG_MAX_DIMENSION or height > PNG_MAX_DIMENSION:
+                raise ValueError(
+                    f"PNG dimensions {width}x{height} exceed the "
+                    f"{PNG_MAX_DIMENSION} pixel bound"
+                )
+            if width * height > PNG_MAX_PIXELS:
+                raise ValueError(
+                    f"PNG pixel count {width * height} exceeds the "
+                    f"{PNG_MAX_PIXELS} pixel bound"
+                )
+            row_bytes = width * PNG_CHANNELS[color_type]
+            expected_size = height * (row_bytes + 1)
+            if expected_size > PNG_MAX_DECOMPRESSED_BYTES:
+                raise ValueError(
+                    f"PNG decompressed size {expected_size} exceeds the "
+                    f"{PNG_MAX_DECOMPRESSED_BYTES} byte bound"
+                )
+            saw_ihdr = True
+        elif kind == b"PLTE":
+            if saw_idat or saw_plte:
+                raise ValueError("misplaced or duplicate PLTE chunk")
+            if length == 0 or length % 3 != 0 or length > 768:
+                raise ValueError("invalid PLTE chunk")
+            saw_plte = True
+        elif kind == b"IDAT":
+            if not saw_ihdr:
+                raise ValueError("IDAT before IHDR")
+            if idat_closed:
+                raise ValueError("non-consecutive IDAT chunks")
+            saw_idat = True
+            idat_parts.append(data)
+        elif kind == b"IEND":
+            if length != 0:
+                raise ValueError("IEND chunk is not empty")
+            if not saw_idat:
+                raise ValueError("PNG has no IDAT data")
+            saw_iend = True
+            break
+        else:
+            if saw_idat:
+                idat_closed = True
+            if 65 <= kind[0] <= 90:
+                raise ValueError(f"unknown critical PNG chunk {kind!r}")
+    if not saw_iend:
+        raise ValueError("PNG is missing IEND")
+    if position != len(raw):
+        raise ValueError("PNG has trailing bytes after IEND")
+    if not saw_ihdr or width is None or height is None:
+        raise ValueError("PNG is missing IHDR")
+    compressed = b"".join(idat_parts)
+    if len(compressed) > PNG_MAX_DECOMPRESSED_BYTES:
+        raise ValueError("PNG compressed data exceeds the decompression bound")
+    decompressor = zlib.decompressobj()
+    output = bytearray()
+    pending = compressed
+    try:
+        while True:
+            limit = expected_size + 1 - len(output)
+            if limit <= 0:
+                raise ValueError("PNG decompressed data exceeds the declared dimensions")
+            output.extend(decompressor.decompress(pending, limit))
+            if len(output) > expected_size:
+                raise ValueError("PNG decompressed data exceeds the declared dimensions")
+            if decompressor.eof:
+                if decompressor.unused_data:
+                    raise ValueError("PNG has trailing compressed data")
+                break
+            if decompressor.unconsumed_tail:
+                pending = decompressor.unconsumed_tail
+                continue
+            pending = b""
+            output.extend(decompressor.flush())
+            if len(output) > expected_size:
+                raise ValueError("PNG decompressed data exceeds the declared dimensions")
+            if not decompressor.eof:
+                raise ValueError("PNG compressed data is truncated")
+            break
+    except zlib.error as exc:
+        raise ValueError(f"PNG compressed data is invalid: {exc}") from exc
+    if len(output) != expected_size:
+        raise ValueError(
+            f"PNG decompressed size {len(output)} does not match the declared "
+            f"{expected_size} bytes"
+        )
+    for row in range(height):
+        filter_type = output[row * (row_bytes + 1)]
+        if filter_type > 4:
+            raise ValueError(f"PNG row {row} has invalid filter type {filter_type}")
+    return width, height
+
+
 def verify_evidence_dir(evidence_dir: Path, observation: Any) -> list[str]:
-    """Re-hash the single PNG and compare sanitized metadata to observation."""
+    """Re-hash and sanity-decode the single PNG and compare sanitized metadata."""
     errors: list[str] = []
     directory = Path(evidence_dir)
     if directory.is_symlink() or not directory.is_dir():
@@ -1077,6 +1229,21 @@ def verify_evidence_dir(evidence_dir: Path, observation: Any) -> list[str]:
                 f"evidence PNG byte count {len(raw)} does not match the captured byte count "
                 f"{capture.get('png_bytes')!r}"
             )
+        try:
+            decoded_width, decoded_height = _png_dimensions(raw)
+        except ValueError as exc:
+            errors.append(f"evidence PNG is not a decodable PNG: {exc}")
+        else:
+            width, height = capture.get("width"), capture.get("height")
+            if not _positive_int(width) or not _positive_int(height):
+                errors.append(
+                    "evidence PNG crop dimensions are missing or not positive integers"
+                )
+            elif decoded_width != width or decoded_height != height:
+                errors.append(
+                    f"evidence PNG dimensions {decoded_width}x{decoded_height} do not "
+                    f"match the live HWND crop {width}x{height}"
+                )
     else:
         errors.append(f"evidence PNG is missing: {png}")
     if metadata.is_file() and not metadata.is_symlink():
@@ -1221,6 +1388,12 @@ def evaluate(
         if preconditions.get(name) is not True:
             errors.append(f"precondition {name!r} was not true; the trial touched unproven state")
 
+    native_data_root = data_root_expected if data_root_expected is not None else observed_data_root
+    expected_settings_path = (
+        base.join_windows(native_data_root, SETTINGS_FILE_NAME)
+        if native_data_root is not None
+        else None
+    )
     settings = _mapping(obs.get("settings"), "observation.settings", errors)
     try:
         settings_path = base.parse_windows_path(settings.get("path"), "settings.path")
@@ -1230,12 +1403,12 @@ def evaluate(
     else:
         if settings_path.name.casefold() != SETTINGS_FILE_NAME.casefold():
             errors.append(f"settings.path must end with {SETTINGS_FILE_NAME!r}")
-        if observed_data_root is not None and not base.strictly_inside(
-            settings_path, observed_data_root
+        if expected_settings_path is not None and not base.same_path(
+            settings_path, expected_settings_path
         ):
             errors.append(
-                f"settings {settings_path} must be strictly inside the data root "
-                f"{observed_data_root}"
+                f"settings {settings_path} must be the exact native preferences path "
+                f"{expected_settings_path} strictly inside the data root {native_data_root}"
             )
     if settings.get("synthetic") is not True:
         errors.append("settings.synthetic must be true; the file is not real user data")
