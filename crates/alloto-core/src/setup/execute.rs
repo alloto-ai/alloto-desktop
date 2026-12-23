@@ -1910,7 +1910,11 @@ fn undo_record_inner(
                     let _ = fsops::remove_object_if_matches(&path, identity);
                 }
             }
-            Ok(Row::new(&client, &scope, RowState::NotConfigured))
+            // `finish_undo` verified the journaled terminal state and committed
+            // it; only this proven completion is marked for the UI.
+            let mut row = Row::new(&client, &scope, RowState::NotConfigured);
+            row.undo_completed = true;
+            Ok(row)
         }
         Err(issue) => {
             // Leave ambiguous moves and already committed client files pending.
@@ -2153,6 +2157,11 @@ mod tests {
         assert_eq!(report.command, "undo");
         assert_eq!(report.results.len(), 1);
         assert_eq!(report.results[0].state, RowState::NotConfigured);
+        assert!(
+            !report.results[0].undo_completed,
+            "a target with no record is not a completed undo: {:?}",
+            report.results[0]
+        );
         assert!(
             state.join("locks").join("setup.lock").exists(),
             "the setup lock is created under the supplied state root"
@@ -3664,6 +3673,11 @@ mod tests {
         assert_eq!(report.results.len(), 1);
         assert_eq!(report.results[0].state, RowState::NotConfigured);
         assert!(report.results[0].error.is_none());
+        assert!(
+            report.results[0].undo_completed,
+            "the journaled exact restore completed: {:?}",
+            report.results[0]
+        );
         assert_eq!(
             std::fs::read(&claude_path).unwrap(),
             b"{}\n",
@@ -3771,6 +3785,7 @@ mod tests {
         assert_eq!(report.results.len(), 1);
         let row = &report.results[0];
         assert_eq!(row.state, RowState::Error);
+        assert!(!row.undo_completed, "a refused restore is not credited");
         assert_eq!(
             row.error.as_ref().map(|issue| issue.code),
             Some(ErrorCode::Conflict)
@@ -3807,10 +3822,74 @@ mod tests {
 
         let undo = undo_one_with_context(&record, &context);
         assert_eq!(undo.state, RowState::NotConfigured, "{undo:?}");
+        assert!(undo.undo_completed, "the completed merge undo is credited");
         let config = std::fs::read_to_string(&config).unwrap();
         assert!(config.contains("model = \"old\""), "{config}");
         assert!(config.contains("unrelated_edit = \"kept\""), "{config}");
         assert!(!config.contains("alloto-model-a"), "{config}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn completed_synthetic_undo_credits_only_the_verified_row() {
+        let temp = test_tempdir();
+        let context = synthetic_context(temp.path(), "claude-code");
+        let record = configure_temp(&context);
+        let home = context.home.clone();
+        let state = context.state_root.clone();
+        let resolve_state = state.clone();
+        let resolve = |target: &Target| {
+            TargetContext::resolve_hosted(target, &home, resolve_state.clone(), Platform::MacOs)
+        };
+        let target = Target::native("claude-code").expect("registered client");
+
+        let completed = super::undo_internal_at(
+            Selection::Targets(vec![target.clone()]),
+            state.clone(),
+            &resolve,
+        );
+        assert_eq!(completed.command, "undo");
+        assert_eq!(completed.results.len(), 1);
+        let row = &completed.results[0];
+        assert_eq!(row.state, RowState::NotConfigured);
+        assert!(row.error.is_none());
+        assert!(row.undo_completed, "finish_undo proved the undo: {row:?}");
+        assert_eq!(
+            serde_json::to_value(&completed).unwrap()["results"][0],
+            json!({
+                "client_id": "claude-code",
+                "scope": "native",
+                "state": "not_configured",
+                "can_undo": false,
+            }),
+            "the completion signal must not add or rename a JSON key"
+        );
+        assert_eq!(
+            std::fs::read(context.home.join(".claude/settings.json")).unwrap(),
+            b"{}\n"
+        );
+
+        // A second undo has no active record: a no-op row is not credited.
+        let absent = super::undo_internal_at(Selection::Targets(vec![target]), state, &resolve);
+        assert_eq!(absent.results.len(), 1);
+        assert_eq!(absent.results[0].state, RowState::NotConfigured);
+        assert!(absent.results[0].error.is_none());
+        assert!(
+            !absent.results[0].undo_completed,
+            "an absent record is not a completed undo: {:?}",
+            absent.results[0]
+        );
+
+        // A stale exact restore reports an error and is never credited.
+        let refused = restore_for(&context, &[backup_ref(&record)]);
+        assert_eq!(refused.results.len(), 1);
+        assert_eq!(refused.results[0].state, RowState::Error);
+        assert!(refused.results[0].error.is_some());
+        assert!(
+            !refused.results[0].undo_completed,
+            "an error row is not a completed undo: {:?}",
+            refused.results[0]
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

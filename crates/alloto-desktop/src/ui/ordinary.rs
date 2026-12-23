@@ -280,11 +280,14 @@ fn outcome_from_row(row: setup_api::Row, undo: bool, exact: bool) -> Option<Targ
         setup_api::RowState::NeedsRestart => OutcomeStatus::NeedsRestart,
         setup_api::RowState::ConfirmInClient => OutcomeStatus::AwaitingConfirmation,
         setup_api::RowState::ManualSteps => OutcomeStatus::ManualSteps,
-        // An exact restore that the core reports as no longer configured has
-        // passed its journaled terminal verification: that selected backup was
-        // restored. Any other undo keeps the prior row unless it has a scoped
-        // error to show.
-        setup_api::RowState::NotConfigured if undo && exact && row.error.is_none() => {
+        // The core marks `undo_completed` only after its journaled terminal
+        // verification and commit succeeded: that change was undone. An exact
+        // Settings restore keeps its own proven row. Any other undo (an absent
+        // record, a no-op, or an error) keeps the prior row unless it has a
+        // scoped error to show.
+        setup_api::RowState::NotConfigured
+            if undo && row.error.is_none() && (row.undo_completed || exact) =>
+        {
             OutcomeStatus::Undone
         }
         setup_api::RowState::NotConfigured if undo => {
@@ -2033,6 +2036,114 @@ mod tests {
         assert!(mapped.outcomes.is_empty());
         previous.replace_outcomes(mapped);
         assert_eq!(previous, before);
+    }
+
+    #[test]
+    fn ordinary_setup_report_maps_only_a_proven_completed_undo_to_undone() {
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let mut completed = setup::Row::new(
+            &claude_code,
+            &setup::Scope::Native,
+            setup::RowState::NotConfigured,
+        );
+        completed.undo_completed = true;
+        let mapped = map_setup_report(
+            Report::default(),
+            setup::Report::with_results("undo", vec![completed]),
+        );
+        assert!(mapped.issue.is_none());
+        assert_eq!(mapped.outcomes.len(), 1);
+        let outcome = &mapped.outcomes[0];
+        assert_eq!(outcome.target, Target::native(native_client("claude-code")));
+        assert_eq!(outcome.status, OutcomeStatus::Undone);
+        assert!(outcome.issue.is_none());
+        assert!(outcome.backup.is_none());
+        assert!(!outcome.can_undo);
+
+        // The completion flag never overrides an error or a non-undo command.
+        let mut errored = setup::Row::new(
+            &claude_code,
+            &setup::Scope::Native,
+            setup::RowState::NotConfigured,
+        );
+        errored.undo_completed = true;
+        errored.error = Some(setup::Issue::new(
+            setup::ErrorCode::Conflict,
+            "fixed message",
+        ));
+        let mapped = map_setup_report(
+            Report::default(),
+            setup::Report::with_results("undo", vec![errored]),
+        );
+        assert_eq!(mapped.outcomes[0].status, OutcomeStatus::Failed);
+        assert_eq!(
+            mapped.outcomes[0].issue.as_ref().expect("issue").code,
+            ErrorCode::Conflict
+        );
+
+        let mut status_row = setup::Row::new(
+            &claude_code,
+            &setup::Scope::Native,
+            setup::RowState::NotConfigured,
+        );
+        status_row.undo_completed = true;
+        let mapped = map_setup_report(
+            Report::default(),
+            setup::Report::with_results("status", vec![status_row]),
+        );
+        assert_eq!(mapped.outcomes[0].status, OutcomeStatus::Skipped);
+    }
+
+    #[test]
+    fn ordinary_undo_target_claims_completion_only_from_the_completed_row() {
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let target = Target::native(native_client("claude-code"));
+        let mut completed = setup::Row::new(
+            &claude_code,
+            &setup::Scope::Native,
+            setup::RowState::NotConfigured,
+        );
+        completed.undo_completed = true;
+        let routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            setup::Report::with_results("undo", vec![completed]),
+        ));
+        let mut session = session_for_core(core_with_routes(routes), Language::English);
+        session.undo_target(target.clone());
+        let outcome = session
+            .state
+            .results
+            .as_ref()
+            .expect("a completed undo reports its row")
+            .outcome_for(&target)
+            .expect("target outcome");
+        assert_eq!(outcome.status, OutcomeStatus::Undone);
+        assert_eq!(
+            session.state.notice.as_deref(),
+            Some(session.copy().undo_next_step())
+        );
+
+        let absent_routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            setup::Report::with_results(
+                "undo",
+                vec![setup::Row::new(
+                    &claude_code,
+                    &setup::Scope::Native,
+                    setup::RowState::NotConfigured,
+                )],
+            ),
+        ));
+        let mut session = session_for_core(core_with_routes(absent_routes), Language::English);
+        session.undo_target(target);
+        assert!(
+            session.state.results.is_none(),
+            "an absent record invents no row"
+        );
+        assert_eq!(
+            session.state.notice.as_deref(),
+            Some(session.copy().undo_nothing_changed())
+        );
     }
 
     #[test]
