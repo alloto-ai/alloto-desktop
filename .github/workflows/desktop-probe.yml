@@ -127,6 +127,14 @@ concurrency:
 jobs:
   probe:
     name: desktop checks${{ inputs.screenshot && ' + screenshot' || '' }} (${{ inputs.os }})
+    # The trial-only manual opt-in runs only the separate windows-ui-trial job;
+    # every normal manual dispatch and every reusable CI caller keeps this probe.
+    if: >-
+      !(github.event_name == 'workflow_dispatch' &&
+        github.repository == 'alloto-ai/alloto-desktop' &&
+        github.ref == 'refs/heads/desktop-round6/windows-ui-trial' &&
+        inputs.os == 'windows-2022' &&
+        inputs.windows_ui_trial == true)
     runs-on: ${{ inputs.os }}
     timeout-minutes: 30
     outputs:
@@ -1087,18 +1095,18 @@ jobs:
           }
           Write-Output "display=$($bounds.Width)x$($bounds.Height)"
 
-      - name: Hash the real runner profile before the trial
+      - name: Require protected real client config paths absent before the trial
         id: profile-before
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $hash = (python -B scripts/client-verification/windows_official_clients.py profile-hash --profile $env:USERPROFILE).Trim()
-          if ($LASTEXITCODE -ne 0 -or $hash -notmatch '^[0-9a-f]{64}$') {
-            throw "cannot snapshot the original hosted runner profile"
+          $state = (python -B scripts/client-verification/windows_official_clients.py trial-profile-guard --profile $env:USERPROFILE).Trim()
+          if ($LASTEXITCODE -ne 0 -or $state -cne 'absent') {
+            throw "protected real client config/credential paths are not absent before the trial"
           }
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_WINDOWS_PROFILE_BEFORE=$hash" -Encoding ascii
-          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "hash=$hash" -Encoding ascii
-          Write-Output "original profile pre-hash: $hash"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_TRIAL_PROFILE_ABSENT_BEFORE=absent" -Encoding ascii
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "state=$state" -Encoding ascii
+          Write-Output "protected real client config/credential paths absent before the trial"
 
       - name: Build the reviewed test-endpoint ordinary GUI
         id: build
@@ -1172,8 +1180,14 @@ jobs:
                   '    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);',
                   '    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);',
                   '    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);',
+                  '    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);',
+                  '    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);',
+                  '    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);',
                   '    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);',
                   '    [DllImport("user32.dll", SetLastError = true)] public static extern bool OpenClipboard(IntPtr owner);',
+                  '    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr CreateWindowEx(uint exStyle, string className, string windowName, uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);',
+                  '    [DllImport("user32.dll", SetLastError = true)] public static extern bool DestroyWindow(IntPtr hwnd);',
+                  '    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();',
                   '    [DllImport("user32.dll", SetLastError = true)] public static extern bool EmptyClipboard();',
                   '    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetClipboardData(uint format, IntPtr memory);',
                   '    [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseClipboard();',
@@ -1254,46 +1268,86 @@ jobs:
                   '        return null;',
                   '    }',
                   '',
-                  '    public static bool ClickAt(int x, int y)',
+                  '    public static bool MoveCursor(int x, int y)',
                   '    {',
-                  '        if (!SetCursorPos(x, y)) { return false; }',
-                  '        System.Threading.Thread.Sleep(120);',
+                  '        return SetCursorPos(x, y);',
+                  '    }',
+                  '',
+                  '    public static string PointHitProblem(IntPtr hwnd, uint processId, int x, int y)',
+                  '    {',
+                  '        POINT cursor;',
+                  '        if (!GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y) { return "point_cursor_mismatch"; }',
+                  '        POINT point;',
+                  '        point.X = x;',
+                  '        point.Y = y;',
+                  '        IntPtr hit = WindowFromPoint(point);',
+                  '        if (hit == IntPtr.Zero) { return "point_no_window"; }',
+                  '        uint owner;',
+                  '        GetWindowThreadProcessId(hit, out owner);',
+                  '        if (owner != processId) { return "point_other_process"; }',
+                  '        IntPtr root = GetAncestor(hit, 2);',
+                  '        if (hit != hwnd && root != hwnd) { return "point_other_window"; }',
+                  '        if (!IsWindowVisible(hit)) { return "point_window_hidden"; }',
+                  '        return null;',
+                  '    }',
+                  '',
+                  '    public static bool ClickAtCursor()',
+                  '    {',
                   '        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);',
-                  '        System.Threading.Thread.Sleep(70);',
                   '        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);',
                   '        return true;',
+                  '    }',
+                  '',
+                  '    public static IntPtr CreateClipboardOwner()',
+                  '    {',
+                  '        return CreateWindowEx(0, "STATIC", "AllotoTrialClipboardOwner", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);',
                   '    }',
                   '',
                   '    public static bool SetClipboardText(string text)',
                   '    {',
                   '        if (text == null) { return false; }',
-                  '        if (!OpenClipboard(IntPtr.Zero)) { return false; }',
+                  '        int bytes = (text.Length + 1) * 2;',
+                  '        IntPtr memory = GlobalAlloc(0x0002, (UIntPtr)(uint)bytes);',
+                  '        if (memory == IntPtr.Zero) { return false; }',
+                  '        IntPtr pointer = GlobalLock(memory);',
+                  '        if (pointer == IntPtr.Zero) { GlobalFree(memory); return false; }',
+                  '        char[] chars = text.ToCharArray();',
+                  '        Marshal.Copy(chars, 0, pointer, chars.Length);',
+                  '        Marshal.WriteInt16(pointer, chars.Length * 2, 0);',
+                  '        GlobalUnlock(memory);',
+                  '        IntPtr owner = CreateClipboardOwner();',
+                  '        if (owner == IntPtr.Zero) { GlobalFree(memory); return false; }',
                   '        try',
                   '        {',
-                  '            if (!EmptyClipboard()) { return false; }',
-                  '            int bytes = (text.Length + 1) * 2;',
-                  '            IntPtr memory = GlobalAlloc(0x0002, (UIntPtr)(uint)bytes);',
-                  '            if (memory == IntPtr.Zero) { return false; }',
-                  '            IntPtr pointer = GlobalLock(memory);',
-                  '            if (pointer == IntPtr.Zero) { GlobalFree(memory); return false; }',
-                  '            char[] chars = text.ToCharArray();',
-                  '            Marshal.Copy(chars, 0, pointer, chars.Length);',
-                  '            Marshal.WriteInt16(pointer, chars.Length * 2, 0);',
-                  '            GlobalUnlock(memory);',
-                  '            if (SetClipboardData(13, memory) == IntPtr.Zero) { GlobalFree(memory); return false; }',
-                  '            return true;',
+                  '            if (!OpenClipboard(owner)) { GlobalFree(memory); return false; }',
+                  '            try',
+                  '            {',
+                  '                if (!EmptyClipboard()) { GlobalFree(memory); return false; }',
+                  '                if (SetClipboardData(13, memory) == IntPtr.Zero) { GlobalFree(memory); return false; }',
+                  '                return true;',
+                  '            }',
+                  '            finally { CloseClipboard(); }',
                   '        }',
-                  '        finally',
-                  '        {',
-                  '            CloseClipboard();',
-                  '        }',
+                  '        finally { DestroyWindow(owner); }',
                   '    }',
                   '',
-                  '    public static bool ClearClipboard()',
+                  '    public static string ClearOwnedClipboard(uint expectedSequence)',
                   '    {',
-                  '        if (!OpenClipboard(IntPtr.Zero)) { return false; }',
-                  '        try { return EmptyClipboard(); }',
-                  '        finally { CloseClipboard(); }',
+                  '        if (GetClipboardSequenceNumber() != expectedSequence) { return "changed"; }',
+                  '        IntPtr owner = CreateClipboardOwner();',
+                  '        if (owner == IntPtr.Zero) { return "no_owner"; }',
+                  '        try',
+                  '        {',
+                  '            if (!OpenClipboard(owner)) { return "open_failed"; }',
+                  '            try',
+                  '            {',
+                  '                if (GetClipboardSequenceNumber() != expectedSequence) { return "changed"; }',
+                  '                if (!EmptyClipboard()) { return "empty_failed"; }',
+                  '                return "cleared";',
+                  '            }',
+                  '            finally { CloseClipboard(); }',
+                  '        }',
+                  '        finally { DestroyWindow(owner); }',
                   '    }',
                   '}'
               )
@@ -1523,8 +1577,12 @@ jobs:
               $null = Assert-AllotoTarget $target
               $screenX = $target.Left + $x
               $screenY = $target.Top + $y
+              if (-not [AllotoNative]::MoveCursor($screenX, $screenY)) { Fail-Alloto "cursor_move_failed" }
+              Start-Sleep -Milliseconds 120
               $null = Assert-AllotoTarget $target
-              if (-not [AllotoNative]::ClickAt($screenX, $screenY)) { Fail-Alloto "click_failed" }
+              $hit = [AllotoNative]::PointHitProblem($target.Hwnd, [uint32]$target.Pid, $screenX, $screenY)
+              if ($null -ne $hit -and ([string]$hit).Length -gt 0) { Fail-Alloto ([string]$hit) }
+              if (-not [AllotoNative]::ClickAtCursor()) { Fail-Alloto "click_failed" }
               Start-Sleep -Milliseconds 450
               return @{ x = $x; y = $y }
           }
@@ -1559,11 +1617,16 @@ jobs:
               elseif ($command -eq "clipboard-set") {
                   $text = Get-AllotoTextArgument "ALLOTO_UI_CLIPBOARD_TEXT"
                   if (-not [AllotoNative]::SetClipboardText($text)) { Fail-Alloto "clipboard_set_failed" }
-                  $payload = @{}
+                  $sequence = [uint32][AllotoNative]::GetClipboardSequenceNumber()
+                  if ($sequence -eq 0) { Fail-Alloto "clipboard_sequence_unavailable" }
+                  $payload = @{ sequence = [int64]$sequence }
               }
               elseif ($command -eq "clipboard-clear") {
-                  if (-not [AllotoNative]::ClearClipboard()) { Fail-Alloto "clipboard_clear_failed" }
-                  $payload = @{}
+                  $sequenceRaw = [string][Environment]::GetEnvironmentVariable("ALLOTO_UI_EXPECTED_SEQUENCE")
+                  if ($sequenceRaw -notmatch '^[1-9][0-9]{0,18}$') { Fail-Alloto "driver_argument_invalid" }
+                  $outcome = [string][AllotoNative]::ClearOwnedClipboard([uint32]$sequenceRaw)
+                  if ($outcome -ne "cleared" -and $outcome -ne "changed") { Fail-Alloto ("clipboard_clear_" + $outcome) }
+                  $payload = @{ outcome = $outcome }
               }
               else { Fail-Alloto "unknown_command" }
               if ($null -eq $payload) { Fail-Alloto "unknown_command" }
@@ -1589,25 +1652,22 @@ jobs:
             throw "Windows ordinary-window UI trial failed with exit code $LASTEXITCODE"
           }
 
-      - name: Verify the real hosted profile is unchanged
+      - name: Require protected real client config paths still absent
         id: profile-after
         if: always()
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $before = $env:ALLOTO_WINDOWS_PROFILE_BEFORE
-          if ([string]::IsNullOrWhiteSpace($before)) {
-            throw "the profile pre-hash did not complete; cannot prove profile isolation"
+          $before = $env:ALLOTO_TRIAL_PROFILE_ABSENT_BEFORE
+          if ($before -cne 'absent') {
+            throw "the protected-path precheck did not complete; cannot prove isolation"
           }
-          $after = (python -B scripts/client-verification/windows_official_clients.py profile-hash --profile $env:USERPROFILE).Trim()
-          if ($LASTEXITCODE -ne 0 -or $after -notmatch '^[0-9a-f]{64}$') {
-            throw "cannot snapshot the hosted runner profile after the trial"
+          $after = (python -B scripts/client-verification/windows_official_clients.py trial-profile-guard --profile $env:USERPROFILE).Trim()
+          if ($LASTEXITCODE -ne 0 -or $after -cne 'absent') {
+            throw "protected real client config/credential paths are not absent after the trial"
           }
-          if ($after -cne $before) {
-            throw "the hosted runner profile changed during the trial (before=$before after=$after)"
-          }
-          Write-Output "hosted profile unchanged (sha256 $after)"
-          $line = "- Real hosted profile (``.claude``, ``.codex``, ``AppData\Roaming\Claude*``, ``AppData\Local\AnthropicClaude``, ``AppData\Local\Alloto``): unchanged (sha256 ``$after``)."
+          Write-Output "protected real client config/credential paths absent before and after the trial"
+          $line = "- Protected real paths (``.claude``, ``.codex``, ``AppData\Roaming\Claude*``, ``AppData\Local\AnthropicClaude``, ``AppData\Local\Alloto``): absent before and after by metadata/reparse guard only (no file content read or hashed)."
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $line -Encoding utf8
 
       - name: Upload only the exact allowlisted cropped trial PNGs
@@ -1653,11 +1713,11 @@ jobs:
           $ErrorActionPreference = "Stop"
           $lines = @("", "### Windows ordinary-window UI trial capability record", "")
           if ($env:GUARD_OUTCOME -eq 'success' -and $env:OCR_OUTCOME -eq 'success' -and $env:DISPLAY_OUTCOME -eq 'success' -and $env:BUILD_OUTCOME -eq 'success' -and $env:TRIAL_OUTCOME -eq 'success' -and $env:PROFILE_OUTCOME -eq 'success' -and $env:UPLOAD_OUTCOME -eq 'success') {
-            $lines += "Observed on this disposable hosted $($env:IMAGE) runner: stock Windows.Media.Ocr found each exact control uniquely on the exact PID/HWND foreground unobstructed window before stock mouse input and cropped capture; Paste -> Continue -> Clear -> Claude Code + Codex -> Configure selected -> Undo all was driven on the real test-endpoint ordinary GUI with only the synthetic fixture key and shared synthetic home; the loopback fixture recorded authenticated GET /v1/models with the expected model and no prompt POST; Undo restored the exact Claude settings and Codex config/auth bytes; the real hosted profile hash was unchanged."
+            $lines += "Observed on this disposable hosted $($env:IMAGE) runner: stock Windows.Media.Ocr found each exact control uniquely on the exact PID/HWND foreground unobstructed window before stock mouse input and cropped capture; Paste -> Continue -> Clear -> Claude Code + Codex -> Configure selected -> Undo all was driven on the real test-endpoint ordinary GUI with only the synthetic fixture key and shared synthetic home; the loopback fixture recorded authenticated GET /v1/models with the expected model and no prompt POST; Undo restored the exact Claude settings and Codex config/auth bytes; protected real client config/credential paths were absent before and after by metadata/reparse guard only (no file content read or hashed)."
             $lines += "Only safe per-step cropped window PNGs named in the exact allowlist were uploaded; no logs, evidence, configuration, or desktop dump is uploaded. The distinct Windows paste implementation is assumed to be present in the reviewed commit; there is no test-only paste affordance."
             $lines += "Not claimed: reopen after save (窗口保存后重开未实测); production endpoint or traffic; real credentials; login; official client execution; headless harness proof; signing; packaging; release; publication; or any Windows runtime behavior outside this synthetic loopback root."
           } else {
-            $lines += "No successful Windows ordinary-window UI trial is claimed: guard, stock English OCR preflight, display preflight, build, the exact OCR-driven window flow, profile verification, or upload did not pass. Any safe cropped PNGs present in the exact allowlist directory are partial evidence only; the failed job status distinguishes them from a pass. Compilation or a window launch alone is never a trial result."
+            $lines += "No successful Windows ordinary-window UI trial is claimed: guard, stock English OCR preflight, display preflight, build, the exact OCR-driven window flow, protected-path verification, or upload did not pass. Any safe cropped PNGs present in the exact allowlist directory are partial evidence only; the failed job status distinguishes them from a pass. Compilation or a window launch alone is never a trial result."
           }
           $lines += "Window reopen after save was not tested: 窗口保存后重开未实测."
           $lines += "This job is manual, trial-branch-only, uses no secrets, requests only contents: read, and never changes or gates ci.yml."

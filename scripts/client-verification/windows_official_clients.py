@@ -49,6 +49,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import string
 import subprocess
 import sys
@@ -109,6 +110,10 @@ TRIAL_POLL_SECONDS = 0.25
 TRIAL_DRIVER_SCRIPT_LIMIT = 200_000
 INERT_DISCOVERY_NAMES = ("claude.exe", "codex.exe")
 INERT_DISCOVERY_BYTES = b"Alloto inert discovery fixture; never executed.\n"
+TRIAL_CAPTURE_CANDIDATE = "capture-candidate.png"
+TRIAL_PROFILE_HOME_ENTRIES = (".claude", ".codex")
+TRIAL_PROFILE_LOCAL_ENTRIES = ("AnthropicClaude", "Alloto")
+TRIAL_PROFILE_ROAMING_PREFIX = "Claude"
 _DRIVER_RESULT_PREFIX = "ALLOTO_UI_RESULT="
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _DOWNLOADABLE_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -1430,6 +1435,72 @@ def require_trial_launch(source: Mapping[str, str] | None = None) -> str:
     return arch
 
 
+def _trial_lstat(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _trial_link_or_reparse(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _require_trial_absent_entry(path: Path) -> None:
+    info = _trial_lstat(path)
+    if info is None:
+        return
+    _require(not _trial_link_or_reparse(info), "trial_protected_path_reparse")
+    raise AcceptanceError("trial_protected_path_present")
+
+
+def _require_trial_real_directory(path: Path) -> bool:
+    info = _trial_lstat(path)
+    if info is None:
+        return False
+    _require(not _trial_link_or_reparse(info), "trial_protected_path_reparse")
+    _require(stat.S_ISDIR(info.st_mode), "trial_protected_path_unexpected")
+    return True
+
+
+def require_trial_protected_paths_absent(profile: str | os.PathLike[str]) -> str:
+    """Require protected real client config/credential paths to be absent.
+
+    Trial-only metadata guard: only lstat and directory-entry inspection are
+    used. It never opens, reads, or hashes any protected file content. The
+    existing official-CLI ``profile_snapshot`` proof stays unchanged.
+    """
+
+    home = Path(_absolute_path(profile, "profile"))
+    info = _trial_lstat(home)
+    _require(info is not None, "profile_missing")
+    _require(
+        stat.S_ISDIR(info.st_mode) and not _trial_link_or_reparse(info),
+        "trial_profile_not_real_directory",
+    )
+    for name in TRIAL_PROFILE_HOME_ENTRIES:
+        _require_trial_absent_entry(home / name)
+    app_data = home / "AppData"
+    if _require_trial_real_directory(app_data):
+        roaming = app_data / "Roaming"
+        if _require_trial_real_directory(roaming):
+            try:
+                with os.scandir(roaming) as entries:
+                    roaming_names = [entry.name for entry in entries]
+            except OSError as error:
+                raise AcceptanceError("trial_protected_path_unreadable") from error
+            for name in sorted(roaming_names):
+                if name.startswith(TRIAL_PROFILE_ROAMING_PREFIX):
+                    _require_trial_absent_entry(roaming / name)
+        local = app_data / "Local"
+        if _require_trial_real_directory(local):
+            for name in TRIAL_PROFILE_LOCAL_ENTRIES:
+                _require_trial_absent_entry(local / name)
+    return "absent"
+
+
 def prepare_trial_review_dir(runner_temp: str | os.PathLike[str]) -> Path:
     """Create the one clean exact directory that holds only trial PNGs."""
 
@@ -1448,17 +1519,19 @@ def prepare_trial_review_dir(runner_temp: str | os.PathLike[str]) -> Path:
     return resolved
 
 
-def _png_header_ok(path: Path) -> bool:
+def _png_dimensions(path: Path) -> tuple[int, int] | None:
     try:
         with open(path, "rb") as source:
             header = source.read(24)
     except OSError:
-        return False
+        return None
     if len(header) != 24 or header[:8] != _PNG_SIGNATURE or header[12:16] != b"IHDR":
-        return False
+        return None
     width = int.from_bytes(header[16:20], "big")
     height = int.from_bytes(header[20:24], "big")
-    return 0 < width <= 65535 and 0 < height <= 65535
+    if 0 < width <= 65535 and 0 < height <= 65535:
+        return width, height
+    return None
 
 
 def validate_trial_pngs(review_dir: str | os.PathLike[str], *, require_all: bool) -> list[str]:
@@ -1470,7 +1543,7 @@ def validate_trial_pngs(review_dir: str | os.PathLike[str], *, require_all: bool
     for entry in sorted(review.iterdir(), key=lambda item: item.name):
         _require(entry.name in TRIAL_PNG_ALLOWLIST, "trial_png_unexpected")
         _require(not _is_reparse(entry) and entry.is_file(), "trial_png_invalid")
-        _require(_png_header_ok(entry), "trial_png_invalid")
+        _require(_png_dimensions(entry) is not None, "trial_png_invalid")
         names.append(entry.name)
     if require_all:
         _require(set(names) == set(TRIAL_PNG_ALLOWLIST), "trial_png_missing")
@@ -1783,23 +1856,55 @@ def _capture_trial_png(
     target: Mapping[str, Any],
     review_dir: Path,
     name: str,
+    *,
+    proof: Path,
+    candidate: Path,
 ) -> None:
+    """Capture to a non-upload candidate, then promote only a proven exact crop."""
+
     _require(name in TRIAL_PNG_ALLOWLIST, "trial_png_not_allowlisted")
-    path = review_dir / name
-    _require(path.parent == review_dir, "trial_png_not_allowlisted")
-    _require(not os.path.lexists(path), "trial_png_exists")
+    destination = review_dir / name
+    _require(destination.parent == review_dir, "trial_png_not_allowlisted")
+    _require(not os.path.lexists(destination), "trial_png_exists")
+    _require(candidate.parent == proof and candidate.name == TRIAL_CAPTURE_CANDIDATE, "trial_capture_candidate_invalid")
+    _require(
+        review_dir != proof and proof not in review_dir.parents and review_dir not in proof.parents,
+        "trial_capture_candidate_invalid",
+    )
+    _require(not os.path.lexists(candidate), "trial_capture_candidate_exists")
     result = call(
         "capture",
         {
             **{key: str(value) for key, value in target.items()},
-            "PNG": str(path),
+            "PNG": str(candidate),
             "OVERWRITE": "0",
         },
     )
     _require(isinstance(result, Mapping), "ui_driver_output_invalid")
     _require(result.get("ok") is True, "ui_driver_output_invalid")
-    _require(path.is_file() and not _is_reparse(path), "trial_png_missing")
-    validate_trial_pngs(review_dir, require_all=False)
+    for field, expected in (
+        ("left", target["LEFT"]),
+        ("top", target["TOP"]),
+        ("width", target["WIDTH"]),
+        ("height", target["HEIGHT"]),
+    ):
+        _require(_driver_int(result, field) == int(expected), "ui_window_geometry_changed")
+    _require(candidate.is_file() and not _is_reparse(candidate), "trial_png_missing")
+    expected_dimensions = (int(target["WIDTH"]), int(target["HEIGHT"]))
+    _require(_png_dimensions(candidate) == expected_dimensions, "trial_png_invalid")
+    _require(not os.path.lexists(destination), "trial_png_exists")
+    try:
+        os.rename(candidate, destination)
+        _require(destination.is_file() and not _is_reparse(destination), "trial_png_invalid")
+        _require(_png_dimensions(destination) == expected_dimensions, "trial_png_invalid")
+        validate_trial_pngs(review_dir, require_all=False)
+    except BaseException:
+        try:
+            if os.path.lexists(destination):
+                os.unlink(destination)
+        except OSError:
+            pass
+        raise
 
 
 def _observe_trial_tokens(
@@ -2111,13 +2216,13 @@ def window_trial(
             return dict(result)
     real_profile = _env_lookup(runner_env, "USERPROFILE")
     _require(bool(real_profile), "profile_missing")
-    profile_before = profile_snapshot(real_profile)
+    require_trial_protected_paths_absent(real_profile)
     review_dir: Path | None = None
     root: HostedRoot | None = None
     server: loopback.LoopbackServer | None = None
     process: subprocess.Popen[Any] | None = None
     server_stopped = False
-    clipboard_touched = False
+    clipboard_sequence: int | None = None
     key: str | None = None
     failure: BaseException | None = None
     cleanup_errors: list[BaseException] = []
@@ -2135,6 +2240,7 @@ def window_trial(
         inert_bin, _ = write_inert_discovery(proof)
         scratch = proof / "observe.png"
         scratch_ocr = proof / "observe-ocr.png"
+        capture_candidate = proof / TRIAL_CAPTURE_CANDIDATE
         originals: dict[Path, bytes] = {}
         for client_id in ("claude-code", "codex"):
             originals.update(write_fixtures(root, client_id))
@@ -2187,12 +2293,19 @@ def window_trial(
             "HEIGHT": _driver_int(window, "height", minimum=1),
         }
         _require(process.poll() is None, "window_process_exited")
-        call("clipboard-set", {"CLIPBOARD_TEXT": key}, timeout=45)
-        clipboard_touched = True
+        clipboard_result = call("clipboard-set", {"CLIPBOARD_TEXT": key}, timeout=45)
+        clipboard_sequence = _driver_int(clipboard_result, "sequence", minimum=1)
 
         def capture(name: str) -> None:
-            assert review_dir is not None
-            _capture_trial_png(call, target, review_dir, name)
+            assert review_dir is not None and proof is not None
+            _capture_trial_png(
+                call,
+                target,
+                review_dir,
+                name,
+                proof=proof,
+                candidate=capture_candidate,
+            )
 
         def click(label: str) -> None:
             _click_trial_control(
@@ -2270,8 +2383,7 @@ def window_trial(
         models_count = assert_models_only_ledger(final_rows)
         assert review_dir is not None
         names = validate_trial_pngs(review_dir, require_all=True)
-        profile_after = profile_snapshot(real_profile)
-        _require(profile_after == profile_before, "profile_changed")
+        require_trial_protected_paths_absent(real_profile)
         summary = [
             "- The exact PID/HWND ordinary window was observed unobstructed and foreground; "
             "stock OCR matched each control uniquely before input and crop.",
@@ -2282,7 +2394,8 @@ def window_trial(
             "were clicked explicitly before `Configure selected`.",
             "- Both clients' managed values were verified in the shared synthetic home; "
             "`Undo all` restored the exact original settings/TOML/auth bytes.",
-            f"- The real hosted runner profile was unchanged (sha256 {profile_after}).",
+            "- Protected real client config/credential paths were absent before and after the "
+            "trial (metadata/reparse guard only; no file content read or hashed).",
             "- Window reopen after save was not tested: 窗口保存后重开未实测.",
         ]
         result = {
@@ -2291,7 +2404,7 @@ def window_trial(
             "port": port,
             "review_dir": str(review_dir),
             "pngs": names,
-            "profile_sha256": profile_after,
+            "protected_profile_paths": "absent_before_and_after",
             "models_requests": models_count,
             "summary": summary,
         }
@@ -2303,9 +2416,17 @@ def window_trial(
                 _stop_trial_process(process)
             except BaseException as error:
                 cleanup_errors.append(error)
-        if clipboard_touched:
+        if clipboard_sequence is not None:
             try:
-                call("clipboard-clear", {}, timeout=30)
+                cleared = call(
+                    "clipboard-clear",
+                    {"EXPECTED_SEQUENCE": str(clipboard_sequence)},
+                    timeout=30,
+                )
+                _require(
+                    cleared.get("outcome") in ("cleared", "changed"),
+                    "ui_driver_output_invalid",
+                )
             except BaseException as error:
                 if failure is None and not cleanup_errors:
                     cleanup_errors.append(error)
@@ -2610,6 +2731,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     profile = sub.add_parser("profile-hash")
     profile.add_argument("--profile", required=True)
 
+    trial_profile = sub.add_parser("trial-profile-guard")
+    trial_profile.add_argument("--profile", required=True)
+
     registry = sub.add_parser("registry-check")
     registry.add_argument("--client", required=True, choices=sorted(CLIENTS))
     registry.add_argument("--version", required=True)
@@ -2639,6 +2763,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "profile-hash":
             print(profile_snapshot(args.profile))
+            return 0
+        if args.command == "trial-profile-guard":
+            print(require_trial_protected_paths_absent(args.profile))
             return 0
         if args.command == "registry-check":
             verify_registry_metadata(args.client, args.version, args.tarball)

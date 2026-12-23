@@ -2049,6 +2049,112 @@ class TrialFixtureTests(unittest.TestCase):
                 )
 
 
+class TrialProfileGuardTests(unittest.TestCase):
+    def test_requires_protected_paths_absent_by_metadata_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "profile"
+            home.mkdir()
+            with (
+                mock.patch("builtins.open", side_effect=AssertionError("opened content")),
+                mock.patch.object(windows.hashlib, "sha256", side_effect=AssertionError("hashed")),
+            ):
+                self.assertEqual(windows.require_trial_protected_paths_absent(home), "absent")
+            (home / ".claude").mkdir()
+            (home / ".claude" / "settings.json").write_bytes(b"protected")
+            with (
+                mock.patch("builtins.open", side_effect=AssertionError("opened content")),
+                mock.patch.object(windows.hashlib, "sha256", side_effect=AssertionError("hashed")),
+            ):
+                with self.assertRaisesRegex(windows.AcceptanceError, "trial_protected_path_present"):
+                    windows.require_trial_protected_paths_absent(home)
+            (home / ".claude" / "settings.json").unlink()
+            (home / ".claude").rmdir()
+            cases = (
+                ("codex-home", home / ".codex", "file", "trial_protected_path_present"),
+                (
+                    "roaming-claude",
+                    home / "AppData" / "Roaming" / "Claude Teams",
+                    "dir",
+                    "trial_protected_path_present",
+                ),
+                (
+                    "local-anthropic",
+                    home / "AppData" / "Local" / "AnthropicClaude",
+                    "file",
+                    "trial_protected_path_present",
+                ),
+                (
+                    "local-alloto",
+                    home / "AppData" / "Local" / "Alloto",
+                    "dir",
+                    "trial_protected_path_present",
+                ),
+            )
+            for label, path, kind, code in cases:
+                with self.subTest(label=label):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if kind == "dir":
+                        path.mkdir()
+                    else:
+                        path.write_bytes(b"x")
+                    with mock.patch("builtins.open", side_effect=AssertionError("opened content")):
+                        with self.assertRaisesRegex(windows.AcceptanceError, code):
+                            windows.require_trial_protected_paths_absent(home)
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink()
+            self.assertEqual(windows.require_trial_protected_paths_absent(home), "absent")
+            unrelated = home / "AppData" / "Roaming" / "Other"
+            unrelated.mkdir()
+            self.assertEqual(windows.require_trial_protected_paths_absent(home), "absent")
+            unrelated.rmdir()
+
+    def test_rejects_reparse_entries_and_non_directory_protected_parents(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / "profile"
+            home.mkdir()
+            (home / "AppData").mkdir()
+            (home / "AppData" / "Roaming").write_bytes(b"file")
+            with self.assertRaisesRegex(windows.AcceptanceError, "trial_protected_path_unexpected"):
+                windows.require_trial_protected_paths_absent(home)
+            (home / "AppData" / "Roaming").unlink()
+            (home / "AppData" / "Roaming").mkdir()
+            (home / "AppData" / "Local").mkdir()
+            if os.name != "nt":
+                (home / ".claude").symlink_to(base, target_is_directory=True)
+                with self.assertRaisesRegex(windows.AcceptanceError, "trial_protected_path_reparse"):
+                    windows.require_trial_protected_paths_absent(home)
+                (home / ".claude").unlink()
+                link_home = base / "link-profile"
+                link_home.symlink_to(home, target_is_directory=True)
+                with self.assertRaisesRegex(
+                    windows.AcceptanceError, "trial_profile_not_real_directory"
+                ):
+                    windows.require_trial_protected_paths_absent(link_home)
+                shutil.rmtree(home / "AppData")
+                elsewhere = base / "elsewhere"
+                elsewhere.mkdir()
+                (home / "AppData").symlink_to(elsewhere, target_is_directory=True)
+                with self.assertRaisesRegex(windows.AcceptanceError, "trial_protected_path_reparse"):
+                    windows.require_trial_protected_paths_absent(home)
+            with self.assertRaisesRegex(windows.AcceptanceError, "profile_missing"):
+                windows.require_trial_protected_paths_absent(base / "missing")
+
+    def test_existing_official_profile_snapshot_is_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "profile"
+            home.mkdir()
+            (home / ".claude").mkdir()
+            (home / ".claude" / "settings.json").write_bytes(b"official-proof")
+            first = windows.profile_snapshot(home)
+            (home / ".claude" / "settings.json").write_bytes(b"changed")
+            second = windows.profile_snapshot(home)
+            self.assertRegex(first, r"^[0-9a-f]{64}$")
+            self.assertNotEqual(first, second)
+
+
 class TrialPngTests(unittest.TestCase):
     def test_review_dir_accepts_only_complete_allowlisted_pngs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2434,6 +2540,7 @@ class _FakeTrialDriver:
         self.calls: list[tuple[str, dict[str, str]]] = []
         self.clicks: list[str] = []
         self.clipboard_text: str | None = None
+        self.clipboard_sequence = 0
         self.clipboard_cleared = 0
         self.phase = "key"
         self.pasted = False
@@ -2536,6 +2643,9 @@ class _FakeTrialDriver:
             for relative, data in windows.fixture_files(client).items():
                 (home / relative).write_bytes(data)
 
+    def _capture_bytes(self) -> bytes:
+        return _png_fixture()
+
     def __call__(self, command: str, fields: dict[str, object]) -> dict[str, object]:
         self.calls.append((command, dict(fields)))
         if command == "preflight-ocr":
@@ -2551,11 +2661,15 @@ class _FakeTrialDriver:
             }
         if command == "clipboard-set":
             self.clipboard_text = str(fields["CLIPBOARD_TEXT"])
-            return {"ok": True}
+            self.clipboard_sequence += 1
+            return {"ok": True, "sequence": self.clipboard_sequence}
         if command == "clipboard-clear":
+            expected = int(str(fields.get("EXPECTED_SEQUENCE", "0")))
+            if expected != self.clipboard_sequence:
+                return {"ok": True, "outcome": "changed"}
             self.clipboard_text = None
             self.clipboard_cleared += 1
-            return {"ok": True}
+            return {"ok": True, "outcome": "cleared"}
         if command == "observe":
             return {
                 "ok": True,
@@ -2570,8 +2684,10 @@ class _FakeTrialDriver:
             path = Path(str(fields["PNG"]))
             if fields.get("OVERWRITE") != "0" or path.exists():
                 raise AssertionError(f"capture refused: {path}")
-            path.write_bytes(_png_fixture())
-            return {"ok": True, "width": 1080, "height": 700}
+            if path.name != windows.TRIAL_CAPTURE_CANDIDATE or path.parent.name != "proof":
+                raise AssertionError(f"capture must target the non-upload candidate: {path}")
+            path.write_bytes(self._capture_bytes())
+            return {"ok": True, "left": 100, "top": 80, "width": 1080, "height": 700}
         if command == "click":
             point = (int(str(fields["X"])), int(str(fields["Y"])))
             label = self._centers().get(point)
@@ -2663,6 +2779,8 @@ class WindowTrialOrchestrationTests(unittest.TestCase):
         self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
         self.assertTrue(server.started and server.stopped)
         self.assertEqual(result["models_requests"], 1)
+        self.assertEqual(result["protected_profile_paths"], "absent_before_and_after")
+        self.assertNotIn("profile_sha256", result)
         self.assertIn("窗口保存后重开未实测", "\n".join(result["summary"]))
         self.assertNotIn(windows.loopback.TEST_API_KEY, json.dumps(result, ensure_ascii=False))
         self.assertNotIn(
@@ -2709,7 +2827,7 @@ class WindowTrialOrchestrationTests(unittest.TestCase):
         review = runner_temp / windows.TRIAL_REVIEW_DIR
         self.assertEqual(sorted(path.name for path in review.iterdir()), ["01-start.png"])
 
-    def test_profile_change_fails_closed_and_still_cleans_up(self) -> None:
+    def test_protected_profile_path_appearance_fails_closed_and_still_cleans_up(self) -> None:
         base, runner_temp, profile = self._base()
         binary = self._binary(base)
         env = _trial_env(runner_temp, profile)
@@ -2717,7 +2835,7 @@ class WindowTrialOrchestrationTests(unittest.TestCase):
         driver = _FakeTrialDriver(runner_temp, profile, server)
         driver.modify_profile = True
         with mock.patch.object(windows.loopback, "LoopbackServer", lambda: server):
-            with self.assertRaisesRegex(windows.AcceptanceError, "profile_changed"):
+            with self.assertRaisesRegex(windows.AcceptanceError, "trial_protected_path_present"):
                 windows.window_trial(
                     runner_temp=runner_temp,
                     alloto_binary=binary,
@@ -2735,6 +2853,66 @@ class WindowTrialOrchestrationTests(unittest.TestCase):
             sorted(path.name for path in review.iterdir()),
             list(windows.TRIAL_PNG_ALLOWLIST),
         )
+
+    def test_unvalidated_capture_candidate_never_reaches_the_upload_directory(self) -> None:
+        base, runner_temp, profile = self._base()
+        binary = self._binary(base)
+        env = _trial_env(runner_temp, profile)
+        server = _TrialLoopback()
+
+        class _WrongSizeDriver(_FakeTrialDriver):
+            def _capture_bytes(self) -> bytes:
+                return _png_fixture(10, 10)
+
+        driver = _WrongSizeDriver(runner_temp, profile, server)
+        with mock.patch.object(windows.loopback, "LoopbackServer", lambda: server):
+            with self.assertRaisesRegex(windows.AcceptanceError, "trial_png_invalid"):
+                windows.window_trial(
+                    runner_temp=runner_temp,
+                    alloto_binary=binary,
+                    driver_script=None,
+                    runner_env=env,
+                    driver=driver,
+                    settle_seconds=0.0,
+                    wait_seconds=0.5,
+                    poll_seconds=0.01,
+                )
+        review = runner_temp / windows.TRIAL_REVIEW_DIR
+        self.assertEqual(list(review.iterdir()), [])
+        self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
+        self.assertEqual(driver.clipboard_cleared, 1)
+
+    def test_clipboard_cleanup_skips_external_changed_content(self) -> None:
+        base, runner_temp, profile = self._base()
+        binary = self._binary(base)
+        env = _trial_env(runner_temp, profile)
+        server = _TrialLoopback()
+
+        class _ExternalClipboardDriver(_FakeTrialDriver):
+            def __call__(self, command: str, fields: dict[str, object]) -> dict[str, object]:
+                if command == "clipboard-clear":
+                    self.calls.append((command, dict(fields)))
+                    self.clipboard_sequence += 1
+                    return {"ok": True, "outcome": "changed"}
+                return super().__call__(command, fields)
+
+        driver = _ExternalClipboardDriver(runner_temp, profile, server)
+        with mock.patch.object(windows.loopback, "LoopbackServer", lambda: server):
+            result = windows.window_trial(
+                runner_temp=runner_temp,
+                alloto_binary=binary,
+                driver_script=None,
+                runner_env=env,
+                driver=driver,
+                settle_seconds=0.0,
+                wait_seconds=2.0,
+                poll_seconds=0.01,
+            )
+        self.assertEqual(driver.clipboard_cleared, 0)
+        clear_calls = [fields for command, fields in driver.calls if command == "clipboard-clear"]
+        self.assertEqual(clear_calls, [{"EXPECTED_SEQUENCE": "1"}])
+        self.assertEqual(result["protected_profile_paths"], "absent_before_and_after")
+        self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
 
     def test_prompt_post_in_the_settled_ledger_is_refused(self) -> None:
         base, runner_temp, profile = self._base()
@@ -2812,8 +2990,25 @@ class WindowsUiTrialWorkflowTests(unittest.TestCase):
         self.assertIn("if: inputs.macos_suites", self.probe)
         self.assertIn("inputs.screenshot && runner.os == 'macOS'", self.probe)
         self.assertIn("inputs.screenshot && runner.os == 'Windows'", self.probe)
-        self.assertNotIn("windows-ui-trial", self.probe)
+        self.assertNotIn("\n  windows-ui-trial:\n", self.probe)
+        self.assertIn(
+            "    if: >-\n"
+            "      !(github.event_name == 'workflow_dispatch' &&\n"
+            "        github.repository == 'alloto-ai/alloto-desktop' &&\n"
+            "        github.ref == 'refs/heads/desktop-round6/windows-ui-trial' &&\n"
+            "        inputs.os == 'windows-2022' &&\n"
+            "        inputs.windows_ui_trial == true)\n",
+            self.probe,
+        )
         self.assertIn("  windows_ui_trial:\n", self.text)
+        self.assertIn(
+            "      windows_ui_trial:\n"
+            "        description: Run the manual Windows ordinary-window UI trial (trial branch and windows-2022 only; separate from every CI caller).\n"
+            "        required: false\n"
+            "        type: boolean\n"
+            "        default: false\n",
+            self.text,
+        )
         self.assertIn("  reviewed_sha:\n", self.text)
 
     def test_trial_job_is_manual_own_branch_windows_2022_x64_read_only_no_secrets(self) -> None:
@@ -2900,24 +3095,69 @@ class WindowsUiTrialWorkflowTests(unittest.TestCase):
             "ClientToScreen",
             "CopyFromScreen",
             "SetProcessDPIAware",
-            "OpenClipboard",
+            "OpenClipboard(owner)",
             "SetClipboardData",
             "SetCursorPos",
+            "GetCursorPos",
+            "WindowFromPoint",
+            "GetAncestor",
+            "PointHitProblem",
+            "ClickAtCursor",
+            "MoveCursor",
+            "CreateWindowEx",
+            "DestroyWindow(owner)",
+            "GetClipboardSequenceNumber",
+            "ClearOwnedClipboard",
             "mouse_event",
             "Windows.Media.Ocr.OcrEngine",
             "AvailableRecognizerLanguages",
             "TryCreateFromLanguage",
         ):
             self.assertIn(api, self.job)
-        for forbidden in ("SendKeys", "UIAutomation", "WinAppDriver", "pywinauto", "Test-Path $env:ALLOTO_UI_DRIVER"):
+        for forbidden in (
+            "SendKeys",
+            "UIAutomation",
+            "WinAppDriver",
+            "pywinauto",
+            "Test-Path $env:ALLOTO_UI_DRIVER",
+            "OpenClipboard(IntPtr.Zero)",
+            "ClearClipboard()",
+            "ClickAt(",
+            "Thread.Sleep(120)",
+            "GetClipboardData",
+            "Get-Clipboard",
+            "Read-Clipboard",
+        ):
             self.assertNotIn(forbidden, self.job)
+        start = self.job.index("function Invoke-AllotoClick")
+        end = self.job.index("function Invoke-AllotoPreflight", start)
+        click_function = self.job[start:end]
+        settle = click_function.index("Start-Sleep -Milliseconds 120")
+        self.assertLess(click_function.index("MoveCursor"), settle)
+        after_settle = click_function[settle:]
+        order = [
+            after_settle.index("Assert-AllotoTarget $target"),
+            after_settle.index("PointHitProblem"),
+            after_settle.index("ClickAtCursor"),
+        ]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn(
+            "Start-Sleep",
+            click_function[
+                click_function.index("PointHitProblem") : click_function.index("ClickAtCursor")
+            ],
+        )
+        self.assertIn(
+            "if (GetClipboardSequenceNumber() != expectedSequence) { return \"changed\"; }",
+            self.job,
+        )
         self.assertIn(
             "window-trial --runner-temp $env:RUNNER_TEMP --alloto-binary $binary --driver-script -",
             self.job,
         )
         self.assertIn("Set-DisplayResolution -Width 1920 -Height 1080 -Force", self.job)
 
-    def test_trial_upload_is_exactly_the_allowlist_and_profile_is_hashed_before_and_after(self) -> None:
+    def test_trial_upload_is_exactly_the_allowlist_and_protected_paths_are_guarded(self) -> None:
         upload = _workflow_step(self.job, "Upload only the exact allowlisted cropped trial PNGs")
         self.assertIn("if: always()", upload)
         self.assertIn("if-no-files-found: ignore", upload)
@@ -2934,12 +3174,21 @@ class WindowsUiTrialWorkflowTests(unittest.TestCase):
         self.assertEqual(listed, expected)
         for forbidden in ("*", "alloto-installed-smoke", "proof", "evidence", ".log", "loopback", "ALLOTO_UI"):
             self.assertNotIn(forbidden, upload)
-        before = _workflow_step(self.job, "Hash the real runner profile before the trial")
-        self.assertIn("profile-hash --profile $env:USERPROFILE", before)
-        after = _workflow_step(self.job, "Verify the real hosted profile is unchanged")
+        self.assertNotIn("capture-candidate", upload)
+        before = _workflow_step(
+            self.job, "Require protected real client config paths absent before the trial"
+        )
+        self.assertIn("trial-profile-guard --profile $env:USERPROFILE", before)
+        self.assertIn("ALLOTO_TRIAL_PROFILE_ABSENT_BEFORE=absent", before)
+        after = _workflow_step(
+            self.job, "Require protected real client config paths still absent"
+        )
         self.assertIn("if: always()", after)
-        self.assertIn("profile-hash --profile $env:USERPROFILE", after)
-        self.assertIn("$after -cne $before", after)
+        self.assertIn("trial-profile-guard --profile $env:USERPROFILE", after)
+        self.assertIn("$after -cne 'absent'", after)
+        self.assertIn("$before -cne 'absent'", after)
+        self.assertNotIn("profile-hash", self.job)
+        self.assertNotIn("profile_sha256", self.job)
         self.assertIn("窗口保存后重开未实测", self.job)
         self.assertIn("partial evidence", self.job)
         self.assertNotIn("窗口保存后重开未实测", before)
