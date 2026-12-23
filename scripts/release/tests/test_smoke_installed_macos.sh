@@ -910,10 +910,13 @@ elif state == 2:
     private_directories(mutation)
     private_directories(rollback)
     private_directories(files)
-    for path in (os.path.join(files, "0.baseline"), os.path.join(rollback, "0.rollback")):
+    # The same three files the real store leaves after one write.
+    for path, mode in ((os.path.join(files, "0.baseline"), 0o400),
+                       (os.path.join(rollback, "0.rollback"), 0o400),
+                       (os.path.join(rollback, "forward-0"), 0o600)):
         with open(path, "wb") as stream:
             stream.write(original)
-        os.chmod(path, 0o400)
+        os.chmod(path, mode)
 elif state == 3:
     shutil.copyfile(originals, settings)
     os.chmod(settings, 0o600)
@@ -978,8 +981,8 @@ grep -q 'fixture: 1 authenticated GET /v1/models request' "$work/window-setup.lo
   fail "the window-setup lane did not assert the loopback Models request"
 grep -q 'configured settings: exact Claude auth/base/managed fields' "$work/window-setup.log" ||
   fail "the window-setup lane did not assert the exact configured auth fields"
-grep -q 'sealed files/0.baseline and rollback/0.rollback, mode=400, both hold exact original bytes' \
-  "$work/window-setup.log" || fail "the window-setup lane did not prove both sealed backups"
+grep -q 'mode=400, and the moved original rollback/forward-0, mode=600, all hold exact original bytes' \
+  "$work/window-setup.log" || fail "the window-setup lane did not prove the three private backups"
 grep -q 'restored settings: exact original bytes' "$work/window-setup.log" ||
   fail "the window-setup lane did not assert the exact restored bytes"
 grep -q 'only IPv4 TCP to the fixture port was allowed inside' "$work/window-setup.log" ||
