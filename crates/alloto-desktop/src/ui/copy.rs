@@ -489,6 +489,27 @@ impl Copy {
         )
     }
 
+    /// Short localized exception appended to the approved Windows notice when
+    /// the preference choice is explicitly off or cannot be loaded, so the
+    /// automatic-load promise is not left uncorrected.
+    pub fn windows_key_storage_auto_load_exception(self) -> &'static str {
+        self.text(
+            "自动载入未开启或无法确认；重启后请选择“载入已保存的 Key”。",
+            "Automatic loading is off or unconfirmed; choose Load saved key after restarting.",
+        )
+    }
+
+    /// The approved Windows notice, with the exception appended only when the
+    /// automatic startup load is off or unconfirmed.
+    pub fn windows_key_storage_notice(self, automatic_load: bool) -> String {
+        let base = self.windows_key_storage_note();
+        if automatic_load {
+            base.to_owned()
+        } else {
+            format!("{base} {}", self.windows_key_storage_auto_load_exception())
+        }
+    }
+
     /// Storage explanation for the explicit credential lifecycle. The preview
     /// keeps the older session-only note through [`Copy::key_storage_note`].
     pub fn key_entry_storage_note(self, availability: CredentialAvailability) -> &'static str {
@@ -1335,8 +1356,8 @@ impl Copy {
     }
 
     /// Settings heading on native Windows when no loaded preference store can
-    /// show the remember switch. Credential Manager still persists the key and
-    /// the normal start still tries the automatic load.
+    /// show the remember switch. Credential Manager still persists the key; the
+    /// storage notice states whether the automatic startup load is available.
     pub fn settings_native_windows_heading(self) -> &'static str {
         self.text("Windows API Key 存储", "Windows API key storage")
     }

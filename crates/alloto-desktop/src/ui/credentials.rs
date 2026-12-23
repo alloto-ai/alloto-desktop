@@ -1,17 +1,19 @@
 //! Explicit Key entry and credential status for the ordinary launch.
 //!
 //! On macOS, an ordinary window may attempt exactly one non-interactive read of
-//! the saved key at startup when the stored remember-key preference is on. On
-//! Windows the same one startup read runs by default unless a readable
-//! remember-key preference explicitly turned it off. That read asks the
-//! platform not to show a prompt. It never retries by itself; on macOS denial
-//! or required interaction leaves the stored item untouched and offers only an
-//! explicit retry or entering a new key, while on Windows a missing, unreadable
-//! or invalid stored item leaves the key blank without a startup error.
-//! Reading interactively and saving remain explicit user actions. Startup
-//! read, explicit read, and save all run on the background executor through
-//! one reused store. Only one request is in flight at a time; a result that
-//! belongs to an older request is released without being applied.
+//! the saved key at startup when a readable stored remember-key preference is
+//! on. On Windows the same one startup read runs when a readable preference
+//! record either leaves the choice unset (the Windows default is on) or sets it
+//! on, and never runs when an explicit off is stored or the preference choice
+//! cannot be loaded. That read asks the platform not to show a prompt. It never
+//! retries by itself; on macOS denial or required interaction leaves the stored
+//! item untouched and offers only an explicit retry or entering a new key,
+//! while on Windows a missing, unreadable or invalid stored item leaves the key
+//! blank without a startup error. Reading interactively and saving remain
+//! explicit user actions. Startup read, explicit read, and save all run on the
+//! background executor through one reused store. Only one request is in flight
+//! at a time; a result that belongs to an older request is released without
+//! being applied.
 //!
 //! After a successful save or load, the ordinary session runs exactly one
 //! read-only model-list check off the UI thread. That check has its own request
@@ -41,9 +43,11 @@
 //! Deleting the saved key is an explicit Settings action on both platforms; it
 //! calls only the same fixed item remove operation and never logs or prints the
 //! secret. A reopened window performs the one non-interactive startup read
-//! described above when its platform policy allows it: macOS needs the loaded
-//! remember-key preference on, while Windows defaults it on unless a readable
-//! preference explicitly disabled it.
+//! described above when its platform policy allows it: both platforms need a
+//! readable preference record, macOS needs remember on, and Windows defaults it
+//! on when a readable record has no stored choice yet. An explicit off or an
+//! unreadable, corrupt, or unbound preference choice fails closed with no
+//! startup read.
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use std::sync::OnceLock;
@@ -682,12 +686,13 @@ impl KeyEntry {
 
     /// Start the one startup, non-interactive saved-key read for this window.
     ///
-    /// The caller decides whether the startup attempt is allowed (macOS checks
-    /// the loaded remember-key preference first; Windows defaults it on unless
-    /// a readable preference explicitly disabled it). This method itself only
-    /// enforces the credential rules: a persistent store, no draft, and no
-    /// read or write already in flight. A started read consumes the one
-    /// automatic attempt; a failure or a stale completion never starts another.
+    /// The caller decides whether the startup attempt is allowed (both
+    /// platforms require a readable preference record; macOS needs remember on,
+    /// while Windows defaults it on for a readable record with no stored choice
+    /// and honors an explicit off). This method itself only enforces the
+    /// credential rules: a persistent store, no draft, and no read or write
+    /// already in flight. A started read consumes the one automatic attempt; a
+    /// failure or a stale completion never starts another.
     #[must_use = "the returned read must run and its completion must be applied; dropping it leaves the store occupied"]
     pub fn begin_startup_load(&mut self) -> Option<CredentialJob> {
         if !self.can_accept_input() || self.in_flight.is_some() || self.has_draft() {

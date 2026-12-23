@@ -3658,12 +3658,39 @@ fn windows_startup_loads_the_saved_key_without_a_prompt_by_default() {
     assert!(
         !lines
             .iter()
+            .any(|line| line.as_str() == copy.windows_key_storage_notice(false)),
+        "automatic load on keeps the exact approved copy without the exception"
+    );
+    assert!(
+        !lines
+            .iter()
             .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key")),
         "Windows no longer asks for an explicit Load after a normal start"
     );
     assert!(
         !lines.iter().any(|line| line.contains("stored-secret-old")),
         "the loaded secret never reaches the snapshot"
+    );
+
+    session.set_screen(Screen::Settings);
+    let lines = session.text_snapshot();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == copy.windows_key_storage_note()),
+        "bound Windows Settings uses the same exact approved storage copy"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.as_str() == copy.windows_key_storage_notice(false)),
+        "Settings omits the exception while automatic load is on"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key")),
+        "Settings makes no manual-load promise while automatic load is on"
     );
 }
 
@@ -3679,6 +3706,35 @@ fn windows_explicit_remember_off_prevents_startup_load_but_explicit_load_works()
     );
     assert!(api.calls().is_empty(), "the store was not touched");
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
+
+    let copy = session.copy();
+    let expected = copy.windows_key_storage_notice(false);
+    assert!(expected.starts_with(copy.windows_key_storage_note()));
+    assert!(expected.contains(copy.windows_key_storage_auto_load_exception()));
+    let key_lines = session.text_snapshot();
+    assert!(
+        key_lines.iter().any(|line| line == &expected),
+        "explicit off keeps the approved notice and appends the off exception"
+    );
+    assert!(
+        !key_lines
+            .iter()
+            .any(|line| line == copy.windows_key_storage_note()),
+        "explicit off must not leave the unqualified automatic-load promise"
+    );
+    session.set_screen(Screen::Settings);
+    let settings_lines = session.text_snapshot();
+    assert!(
+        settings_lines.iter().any(|line| line == &expected),
+        "explicit off Settings uses the same approved notice plus exception"
+    );
+    assert!(
+        !settings_lines
+            .iter()
+            .any(|line| line == copy.windows_key_storage_note()),
+        "explicit off Settings must not promise automatic loading"
+    );
+    session.set_screen(Screen::Key);
 
     assert!(apply_load(&mut session, &api));
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
@@ -3749,7 +3805,7 @@ fn windows_explicit_delete_is_not_resurrected_on_the_next_start() {
 }
 
 #[test]
-fn windows_startup_without_a_bound_or_readable_preference_store_still_loads_automatically() {
+fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
     for unreadable_store in [false, true] {
         let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
         let mut session = key_entry_session(api.clone()).with_platform(CopyPlatform::Windows);
@@ -3766,36 +3822,49 @@ fn windows_startup_without_a_bound_or_readable_preference_store_still_loads_auto
             assert!(!session.preferences_available());
         }
         assert!(session.native_windows_storage_note());
-        let job = session
-            .begin_startup_key_load()
-            .expect("Windows still defaults to automatic load");
-        let CredentialJob::Load {
-            generation, read, ..
-        } = job
-        else {
-            panic!("expected a load job");
-        };
-        assert_eq!(read, RecoveryReadKind::WithoutPrompt);
-        assert!(session.apply_key_outcome(CredentialOutcome::Load {
-            generation,
-            result: api.read_noninteractive(),
-        }));
-        assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
-        assert_eq!(api.calls(), ["read_noninteractive"]);
-        assert!(!api.calls().contains(&"store"));
+        assert!(
+            session.begin_startup_key_load().is_none(),
+            "an unbound or unreadable preference choice cannot prove there is no saved opt-out, so no startup read runs"
+        );
+        assert!(
+            api.calls().is_empty(),
+            "fail-closed startup must not touch the credential store"
+        );
+        assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
+        assert_eq!(session.key_entry_mask(), None);
+        assert!(!session.key_entry_has_active());
+        assert!(!session.key_entry_has_draft());
+        assert_eq!(session.state.key_state, KeyState::Missing);
 
         let copy = session.copy();
+        let expected = copy.windows_key_storage_notice(false);
+        assert!(expected.starts_with(copy.windows_key_storage_note()));
+        assert!(expected.contains(copy.windows_key_storage_auto_load_exception()));
         let key_lines = session.text_snapshot();
         assert!(
-            key_lines
-                .iter()
-                .any(|line| line == copy.windows_key_storage_note())
+            key_lines.iter().any(|line| line == &expected),
+            "Key screen keeps the approved notice and appends the unconfirmed-load exception"
         );
         assert!(
             !key_lines
                 .iter()
-                .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key"))
+                .any(|line| line == copy.windows_key_storage_note()),
+            "the unqualified automatic-load promise must not appear when startup fails closed"
         );
+        for forbidden in [
+            "读取或保存系统凭据失败",
+            "系统拒绝访问",
+            "无法使用系统凭据存储",
+            "The system credential operation failed",
+            "refused access",
+            "cannot use the system credential store",
+            "stored-secret-old",
+        ] {
+            assert!(
+                !key_lines.iter().any(|line| line.contains(forbidden)),
+                "fail-closed startup must not show {forbidden:?}: {key_lines:?}"
+            );
+        }
 
         session.set_screen(Screen::Settings);
         let lines = session.text_snapshot();
@@ -3805,10 +3874,14 @@ fn windows_startup_without_a_bound_or_readable_preference_store_still_loads_auto
                 .any(|line| line == copy.settings_native_windows_heading())
         );
         assert!(
-            lines
+            lines.iter().any(|line| line == &expected),
+            "Settings uses the same approved notice plus exception"
+        );
+        assert!(
+            !lines
                 .iter()
                 .any(|line| line == copy.windows_key_storage_note()),
-            "Settings uses the same exact Windows storage copy"
+            "Settings must not leave the contradictory unqualified promise"
         );
         assert!(
             !lines
@@ -3817,14 +3890,14 @@ fn windows_startup_without_a_bound_or_readable_preference_store_still_loads_auto
                     || line == copy.settings_remember_note())
         );
         assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key")),
+            !lines.iter().any(|line| line.contains("Load saved key")
+                && line.contains("this build does not")
+                || line.contains("此版本不会自动载入")),
             "the stale manual-load Settings note is gone"
         );
         assert_eq!(
             api.calls(),
-            ["read_noninteractive"],
+            Vec::<&str>::new(),
             "Settings never reads the credential store"
         );
     }
@@ -5987,6 +6060,48 @@ fn temporary_preferences_path(label: &str) -> (std::path::PathBuf, std::path::Pa
 
 #[cfg(target_os = "macos")]
 #[test]
+fn windows_startup_fails_closed_on_a_corrupt_preferences_record() {
+    use std::fs;
+
+    let (root, path) = temporary_preferences_path("windows-corrupt");
+    fs::create_dir_all(path.parent().expect("preferences parent")).expect("temporary root");
+    fs::write(&path, "not a valid preferences record\n").expect("write corrupt record");
+    let store = Arc::new(FilePreferences::new(&path));
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone())
+        .with_platform(CopyPlatform::Windows)
+        .with_preferences(store);
+    assert!(session.preferences_available());
+    assert!(
+        !session.remember_key_available(),
+        "a corrupt record cannot provide the remember switch"
+    );
+    assert!(session.native_windows_storage_note());
+    assert!(
+        session.begin_startup_key_load().is_none(),
+        "a corrupt preference record cannot prove an opt-out is absent"
+    );
+    assert!(api.calls().is_empty(), "no credential read is attempted");
+
+    let copy = session.copy();
+    let expected = copy.windows_key_storage_notice(false);
+    let key_lines = session.text_snapshot();
+    assert!(key_lines.iter().any(|line| line == &expected));
+    assert!(
+        !key_lines
+            .iter()
+            .any(|line| line == copy.windows_key_storage_note())
+    );
+    session.set_screen(Screen::Settings);
+    let lines = session.text_snapshot();
+    assert!(lines.iter().any(|line| line == &expected));
+    assert_eq!(api.calls(), Vec::<&str>::new());
+
+    fs::remove_dir_all(&root).expect("clean temporary preferences tree");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn ordinary_file_preferences_restore_language_remember_and_independent_switches() {
     use std::fs;
 
@@ -6111,6 +6226,29 @@ fn windows_persistent_key_copy_is_the_exact_approved_copy_on_key_and_settings() 
     );
     assert_eq!(windows_english.windows_key_storage_note(), english);
     assert_eq!(windows_chinese.windows_key_storage_note(), chinese);
+    let exception_english =
+        "Automatic loading is off or unconfirmed; choose Load saved key after restarting.";
+    let exception_chinese = "自动载入未开启或无法确认；重启后请选择“载入已保存的 Key”。";
+    assert_eq!(
+        windows_english.windows_key_storage_auto_load_exception(),
+        exception_english
+    );
+    assert_eq!(
+        windows_chinese.windows_key_storage_auto_load_exception(),
+        exception_chinese
+    );
+    assert_eq!(windows_english.windows_key_storage_notice(true), english);
+    assert_eq!(windows_chinese.windows_key_storage_notice(true), chinese);
+    assert_eq!(
+        windows_english.windows_key_storage_notice(false),
+        format!("{english} {exception_english}"),
+        "the approved string stays intact and the localized exception is appended"
+    );
+    assert_eq!(
+        windows_chinese.windows_key_storage_notice(false),
+        format!("{chinese} {exception_chinese}"),
+        "the approved string stays intact and the localized exception is appended"
+    );
     assert!(
         !windows_english
             .settings_native_windows_heading()
@@ -6160,8 +6298,21 @@ fn windows_settings_with_bound_preferences_uses_exact_storage_copy_and_remember_
             "a bound Windows preference store offers the same remember choice as macOS"
         );
         assert!(session.remember_key_on());
-        session.set_screen(Screen::Settings);
         let copy = session.copy();
+        let key_lines = session.text_snapshot();
+        assert!(
+            key_lines
+                .iter()
+                .any(|line| line == copy.windows_key_storage_note()),
+            "bound Windows Key screen shows the exact approved storage copy"
+        );
+        assert!(
+            !key_lines
+                .iter()
+                .any(|line| line.as_str() == copy.windows_key_storage_notice(false)),
+            "bound Windows Key screen omits the exception while auto load is on"
+        );
+        session.set_screen(Screen::Settings);
         let lines = session.text_snapshot();
         assert!(
             lines
@@ -6173,6 +6324,12 @@ fn windows_settings_with_bound_preferences_uses_exact_storage_copy_and_remember_
                 .iter()
                 .any(|line| line == copy.windows_key_storage_note()),
             "bound Windows Settings shows the exact approved storage copy"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.as_str() == copy.windows_key_storage_notice(false)),
+            "bound Windows Settings omits the exception while auto load is on"
         );
         assert!(
             !lines
@@ -6221,7 +6378,9 @@ fn macos_settings_keeps_the_remember_row_without_a_preference_store() {
         !lines
             .iter()
             .any(|line| line == copy.windows_key_storage_note()
-                || line == copy.settings_native_windows_heading())
+                || line.as_str() == copy.windows_key_storage_notice(false)
+                || line == copy.settings_native_windows_heading()
+                || line.contains(copy.windows_key_storage_auto_load_exception()))
     );
 }
 

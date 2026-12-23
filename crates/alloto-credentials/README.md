@@ -103,11 +103,14 @@ the same account.
 Credential Manager does not show a per-item authorization prompt, so
 `read_noninteractive` uses the same fixed query as `read`. On a normal Windows
 start the desktop app uses that non-interactive read to load a previously saved
-key automatically unless the remember-key preference is explicitly off or the
-saved item was deleted. A missing, unreadable, or invalid stored item leaves
-the key blank without a startup prompt or error. Replacement remains explicit
-**Test** plus **Save**, and deletion uses the same `remove` call and Windows
-Credential Manager target. No setup-write gate is opened by this backend.
+key automatically when a readable preference record has no stored choice yet
+(the Windows default is on) or stores remember on. An explicit off, an
+unreadable, corrupt, or unbound preference choice, or a deleted saved item
+prevents that startup read. A missing, unreadable, or invalid stored item
+leaves the key blank without a startup prompt or error. Replacement remains
+explicit **Test** plus **Save**, and deletion uses the same `remove` call and
+Windows Credential Manager target. No setup-write gate is opened by this
+backend.
 
 ## Deliberately absent
 

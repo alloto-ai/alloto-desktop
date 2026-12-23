@@ -31,6 +31,11 @@ use super::model::{KeyState, ManualField, Screen, UiSession, UpdateJob, UpdateSt
 use super::theme::{ButtonState, Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 
 const SIDEBAR_WIDTH: f32 = 220.0;
+/// Smallest ordinary-window size covered by the headless layout harness.
+/// Shared with the production `WindowOptions` so the enforced minimum matches
+/// the tested layouts, including the supported 760x480 smaller-screen case.
+pub const MIN_WINDOW_WIDTH: f32 = 760.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
 const CARD_RADIUS: f32 = 14.0;
 const FIELD_RADIUS: f32 = 16.0;
 const BUTTON_RADIUS: f32 = 10.0;
@@ -197,6 +202,12 @@ impl AllotoApp {
     #[cfg(test)]
     pub fn content_scroll_offset(&self) -> gpui::Point<Pixels> {
         self.content_scroll.offset()
+    }
+
+    /// Test-only content-scroll viewport bounds in window coordinates.
+    #[cfg(test)]
+    pub fn content_scroll_bounds(&self) -> Bounds<Pixels> {
+        self.content_scroll.bounds()
     }
 
     /// Drive the real scroll handle to its maximum, like a user dragging the
@@ -1307,9 +1318,9 @@ impl AllotoApp {
         };
 
         let storage_note = if key_entry {
-            copy.key_entry_storage_note(availability)
+            self.session.key_entry_storage_notice(availability)
         } else {
-            copy.key_storage_note()
+            copy.key_storage_note().to_owned()
         };
 
         let mut content = div()
@@ -1466,7 +1477,7 @@ impl AllotoApp {
         }
 
         content
-            .child(key_storage_note(theme, storage_note))
+            .child(key_storage_note(theme, &storage_note))
             .into_any_element()
     }
 
@@ -2873,16 +2884,17 @@ impl AllotoApp {
                 })
             },
         );
-        // Native Windows saves the key in Credential Manager and its normal
-        // start attempts the automatic load. Without a loaded preference store
-        // a disabled remember switch would wrongly imply the key is not
-        // retained, so show the Windows storage heading and exact copy instead.
+        // Native Windows saves the key in Credential Manager. Without a loaded
+        // preference store a disabled remember switch would wrongly imply the
+        // key is not retained, so show the Windows storage heading and approved
+        // copy instead; the session appends the exception because this state
+        // fails closed without an automatic load.
         let remember_row = if self.session.native_windows_storage_note() {
             settings_row(
                 theme,
                 assets::ICON_KEY,
                 copy.settings_native_windows_heading(),
-                settings_storage_note(theme, copy.windows_key_storage_note()),
+                settings_storage_note(theme, &self.session.windows_key_storage_notice()),
                 None,
             )
         } else {
@@ -2909,7 +2921,7 @@ impl AllotoApp {
             };
             let remember_subtitle = if remember_available {
                 if copy.is_windows() {
-                    settings_storage_note(theme, copy.windows_key_storage_note())
+                    settings_storage_note(theme, &self.session.windows_key_storage_notice())
                 } else {
                     settings_storage_note(theme, copy.settings_remember_note())
                 }

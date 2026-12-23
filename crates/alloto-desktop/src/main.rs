@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use alloto_core::{CLIENTS, PROBE_MARKER_COLORS, WINDOW_BACKGROUND_RGB};
 use alloto_desktop::ui::{
-    AllotoApp, UiSession,
+    AllotoApp, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, UiSession,
     assets::{self as ui_assets, UiAssets},
 };
 use gpui::prelude::FluentBuilder;
@@ -306,6 +306,12 @@ fn open_probe_window(cx: &mut App, ready_file: Option<PathBuf>) {
     .detach_and_log_err(cx);
 }
 
+/// Enforced minimum for the ordinary window. Shared with the headless layout
+/// harness so the supported 760x480 smaller-screen layout stays reachable.
+fn ordinary_window_min_size() -> gpui::Size<gpui::Pixels> {
+    size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))
+}
+
 fn open_ordinary_window(cx: &mut App, manual_session: Option<UiSession>) {
     let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
     let window_options = WindowOptions {
@@ -314,6 +320,7 @@ fn open_ordinary_window(cx: &mut App, manual_session: Option<UiSession>) {
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(ordinary_window_min_size()),
         ..Default::default()
     };
 
@@ -474,6 +481,14 @@ mod tests {
         assert!(session.state.results.is_none());
         session.undo_all();
         assert!(session.state.results.is_none());
+    }
+
+    #[test]
+    fn ordinary_window_enforces_the_shared_supported_minimum() {
+        let minimum = ordinary_window_min_size();
+        assert_eq!(minimum.width, px(MIN_WINDOW_WIDTH));
+        assert_eq!(minimum.height, px(MIN_WINDOW_HEIGHT));
+        assert_eq!((MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), (760.0, 480.0));
     }
 
     #[test]
