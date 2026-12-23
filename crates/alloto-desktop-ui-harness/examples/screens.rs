@@ -144,7 +144,8 @@ enum Shot {
     PartlyWritten,
     /// The client list with the clients that are not offered.
     Others,
-    /// A page of a connected session with a new version ready.
+    /// A page with a new version ready, before and after connecting.
+    UpdateGate,
     Update(Screen),
 }
 
@@ -167,7 +168,7 @@ fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
     .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
     .with_preferences(Arc::new(SyntheticPreferences::default()))
     .with_update_backend(Arc::new(PictureUpdates {
-        newer: matches!(shot, Shot::Update(_)),
+        newer: matches!(shot, Shot::UpdateGate | Shot::Update(_)),
     }));
     session.set_language_setting(language);
     session
@@ -175,7 +176,10 @@ fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
 
 /// Take the steps a person would take to get to the picture.
 fn prepare(session: &mut UiSession, shot: Shot) {
-    if matches!(shot, Shot::Gate | Shot::Page(Screen::Steps)) {
+    if matches!(
+        shot,
+        Shot::Gate | Shot::UpdateGate | Shot::Page(Screen::Steps)
+    ) {
         return;
     }
     session
@@ -227,6 +231,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("steps", Shot::Page(Screen::Steps)),
         ("connection", Shot::Page(Screen::Key)),
         ("settings", Shot::Page(Screen::Settings)),
+        ("update-gate", Shot::UpdateGate),
         ("update-clients", Shot::Update(Screen::Clients)),
         ("update-settings", Shot::Update(Screen::Settings)),
     ];

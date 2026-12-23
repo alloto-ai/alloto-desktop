@@ -2541,8 +2541,8 @@ impl UiSession {
     }
 
     /// Why a restart or retry must wait, if it must. Credential writes and
-    /// setup/rollback requests take priority over every new update step, and
-    /// an accepted restart is terminal for this session.
+    /// setup/rollback requests come first. A check and a download touch
+    /// nothing those use, so they wait only for a restart.
     pub fn update_gate(&self) -> Option<UpdateGate> {
         if self.key_entry_is_writing() {
             Some(UpdateGate::KeyWrite)
@@ -2613,7 +2613,7 @@ impl UiSession {
             self.state.settings.notice = Some(self.copy().update_busy().to_owned());
             return None;
         }
-        if let Some(gate) = self.update_gate() {
+        if let Some(gate) = self.restart_write_gate() {
             self.refuse_update_gate(gate);
             return None;
         }
@@ -2628,22 +2628,18 @@ impl UiSession {
         self.update_staged = None;
         self.update_retry = None;
         self.state.settings.update = UpdateState::Checking;
-        self.state.settings.notice = Some(self.copy().update_state(&UpdateState::Checking));
         Some(UpdateCheckJob { backend, attempt })
     }
 
     /// Start one automatic check only when an attached backend exists, the
     /// switch is on, the preferences were loaded from a durable store, and
     /// that backend explicitly supports automatic checks. A version that is
-    /// already found or waiting for the restart is left alone. The preview's
-    /// inline check stays manual-only.
+    /// waiting for the restart is left alone. The preview's inline check stays
+    /// manual-only.
     pub fn begin_automatic_update_check(&mut self) -> Option<UpdateCheckJob> {
         if self.update_backend.is_none()
             || !self.auto_update_on()
-            || matches!(
-                self.state.settings.update,
-                UpdateState::Available(_) | UpdateState::Staged(_)
-            )
+            || matches!(self.state.settings.update, UpdateState::Staged(_))
         {
             return None;
         }
@@ -2663,7 +2659,7 @@ impl UiSession {
             self.state.settings.notice = Some(self.copy().update_busy().to_owned());
             return None;
         }
-        if let Some(gate) = self.update_gate() {
+        if let Some(gate) = self.restart_write_gate() {
             self.refuse_update_gate(gate);
             return None;
         }
@@ -2681,7 +2677,6 @@ impl UiSession {
             version: update.version.clone(),
             progress: UpdateProgress::default(),
         };
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
         Some(UpdateDownloadJob {
             backend,
             update,
@@ -2711,7 +2706,6 @@ impl UiSession {
             return false;
         };
         *current = progress;
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
         true
     }
 
@@ -2775,7 +2769,6 @@ impl UiSession {
         let attempt = self.next_update_attempt(UpdateStep::Restart, Some(staged.version.clone()));
         self.update_retry = None;
         self.state.settings.update = UpdateState::Restarting;
-        self.state.settings.notice = Some(self.copy().update_state(&UpdateState::Restarting));
         Some(UpdateRestartJob {
             backend,
             staged,
@@ -2793,7 +2786,6 @@ impl UiSession {
         }
         self.update_pending = None;
         self.state.settings.update = UpdateState::Staged(job.staged.version);
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
         true
     }
 
@@ -2873,7 +2865,6 @@ impl UiSession {
                 self.state.settings.update = UpdateState::Failed(issue);
             }
         }
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
         true
     }
 
@@ -2907,7 +2898,6 @@ impl UiSession {
                 self.state.settings.update = UpdateState::Failed(issue);
             }
         }
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
         true
     }
 
@@ -2929,14 +2919,10 @@ impl UiSession {
                 self.update_handed_off = true;
                 self.update_handoff_version = requested_version;
                 self.state.settings.update = UpdateState::RestartRequested;
-                self.state.settings.notice =
-                    Some(self.copy().update_restart_succeeded().to_owned());
             }
             Err(issue) => {
                 self.update_retry = Some(UpdateRetry::Restart);
                 self.state.settings.update = UpdateState::Failed(issue);
-                self.state.settings.notice =
-                    Some(self.copy().update_state(&self.state.settings.update));
             }
         }
         true
@@ -2959,8 +2945,6 @@ impl UiSession {
                 Ok(Some(version)) => UpdateState::Available(version),
                 Err(issue) => UpdateState::Failed(issue),
             };
-            self.state.settings.notice =
-                Some(self.copy().update_state(&self.state.settings.update));
             return;
         }
         self.mark_update_unavailable();

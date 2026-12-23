@@ -561,6 +561,12 @@ impl AllotoApp {
         }
     }
 
+    fn update_automatically(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_automatic_update_check() {
+            self.start_update_job(UpdateJob::Check(job), cx);
+        }
+    }
+
     /// Check right after launch, then a few times a day while the app stays
     /// open. The session refuses whenever the switch is off.
     fn start_automatic_updates(&mut self, cx: &mut Context<Self>) {
@@ -569,11 +575,7 @@ impl AllotoApp {
         }
         cx.spawn(async move |this, cx| {
             while this
-                .update(cx, |this, cx| {
-                    if let Some(job) = this.session.begin_automatic_update_check() {
-                        this.start_update_job(UpdateJob::Check(job), cx);
-                    }
-                })
+                .update(cx, |this, cx| this.update_automatically(cx))
                 .is_ok()
             {
                 cx.background_executor().timer(UPDATE_CHECK_INTERVAL).await;

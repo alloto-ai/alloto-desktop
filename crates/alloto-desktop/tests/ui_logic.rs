@@ -1153,14 +1153,7 @@ fn settings_sync_and_update_only_show_real_results_and_trigger_requests() {
         session.state.settings.update,
         UpdateState::Available("0.5.1".to_owned())
     );
-    assert!(
-        session
-            .state
-            .settings
-            .notice
-            .as_deref()
-            .is_some_and(|notice| notice.contains("0.5.1"))
-    );
+    assert!(session.update_text().contains("0.5.1"));
 }
 
 #[test]
@@ -1306,14 +1299,9 @@ fn automatic_update_check_requires_the_switch_and_a_supported_backend() {
     assert!(session.apply_update_outcome(job.execute()));
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
 
-    // What was found or downloaded is never thrown away by a later check.
-    for found in [
-        UpdateState::Available("1.4.0".to_owned()),
-        UpdateState::Staged("1.4.0".to_owned()),
-    ] {
-        session.state.settings.update = found;
-        assert!(session.begin_automatic_update_check().is_none());
-    }
+    // What was downloaded is never thrown away by a later check.
+    session.state.settings.update = UpdateState::Staged("1.4.0".to_owned());
+    assert!(session.begin_automatic_update_check().is_none());
 
     // A saved opt-in cannot make an unavailable build check automatically.
     let preferences = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
@@ -1478,6 +1466,30 @@ fn automatic_check_needs_a_loaded_opt_in_and_a_supported_injected_backend() {
         .expect("a saved opt-in and supported backend allow one automatic check");
     assert!(on.apply_update_outcome(job.execute()));
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn only_the_restart_waits_for_a_write() {
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.6.0".to_owned(),
+            })))
+            .with_download(Ok(StagedUpdate {
+                version: "1.6.0".to_owned(),
+            })),
+    );
+    let mut session = update_session(Arc::clone(&backend));
+    assert!(session.begin_setup_request());
+    let job = session.begin_automatic_update_check().expect("check");
+    assert!(session.apply_update_outcome(job.execute()));
+    // Refusing here would leave a found version waiting for a click that the
+    // automatic update promised to spare.
+    let job = session.begin_update_download().expect("download");
+    assert!(session.apply_update_outcome(job.execute()));
+    assert!(session.begin_update_restart().is_none());
+    session.finish_setup_request();
+    assert!(session.begin_update_restart().is_some());
 }
 
 #[test]

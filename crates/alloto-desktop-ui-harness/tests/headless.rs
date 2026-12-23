@@ -3217,6 +3217,9 @@ async fn startup_update_check_needs_a_supported_backend_and_a_saved_opt_in(
                 app.session().state.settings.update,
                 UpdateState::Staged("9.9.9".to_owned())
             );
+            // The key page shows this line under the key, where news about an
+            // update would read as a remark about the key.
+            assert_eq!(app.session().settings_notice(), None);
         })
         .expect("window read");
 
@@ -3294,6 +3297,26 @@ async fn an_open_app_keeps_checking_for_updates(cx: &mut TestAppContext) {
         .advance_clock(StdDuration::from_secs(24 * 60 * 60));
     drain_background(cx, &window);
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), checks);
+
+    // Turning it on again checks at once.
+    window
+        .update(cx, |app, _, cx| {
+            app.session_mut().set_screen(Screen::Settings);
+            cx.notify();
+        })
+        .expect("window update");
+    draw(&window, cx);
+    window
+        .update(cx, |app, window, cx| {
+            let handle = app
+                .focus_handle_for("toggle-auto-update")
+                .expect("the switch is on the page");
+            window.focus(&handle, cx);
+        })
+        .expect("window update");
+    press(cx, &window, "enter");
+    drain_background(cx, &window);
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), checks + 1);
 }
 
 #[gpui::test]

@@ -115,6 +115,7 @@ impl AllotoApp {
                                 None,
                                 cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.session.toggle_auto_update();
+                                    this.update_automatically(cx);
                                     cx.notify();
                                 }),
                             ),
@@ -183,7 +184,7 @@ impl AllotoApp {
         }
         if busy {
             actions.push(spinner(16., color(theme.muted)));
-        } else if !locked {
+        } else if !locked && !matches!(state, UpdateState::Staged(_)) {
             actions.push(self.button(
                 Button::outline(
                     "btn-check-updates",
