@@ -370,6 +370,15 @@ impl Record {
             &opaque.parents
         }
     }
+
+    /// Whether this very transaction moved the official sign-in aside. Later
+    /// writes only carry its backup forward.
+    fn moved_aside_here(&self, opaque: &OpaqueRecord) -> bool {
+        !self.is_v2()
+            || self.rollback_dir.as_deref().is_some_and(|directory| {
+                opaque.backup_path().parent() == Some(Path::new(directory))
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,8 +519,13 @@ impl Store {
             if auth.as_ref() == Some(&path) {
                 let undo = record.operation == "undo";
                 let rollback = file.rollback_identity_value();
-                let had_official =
-                    !undo && record.opaque.iter().any(|opaque| opaque.path() == path);
+                // A sign-in carried from an earlier write says nothing about
+                // this one: the user may have signed out in between.
+                let had_official = !undo
+                    && record
+                        .opaque
+                        .iter()
+                        .any(|opaque| opaque.path() == path && record.moved_aside_here(opaque));
                 let valid_after = if undo || record.phase == "staged" {
                     file.after_identity.is_none()
                 } else {
@@ -662,7 +676,8 @@ impl Store {
                 true
             };
             if auth.as_ref() != Some(&path)
-                || !paths.contains(&path)
+                // An undo after signing out has no credential file to take away.
+                || (record.operation != "undo" && !paths.contains(&path))
                 || item.identity().is_none()
                 || item.parents.is_empty()
                 || (if record.is_v2() {
@@ -1751,6 +1766,10 @@ pub(crate) fn rollback_record(record: &Record, credential: Option<&Path>) -> Res
             .files
             .iter()
             .any(|file| file.rollback_identity_value().is_some())
+        && record
+            .opaque
+            .iter()
+            .all(|opaque| record.moved_aside_here(opaque))
         && let Err(issue) = restore_official_auth(record)
     {
         first_error.get_or_insert(issue);
@@ -2882,6 +2901,25 @@ mod validation_tests {
         };
         store.validate_record(&context, &record).unwrap();
 
+        // Signed out, then written again: the sign-in an earlier write moved
+        // aside is still kept, and there was no credential file this time.
+        let mut signed_out = record.clone();
+        signed_out.files[0].source_absent = true;
+        assert!(store.validate_record(&context, &signed_out).is_err());
+        let earlier = store
+            .backup_dir(&context.key(), "m-earlier")
+            .join("rollback");
+        signed_out.opaque[0].backup = earlier.join("official-0").display().to_string();
+        signed_out.opaque[0].backup_parents[0].path = earlier.display().to_string();
+        store.validate_record(&context, &signed_out).unwrap();
+
+        // Undoing after signing out has no credential file to take away.
+        signed_out.files.clear();
+        assert!(store.validate_record(&context, &signed_out).is_err());
+        signed_out.operation = "undo".to_owned();
+        signed_out.undo_of = Some("m-earlier".to_owned());
+        store.validate_record(&context, &signed_out).unwrap();
+
         let mut legacy_sibling = record;
         legacy_sibling.opaque[0].backup = auth
             .with_file_name(".alloto-opaque-legacy-0-auth.json")
@@ -3916,6 +3954,41 @@ mod validation_tests {
         assert!(!official.exists());
         assert_eq!(fsops::identity(&rollback).unwrap(), rollback_identity);
         assert!(store.undo_archived(&undo).unwrap());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_failed_write_after_signing_out_leaves_the_older_sign_in_aside() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = test_tempdir();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let live = temp.path().join("credential");
+        let earlier = temp.path().join("earlier");
+        fs::create_dir(&earlier).unwrap();
+        fs::set_permissions(&earlier, fs::Permissions::from_mode(0o700)).unwrap();
+        let official = earlier.join("official-0");
+        fsops::write_private_bytes(&official, b"synthetic official").unwrap();
+        let mut record = Record {
+            schema_version: 2,
+            operation: "configure".into(),
+            rollback_dir: Some(temp.path().join("now").display().to_string()),
+            opaque: vec![OpaqueRecord {
+                path: live.display().to_string(),
+                backup: official.display().to_string(),
+                identity: fsops::identity(&official).unwrap().to_json(),
+                restored: false,
+                parents: fsops::capture_parent_chain(&live).unwrap(),
+                backup_parents: fsops::capture_directory_chain(&earlier).unwrap(),
+            }],
+            ..Default::default()
+        };
+        rollback_record(&record, Some(&live)).unwrap();
+        assert!(official.exists() && !live.exists());
+
+        // The write that moved it aside does bring it back.
+        record.rollback_dir = Some(earlier.display().to_string());
+        rollback_record(&record, Some(&live)).unwrap();
+        assert!(!official.exists() && live.exists());
     }
 
     #[cfg(unix)]
