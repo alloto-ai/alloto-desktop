@@ -118,10 +118,17 @@ impl AllotoApp {
             } else {
                 icon(assets::ICON_REFRESH, 16., color(theme.muted)).into_any_element()
             };
-            self.icon_button("btn-sync-now", mark, look, cx, |this, _, cx| {
-                this.start_sync(cx);
-                cx.notify();
-            })
+            self.icon_button(
+                "btn-sync-now",
+                ButtonLabel::RefreshModels,
+                mark,
+                look,
+                cx,
+                |this, _, cx| {
+                    this.start_sync(cx);
+                    cx.notify();
+                },
+            )
         });
         let models = session
             .state

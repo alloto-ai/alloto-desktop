@@ -812,13 +812,17 @@ impl UiSession {
                 pending.advance = false;
             }
         }
-        if screen == Screen::Settings && self.state.screen != screen && !self.preferences_loaded {
-            self.refresh_preferences();
-        }
         if self.state.screen != screen {
             // Both messages answer an action on the page being left.
             self.state.settings.notice = None;
             self.state.settings.restore = None;
+            if screen == Screen::Settings && !self.preferences_loaded {
+                self.refresh_preferences();
+                if self.preferences.is_some() && !self.preferences_loaded {
+                    self.state.settings.notice =
+                        Some(self.copy().settings_preferences_failed().to_owned());
+                }
+            }
         }
         self.key_continue_unsaved = false;
         self.state.screen = screen;
@@ -1304,6 +1308,20 @@ impl UiSession {
         self.key_continue_unsaved = true;
     }
 
+    /// Continue was pressed and the user then opened another page. The key is
+    /// stored as they asked, and the page they chose stays open.
+    fn save_verified_key_in_place(&mut self) {
+        if !self.key_entry_has_draft() {
+            return;
+        }
+        self.refresh_continue_key_preference();
+        if self.automatic_key_policy() == AutomaticKeyPolicy::Allowed
+            && let ContinueSaveStart::Started(job) = self.begin_continue_save(false)
+        {
+            self.pending_continue_save_job = Some(job);
+        }
+    }
+
     fn advance_or_save_verified_key(&mut self) -> ContinueStep {
         if self.key_entry_has_draft() {
             self.refresh_continue_key_preference();
@@ -1705,11 +1723,14 @@ impl UiSession {
                 self.state.key_state = KeyState::Invalid(issue);
             }
         }
-        if pending.is_some_and(|pending| pending.advance)
-            && self.state.key_state == KeyState::Valid
-            && self.state.screen == Screen::Key
+        if self.state.key_state == KeyState::Valid
+            && let Some(pending) = pending
         {
-            self.advance_or_save_verified_key();
+            if pending.advance && self.state.screen == Screen::Key {
+                self.advance_or_save_verified_key();
+            } else {
+                self.save_verified_key_in_place();
+            }
         }
         true
     }

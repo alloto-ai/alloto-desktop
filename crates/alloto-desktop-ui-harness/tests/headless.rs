@@ -33,10 +33,10 @@ use ui::contract::{
     NetworkState, OutcomeStatus, Report, Selection, StagedUpdate, Target, TargetOutcome,
     UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
-use ui::copy::{Copy, CopyPlatform, Language, LanguageSetting};
+use ui::copy::{CopyPlatform, Language, LanguageSetting};
 use ui::credentials::{
-    CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
-    KeyEditError, KeyEntryStatus, SyntheticCredentials,
+    CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK, KeyEditError, KeyEntryStatus,
+    SyntheticCredentials,
 };
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
@@ -319,6 +319,11 @@ fn ordinary_key_session(api: Arc<SyntheticCredentials>) -> UiSession {
     .with_key_entry(api)
 }
 
+/// The same session with the remember choice loaded, so Continue also stores.
+fn remembering_key_session(api: Arc<SyntheticCredentials>) -> UiSession {
+    ordinary_key_session(api).with_preferences(Arc::new(SyntheticPreferences::default()))
+}
+
 fn type_text(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, text: &str) {
     let handle: gpui::AnyWindowHandle = (*window).into();
     let mut visual = gpui::VisualTestContext::from_window(handle, cx);
@@ -398,10 +403,37 @@ fn next_frame(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> usiz
     count
 }
 
+/// Press Tab until the control has the keyboard, like a person who cannot see
+/// how many stops there are.
+#[track_caller]
+fn tab_to(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>, id: &str) {
+    for _ in 0..30 {
+        keystrokes(cx, window, "tab");
+        draw(window, cx);
+        let wanted = window
+            .read_with(cx, |app, _| app.focus_handle_for(id))
+            .expect("window read");
+        if wanted.is_some() && focused(cx, window) == wanted {
+            return;
+        }
+    }
+    panic!("Tab never reached {id}");
+}
+
+/// Let a write that was just asked for run: one frame shows the rows as being
+/// written, and the write follows on the next.
+fn finish_write(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
+    for _ in 0..2 {
+        next_frame(cx, window);
+        draw(window, cx);
+    }
+    settle(cx, window);
+}
+
 #[gpui::test]
-async fn every_screen_draws_in_both_languages(cx: &mut TestAppContext) {
-    for screen in Screen::ALL {
-        for setting in [LanguageSetting::Chinese, LanguageSetting::English] {
+async fn every_page_draws_in_both_languages(cx: &mut TestAppContext) {
+    for setting in [LanguageSetting::Chinese, LanguageSetting::English] {
+        for screen in Screen::ALL {
             let session = preview_session(Scenario::Full, screen, setting);
             let window = cx.add_window(|_, _| AllotoApp::new(session));
             // add_window already draws once; draw again to exercise a refresh.
@@ -413,6 +445,18 @@ async fn every_screen_draws_in_both_languages(cx: &mut TestAppContext) {
                 })
                 .expect("window update/read");
         }
+
+        // With a verified key, the key screen describes it instead.
+        let mut session = preview_session(Scenario::Full, Screen::Clients, setting);
+        session.set_screen(Screen::Key);
+        let window = cx.add_window(|_, _| AllotoApp::new(session));
+        draw(&window, cx);
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.is_focus_mounted("btn-change-key"));
+                assert!(!app.is_focus_mounted("btn-continue-key"));
+            })
+            .expect("window read");
     }
 }
 
@@ -469,7 +513,8 @@ async fn key_validation_and_configure_rerender_without_refetching(cx: &mut TestA
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Results);
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert!(app.session().all_written());
             assert_eq!(stats.borrow().fetch_calls, 1);
             assert_eq!(stats.borrow().configure_calls, 1);
             assert_eq!(app.session().visible_warnings().len(), 1);
@@ -531,7 +576,6 @@ async fn network_error_renders_chinese_guidance(cx: &mut TestAppContext) {
     window
         .read_with(cx, |app, _| {
             let snapshot = app.session().text_snapshot();
-            assert!(snapshot.iter().any(|line| line == "离线演示场景"));
             assert!(snapshot.iter().any(|line| line.contains("--scenario full")));
             assert!(!snapshot.iter().any(|line| line.contains("Retry")));
         })
@@ -577,7 +621,7 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
 
     // Change Key withdraws the pair before any replacement is validated.
-    activate(cx, "nav-settings");
+    activate(cx, "nav-key");
     activate(cx, "btn-change-key");
     window
         .read_with(cx, |app, _| {
@@ -593,7 +637,9 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
 
     // Leaving the key screen without validating is the cancel path. The old
     // button is gone, and pressing its stale handle writes nothing.
-    activate(cx, "nav-steps");
+    activate(cx, "nav-settings");
+    activate(cx, "nav-clients");
+    activate(cx, "btn-view-steps-cursor");
     activate(cx, "btn-copy-base-url");
     assert_eq!(
         cx.read_from_clipboard()
@@ -616,89 +662,72 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
 }
 
 #[gpui::test]
-async fn empty_disclosure_draws_all_thirteen_rows(cx: &mut TestAppContext) {
+async fn an_empty_machine_still_names_all_thirteen_clients(cx: &mut TestAppContext) {
     let session = preview_session(
         Scenario::EmptyMachine,
         Screen::Clients,
         LanguageSetting::Chinese,
     );
     let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
     window
         .update(cx, |app, _window, cx| {
-            app.session_mut().toggle_uninstalled();
+            assert_eq!(app.session().others_count(), 13);
+            app.session_mut().toggle_others();
             cx.notify();
         })
         .expect("window update/read");
     draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().visible_clients().len(), 13);
-            assert!(
-                app.session()
-                    .text_snapshot()
-                    .iter()
-                    .any(|line| line.contains("WorkBuddy"))
-            );
-        })
-        .expect("window update/read");
+    settle(cx, &window);
 
     #[cfg(target_os = "macos")]
-    {
-        assert!(has_debug_bounds(cx, &window, "uninstalled-row-workbuddy"));
+    for selector in [
+        "other-client-claude-code",
+        "other-client-workbuddy",
+        "clients-guidance",
+    ] {
+        assert!(has_debug_bounds(cx, &window, selector), "{selector}");
     }
 }
 
 #[gpui::test]
-async fn restart_and_cherry_notices_draw_in_results(cx: &mut TestAppContext) {
-    let session = preview_session(Scenario::Full, Screen::Results, LanguageSetting::Chinese);
+async fn each_result_is_shown_in_its_own_row(cx: &mut TestAppContext) {
+    // A rendering fixture, not a write: one row waits for a restart and the
+    // other one failed.
+    let mut session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
+    let row = |client, status, issue| TargetOutcome {
+        target: Target::native(ui::ClientId::from_static(client)),
+        status,
+        issue,
+        backup: None,
+        note: None,
+        can_undo: status == OutcomeStatus::NeedsRestart,
+    };
+    session.state.results = Some(Report {
+        outcomes: vec![
+            row("claude-code", OutcomeStatus::NeedsRestart, None),
+            row(
+                "codex",
+                OutcomeStatus::Failed,
+                Some(Issue::new(ErrorCode::PermissionDenied)),
+            ),
+        ],
+        ..Report::default()
+    });
     let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
 
     window
-        .update(cx, |app, _window, cx| {
-            app.session_mut()
-                .request_restart(ui::ClientId::from_static("claude-desktop"));
-            cx.notify();
-        })
-        .expect("window update/read");
-    draw(&window, cx);
-    window
         .read_with(cx, |app, _| {
+            let snapshot = app.session().text_snapshot();
             let copy = app.session().copy();
-            assert!(
-                app.session()
-                    .text_snapshot()
-                    .iter()
-                    .any(|line| line.contains(copy.restart_note()))
-            );
+            assert!(snapshot.iter().any(|line| line == copy.restart_client()));
+            assert!(app.is_focus_mounted("btn-undo-claude-code"));
+            assert!(!app.is_focus_mounted("btn-retry-claude-code"));
+            assert!(app.is_focus_mounted("btn-retry-codex"));
+            assert!(!app.is_focus_mounted("btn-undo-codex"));
         })
         .expect("window update/read");
-    #[cfg(target_os = "macos")]
-    {
-        assert!(has_debug_bounds(cx, &window, "results-notice"));
-    }
-
-    window
-        .update(cx, |app, _window, cx| {
-            app.session_mut().request_cherry_confirmation();
-            cx.notify();
-        })
-        .expect("window update/read");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            let copy = app.session().copy();
-            assert!(
-                app.session()
-                    .text_snapshot()
-                    .iter()
-                    .any(|line| line.contains(copy.cherry_note()))
-            );
-        })
-        .expect("window update/read");
-    #[cfg(target_os = "macos")]
-    {
-        assert!(has_debug_bounds(cx, &window, "results-notice"));
-    }
 }
 
 #[gpui::test]
@@ -714,7 +743,15 @@ async fn unsupported_preview_client_stays_inert(cx: &mut TestAppContext) {
         .expect("window update/read");
     draw(&window, cx);
 
-    click(cx, &window, "client-header-opencode");
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut().toggle_others();
+            cx.notify();
+        })
+        .expect("window update/read");
+    draw(&window, cx);
+    settle(cx, &window);
+    click(cx, &window, "other-client-opencode");
     draw(&window, cx);
     window
         .update(cx, |app, _window, cx| {
@@ -730,71 +767,26 @@ async fn unsupported_preview_client_stays_inert(cx: &mut TestAppContext) {
             assert_eq!(app.session().state.screen, Screen::Clients);
             assert!(app.session().state.results.is_none());
             assert!(app.session().selected_targets().is_empty());
-            assert!(
-                app.session()
-                    .text_snapshot()
-                    .iter()
-                    .any(|line| line == "OpenCode — 暂不支持")
-            );
+            assert!(app.focus_handle_for("client-row-opencode").is_none());
         })
         .expect("window update/read");
 }
 
 #[gpui::test]
 async fn tab_focus_reaches_nav_and_enter_or_space_activates(cx: &mut TestAppContext) {
-    let session = preview_session(Scenario::Full, Screen::Key, LanguageSetting::Chinese);
+    let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
     keystrokes(cx, &window, "tab tab");
-    let nav_clients = window
-        .read_with(cx, |app, _| app.focus_handle_for("nav-clients"))
+    let nav_key = window
+        .read_with(cx, |app, _| app.focus_handle_for("nav-key"))
         .expect("window update/read")
-        .expect("nav-clients has a focus handle");
-    assert!(
-        nav_clients.tab_stop,
-        "nav reached by Tab must be a tab stop"
-    );
-    assert_eq!(focused(cx, &window), Some(nav_clients));
+        .expect("nav-key has a focus handle");
+    assert!(nav_key.tab_stop, "nav reached by Tab must be a tab stop");
+    assert_eq!(focused(cx, &window), Some(nav_key));
 
     press(cx, &window, "enter");
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Clients)
-        })
-        .expect("window update/read");
-
-    keystrokes(cx, &window, "tab");
-    press(cx, &window, "space");
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Results)
-        })
-        .expect("window update/read");
-}
-
-#[gpui::test]
-async fn tab_focus_reaches_the_key_field_and_continue(cx: &mut TestAppContext) {
-    let session = preview_session(Scenario::Full, Screen::Key, LanguageSetting::Chinese);
-    let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
-
-    // Five sidebar stops come first; the read-only token field is the sixth.
-    keystrokes(cx, &window, "tab tab tab tab tab tab");
-    let field = window
-        .read_with(cx, |app, _| app.focus_handle_for("key-input-field"))
-        .expect("window update/read")
-        .expect("key field has a focus handle");
-    assert!(field.tab_stop);
-    assert_eq!(focused(cx, &window), Some(field));
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Key);
-            assert!(app.session().masked_key().is_none());
-        })
-        .expect("window update/read");
-
-    press(cx, &window, "space");
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Key)
@@ -802,16 +794,29 @@ async fn tab_focus_reaches_the_key_field_and_continue(cx: &mut TestAppContext) {
         .expect("window update/read");
 
     keystrokes(cx, &window, "tab");
+    press(cx, &window, "space");
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Settings)
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn tab_leaves_the_key_field_and_reaches_continue(cx: &mut TestAppContext) {
+    let session = ordinary_key_session(Arc::new(SyntheticCredentials::persistent(None)));
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    type_text(cx, &window, "sk-test-1234");
+    draw(&window, cx);
+
+    tab_to(cx, &window, "btn-paste-key");
+    tab_to(cx, &window, "btn-continue-key");
     press(cx, &window, "enter");
-    // The click paints one loading frame, then dispatches on the next frame.
-    next_frame(cx, &window);
-    draw(&window, cx);
-    next_frame(cx, &window);
-    draw(&window, cx);
+    drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
-            assert!(app.session().masked_key().is_some());
         })
         .expect("window update/read");
 }
@@ -828,8 +833,7 @@ async fn tab_and_space_toggle_a_client_row(cx: &mut TestAppContext) {
         })
         .expect("window update/read");
 
-    // Five sidebar stops, then the first installed client row.
-    keystrokes(cx, &window, "tab tab tab tab tab tab");
+    tab_to(cx, &window, "client-row-claude-code");
     press(cx, &window, "space");
     window
         .read_with(cx, |app, _| {
@@ -851,18 +855,17 @@ async fn tab_reaches_the_last_supported_client_row(cx: &mut TestAppContext) {
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    // Five sidebar stops, then Claude Code and native Codex. Unsupported
-    // clients and WSL scopes stay listed but are not tab stops.
-    keystrokes(cx, &window, "tab tab tab tab tab tab tab");
-    let last_row = window
-        .read_with(cx, |app, _| app.focus_handle_for("client-row-codex"))
-        .expect("window update/read")
-        .expect("last supported row has a focus handle");
-    assert!(last_row.tab_stop);
-    assert_eq!(focused(cx, &window), Some(last_row));
+    tab_to(cx, &window, "client-row-codex");
     window
         .read_with(cx, |app, _| {
-            assert!(app.focus_handle_for("client-row-cherry-studio").is_none());
+            // Clients this build does not write are listed but are no targets.
+            for client in ["cherry-studio", "cursor", "opencode"] {
+                assert!(
+                    app.focus_handle_for(&format!("client-row-{client}"))
+                        .is_none(),
+                    "{client}"
+                );
+            }
             assert!(app.is_focus_mounted("client-row-codex"));
         })
         .expect("window update/read");
@@ -888,9 +891,22 @@ async fn configure_button_keyboard_action_uses_its_stable_handle(cx: &mut TestAp
     assert_eq!(focused(cx, &window), Some(button));
 
     press(cx, &window, "enter");
+    draw(&window, cx);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Results)
+            assert!(
+                app.session().state.results.is_none(),
+                "one frame shows the rows as being written first"
+            );
+            assert!(!app.is_focus_mounted("btn-configure"));
+        })
+        .expect("window update/read");
+    finish_write(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert!(app.session().all_written());
+            assert!(app.is_focus_mounted("btn-undo-all"));
         })
         .expect("window update/read");
 }
@@ -905,7 +921,7 @@ async fn uninstalled_rows_are_not_keyboard_targets(cx: &mut TestAppContext) {
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     window
         .update(cx, |app, _window, cx| {
-            app.session_mut().toggle_uninstalled();
+            app.session_mut().toggle_others();
             cx.notify();
         })
         .expect("window update/read");
@@ -913,7 +929,7 @@ async fn uninstalled_rows_are_not_keyboard_targets(cx: &mut TestAppContext) {
 
     window
         .read_with(cx, |app, _| {
-            assert!(app.focus_handle_for("btn-uninstalled-disclosure").is_some());
+            assert!(app.focus_handle_for("btn-other-clients").is_some());
             for client in [
                 "claude-code",
                 "codex",
@@ -923,7 +939,7 @@ async fn uninstalled_rows_are_not_keyboard_targets(cx: &mut TestAppContext) {
                 "workbuddy",
             ] {
                 assert!(
-                    app.focus_handle_for(&format!("client-uninstalled-{client}"))
+                    app.focus_handle_for(&format!("other-client-{client}"))
                         .is_none(),
                     "{client} is uninstalled and must not accept keyboard focus"
                 );
@@ -946,28 +962,12 @@ async fn validating_key_state_draws_the_loading_button_without_a_tab_stop(cx: &m
 
     window
         .read_with(cx, |app, _| {
-            assert!(
-                app.session()
-                    .text_snapshot()
-                    .iter()
-                    .any(|line| line.contains("正在验证"))
-            );
-            // The validating state keeps the spinner and a dimmed label, but
-            // the Continue button is gone from the tab order. Six stops reach
-            // the field; the seventh wraps to the first sidebar item.
-            let first_nav = app
-                .focus_handle_for("nav-key")
-                .expect("nav-key has a focus handle");
-            assert!(first_nav.tab_stop);
+            assert!(app.session().connecting());
+            assert!(!app.is_focus_mounted("btn-continue-key"));
         })
         .expect("window update/read");
-
-    keystrokes(cx, &window, "tab tab tab tab tab tab tab");
-    let first_nav = window
-        .read_with(cx, |app, _| app.focus_handle_for("nav-key"))
-        .expect("window update/read")
-        .expect("nav-key has a focus handle");
-    assert_eq!(focused(cx, &window), Some(first_nav));
+    #[cfg(target_os = "macos")]
+    assert!(has_debug_bounds(cx, &window, "btn-continue-key-loading"));
 }
 
 #[gpui::test]
@@ -993,13 +993,7 @@ async fn tab_works_after_a_focused_continue_control_leaves(cx: &mut TestAppConte
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    keystrokes(cx, &window, "tab tab tab tab tab tab tab");
-    let continue_handle = window
-        .read_with(cx, |app, _| app.focus_handle_for("btn-demo-token"))
-        .expect("window update/read")
-        .expect("continue has a focus handle");
-    assert_eq!(focused(cx, &window), Some(continue_handle));
-
+    tab_to(cx, &window, "btn-continue-key");
     press(cx, &window, "enter");
     // The loading frame paints, then the synchronous demo dispatch runs on the
     // following frame, exactly like the platform frame loop.
@@ -1025,15 +1019,15 @@ async fn tab_works_after_a_focused_continue_control_leaves(cx: &mut TestAppConte
     );
 
     keystrokes(cx, &window, "tab");
-    let nav_key = window
-        .read_with(cx, |app, _| app.focus_handle_for("nav-key"))
+    let first = window
+        .read_with(cx, |app, _| app.focus_handle_for("nav-clients"))
         .expect("window update/read")
-        .expect("nav-key has a focus handle");
-    assert_eq!(focused(cx, &window), Some(nav_key));
+        .expect("nav-clients has a focus handle");
+    assert_eq!(focused(cx, &window), Some(first));
 }
 
 #[gpui::test]
-async fn uninstalled_disclosure_keeps_focus_and_tab_continues(cx: &mut TestAppContext) {
+async fn other_clients_disclosure_keeps_focus_and_tab_continues(cx: &mut TestAppContext) {
     let session = preview_session(
         Scenario::EmptyMachine,
         Screen::Clients,
@@ -1042,45 +1036,33 @@ async fn uninstalled_disclosure_keeps_focus_and_tab_continues(cx: &mut TestAppCo
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    keystrokes(cx, &window, "tab tab tab tab tab tab");
-    let disclosure = window
-        .read_with(cx, |app, _| {
-            app.focus_handle_for("btn-uninstalled-disclosure")
-        })
-        .expect("window update/read")
-        .expect("disclosure has a stable focus handle");
-    assert_eq!(focused(cx, &window), Some(disclosure));
-
+    tab_to(cx, &window, "btn-other-clients");
+    let disclosure = focused(cx, &window);
     press(cx, &window, "space");
     draw(&window, cx);
-
-    let disclosure_after = window
+    settle(cx, &window);
+    window
         .read_with(cx, |app, _| {
-            assert!(app.is_focus_mounted("btn-uninstalled-disclosure"));
-            app.focus_handle_for("btn-uninstalled-disclosure")
+            assert!(app.session().state.show_others);
+            assert!(app.is_focus_mounted("btn-other-clients"));
         })
-        .expect("window update/read")
-        .expect("disclosure is still mounted after expanding");
+        .expect("window update/read");
     assert_eq!(
         focused(cx, &window),
-        Some(disclosure_after),
-        "the stable disclosure id keeps focus across expand/collapse"
+        disclosure,
+        "the disclosure keeps the keyboard when it opens"
     );
 
+    // It is the last control of the page, so Tab starts over.
     keystrokes(cx, &window, "tab");
-    let select_all = window
-        .read_with(cx, |app, _| app.focus_handle_for("btn-select-all"))
-        .expect("window update/read")
-        .expect("select-all has a focus handle");
-    assert_eq!(
-        focused(cx, &window),
-        Some(select_all),
-        "Tab must move to the next mounted control after the disclosure"
-    );
+    let first = window
+        .read_with(cx, |app, _| app.focus_handle_for("nav-clients"))
+        .expect("window update/read");
+    assert_eq!(focused(cx, &window), first);
 }
 
 #[gpui::test]
-async fn tabbing_to_the_below_fold_uninstalled_disclosure_scrolls_it_into_view(
+async fn tabbing_to_the_other_clients_below_the_fold_scrolls_them_into_view(
     cx: &mut TestAppContext,
 ) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
@@ -1094,17 +1076,7 @@ async fn tabbing_to_the_below_fold_uninstalled_disclosure_scrolls_it_into_view(
     }
     draw(&window, cx);
 
-    // Five sidebar stops, two supported client rows, two manual-steps
-    // actions, then the disclosure.
-    keystrokes(cx, &window, "tab tab tab tab tab tab tab tab tab tab");
-    let disclosure = window
-        .read_with(cx, |app, _| {
-            app.focus_handle_for("btn-uninstalled-disclosure")
-        })
-        .expect("window update/read")
-        .expect("disclosure has a focus handle");
-    assert_eq!(focused(cx, &window), Some(disclosure));
-
+    tab_to(cx, &window, "btn-other-clients");
     draw(&window, cx);
     let offset = window
         .read_with(cx, |app, _| app.content_scroll_offset())
@@ -1118,7 +1090,7 @@ async fn tabbing_to_the_below_fold_uninstalled_disclosure_scrolls_it_into_view(
     {
         let mut visual = gpui::VisualTestContext::from_window(handle, cx);
         let bounds = visual
-            .debug_bounds("btn-expand-uninstalled")
+            .debug_bounds("btn-other-clients")
             .expect("disclosure was painted");
         let viewport = cx
             .update_window(handle, |_, window, _| window.viewport_size())
@@ -1132,64 +1104,6 @@ async fn tabbing_to_the_below_fold_uninstalled_disclosure_scrolls_it_into_view(
             "row bottom offscreen: {bounds:?} viewport {viewport:?}"
         );
     }
-}
-
-#[gpui::test]
-async fn duplicate_client_results_render_scope_labels(cx: &mut TestAppContext) {
-    // A rendering fixture, not a routed write: the report carries two rows for
-    // one client so the scope label stays visible beside the shared name.
-    let mut session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
-    let claude = ui::ClientId::from_static("claude-code");
-    session.state.results = Some(Report {
-        outcomes: vec![
-            TargetOutcome {
-                target: Target::native(claude),
-                status: OutcomeStatus::Configured,
-                issue: None,
-                backup: None,
-                note: None,
-                can_undo: false,
-            },
-            TargetOutcome {
-                target: Target::wsl(claude, "Ubuntu-22.04"),
-                status: OutcomeStatus::Failed,
-                issue: None,
-                backup: None,
-                note: None,
-                can_undo: false,
-            },
-            TargetOutcome {
-                target: Target::wsl(claude, "Debian"),
-                status: OutcomeStatus::Failed,
-                issue: None,
-                backup: None,
-                note: None,
-                can_undo: false,
-            },
-        ],
-        ..Report::default()
-    });
-    session.set_screen(Screen::Results);
-    let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
-
-    window
-        .read_with(cx, |app, _| {
-            let scopes = app.rendered_result_scopes();
-            assert!(
-                scopes.iter().any(|scope| scope == "本机"),
-                "native scope missing: {scopes:?}"
-            );
-            assert!(
-                scopes.iter().any(|scope| scope.contains("Ubuntu-22.04")),
-                "Ubuntu scope missing: {scopes:?}"
-            );
-            assert!(
-                scopes.iter().any(|scope| scope.contains("Debian")),
-                "Debian scope missing: {scopes:?}"
-            );
-        })
-        .expect("window update/read");
 }
 
 #[gpui::test]
@@ -1222,7 +1136,7 @@ async fn continue_paints_one_loading_frame_then_dispatches_once(cx: &mut TestApp
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    keystrokes(cx, &window, "tab tab tab tab tab tab tab");
+    tab_to(cx, &window, "btn-continue-key");
     press(cx, &window, "enter");
 
     window
@@ -1248,7 +1162,7 @@ async fn continue_paints_one_loading_frame_then_dispatches_once(cx: &mut TestApp
         .expect("window update/read");
     #[cfg(target_os = "macos")]
     {
-        assert!(has_debug_bounds(cx, &window, "btn-continue-loading"));
+        assert!(has_debug_bounds(cx, &window, "btn-continue-key-loading"));
     }
 
     next_frame(cx, &window);
@@ -1283,7 +1197,7 @@ async fn leaving_connect_cancels_validation_without_affecting_a_retry(cx: &mut T
             press(cx, &window, "enter");
         };
 
-        activate(cx, "btn-demo-token");
+        activate(cx, "btn-continue-key");
         if loading_frame_painted {
             next_frame(cx, &window);
         }
@@ -1300,7 +1214,7 @@ async fn leaving_connect_cancels_validation_without_affecting_a_retry(cx: &mut T
             .expect("test window is open");
 
         // The old callback is still queued when the new attempt starts.
-        activate(cx, "btn-demo-token");
+        activate(cx, "btn-continue-key");
         next_frame(cx, &window);
         draw(&window, cx);
         assert_eq!(
@@ -1361,7 +1275,7 @@ async fn empty_selection_disables_configure_and_shows_next_step(cx: &mut TestApp
     #[cfg(target_os = "macos")]
     {
         assert!(has_debug_bounds(cx, &window, "btn-configure-disabled"));
-        assert!(has_debug_bounds(cx, &window, "no-selection-guidance"));
+        assert!(has_debug_bounds(cx, &window, "clients-guidance"));
     }
 
     window
@@ -1553,33 +1467,12 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
             assert!(app.session().state.status.backups.is_empty());
             assert!(app.session().state.settings.last_sync.is_none());
             assert_eq!(app.session().state.settings.update, ui::UpdateState::Idle);
-            assert!(
-                !app.is_focus_mounted("btn-demo-token"),
-                "the demo token action must not exist on the ordinary launch"
-            );
             assert!(app.session().key_entry_enabled());
             assert!(app.session().masked_key().is_none());
             let snapshot = app.session().text_snapshot();
             assert!(
                 !snapshot.iter().any(|line| line == "演示数据"),
                 "ordinary launch must not claim demo data: {snapshot:?}"
-            );
-            assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line.contains("可以输入并保存这份 Key")),
-                "the ordinary launch explains the explicit Key lifecycle"
-            );
-            assert!(
-                !snapshot
-                    .iter()
-                    .any(|line| line.contains("还没有接通 Key 输入和验证"))
-            );
-            assert!(
-                !snapshot
-                    .iter()
-                    .any(|line| line.contains("配置写入和撤销还没有接通")),
-                "the ordinary launch must not deny reachable setup writes"
             );
         })
         .expect("window update/read");
@@ -1588,13 +1481,9 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
     {
         assert!(has_debug_bounds(cx, &window, "btn-continue-key-disabled"));
         assert!(!has_debug_bounds(cx, &window, "btn-continue-key"));
-        assert!(has_debug_bounds(cx, &window, "btn-save-key-disabled"));
-        assert!(has_debug_bounds(cx, &window, "btn-test-key-disabled"));
-        assert!(!has_debug_bounds(cx, &window, "btn-test-key"));
-        assert!(!has_debug_bounds(cx, &window, "btn-demo-token"));
     }
 
-    // Enter on the only reachable control changes no state and fabricates no key.
+    // Enter on the control after the field makes up no key.
     keystrokes(cx, &window, "tab");
     press(cx, &window, "enter");
     draw(&window, cx);
@@ -1608,34 +1497,19 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
 }
 
 #[gpui::test]
-async fn ordinary_key_entry_tabs_and_types_and_saves_through_the_background_job(
-    cx: &mut TestAppContext,
-) {
+async fn a_typed_key_is_stored_by_continue_and_never_shown(cx: &mut TestAppContext) {
     let api = Arc::new(SyntheticCredentials::persistent(None));
-    let session = ordinary_key_session(api.clone());
+    let session = remembering_key_session(api.clone());
     let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
-
-    window
-        .read_with(cx, |app, _| {
-            assert!(api.calls().is_empty(), "launch must not touch the store");
-            for id in [
-                "key-input-field",
-                "btn-load-key",
-                "btn-paste-key",
-                "btn-clear-key",
-            ] {
-                assert!(
-                    app.is_focus_mounted(id),
-                    "the explicit Key control {id} must be present"
-                );
-            }
-        })
-        .expect("window update/read");
+    drain_background(cx, &window);
+    assert_eq!(api.calls(), ["read_noninteractive"]);
 
     // The field has the focus at launch; nobody has to click it first.
     let field = window
-        .read_with(cx, |app, _| app.focus_handle_for("key-input-field"))
+        .read_with(cx, |app, _| {
+            assert!(!app.is_focus_mounted("btn-clear-key"), "nothing to clear");
+            app.focus_handle_for("key-input-field")
+        })
         .expect("window update/read")
         .expect("key field has a focus handle");
     assert_eq!(focused(cx, &window), Some(field));
@@ -1646,38 +1520,24 @@ async fn ordinary_key_entry_tabs_and_types_and_saves_through_the_background_job(
         .read_with(cx, |app, _| {
             assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
             assert!(app.session().key_entry_has_draft());
-            assert!(api.calls().is_empty(), "typing must not touch the store");
+            assert!(app.is_focus_mounted("btn-clear-key"));
+            assert_eq!(api.calls().len(), 1, "typing must not touch the store");
             let snapshot = app.session().text_snapshot();
             assert!(!snapshot.iter().any(|line| line.contains("sk-test-1234")));
             assert!(snapshot.iter().any(|line| line.contains(KEY_MASK)));
         })
         .expect("window update/read");
 
-    // A persistent Save needs a successful Test of this exact draft first.
-    window
-        .update(cx, |app, _window, cx| {
-            app.start_key_test_for_test(cx);
-        })
-        .expect("window update");
+    press(cx, &window, "enter");
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
-            assert!(app.session().key_entry_can_save());
-        })
-        .expect("window update/read");
-
-    window
-        .update(cx, |app, _window, cx| app.start_key_save_for_test(cx))
-        .expect("window update");
-    cx.background_executor.run_until_parked();
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
             assert_eq!(
                 app.session().key_entry_status(),
                 Some(&KeyEntryStatus::Saved)
             );
-            assert_eq!(api.calls(), ["store"]);
+            assert_eq!(api.calls(), ["read_noninteractive", "store"]);
             assert!(api.stored_matches("sk-test-1234"));
             assert!(app.session().key_for_copy().is_none());
             assert!(
@@ -1691,56 +1551,27 @@ async fn ordinary_key_entry_tabs_and_types_and_saves_through_the_background_job(
 }
 
 #[gpui::test]
-async fn ordinary_key_accepts_shift_input_and_save_button_space_never_edits(
+async fn the_key_field_accepts_shift_input_and_space_on_a_button_never_edits(
     cx: &mut TestAppContext,
 ) {
     let api = Arc::new(SyntheticCredentials::persistent(None));
-    let session = ordinary_key_session(api.clone());
-    let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
+    let window = cx.add_window(|_, _| AllotoApp::new(remembering_key_session(api.clone())));
+    drain_background(cx, &window);
 
     type_text(cx, &window, "ab");
     type_shifted(cx, &window, "c", "C");
     draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
-            assert!(app.session().key_entry_has_draft());
-        })
-        .expect("window update/read");
-
-    window
-        .update(cx, |app, _window, cx| {
-            app.start_key_test_for_test(cx);
-        })
-        .expect("window update");
-    drain_background(cx, &window);
-
-    keystrokes(cx, &window, "tab");
-    let save = window
-        .read_with(cx, |app, _| app.focus_handle_for("btn-save-key"))
-        .expect("window update/read")
-        .expect("save control has a focus handle");
-    assert_eq!(focused(cx, &window), Some(save));
+    tab_to(cx, &window, "btn-continue-key");
     press(cx, &window, "space");
-    cx.background_executor.run_until_parked();
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(
-                app.session().key_entry_status(),
-                Some(&KeyEntryStatus::Saved)
-            );
-            assert!(
-                api.stored_matches("abC"),
-                "Shift input must be accepted and Space on Save must not edit"
-            );
-        })
-        .expect("window update/read");
+    drain_background(cx, &window);
+    assert!(
+        api.stored_matches("abC"),
+        "Shift input must be accepted and Space on Continue must not edit"
+    );
 }
 
 #[gpui::test]
-async fn ordinary_key_saving_state_blocks_edits_and_explains_window_close(cx: &mut TestAppContext) {
+async fn a_save_in_progress_blocks_edits_and_says_so(cx: &mut TestAppContext) {
     let api = Arc::new(SyntheticCredentials::persistent(None));
     let session = ordinary_key_session(api.clone());
     let window = cx.add_window(|_, _| AllotoApp::new(session));
@@ -1781,10 +1612,7 @@ async fn ordinary_key_saving_state_blocks_edits_and_explains_window_close(cx: &m
                 app.session().key_entry_status(),
                 Some(&KeyEntryStatus::Saving)
             );
-            assert!(app.session().text_snapshot().iter().any(|line| {
-                line.contains("关闭窗口后，已经开始的保存可能仍会完成")
-                    && line.contains("退出应用前未确认结果，则保存结果未知")
-            }));
+            assert!(snapshot_contains(app.session(), "正在保存 Key"));
             assert!(api.calls().is_empty(), "no synthetic store call was made");
         })
         .expect("window update/read");
@@ -1858,7 +1686,7 @@ async fn ordinary_key_paste_is_explicit_single_line_and_never_snapshots_plaintex
                 ))
             );
             let snapshot = app.session().text_snapshot();
-            assert!(snapshot.iter().any(|line| line.contains("不能包含换行")));
+            assert!(snapshot.iter().any(|line| line.contains("不能有换行")));
             assert!(!snapshot.iter().any(|line| line.contains("line-one")));
             assert!(!snapshot.iter().any(|line| line.contains("line-two")));
         })
@@ -2139,6 +1967,13 @@ fn harness_detection(installed: &[&str]) -> Detection {
     }
 }
 
+fn snapshot_contains(session: &UiSession, text: &str) -> bool {
+    session
+        .text_snapshot()
+        .iter()
+        .any(|line| line.contains(text))
+}
+
 #[cfg(target_os = "macos")]
 fn snapshot_has(snapshot: &[String], expected: &str) -> bool {
     snapshot.iter().any(|line| line == expected)
@@ -2273,10 +2108,10 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
 
     // Visible write action reaches the validated setup boundary.
     click(cx, &window, "btn-configure");
-    draw(&window, cx);
+    finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Results);
+            assert_eq!(app.session().state.screen, Screen::Clients);
             let report = app.session().state.results.as_ref().expect("results");
             assert_eq!(
                 report.outcome_for(&target).map(|outcome| outcome.status),
@@ -2284,11 +2119,6 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
             );
             let snapshot = app.session().text_snapshot();
             assert!(snapshot.iter().any(|line| line.contains("已写入")));
-            assert!(
-                !snapshot
-                    .iter()
-                    .any(|line| line.contains("还没有接通配置写入"))
-            );
             assert!(
                 !snapshot
                     .iter()
@@ -2348,15 +2178,8 @@ async fn ordinary_key_continue_failure_stays_on_connection_with_redacted_reason(
                 );
             };
             assert_eq!(issue.code, ErrorCode::InvalidKey);
-            let expected = app.session().key_entry_error_text(issue);
-            assert!(snapshot_has(
-                &app.session().text_snapshot(),
-                &expected.title
-            ));
-            assert!(snapshot_has(
-                &app.session().text_snapshot(),
-                &expected.guidance
-            ));
+            let expected = app.session().copy().key_problem(issue);
+            assert!(snapshot_has(&app.session().text_snapshot(), &expected));
             assert!(app.session().key_entry_has_draft());
             assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
             assert!(
@@ -2367,12 +2190,6 @@ async fn ordinary_key_continue_failure_stays_on_connection_with_redacted_reason(
             assert!(!app.session().key_entry_can_save());
             let snapshot = app.session().text_snapshot();
             assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line.contains("API Key 无效（401）"))
-            );
-            assert!(snapshot.iter().any(|line| line.contains("再点“继续”")));
-            assert!(
                 !snapshot
                     .iter()
                     .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
@@ -2380,6 +2197,7 @@ async fn ordinary_key_continue_failure_stays_on_connection_with_redacted_reason(
         })
         .expect("window read");
     assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
+    assert!(has_debug_bounds(cx, &window, "key-message"));
     assert!(configured.borrow().is_empty());
     assert_eq!(
         api.calls(),
@@ -2394,100 +2212,41 @@ async fn ordinary_key_continue_failure_stays_on_connection_with_redacted_reason(
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn ordinary_verified_key_continue_advances_without_a_second_probe(cx: &mut TestAppContext) {
+async fn a_stored_key_connects_with_one_press_and_is_not_stored_again(cx: &mut TestAppContext) {
     let (port, count, handle) = harness_loopback(vec![harness_response(
         "200 OK",
         r#"{"data":[{"id":"alpha"}]}"#,
     )]);
-    let configured = Rc::new(RefCell::new(Vec::new()));
-    let core = MixedSetupCore::new(
-        port,
-        harness_detection(&["claude-code"]),
-        configured.clone(),
-    );
-    let api = Arc::new(SyntheticCredentials::persistent(None));
-    let session = UiSession::new(Box::new(core), Language::Chinese)
-        .with_key_entry(api.clone())
+    let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
+    let session = loopback_key_session(port, api.clone())
         .with_preferences(Arc::new(SyntheticPreferences::default()));
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-        HARNESS_LOOPBACK_KEY.to_owned(),
-    ));
-    let window = cx.add_window(|_, _| {
-        let mut app = AllotoApp::new(session);
-        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
-        app
-    });
-    draw(&window, cx);
-
-    click(cx, &window, "btn-paste-key");
-    draw(&window, cx);
-    // The explicit Test verifies the current Key, stays on Connection, and
-    // remains test-only: no credential write happens yet.
-    click(cx, &window, "btn-test-key");
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
             assert_eq!(app.session().state.screen, Screen::Key);
-            assert_eq!(app.session().state.key_state, KeyState::Valid);
-            assert!(app.session().key_entry_current_verified());
-            assert!(app.session().key_entry_can_continue());
-            assert_eq!(
-                api.calls(),
-                ["read_noninteractive"],
-                "Test Key never writes"
-            );
         })
         .expect("window read");
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-    assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
 
-    // Continue auto-saves the already verified draft without another probe,
-    // then enters Clients.
     click(cx, &window, "btn-continue-key");
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
-            assert!(app.session().key_entry_current_verified());
-            assert_eq!(
-                app.session().key_entry_status(),
-                Some(&KeyEntryStatus::Saved)
-            );
-            assert!(!app.session().key_entry_has_draft());
-            assert_eq!(api.calls(), ["read_noninteractive", "store"]);
-            assert!(api.stored_matches(HARNESS_LOOPBACK_KEY));
-            assert!(app.session().key_continue_unsaved_notice().is_none());
         })
         .expect("window read");
-    assert_eq!(count.load(Ordering::SeqCst), 1);
 
-    // Returning to Connection and pressing Continue again reuses the verified
-    // saved Key with no second probe and no second save.
+    // The connection page describes this key; nothing there checks it again.
+    settle(cx, &window);
     click(cx, &window, "nav-key");
     draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Key);
-            assert!(app.session().key_entry_current_verified());
-            assert!(app.session().key_entry_can_continue());
-        })
-        .expect("window read");
-    assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
-    click(cx, &window, "btn-continue-key");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Clients);
-            assert_eq!(
-                api.calls(),
-                ["read_noninteractive", "store"],
-                "no duplicate auto-save"
-            );
-        })
-        .expect("window read");
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-    let requests = handle.join().expect("loopback server");
-    assert_eq!(requests.len(), 1);
+    settle(cx, &window);
+    assert!(has_debug_bounds(cx, &window, "btn-change-key"));
+    assert!(has_debug_bounds(cx, &window, "btn-remove-key"));
+    assert!(!has_debug_bounds(cx, &window, "btn-continue-key"));
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert_eq!(handle.join().expect("loopback server").len(), 1);
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
@@ -2532,7 +2291,7 @@ async fn ordinary_continue_departure_and_return_does_not_advance_on_delayed_succ
             assert!(!app.session().key_entry_can_continue());
         })
         .expect("window read");
-    assert!(has_debug_bounds(cx, &window, "btn-continue-key-disabled"));
+    assert!(has_debug_bounds(cx, &window, "btn-continue-key-loading"));
 
     click_without_parking(cx, &window, "nav-settings");
     draw_without_parking(&window, cx);
@@ -2564,12 +2323,13 @@ async fn ordinary_continue_departure_and_return_does_not_advance_on_delayed_succ
             assert!(app.session().key_entry_current_verified());
             assert!(app.session().has_key(), "valid evidence must be retained");
             assert!(app.session().state.catalog.is_some());
-            assert!(app.session().key_entry_has_draft());
             assert_eq!(
                 api.calls(),
-                ["read_noninteractive"],
-                "a cancelled Continue advance must not auto-save"
+                ["read_noninteractive", "store"],
+                "the key is remembered as asked, whichever page is open"
             );
+            assert!(app.session().key_entry_has_active());
+            assert!(app.is_focus_mounted("btn-change-key"));
             assert!(
                 !app.session()
                     .text_snapshot()
@@ -2615,6 +2375,8 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
     // Start Continue, switch to Clients, and manually select Claude only.
     click_without_parking(cx, &window, "btn-continue-key");
     draw_without_parking(&window, cx);
+    click_without_parking(cx, &window, "nav-settings");
+    draw_without_parking(&window, cx);
     click_without_parking(cx, &window, "nav-clients");
     draw_without_parking(&window, cx);
 
@@ -2654,12 +2416,7 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
                 !app.session()
                     .is_client_selected(ui::ClientId::from_static("codex"))
             );
-            assert!(app.session().key_entry_has_draft());
-            assert_eq!(
-                api.calls(),
-                ["read_noninteractive"],
-                "a cancelled Continue advance must not auto-save"
-            );
+            assert_eq!(api.calls(), ["read_noninteractive", "store"]);
             assert!(
                 !app.session()
                     .text_snapshot()
@@ -2670,11 +2427,12 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
         .expect("window read");
 
     // The visible write action receives only Claude Code, not Codex.
+    settle(cx, &window);
     click(cx, &window, "btn-configure");
-    draw(&window, cx);
+    finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Results);
+            assert_eq!(app.session().state.screen, Screen::Clients);
             let report = app.session().state.results.as_ref().expect("results");
             assert_eq!(
                 report.outcome_for(&claude).map(|outcome| outcome.status),
@@ -2747,10 +2505,7 @@ async fn ordinary_key_continue_save_failure_enters_clients_with_visible_warning(
                 .session()
                 .key_continue_unsaved_notice()
                 .expect("the Clients screen shows the unsaved warning");
-            assert_eq!(
-                warning,
-                "这个 Key 没有保存到系统凭据；下次打开时需要重新输入。"
-            );
+            assert_eq!(warning, app.session().copy().key_continue_unsaved_warning());
             let snapshot = app.session().text_snapshot();
             assert!(snapshot_has(&snapshot, warning));
             assert!(
@@ -2772,10 +2527,10 @@ async fn ordinary_key_continue_save_failure_enters_clients_with_visible_warning(
     settle(cx, &window);
     assert!(has_debug_bounds(cx, &window, "btn-configure"));
     click(cx, &window, "btn-configure");
-    draw(&window, cx);
+    finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Results);
+            assert_eq!(app.session().state.screen, Screen::Clients);
             let report = app.session().state.results.as_ref().expect("results");
             assert_eq!(
                 report.outcome_for(&target).map(|outcome| outcome.status),
@@ -2797,9 +2552,7 @@ async fn ordinary_key_continue_save_failure_enters_clients_with_visible_warning(
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn ordinary_key_continue_explicit_off_skips_auto_save_and_keeps_explicit_save(
-    cx: &mut TestAppContext,
-) {
+async fn a_key_is_not_stored_until_remembering_is_turned_on(cx: &mut TestAppContext) {
     let old = "stored-secret-old";
     let (port, count, handle) = harness_loopback(vec![harness_response(
         "200 OK",
@@ -2861,11 +2614,12 @@ async fn ordinary_key_continue_explicit_off_skips_auto_save_and_keeps_explicit_s
         "Continue only re-reads the durable preference: {after_continue:?}"
     );
 
-    // Explicit Save remains available by the existing rules.
+    // Turning the switch on stores the key in use at once.
+    settle(cx, &window);
     click(cx, &window, "nav-key");
     draw(&window, cx);
-    assert!(has_debug_bounds(cx, &window, "btn-save-key"));
-    click(cx, &window, "btn-save-key");
+    settle(cx, &window);
+    click(cx, &window, "toggle-remember-key");
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
@@ -2878,8 +2632,7 @@ async fn ordinary_key_continue_explicit_off_skips_auto_save_and_keeps_explicit_s
             assert!(api.stored_matches(HARNESS_LOOPBACK_KEY));
         })
         .expect("window read");
-    assert_eq!(preferences.calls(), after_continue);
-    assert_eq!(preferences.current_remember_key(), Some(false));
+    assert_eq!(preferences.current_remember_key(), Some(true));
     assert!(configured.borrow().is_empty());
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let requests = handle.join().expect("loopback server");
@@ -2891,17 +2644,8 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
     cx: &mut TestAppContext,
 ) {
     let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
-    let session = ordinary_key_session(api.clone());
-    let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
-
-    window
-        .update(cx, |app, _window, cx| {
-            app.start_key_load_for_test(cx);
-        })
-        .expect("window update");
-    cx.background_executor.run_until_parked();
-    draw(&window, cx);
+    let window = cx.add_window(|_, _| AllotoApp::new(remembering_key_session(api.clone())));
+    drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
             assert_eq!(
@@ -2911,28 +2655,10 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
         })
         .expect("window update/read");
 
-    window
-        .update(cx, |app, _window, cx| {
-            app.session_mut()
-                .paste_key_text("replacement-secret")
-                .expect("replacement draft");
-            cx.notify();
-        })
-        .expect("window update");
-    window
-        .update(cx, |app, _window, cx| {
-            app.start_key_test_for_test(cx);
-        })
-        .expect("window update");
-    drain_background(cx, &window);
+    type_text(cx, &window, "replacement-secret");
     api.fail_next(CredentialError::AccessDenied);
-    window
-        .update(cx, |app, _window, cx| {
-            app.start_key_save_for_test(cx);
-        })
-        .expect("window update");
-    cx.background_executor.run_until_parked();
-    draw(&window, cx);
+    press(cx, &window, "enter");
+    drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
             assert!(matches!(
@@ -2942,39 +2668,25 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
             assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
             assert!(app.session().key_entry_has_draft());
             assert!(api.stored_matches("stored-secret-old"));
-            let snapshot = app.session().text_snapshot();
-            assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line.contains("保存失败，保存结果未确认"))
-            );
-            assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line.contains("原来保存或载入的 Key 仍在使用"))
-            );
-            assert!(
-                !snapshot
-                    .iter()
-                    .any(|line| line.contains("replacement-secret"))
-            );
-            assert!(
-                !snapshot
-                    .iter()
-                    .any(|line| line.contains("stored-secret-old"))
-            );
+            assert!(snapshot_contains(
+                app.session(),
+                app.session().copy().key_continue_unsaved_warning()
+            ));
+            assert!(!snapshot_contains(app.session(), "replacement-secret"));
+            assert!(!snapshot_contains(app.session(), "stored-secret-old"));
         })
         .expect("window update/read");
 }
 
 #[gpui::test]
-async fn ordinary_key_save_stores_exactly_the_bytes_sent_by_test(cx: &mut TestAppContext) {
+async fn continue_stores_exactly_the_bytes_it_checked(cx: &mut TestAppContext) {
     let (port, count, server) = harness_loopback(vec![harness_response(
         "200 OK",
         r#"{"data":[{"id":"alpha"}]}"#,
     )]);
     let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
-    let mut session = loopback_key_session(port, api.clone());
+    let mut session = loopback_key_session(port, api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
     session
         .paste_key_text(" \u{a0}synthetic-replacement-key \u{a0}")
         .expect("single-line padded draft");
@@ -2982,30 +2694,30 @@ async fn ordinary_key_save_stores_exactly_the_bytes_sent_by_test(cx: &mut TestAp
     assert!(api.stored_matches("stored-secret-old"));
 
     let window = cx.add_window(|_, _| AllotoApp::new(session));
-    window
-        .update(cx, |app, _, cx| app.start_key_test_for_test(cx))
-        .expect("window update");
+    draw(&window, cx);
+    tab_to(cx, &window, "btn-continue-key");
+    press(cx, &window, "enter");
     drain_background(cx, &window);
-    assert!(api.calls().is_empty(), "Test never touches the store");
-    assert!(api.stored_matches("stored-secret-old"));
-
-    window
-        .update(cx, |app, _, cx| app.start_key_save_for_test(cx))
-        .expect("window update");
-    drain_background(cx, &window);
-    assert_eq!(api.calls(), ["store"]);
+    assert_eq!(
+        api.calls().iter().filter(|call| **call == "store").count(),
+        1
+    );
     let requests = server.join().expect("loopback server");
-    assert_eq!(count.load(Ordering::SeqCst), 1, "only Test sends a GET");
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "only the check sends a GET"
+    );
     let wire_key = requests[0]
         .lines()
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .and_then(|(_, value)| value.strip_prefix(" Bearer "))
-        .expect("Test sent the authorization header");
+        .expect("the check sent the authorization header");
     assert_eq!(wire_key, "synthetic-replacement-key");
     assert!(
         api.stored_matches(wire_key),
-        "Save must write the tested bytes"
+        "the stored bytes are the checked bytes"
     );
 }
 
@@ -3067,49 +2779,36 @@ async fn ordinary_startup_uses_the_noninteractive_read_and_explicit_retry_uses_t
 }
 
 #[gpui::test]
-async fn ordinary_key_synthetic_session_only_says_it_is_not_saved(cx: &mut TestAppContext) {
+async fn a_key_that_cannot_be_stored_says_so_and_still_connects(cx: &mut TestAppContext) {
     let api = Arc::new(SyntheticCredentials::session_only());
-    let session = ordinary_key_session(api.clone());
-    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    let window = cx.add_window(|_, _| AllotoApp::new(ordinary_key_session(api.clone())));
     draw(&window, cx);
 
     type_text(cx, &window, "session-only-secret");
-    window
-        .update(cx, |app, _window, cx| app.start_key_save_for_test(cx))
-        .expect("window update");
-    cx.background_executor.run_until_parked();
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(
-                app.session().key_entry_status(),
-                Some(&KeyEntryStatus::SessionOnly)
-            );
+            assert!(!app.is_focus_mounted("toggle-remember-key"));
+            assert!(snapshot_contains(app.session(), "退出后需要重新输入"));
+        })
+        .expect("window update/read");
+    press(cx, &window, "enter");
+    drain_background(cx, &window);
+    window
+        .update(cx, |app, _, cx| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
             assert!(api.calls().is_empty(), "nothing may be persisted");
-            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
-            let snapshot = app.session().text_snapshot();
-            assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line.contains("重启后需要重新输入"))
-            );
-            assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line.contains("未写入任何持久存储"))
-            );
-            assert!(
-                !snapshot
-                    .iter()
-                    .any(|line| line.contains("session-only-secret"))
-            );
+            app.session_mut().set_screen(Screen::Key);
+            assert!(snapshot_contains(app.session(), "退出后需要重新输入"));
+            assert!(!snapshot_contains(app.session(), "session-only-secret"));
+            cx.notify();
         })
         .expect("window update/read");
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[gpui::test]
-async fn ordinary_key_synthetic_session_only_renders_neutral_test_failure(cx: &mut TestAppContext) {
+async fn a_refused_key_that_cannot_be_stored_shows_its_reason(cx: &mut TestAppContext) {
     let (port, _, server) = harness_loopback(vec![harness_response("401 Unauthorized", "")]);
     let api = Arc::new(SyntheticCredentials::session_only());
     let mut session = loopback_key_session(port, api.clone());
@@ -3122,200 +2821,113 @@ async fn ordinary_key_synthetic_session_only_renders_neutral_test_failure(cx: &m
         Some(&KeyEntryStatus::SessionOnly)
     );
     let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
 
-    window
-        .update(cx, |app, _, cx| app.start_key_test_for_test(cx))
-        .expect("window update");
+    click(cx, &window, "btn-continue-key");
     drain_background(cx, &window);
     assert!(api.calls().is_empty(), "session-only never touches a store");
     server.join().expect("loopback server");
-    assert!(has_debug_bounds(
-        cx,
-        &window,
-        "error-panel: Key 未能通过测试 — Key 没有被接受。请重新输入 Key 后再点“测试 Key”；本次运行不会写入持久存储。",
-    ));
+    assert!(has_debug_bounds(cx, &window, "key-message"));
+    window
+        .read_with(cx, |app, _| {
+            assert!(snapshot_contains(app.session(), "这个 Key 无效"));
+        })
+        .expect("window read");
 }
 
 #[gpui::test]
-async fn ordinary_settings_show_wired_sync_but_disable_unwired_controls(cx: &mut TestAppContext) {
-    let session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
+async fn ordinary_settings_show_no_control_that_cannot_work(cx: &mut TestAppContext) {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    preferences.fail_every_load();
+    let mut session = ui::ordinary::ordinary_session_with_language(Language::Chinese)
+        .with_preferences(preferences);
+    session.set_screen(Screen::Settings);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
-    window
-        .update(cx, |app, _window, cx| {
-            app.session_mut().set_screen(Screen::Settings);
-            cx.notify();
-        })
-        .expect("window update");
     draw(&window, cx);
 
     window
         .read_with(cx, |app, _| {
+            for id in ["language-chinese", "language-english", "btn-downloads"] {
+                assert!(app.is_focus_mounted(id), "{id}");
+            }
+            for id in ["btn-check-updates", "toggle-auto-update"] {
+                assert!(!app.is_focus_mounted(id), "{id}");
+            }
+            let up_to_date = app.session().copy().update_state(&UpdateState::UpToDate);
             assert!(
-                app.is_focus_mounted("btn-sync-now"),
-                "the read-only model sync is wired"
-            );
-            assert!(!app.is_focus_mounted("btn-check-updates"));
-            assert!(!app.is_focus_mounted("toggle-sync-models"));
-            assert!(!app.is_focus_mounted("toggle-auto-update"));
-            assert!(!app.session().sync_toggle_available());
-            assert!(!app.session().auto_update_toggle_available());
-            assert!(
-                !app.session().sync_new_models_on(),
-                "a disabled switch must paint off"
-            );
-            assert!(
-                !app.session().auto_update_on(),
-                "a disabled switch must paint off"
-            );
-            let snapshot = app.session().text_snapshot();
-            assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line == "启动时自动同步尚未实现；手动同步仍可使用。")
-            );
-            assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line.contains("还没有接通更新检查"))
-            );
-            let up_to_date = app
-                .session()
-                .copy()
-                .update_state(&ui::UpdateState::UpToDate);
-            assert!(
-                !snapshot.iter().any(|line| line == &up_to_date),
+                !snapshot_contains(app.session(), &up_to_date),
                 "the ordinary launch must not claim to be current"
             );
-            assert!(app.session().state.settings.last_sync.is_none());
         })
         .expect("window update/read");
 
     #[cfg(target_os = "macos")]
     {
-        assert!(has_debug_bounds(cx, &window, "toggle-sync-models-disabled"));
-        assert!(has_debug_bounds(cx, &window, "toggle-auto-update-disabled"));
+        assert!(!has_debug_bounds(cx, &window, "settings-update-row"));
+        assert!(has_debug_bounds(cx, &window, "settings-about-row"));
+        assert!(has_debug_bounds(cx, &window, "settings-notice"));
     }
 }
 
 #[gpui::test]
-async fn ordinary_settings_sync_click_requests_the_active_key_and_keeps_the_verified_time(
+async fn refreshing_the_models_updates_the_list_and_keeps_it_when_it_fails(
     cx: &mut TestAppContext,
 ) {
     let (port, count, handle) = harness_loopback(vec![
-        harness_response("200 OK", r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#),
+        harness_response("200 OK", r#"{"data":[{"id":"alpha"}]}"#),
+        harness_response("200 OK", r#"{"data":[{"id":"alpha"},{"id":"beta"}]}"#),
         harness_response("401 Unauthorized", ""),
     ]);
     let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
-    let core = ui::ordinary::OrdinaryCore::with_test_endpoint(
-        Detection {
-            rows: Vec::new(),
-            issues: Vec::new(),
-        },
-        port,
-    )
-    .expect("literal loopback endpoint");
-    let preferences = Arc::new(ui::preferences::SyntheticPreferences::default());
-    let mut session = UiSession::new(Box::new(core), Language::Chinese)
-        .with_key_entry(api.clone())
-        .with_preferences(preferences.clone());
-    preferences.fail_next_save_uncertain();
-    preferences.fail_next_load();
-    session.toggle_remember_key();
-
-    // The explicit load is a user action before the window; launch itself still
-    // touches nothing. Sync then uses this active key.
-    let job = session.begin_key_load().expect("explicit load starts");
-    let CredentialJob::Load { generation, .. } = job else {
-        panic!("expected a load job");
-    };
-    assert!(session.apply_key_outcome(CredentialOutcome::Load {
-        generation,
-        result: api.read(),
-    }));
-    session.set_screen(Screen::Settings);
-
+    let session = loopback_key_session(port, api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
     let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
-    let activate = |cx: &mut TestAppContext, id: &str| {
-        draw(&window, cx);
-        window
-            .update(cx, |app, window, cx| {
-                let handle = app
-                    .focus_handle_for(id)
-                    .expect("control has a focus handle");
-                window.focus(&handle, cx);
-            })
-            .expect("test window is open");
-        press(cx, &window, "enter");
-    };
-
-    activate(cx, "btn-sync-now");
     drain_background(cx, &window);
-    let first = window
-        .read_with(cx, |app, _| {
-            assert!(!app.session().key_entry_is_syncing());
-            app.session()
-                .state
-                .settings
-                .last_sync
-                .clone()
-                .expect("one verified response records a time")
+    tab_to(cx, &window, "btn-continue-key");
+    press(cx, &window, "enter");
+    drain_background(cx, &window);
+    window
+        .update(cx, |app, _, cx| {
+            assert_eq!(app.session().model_count(), 1);
+            app.session_mut().set_screen(Screen::Key);
+            cx.notify();
         })
-        .expect("window read");
-    assert!(first.ends_with(" UTC"), "unexpected sync label: {first}");
-    assert_eq!(count.load(Ordering::SeqCst), 1, "one click, one GET");
-    #[cfg(target_os = "macos")]
-    assert!(has_debug_bounds(
-        cx,
-        &window,
-        "settings-preferences-warning"
-    ));
+        .expect("window update");
+    draw(&window, cx);
 
-    // The second request fails. The ordinary window keeps the previously
-    // verified time and never paints a new successful sync.
-    activate(cx, "btn-sync-now");
+    tab_to(cx, &window, "btn-sync-now");
+    press(cx, &window, "enter");
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(
-                app.session().state.settings.last_sync.as_deref(),
-                Some(first.as_str())
-            );
-            assert!(
-                app.session()
-                    .state
-                    .settings
-                    .notice
-                    .as_deref()
-                    .is_some_and(|notice| notice.contains("同步失败"))
-            );
             assert!(!app.session().key_entry_is_syncing());
-            let snapshot = app.session().text_snapshot();
-            assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line == &format!("上次同步：{first}"))
+            assert_eq!(
+                app.session().model_count(),
+                2,
+                "the list follows the answer"
             );
-            assert!(
-                snapshot
-                    .iter()
-                    .any(|line| line == "启动时自动同步尚未实现；手动同步仍可使用。")
+            assert_eq!(app.session().settings_notice(), None);
+        })
+        .expect("window read");
+
+    press(cx, &window, "enter");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            assert_eq!(session.model_count(), 2, "a failure changes nothing");
+            assert_eq!(
+                session.settings_notice(),
+                Some(session.copy().settings_sync_failed())
             );
+            assert!(!session.key_entry_is_syncing());
         })
         .expect("window read");
     #[cfg(target_os = "macos")]
-    {
-        assert!(has_debug_bounds(
-            cx,
-            &window,
-            "settings-preferences-warning"
-        ));
-        assert!(has_debug_bounds(cx, &window, "settings-manual-sync-time"));
-    }
+    assert!(has_debug_bounds(cx, &window, "connection-notice"));
 
     let requests = handle.join().expect("loopback server");
-    assert_eq!(count.load(Ordering::SeqCst), 2);
-    assert_eq!(requests.len(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 3, "one GET for each press");
     for request in &requests {
         assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
         assert!(
@@ -3431,16 +3043,7 @@ async fn ordinary_settings_abandoned_sync_then_replacement_clears_the_running_no
         .read_with(cx, |app, _| {
             assert!(!app.session().key_entry_is_syncing());
             assert!(app.session().state.settings.last_sync.is_some());
-            assert_ne!(app.session().settings_notice(), Some(running));
-            assert!(
-                app.session()
-                    .state
-                    .settings
-                    .notice
-                    .as_deref()
-                    .is_some_and(|notice| !notice.contains("失败")),
-                "the replacement result must replace the abandoned request"
-            );
+            assert_eq!(app.session().settings_notice(), None);
         })
         .expect("window read");
 
@@ -3463,19 +3066,15 @@ async fn ordinary_settings_abandoned_sync_then_replacement_clears_the_running_no
 async fn settings_buttons_reach_the_service_and_show_only_its_results(cx: &mut TestAppContext) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let backend = Arc::new(HeadlessUpdateBackend::default());
-    let session = UiSession::new(
+    let mut session = UiSession::new(
         Box::new(FakeCore::with_stats(Scenario::Full, stats.clone())),
         Language::Chinese,
     )
     .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::default()))
     .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
+    session.use_demo_token().expect("the preview key is valid");
+    session.set_screen(Screen::Key);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
-    window
-        .update(cx, |app, _window, cx| {
-            app.session_mut().set_screen(Screen::Settings);
-            cx.notify();
-        })
-        .expect("window update");
     draw(&window, cx);
 
     let activate = |cx: &mut TestAppContext, id| {
@@ -3504,6 +3103,7 @@ async fn settings_buttons_reach_the_service_and_show_only_its_results(cx: &mut T
         })
         .expect("window update/read");
 
+    activate(cx, "nav-settings");
     activate(cx, "btn-check-updates");
     drain_background(cx, &window);
     window
@@ -3708,27 +3308,30 @@ async fn update_controls_dispatch_only_the_explicit_step(cx: &mut TestAppContext
 
 #[gpui::test]
 async fn scrolling_to_bottom_reveals_the_last_control_on_every_page(cx: &mut TestAppContext) {
-    let cases: [(Scenario, Screen, &[&'static str]); 4] = [
-        (
-            Scenario::Full,
-            Screen::Clients,
-            &["btn-refresh-clients", "btn-configure"],
-        ),
-        (
-            Scenario::Full,
-            Screen::Results,
-            &["btn-undo-all", "btn-back-to-clients"],
-        ),
-        (
-            Scenario::PartialFailure,
-            Screen::Results,
-            &["btn-undo-all", "btn-back-to-clients"],
-        ),
-        (Scenario::Full, Screen::Settings, &["settings-about-row"]),
+    let backup = {
+        let session = preview_session(Scenario::Full, Screen::Settings, LanguageSetting::English);
+        let backups = &session.state.status.backups;
+        let last = backups.last().expect("the full scenario has a backup");
+        format!("btn-restore-{}", last.reference.mutation_id)
+    };
+    let backup: &'static str = Box::leak(backup.into_boxed_str());
+    let cases = [
+        (Scenario::Full, Screen::Key, "key-storage-note"),
+        (Scenario::Full, Screen::Clients, "btn-other-clients"),
+        (Scenario::EmptyMachine, Screen::Clients, "btn-other-clients"),
+        (Scenario::Full, Screen::Steps, "btn-steps-done"),
+        (Scenario::Full, Screen::Settings, backup),
     ];
 
-    for (width, height) in [(1080., 700.), (1180., 820.), (900., 480.)] {
-        for (scenario, screen, selectors) in cases {
+    for (width, height) in [
+        (1080., 700.),
+        (1180., 820.),
+        (900., 480.),
+        (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+        // Shorter than the window allows, so every page has to scroll.
+        (MIN_WINDOW_WIDTH, 260.),
+    ] {
+        for (scenario, screen, selector) in cases {
             let session = preview_session(scenario, screen, LanguageSetting::English);
             let window = cx.add_window(|_, _| AllotoApp::new(session));
             resize(cx, &window, width, height);
@@ -3744,40 +3347,39 @@ async fn scrolling_to_bottom_reveals_the_last_control_on_every_page(cx: &mut Tes
                 "{scenario:?}/{screen:?} at {width}x{height} scrolled the wrong way: {offset:?}"
             );
             #[cfg(target_os = "macos")]
-            {
-                for selector in selectors {
-                    assert_fully_visible(cx, &window, selector);
-                }
-            }
+            assert_fully_visible(cx, &window, selector);
         }
     }
 }
 
 #[gpui::test]
-async fn narrow_windows_wrap_actions_without_horizontal_overflow(cx: &mut TestAppContext) {
-    for (scenario, screen, selectors) in [
+async fn narrow_windows_have_no_horizontal_overflow(cx: &mut TestAppContext) {
+    for (screen, selectors) in [
         (
-            Scenario::Full,
+            Screen::Key,
+            &["btn-continue-key", "nav-settings", "language-english"][..],
+        ),
+        (
             Screen::Clients,
-            &["btn-select-all", "btn-refresh-clients", "btn-configure"][..],
+            &[
+                "btn-refresh-clients",
+                "btn-configure",
+                "client-row-codex",
+                "btn-view-steps-cursor",
+                "btn-other-clients",
+            ][..],
         ),
         (
-            Scenario::Full,
-            Screen::Results,
-            &["btn-undo-all", "btn-back-to-clients"][..],
-        ),
-        (
-            Scenario::Full,
             Screen::Steps,
-            &["btn-steps-back-clients", "btn-back-results"][..],
+            &["btn-back-to-clients", "steps-cline", "btn-steps-done"][..],
         ),
+        (Screen::Settings, &["language-english", "btn-downloads"][..]),
     ] {
-        let session = preview_session(scenario, screen, LanguageSetting::English);
+        let session = preview_session(Scenario::Full, screen, LanguageSetting::English);
         let window = cx.add_window(|_, _| AllotoApp::new(session));
-        resize(cx, &window, 900., 480.);
+        resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
         draw(&window, cx);
         settle(cx, &window);
-        scroll_to_bottom(cx, &window);
 
         #[cfg(target_os = "macos")]
         {
@@ -3790,24 +3392,24 @@ async fn narrow_windows_wrap_actions_without_horizontal_overflow(cx: &mut TestAp
 
 #[gpui::test]
 async fn shift_tab_reveals_the_newly_focused_control(cx: &mut TestAppContext) {
-    let session = preview_session(Scenario::Full, Screen::Results, LanguageSetting::English);
+    let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
-    resize(cx, &window, 900., 480.);
+    resize(cx, &window, 900., 300.);
     draw(&window, cx);
     settle(cx, &window);
     scroll_to_bottom(cx, &window);
 
-    let done = window
+    let last = window
         .update(cx, |app, window, cx| {
-            let done = app
-                .focus_handle_for("btn-back-to-clients")
-                .expect("done button has a focus handle");
-            window.focus(&done, cx);
-            done
+            let last = app
+                .focus_handle_for("btn-other-clients")
+                .expect("the last control has a focus handle");
+            window.focus(&last, cx);
+            last
         })
         .expect("window update");
     draw(&window, cx);
-    assert_eq!(focused(cx, &window), Some(done));
+    assert_eq!(focused(cx, &window), Some(last));
 
     // Move the scroll back to the top so the focused control is below the fold,
     // then let Shift+Tab reveal the control it moves to.
@@ -3841,250 +3443,116 @@ async fn shift_tab_reveals_the_newly_focused_control(cx: &mut TestAppContext) {
     );
 }
 
-#[gpui::test]
-async fn results_summary_and_rows_use_the_same_counts(cx: &mut TestAppContext) {
-    let session = preview_session(Scenario::Full, Screen::Results, LanguageSetting::Chinese);
-    let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
-
-    window
-        .read_with(cx, |app, _| {
-            let report = app.session().state.results.as_ref().expect("results");
-            let stats = report.stats();
-            assert_eq!(
-                (
-                    stats.total(),
-                    stats.configured,
-                    stats.failed,
-                    stats.manual,
-                    stats.awaiting
-                ),
-                (2, 2, 0, 0, 0)
-            );
-            assert_eq!(
-                app.session()
-                    .text_snapshot()
-                    .iter()
-                    .filter(|line| {
-                        line.as_str() == app.session().copy().results_summary(&stats)
-                    })
-                    .count(),
-                1,
-                "the rendered summary and the snapshot must be one string"
-            );
-        })
-        .expect("window update/read");
-}
-
-/// The Steps page has three bottom controls. Scrolling the real handle to the
-/// end must show all of them, in both languages, in both system appearances,
-/// and long step text must wrap instead of overflowing.
+/// Every step and every value stays inside the window, for both clients, in both
+/// languages and in both appearances.
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn steps_scroll_end_shows_all_three_controls_and_wraps_long_text(cx: &mut TestAppContext) {
+async fn manual_steps_and_their_values_fit_the_window(cx: &mut TestAppContext) {
     for appearance in [gpui::WindowAppearance::Light, gpui::WindowAppearance::Dark] {
-        cx.update(|cx| cx.set_window_appearance(Some(appearance)));
-        for setting in [LanguageSetting::Chinese, LanguageSetting::English] {
-            for (width, height) in [
-                (1080., 700.),
-                (900., 480.),
-                (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
-            ] {
-                let session = preview_session(Scenario::Full, Screen::Steps, setting);
-                let window = cx.add_window(|_, _| AllotoApp::new(session));
-                resize(cx, &window, width, height);
-                draw(&window, cx);
-                settle(cx, &window);
-                scroll_to_bottom(cx, &window);
-
-                for selector in [
-                    "btn-steps-back-clients",
-                    "btn-back-results-link",
-                    "btn-back-results",
-                ] {
-                    assert_fully_visible(cx, &window, selector);
-                }
-                for selector in ["steps-step-1", "steps-step-2", "steps-step-3"] {
-                    assert_horizontally_inside(cx, &window, selector);
-                }
-
-                if width < 800. {
-                    let mut tallest = gpui::px(0.);
-                    for selector in ["steps-step-1", "steps-step-2", "steps-step-3"] {
-                        let height = painted(cx, &window, selector).size.height;
-                        if height > tallest {
-                            tallest = height;
-                        }
-                    }
-                    assert!(
-                        tallest >= gpui::px(30.),
-                        "long step text did not wrap at {width}x{height} ({setting:?}): {tallest:?}"
+        for language in [Language::Chinese, Language::English] {
+            for client in ["cursor", "cline"] {
+                for (width, height) in [(1080., 700.), (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)] {
+                    let mut session = UiSession::new(
+                        Box::new(ServiceCore::new("http://127.0.0.1:9443/v1")),
+                        language,
                     );
+                    session.set_test_key_input("sk-harness-key");
+                    session.submit_key().expect("the service core validates");
+                    session.open_steps(ui::ClientId::from_static(client));
+                    let window =
+                        cx.add_window(|_, _| AllotoApp::new(session).with_appearance(appearance));
+                    resize(cx, &window, width, height);
+                    draw(&window, cx);
+                    settle(cx, &window);
+                    for selector in [
+                        "steps-step-1",
+                        "steps-step-2",
+                        "steps-step-3",
+                        "btn-copy-base-url",
+                        "btn-copy-model",
+                    ] {
+                        assert_horizontally_inside(cx, &window, selector);
+                    }
+                    scroll_to_bottom(cx, &window);
+                    assert_fully_visible(cx, &window, "btn-steps-done");
                 }
             }
         }
     }
-    cx.update(|cx| cx.set_window_appearance(None));
 }
 
-/// One rendered copy branch for the Windows/macOS storage notice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum StorageNoticeCase {
-    MacRememberOff,
-    WindowsAutoLoad,
-    WindowsRememberOff,
-    WindowsPreferencesUnreadable,
-}
-
-impl StorageNoticeCase {
-    fn platform(self) -> CopyPlatform {
-        match self {
-            Self::MacRememberOff => CopyPlatform::MacOs,
-            Self::WindowsAutoLoad
-            | Self::WindowsRememberOff
-            | Self::WindowsPreferencesUnreadable => CopyPlatform::Windows,
-        }
-    }
-}
-
-/// Build a session that renders the platform's storage notice without any
-/// credential-store access. The Windows cases cover the exact approved notice
-/// with automatic load on, the explicit-off exception, and the unreadable
-/// preference exception (the fail-closed state).
-fn storage_notice_session(
-    case: StorageNoticeCase,
-    language: Language,
-    screen: Screen,
-) -> UiSession {
-    let preferences = Arc::new(ui::preferences::SyntheticPreferences::default());
-    match case {
-        StorageNoticeCase::MacRememberOff | StorageNoticeCase::WindowsRememberOff => {
-            preferences
-                .save_remember_key(false)
-                .expect("record an explicit off");
-        }
-        StorageNoticeCase::WindowsPreferencesUnreadable => preferences.fail_every_load(),
-        StorageNoticeCase::WindowsAutoLoad => {}
-    }
-    let mut session = UiSession::new(
-        Box::new(KeyEntryCore {
-            inner: ui::ordinary::OrdinaryCore::with_detection(Detection {
-                rows: Vec::new(),
-                issues: Vec::new(),
-            }),
-        }),
-        language,
-    )
-    .with_platform(case.platform())
-    .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
-    .with_preferences(preferences);
-    session.set_screen(screen);
-    session
-}
-
-fn storage_notice_expected(case: StorageNoticeCase, language: Language, screen: Screen) -> String {
-    let copy = Copy::for_platform(language, case.platform());
-    match (case, screen) {
-        (StorageNoticeCase::MacRememberOff, Screen::Key) => copy
-            .key_entry_storage_note(CredentialAvailability::Persistent)
-            .to_owned(),
-        (StorageNoticeCase::MacRememberOff, Screen::Settings) => {
-            copy.settings_remember_note().to_owned()
-        }
-        _ => copy.windows_key_storage_notice(case == StorageNoticeCase::WindowsAutoLoad),
-    }
-}
-
-/// Rendered headless GPUI proof for every platform-copy branch and language at
-/// the supported widths (900x480 and the shared 760x480 minimum). It measures
-/// the full notice block inside the real content-scroll viewport, including the
-/// longer Windows automatic-load exception. This exercises real layout and
-/// wrapping with the test platform's NoopTextSystem (uniform synthetic glyph
-/// advances); it is not a native-font, screenshot, or installed-app proof.
+/// Where the key is kept is always readable, before and after connecting, on
+/// both systems, for every remember choice, at the smallest window. This
+/// measures layout with the test platform's text system; it is not a
+/// native-font proof.
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn storage_notices_fit_the_content_viewport_for_all_platform_copy_branches(
-    cx: &mut TestAppContext,
-) {
-    for (width, height) in [(900., 480.), (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)] {
-        for language in [Language::English, Language::Chinese] {
-            for (screen, note_selector) in [
-                (Screen::Key, "key-storage-note"),
-                (Screen::Settings, "settings-key-note"),
-            ] {
-                let mut heights = std::collections::HashMap::new();
-                for case in [
-                    StorageNoticeCase::MacRememberOff,
-                    StorageNoticeCase::WindowsAutoLoad,
-                    StorageNoticeCase::WindowsRememberOff,
-                    StorageNoticeCase::WindowsPreferencesUnreadable,
-                ] {
-                    let session = storage_notice_session(case, language, screen);
-                    let expected_notice = storage_notice_expected(case, language, screen);
+async fn the_key_storage_note_fits_the_window_in_every_case(cx: &mut TestAppContext) {
+    #[derive(Clone, Copy, Debug)]
+    enum Remember {
+        On,
+        Off,
+        Unreadable,
+    }
+    for language in [Language::English, Language::Chinese] {
+        for platform in [CopyPlatform::MacOs, CopyPlatform::Windows] {
+            for remember in [Remember::On, Remember::Off, Remember::Unreadable] {
+                for connected in [false, true] {
+                    let case = format!("{language:?}/{platform:?}/{remember:?}/{connected}");
+                    let preferences = Arc::new(SyntheticPreferences::default());
+                    match remember {
+                        Remember::On => {}
+                        Remember::Off => {
+                            preferences.save_remember_key(false).expect("record off");
+                        }
+                        Remember::Unreadable => preferences.fail_every_load(),
+                    }
+                    let mut session = UiSession::new(
+                        Box::new(KeyEntryCore {
+                            inner: ui::ordinary::OrdinaryCore::with_detection(Detection {
+                                rows: Vec::new(),
+                                issues: Vec::new(),
+                            }),
+                        }),
+                        language,
+                    )
+                    .with_platform(platform)
+                    .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+                    .with_preferences(preferences);
+                    if connected {
+                        session.paste_key_text("sk-note").expect("one line");
+                        let job = session.begin_key_test().expect("the check starts");
+                        assert!(session.apply_key_test(job.execute()));
+                    }
+                    let expected = if connected {
+                        session.connected_key_storage_line()
+                    } else {
+                        session.key_storage_line()
+                    };
+
                     let window = cx.add_window(|_, _| AllotoApp::new(session));
-                    resize(cx, &window, width, height);
+                    resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
                     draw(&window, cx);
                     settle(cx, &window);
-                    if screen == Screen::Key {
+                    if !connected {
                         scroll_to_bottom(cx, &window);
                     }
-                    let lines = window
-                        .read_with(cx, |app, _| app.session().text_snapshot())
+                    window
+                        .read_with(cx, |app, _| {
+                            assert!(snapshot_contains(app.session(), expected), "{case}");
+                        })
                         .expect("window read");
+                    let note = painted(cx, &window, "key-storage-note");
+                    let page = content_scroll_viewport(cx, &window);
                     assert!(
-                        lines.iter().any(|line| line == &expected_notice),
-                        "{case:?}/{language:?}/{screen:?} did not render its expected notice: {lines:?}"
-                    );
-                    let bounds = painted(cx, &window, note_selector);
-                    let scroll = content_scroll_viewport(cx, &window);
-                    assert!(
-                        bounds.left() >= scroll.left() + gpui::px(40.) - gpui::px(1.),
-                        "{case:?}/{language:?}/{screen:?} notice crossed the left content edge at {width}x{height}: {bounds:?}, content scroll {scroll:?}"
+                        note.left() >= page.left() && note.right() <= page.right(),
+                        "{case}: {note:?} is wider than {page:?}"
                     );
                     assert!(
-                        bounds.right() <= scroll.right() - gpui::px(40.) + gpui::px(1.),
-                        "{case:?}/{language:?}/{screen:?} notice crossed the right content edge at {width}x{height}: {bounds:?}, content scroll {scroll:?}"
+                        note.top() >= page.top() && note.bottom() <= page.bottom(),
+                        "{case}: {note:?} is cut off by {page:?}"
                     );
-                    assert!(
-                        bounds.top() >= scroll.top() - gpui::px(1.),
-                        "{case:?}/{language:?}/{screen:?} notice starts above the content scroll viewport at {width}x{height}: {bounds:?}, content scroll {scroll:?}"
-                    );
-                    assert!(
-                        bounds.bottom() <= scroll.bottom() + gpui::px(1.),
-                        "{case:?}/{language:?}/{screen:?} notice is clipped below the content scroll viewport at {width}x{height}: {bounds:?}, content scroll {scroll:?}"
-                    );
-                    assert!(
-                        bounds.size.height >= gpui::px(18.),
-                        "{case:?}/{language:?}/{screen:?} notice had no full line at {width}x{height}: {bounds:?}"
-                    );
-                    heights.insert(case, bounds.size.height);
-                }
-                let base = heights[&StorageNoticeCase::WindowsAutoLoad];
-                let off = heights[&StorageNoticeCase::WindowsRememberOff];
-                let unreadable = heights[&StorageNoticeCase::WindowsPreferencesUnreadable];
-                assert!(
-                    off >= base,
-                    "the explicit-off exception must not shrink the full notice for {language:?}/{screen:?} at {width}x{height}: base {base:?}, off {off:?}"
-                );
-                assert!(
-                    unreadable >= base,
-                    "the unconfirmed-load exception must not shrink the full notice for {language:?}/{screen:?} at {width}x{height}: base {base:?}, unreadable {unreadable:?}"
-                );
-                if language == Language::English {
-                    assert!(
-                        off >= base + gpui::px(18.),
-                        "the longer explicit-off exception must add wrapped height for {language:?}/{screen:?} at {width}x{height}: base {base:?}, off {off:?}"
-                    );
-                    assert!(
-                        unreadable >= base + gpui::px(18.),
-                        "the longer unconfirmed-load exception must add wrapped height for {language:?}/{screen:?} at {width}x{height}: base {base:?}, unreadable {unreadable:?}"
-                    );
-                }
-                if width == MIN_WINDOW_WIDTH {
-                    assert!(
-                        off >= gpui::px(36.) && unreadable >= gpui::px(36.),
-                        "the longer Windows exception must wrap to at least two lines at the shared minimum for {language:?}/{screen:?}: off {off:?}, unreadable {unreadable:?}"
-                    );
+                    assert!(note.size.height >= gpui::px(18.), "{case}: {note:?}");
                 }
             }
         }
@@ -4095,11 +3563,12 @@ async fn storage_notices_fit_the_content_viewport_for_all_platform_copy_branches
 /// once, not once per row.
 #[gpui::test]
 async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppContext) {
-    let session = preview_session(
+    let mut session = preview_session(
         Scenario::ActionRequestFailed,
-        Screen::Results,
+        Screen::Clients,
         LanguageSetting::Chinese,
     );
+    session.configure().expect("the first write works");
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
@@ -4143,7 +3612,7 @@ async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppCo
 
     #[cfg(target_os = "macos")]
     {
-        assert!(has_debug_bounds(cx, &window, "results-notice"));
+        assert!(has_debug_bounds(cx, &window, "clients-notice"));
     }
 }
 
@@ -4231,18 +3700,11 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
         r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
     )]);
     let configured = Rc::new(RefCell::new(Vec::new()));
-    let detection = Detection {
-        rows: alloto_core::CLIENTS
-            .iter()
-            .map(|client| alloto_core::install::ClientInstall {
-                client_id: client.id.to_owned(),
-                scope: alloto_core::install::SCOPE_NATIVE.to_owned(),
-                installed: matches!(client.id, "claude-code" | "opencode"),
-            })
-            .collect(),
-        issues: Vec::new(),
-    };
-    let core = MixedSetupCore::new(port, detection, configured.clone());
+    let core = MixedSetupCore::new(
+        port,
+        harness_detection(&["claude-code", "opencode"]),
+        configured.clone(),
+    );
     let api = Arc::new(SyntheticCredentials::persistent(None));
     let mut session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api);
     session
@@ -4250,19 +3712,8 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
         .expect("single-line test key");
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
-    window
-        .update(cx, |app, _window, cx| {
-            app.start_key_test_for_test(cx);
-        })
-        .expect("window update");
+    click(cx, &window, "btn-continue-key");
     drain_background(cx, &window);
-    window
-        .update(cx, |app, _window, cx| {
-            assert_eq!(app.session().state.key_state, KeyState::Valid);
-            app.session_mut().set_screen(Screen::Clients);
-            cx.notify();
-        })
-        .expect("window update");
     resize(cx, &window, 1180., 820.);
     draw(&window, cx);
     settle(cx, &window);
@@ -4270,28 +3721,24 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
     let claude = ui::ClientId::from_static("claude-code");
     let opencode = ui::ClientId::from_static("opencode");
     let claude_target = Target::native(claude);
-    let opencode_target = Target::native(opencode);
     window
         .read_with(cx, |app, _| {
             assert_eq!(
                 app.session().selected_targets(),
                 vec![claude_target.clone()]
             );
-            assert!(!app.session().is_client_selected(opencode));
             assert!(app.is_focus_mounted("client-row-claude-code"));
-            assert!(!app.is_focus_mounted("client-row-opencode"));
             assert!(app.focus_handle_for("client-row-opencode").is_none());
-            assert!(app.focus_handle_for("client-opencode-check").is_none());
-            let snapshot = app.session().text_snapshot();
-            assert!(snapshot.iter().any(|line| line == "Claude Code — 自动写入"));
-            assert!(snapshot.iter().any(|line| line == "OpenCode — 暂不支持"));
+            assert!(snapshot_contains(app.session(), "Claude Code — 未配置"));
+            assert!(snapshot_contains(app.session(), "1 个暂不支持"));
         })
         .expect("window read");
-    assert!(has_debug_bounds(cx, &window, "client-method-opencode"));
 
-    // A real pointer click on the unsupported row and its (absent) checkbox
-    // changes nothing; the supported checkbox is a real hit target.
-    click(cx, &window, "client-header-opencode");
+    // OpenCode is named in the disclosure and stays inert there.
+    click(cx, &window, "btn-other-clients");
+    draw(&window, cx);
+    settle(cx, &window);
+    click(cx, &window, "other-client-opencode");
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
@@ -4302,6 +3749,8 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
             assert!(!app.session().is_client_selected(opencode));
         })
         .expect("window read");
+
+    // The pointer and the keyboard both toggle the one supported row.
     click(cx, &window, "client-claude-code-check");
     draw(&window, cx);
     window
@@ -4309,98 +3758,31 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
             assert!(!app.session().is_client_selected(claude))
         })
         .expect("window read");
-    click(cx, &window, "client-header-opencode");
-    click(cx, &window, "client-claude-code-check");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(
-                app.session().selected_targets(),
-                vec![claude_target.clone()]
-            );
-            assert!(!app.session().is_client_selected(opencode));
-        })
-        .expect("window read");
-
-    // Tab skips the unsupported row entirely. Enter/Space toggle only the
-    // reachable Claude Code row, and Select All cannot add OpenCode.
-    let root = window
-        .read_with(cx, |app, _| app.focus_handle_for("app-root"))
-        .expect("window read")
-        .expect("root focus");
-    window
-        .update(cx, |_, window, cx| window.focus(&root, cx))
-        .expect("window update");
-    draw(&window, cx);
-    keystrokes(cx, &window, "tab tab tab tab tab tab");
-    let claude_row = window
+    let row = window
         .read_with(cx, |app, _| app.focus_handle_for("client-row-claude-code"))
-        .expect("window read")
-        .expect("Claude row focus");
-    assert_eq!(focused(cx, &window), Some(claude_row));
-    press(cx, &window, "space");
-    window
-        .read_with(cx, |app, _| {
-            assert!(!app.session().is_client_selected(claude))
-        })
         .expect("window read");
-    press(cx, &window, "enter");
-    window
-        .read_with(cx, |app, _| {
-            assert!(app.session().is_client_selected(claude))
-        })
-        .expect("window read");
-    keystrokes(cx, &window, "tab");
-    let next = focused(cx, &window);
-    let footer = window
-        .read_with(cx, |app, _| {
-            [
-                "btn-uninstalled-disclosure",
-                "btn-select-all",
-                "btn-clear-selection",
-                "btn-refresh-clients",
-                "btn-configure",
-            ]
-            .into_iter()
-            .filter_map(|id| app.focus_handle_for(id))
-            .collect::<Vec<_>>()
-        })
-        .expect("window read");
-    assert!(
-        next.is_some_and(|handle| footer.contains(&handle)),
-        "Tab must skip the unsupported row and continue to a real footer control"
-    );
-    let select_all = window
-        .read_with(cx, |app, _| app.focus_handle_for("btn-select-all"))
-        .expect("window read")
-        .expect("Select All focus");
-    window
-        .update(cx, |_, window, cx| window.focus(&select_all, cx))
-        .expect("window update");
-    draw(&window, cx);
-    assert_eq!(focused(cx, &window), Some(select_all));
-    press(cx, &window, "space");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(
-                app.session().selected_targets(),
-                vec![claude_target.clone()]
-            );
-            assert!(!app.session().is_client_selected(opencode));
-            assert!(app.focus_handle_for("client-row-opencode").is_none());
-        })
-        .expect("window read");
+    if focused(cx, &window) != row {
+        tab_to(cx, &window, "client-row-claude-code");
+    }
+    for (key, selected) in [("space", true), ("enter", false), ("space", true)] {
+        press(cx, &window, key);
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(app.session().is_client_selected(claude), selected);
+            })
+            .expect("window read");
+    }
 
     // The same mixed list reaches a successful Claude Code write boundary.
-    click(cx, &window, "btn-configure");
     draw(&window, cx);
+    settle(cx, &window);
+    click(cx, &window, "btn-configure");
+    finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Results);
             let report = app.session().state.results.as_ref().expect("results");
             assert_eq!(
-                report.outcome_for(&opencode_target),
+                report.outcome_for(&Target::native(opencode)),
                 None,
                 "the unsupported target is never routed"
             );
@@ -4418,7 +3800,9 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn wsl_manual_rows_have_no_checkbox_but_open_the_existing_steps(cx: &mut TestAppContext) {
+async fn wsl_and_manual_rows_have_no_checkbox_and_manual_ones_open_their_steps(
+    cx: &mut TestAppContext,
+) {
     let mut rows: Vec<alloto_core::install::ClientInstall> = alloto_core::CLIENTS
         .iter()
         .map(|client| alloto_core::install::ClientInstall {
@@ -4462,62 +3846,31 @@ async fn wsl_manual_rows_have_no_checkbox_but_open_the_existing_steps(cx: &mut T
         .read_with(cx, |app, _| {
             let snapshot = app.session().text_snapshot();
             for line in [
-                "OpenCode — 暂不支持",
-                "WSL · Debian — 暂不支持",
-                "Cursor — 照步骤",
-                "WSL · Debian — 照步骤",
-                "Cline — 照步骤",
+                "Claude Code — 未配置",
+                "Claude Code · WSL · Ubuntu-22.04 — 暂不支持",
+                "Cursor — 需要手动填写",
+                "Cline — 需要手动填写",
             ] {
                 assert!(
                     snapshot.iter().any(|value| value == line),
-                    "missing synthetic label {line}: {snapshot:?}"
+                    "missing label {line}: {snapshot:?}"
                 );
             }
-            let copy = app.session().copy();
-            let unsupported = copy.scope_note(
-                &ui::contract::Scope::wsl("Ubuntu-22.04"),
-                ui::contract::ConfigureMethod::Unsupported,
-            );
-            let manual = copy.scope_note(
-                &ui::contract::Scope::wsl("Debian"),
-                ui::contract::ConfigureMethod::Steps,
-            );
-            assert!(
-                snapshot.iter().any(|value| value == unsupported),
-                "unsupported WSL row kept write copy: {snapshot:?}"
-            );
-            assert!(
-                snapshot.iter().any(|value| value == manual),
-                "manual WSL row kept write copy: {snapshot:?}"
-            );
-            assert!(
-                snapshot.iter().any(|value| value == copy.wsl_note(false)),
-                "footer kept write copy: {snapshot:?}"
-            );
             assert!(
                 !snapshot.iter().any(|value| value.contains("wsl.localhost")),
                 "no unsupported WSL row may promise a write: {snapshot:?}"
             );
             for id in [
+                "client-row-claude-code-Ubuntu-22-04",
                 "client-row-cursor",
-                "client-cursor-check",
                 "client-row-cline",
-                "client-cline-check",
                 "client-row-opencode",
-                "client-opencode-check",
-                "scope-row-cursor-Debian",
-                "scope-cursor-Debian-check",
-                "scope-row-opencode-Debian",
-                "scope-opencode-Debian-check",
             ] {
                 assert!(
                     app.focus_handle_for(id).is_none(),
                     "{id} must not be a focus target"
                 );
             }
-            assert!(app.is_focus_mounted("btn-view-steps-cursor-native"));
-            assert!(app.is_focus_mounted("btn-view-steps-cursor-Debian"));
-            assert!(app.is_focus_mounted("btn-view-steps-cline-native"));
             assert_eq!(
                 app.session().selected_targets(),
                 vec![Target::native(ui::ClientId::from_static("claude-code"))]
@@ -4525,44 +3878,42 @@ async fn wsl_manual_rows_have_no_checkbox_but_open_the_existing_steps(cx: &mut T
         })
         .expect("window read");
 
-    // A click on OpenCode's WSL row remains inert; the Cursor WSL action opens
-    // the same three-step screen as the native Cursor action.
-    click(cx, &window, "scope-header-opencode-Debian");
+    // The unsupported place is listed and a click on it changes nothing.
+    click(cx, &window, "client-row-claude-code-Ubuntu-22-04");
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
-            assert!(!app.session().is_scope_selected(&Target::wsl(
-                ui::ClientId::from_static("opencode"),
-                "Debian"
-            )));
-        })
-        .expect("window read");
-    click(cx, &window, "btn-view-steps-cursor-Debian");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Steps);
-            assert_eq!(
-                app.session().state.steps_focus,
-                Some(ui::ClientId::from_static("cursor"))
-            );
+            assert_eq!(app.session().selected_targets().len(), 1);
         })
         .expect("window read");
 
-    // No configure report exists for this manual route, so finishing must
-    // return to Clients instead of painting the empty Results prompt.
-    click(cx, &window, "btn-back-results");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Clients);
-            assert!(app.session().state.results.is_none());
-        })
-        .expect("window read");
+    for (button, client) in [
+        ("btn-view-steps-cursor", "cursor"),
+        ("btn-view-steps-cline", "cline"),
+    ] {
+        click(cx, &window, button);
+        draw(&window, cx);
+        settle(cx, &window);
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(app.session().state.screen, Screen::Steps);
+                assert_eq!(app.session().steps_client().as_str(), client);
+            })
+            .expect("window read");
+        click(cx, &window, "btn-steps-done");
+        draw(&window, cx);
+        settle(cx, &window);
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(app.session().state.screen, Screen::Clients);
+                assert!(app.session().state.results.is_none());
+            })
+            .expect("window read");
+    }
 }
 
 #[gpui::test]
-async fn ordinary_test_action_uses_test_clipboard_and_revokes_on_replacement(
+async fn manual_values_copy_for_the_verified_key_and_go_with_a_replacement(
     cx: &mut TestAppContext,
 ) {
     let (port, count, handle) = harness_loopback(vec![
@@ -4585,30 +3936,15 @@ async fn ordinary_test_action_uses_test_clipboard_and_revokes_on_replacement(
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    window
-        .update(cx, |app, _window, cx| {
-            app.start_key_test_for_test(cx);
-        })
-        .expect("window update");
+    tab_to(cx, &window, "btn-continue-key");
+    press(cx, &window, "enter");
     drain_background(cx, &window);
-
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.key_state, KeyState::Valid);
-            assert_eq!(
-                app.session().key_entry_status(),
-                Some(&KeyEntryStatus::Idle),
-                "Test is independent of a save result"
-            );
             assert!(app.session().has_key());
             assert!(app.session().key_for_copy().is_none());
-            assert!(
-                app.session()
-                    .text_snapshot()
-                    .iter()
-                    .any(|line| line == "模型: alpha")
-            );
-            assert!(api.calls().is_empty(), "Test must not touch the store");
+            assert_eq!(app.session().model_count(), 1);
         })
         .expect("window read");
 
@@ -4666,12 +4002,16 @@ async fn ordinary_test_action_uses_test_clipboard_and_revokes_on_replacement(
 
     window
         .update(cx, |app, _window, cx| {
+            app.session_mut().change_key();
             app.session_mut()
                 .paste_key_text("sk-replacement")
                 .expect("replacement draft");
-            app.start_key_test_for_test(cx);
+            cx.notify();
         })
         .expect("window update");
+    draw(&window, cx);
+    tab_to(cx, &window, "btn-continue-key");
+    press(cx, &window, "enter");
     drain_background(cx, &window);
 
     window
@@ -4724,4 +4064,74 @@ async fn ordinary_test_action_uses_test_clipboard_and_revokes_on_replacement(
         "{}",
         requests[1]
     );
+}
+
+/// A page comes in from slightly below and ends in its place. With reduced
+/// motion it is simply there.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn opening_a_page_moves_it_into_place_unless_motion_is_reduced(cx: &mut TestAppContext) {
+    for reduced in [false, true] {
+        cx.update(|cx| cx.set_reduce_motion(reduced));
+        let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
+        let window = cx.add_window(|_, _| AllotoApp::new(session));
+        draw(&window, cx);
+        settle(cx, &window);
+
+        click(cx, &window, "nav-settings");
+        draw(&window, cx);
+        let first = painted(cx, &window, "settings-about-row");
+        settle(cx, &window);
+        let last = painted(cx, &window, "settings-about-row");
+        if reduced {
+            assert_eq!(first, last, "nothing may move");
+        } else {
+            assert!(first.top() > last.top(), "{first:?} {last:?}");
+            assert_eq!(first.left(), last.left());
+        }
+    }
+}
+
+/// The disclosure grows to its own height and closes to nothing.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn the_other_clients_open_and_close_completely(cx: &mut TestAppContext) {
+    let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    settle(cx, &window);
+    assert!(!has_debug_bounds(cx, &window, "other-client-opencode"));
+
+    click(cx, &window, "btn-other-clients");
+    draw(&window, cx);
+    settle(cx, &window);
+    assert!(has_debug_bounds(cx, &window, "other-client-opencode"));
+
+    click(cx, &window, "btn-other-clients");
+    draw(&window, cx);
+    settle(cx, &window);
+    assert!(!has_debug_bounds(cx, &window, "other-client-opencode"));
+}
+
+/// The controls in the corner of the first page lie over the strip that moves
+/// the window. The test window panics when a press reaches that strip.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn a_press_on_a_control_never_moves_the_window(cx: &mut TestAppContext) {
+    let session = ordinary_key_session(Arc::new(SyntheticCredentials::persistent(None)));
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    click(cx, &window, "language-english");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.language, Language::English);
+        })
+        .expect("window read");
+    click(cx, &window, "nav-settings");
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Settings);
+        })
+        .expect("window read");
 }

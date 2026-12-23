@@ -1,6 +1,6 @@
 # Alloto Desktop D2 UI trial
 
-This directory is a development-only harness for the five D2 screens. It is
+This directory is a development-only harness for the app window. It is
 outside the main Cargo workspace on purpose: GPUI's `test-support` feature is
 not enabled by the production package yet, and the slice must not touch shared
 `Cargo.toml` / `Cargo.lock` ownership while D1 and D3 are in flight.
@@ -22,11 +22,11 @@ network, writes a client configuration, or launches a client.
 
 ```sh
 cargo run -p alloto-desktop --example ui_preview -- --screen clients --lang zh
-cargo run -p alloto-desktop --example ui_preview -- --screen results \
+cargo run -p alloto-desktop --example ui_preview -- --screen settings \
   --scenario partial-failure
 ```
 
-Screens: `key`, `clients`, `results`, `steps`, `settings`.
+Screens: `key`, `clients`, `steps`, `settings`.
 Scenarios: `full`, `empty`, `offline`, `invalid-key`, `no-models`,
 `partial-failure`, `request-failed`, `action-request-failed`.
 Languages: `system`, `en`, `zh`.
@@ -44,8 +44,9 @@ cargo run --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml \
   --features screens --example screens -- /tmp/alloto-screens
 ```
 
-This renders every screen in both languages and both appearances to PNG files
-without opening a window.
+This renders every screen in both languages, both appearances and two window
+sizes to PNG files without opening a window. A name after the folder, such as
+`clients`, draws only the pictures whose name contains it.
 
 ## Real macOS window
 
@@ -67,17 +68,16 @@ cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
 
 These use GPUI's real test application platform and draw every screen in both
 languages. They assert the key fetch happens once, the validated catalog is
-reused for `configure`, warnings are scoped to the actual result rows, the
-empty-machine disclosure draws all thirteen rows, restart/Cherry notices draw
-in Results, language switching rerenders, and the fixed offline scenario
-explains `--scenario full` instead of asking for a real request.
+reused for `configure`, each result is shown in its own row, the empty machine
+still names all thirteen clients, language switching rerenders, and the fixed
+offline scenario explains `--scenario full` instead of asking for a real
+request.
 
-The Batch 1 regressions add: the ordinary launch draws only real state and
-disables unwired actions; scrolling the real handle to the end puts the last
-action of Clients, Results, Steps, and Settings fully inside the viewport at
-1080 × 700, 1180 × 820, and 900 × 480; narrow windows wrap actions instead of
-overflowing horizontally; Shift+Tab reveals the newly focused control; and the
-results summary is the same count object the rows use.
+They also check that the ordinary launch shows only what can work; that
+scrolling to the end shows the last control of every page, down to the smallest
+window; that nothing overflows sideways; that Shift+Tab reveals the newly
+focused control; that a press on a control never moves the window; and that
+pages move into place unless reduced motion is on.
 
 GitHub Actions runs this harness in the required `macos-15-intel` desktop job
 (`macos_suites` in `.github/workflows/desktop-probe.yml`) on merge-queue
@@ -149,5 +149,5 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
 - WSL distributions are fake data in every preview scenario so the UI can be
   tested off Windows. Real detection and scopes belong to D1.
 - Restart, Cherry Studio confirmation, update checks, and backup restore are
-  UI-only state changes in this slice. Restart and Cherry notices render in
-  Results but do not launch an app. They do not affect the host.
+  UI-only state changes in this slice. The client list says what to do next but
+  does not launch an app. They do not affect the host.

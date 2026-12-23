@@ -289,6 +289,7 @@ impl AllotoApp {
                                     div()
                                         .debug_selector(|| "key-input-caret".to_owned())
                                         .flex_none()
+                                        .mr(px(2.))
                                         .w(px(1.5))
                                         .h(px(18.))
                                         .bg(color(theme.accent)),

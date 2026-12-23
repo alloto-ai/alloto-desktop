@@ -92,6 +92,7 @@ impl AllotoApp {
         page_header(look.copy.screen_title(Screen::Clients))
             .child(self.icon_button(
                 "btn-refresh-clients",
+                ButtonLabel::Rescan,
                 self.turning_refresh_icon(look),
                 look,
                 cx,

@@ -184,6 +184,9 @@ impl Tap {
         div()
             .id(self.id)
             .debug_selector(move || selector)
+            // A press here must not also reach what is behind, such as the
+            // strip that moves the window.
+            .block_mouse_except_scroll()
             .rounded(px(radius))
             .cursor_pointer()
             .track_focus(&self.focus)
@@ -289,6 +292,33 @@ impl Button {
     pub fn large(mut self) -> Self {
         self.large = true;
         self
+    }
+}
+
+/// The name of a control that shows only an icon.
+struct Tooltip {
+    label: ButtonLabel,
+    look: Look,
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.look.theme;
+        // The pointer would otherwise cover the text.
+        div().pt(px(12.)).pl(px(6.)).child(
+            div()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(color(theme.line))
+                .bg(color(theme.card))
+                .px(px(8.))
+                .py(px(4.))
+                .font(sans())
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .text_color(color(theme.text))
+                .child(self.look.label(self.label)),
+        )
     }
 }
 
@@ -423,6 +453,7 @@ impl AllotoApp {
     pub(super) fn icon_button(
         &self,
         id: &'static str,
+        label: ButtonLabel,
         content: AnyElement,
         look: Look,
         cx: &mut Context<Self>,
@@ -441,11 +472,13 @@ impl AllotoApp {
             .justify_center()
             .size(px(30.))
             .child(content)
+            .tooltip(move |_, cx| cx.new(|_| Tooltip { label, look }).into())
             .into_any_element()
     }
 
     /// A segmented control with equal parts and a thumb that slides to the
     /// selected one.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn segments<T: std::marker::Copy + PartialEq + 'static>(
         &self,
         id: &'static str,

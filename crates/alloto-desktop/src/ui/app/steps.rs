@@ -54,6 +54,7 @@ impl AllotoApp {
                     .gap(px(8.))
                     .child(div().ml(px(-8.)).child(self.icon_button(
                         "btn-back-to-clients",
+                        ButtonLabel::Back,
                         icon(assets::ICON_ARROW_LEFT, 18., color(theme.muted)).into_any_element(),
                         look,
                         cx,

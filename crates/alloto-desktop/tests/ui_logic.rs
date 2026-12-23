@@ -30,8 +30,8 @@ use ui::copy::{
 };
 use ui::credential_recovery::RecoveryReadKind;
 use ui::credentials::{
-    CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK,
-    KeyEditError, KeyEntryStatus, SyntheticCredentials,
+    CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK, KeyEditError, KeyEntryStatus,
+    SyntheticCredentials,
 };
 use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
@@ -792,9 +792,11 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
-    assert!(clients.iter().any(|line| {
-        line == copy.clients_empty() || line == copy.clients_no_detection()
-    }));
+    assert!(
+        clients
+            .iter()
+            .any(|line| { line == copy.clients_empty() || line == copy.clients_no_detection() })
+    );
     assert!(
         !clients.iter().any(|line| line == copy.backup_note()),
         "nothing can be written, so nothing is said about backups"
@@ -803,9 +805,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
     session.set_screen(Screen::Steps);
     let steps = session.text_snapshot();
     assert!(
-        steps
-            .iter()
-            .any(|line| line.contains("填好 API Key")),
+        steps.iter().any(|line| line.contains("填好 API Key")),
         "{steps:?}"
     );
 
@@ -983,9 +983,7 @@ fn undo_restores_the_target_without_another_fetch() {
         .outcome_for(&target)
         .expect("outcome");
     assert_eq!(outcome.status, OutcomeStatus::Undone);
-    assert!(
-        session.state.notice.as_deref() == Some(session.copy().undo_next_step())
-    );
+    assert!(session.state.notice.as_deref() == Some(session.copy().undo_next_step()));
 }
 
 #[test]
@@ -2046,8 +2044,10 @@ fn ordinary_settings_sync_needs_a_loaded_key_and_update_stays_disabled() {
     session.set_screen(Screen::Settings);
     let settings = session.text_snapshot();
     assert!(
-        !settings.iter().any(|line| line.contains("自动同步")
-            || line == session.copy().settings_update_heading()),
+        !settings
+            .iter()
+            .any(|line| line.contains("自动同步")
+                || line == session.copy().settings_update_heading()),
         "the ordinary launch must not offer what it cannot do: {settings:?}"
     );
 
@@ -2744,14 +2744,20 @@ fn a_write_covers_only_what_is_still_to_be_done() {
 
     session.toggle_client(codex);
     session.configure().expect("the first client is written");
-    assert_eq!(stats.borrow().last_configure_targets, [claude_target.clone()]);
+    assert_eq!(
+        stats.borrow().last_configure_targets,
+        [claude_target.clone()]
+    );
     assert!(session.all_written());
     assert!(!session.can_write(), "there is nothing left to write");
 
     session.toggle_client(codex);
     assert_eq!(session.pending_targets(), [codex_target.clone()]);
     session.configure().expect("the second client is written");
-    assert_eq!(stats.borrow().last_configure_targets, [codex_target.clone()]);
+    assert_eq!(
+        stats.borrow().last_configure_targets,
+        [codex_target.clone()]
+    );
     assert!(session.all_written());
 
     // An undone client is up for writing again; the other one is not.
@@ -2771,10 +2777,7 @@ fn another_key_makes_every_selected_client_worth_writing_again() {
     session.set_test_key_input("sk-second-key");
     session.submit_key().expect("the second key is valid");
     session.set_screen(Screen::Clients);
-    assert!(
-        !session.all_written(),
-        "the files still hold the first key"
-    );
+    assert!(!session.all_written(), "the files still hold the first key");
     assert_eq!(session.pending_targets().len(), 2);
     session.configure().expect("written with the second key");
     assert_eq!(stats.borrow().last_configure_targets.len(), 2);
@@ -2961,7 +2964,11 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
     for line in ["Claude Code — 已写入", "Codex — 已写入"] {
         assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }
-    assert!(lines.iter().any(|line| line == session.copy().all_written()));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == session.copy().all_written())
+    );
 
     let claude_code = report
         .outcome_for(&Target::native(ClientId::from_static("claude-code")))
@@ -3592,12 +3599,9 @@ fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
                 .any(|line| line == copy.key_storage_not_remembered()),
             "nothing is promised that a failed startup cannot keep: {key_lines:?}"
         );
-        assert!(
-            !key_lines
-                .iter()
-                .any(|line| line == copy.windows_key_storage_note()
-                    || line == copy.key_storage_system())
-        );
+        assert!(!key_lines.iter().any(
+            |line| line == copy.windows_key_storage_note() || line == copy.key_storage_system()
+        ));
         for forbidden in [
             "读取或保存系统凭据失败",
             "系统拒绝访问",
@@ -3687,11 +3691,7 @@ fn windows_startup_missing_unreadable_or_invalid_leaves_the_key_blank_without_an
         let copy = session.copy();
         let lines = session.text_snapshot();
         assert!(session.key_message().is_none());
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == copy.key_storage_system())
-        );
+        assert!(lines.iter().any(|line| line == copy.key_storage_system()));
         for forbidden in [
             "读取或保存系统凭据失败",
             "系统拒绝访问",
@@ -3781,7 +3781,10 @@ fn key_entry_starts_without_store_access_and_never_snapshots_plaintext() {
     let startup = session.text_snapshot();
     assert!(api.calls().is_empty(), "launch must not touch the store");
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
-    assert!(session.key_message().is_none(), "an empty field needs no words");
+    assert!(
+        session.key_message().is_none(),
+        "an empty field needs no words"
+    );
     assert!(
         !startup
             .iter()
@@ -3798,11 +3801,7 @@ fn key_entry_starts_without_store_access_and_never_snapshots_plaintext() {
             .iter()
             .any(|line| line.contains("draft-plain-text"))
     );
-    assert!(
-        snapshot
-            .iter()
-            .any(|line| line == KEY_MASK)
-    );
+    assert!(snapshot.iter().any(|line| line == KEY_MASK));
     assert!(
         session.key_for_copy().is_none(),
         "a credential-store key must never be copyable from Steps"
@@ -5031,7 +5030,10 @@ fn key_entry_reopen_and_failed_save_keep_the_old_key_and_retry_draft() {
     assert!(apply_save(&mut session, &api, "replacement-secret"));
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
     assert!(api.stored_matches("replacement-secret"));
-    assert!(session.key_message().is_none(), "a saved key needs no words");
+    assert!(
+        session.key_message().is_none(),
+        "a saved key needs no words"
+    );
 }
 
 #[test]
@@ -5136,7 +5138,14 @@ fn a_refused_key_says_what_to_do_and_blames_nothing_else() {
         let copy = Copy::new(language);
         let text = copy.key_problem(&Issue::new(ErrorCode::InvalidKey));
         let lower = text.to_ascii_lowercase();
-        for forbidden in ["locked", "unlock", "authoriz", "keychain", "钥匙串", "invalid_key"] {
+        for forbidden in [
+            "locked",
+            "unlock",
+            "authoriz",
+            "keychain",
+            "钥匙串",
+            "invalid_key",
+        ] {
             assert!(!lower.contains(forbidden), "{forbidden}: {text}");
         }
         let next_step = match language {
@@ -6939,8 +6948,14 @@ fn macos_persistent_key_copy_keeps_keychain_wording() {
             assert!(!text.contains("Windows"), "{text}");
         }
         let windows = Copy::for_platform(language, CopyPlatform::Windows);
-        for text in [windows.key_storage_system(), windows.key_storage_still_saved()] {
-            assert!(!text.contains("Keychain") && !text.contains("钥匙串"), "{text}");
+        for text in [
+            windows.key_storage_system(),
+            windows.key_storage_still_saved(),
+        ] {
+            assert!(
+                !text.contains("Keychain") && !text.contains("钥匙串"),
+                "{text}"
+            );
         }
     }
 }

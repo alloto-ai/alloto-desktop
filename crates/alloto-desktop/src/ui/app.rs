@@ -421,9 +421,8 @@ impl AllotoApp {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                // A save or load result is never a validation result. The user
-                // must press Test explicitly, so retained storage status never
-                // starts network I/O.
+                // A save or load result says nothing about the key itself, and
+                // it never starts network I/O; only Continue does.
                 this.session.apply_key_outcome(outcome);
                 cx.notify();
             });
@@ -431,14 +430,9 @@ impl AllotoApp {
         .detach();
     }
 
-    fn start_key_test(&mut self, cx: &mut Context<Self>) {
-        self.start_key_test_job(cx, false);
-    }
-
-    /// Continue uses the same explicit Test when the current Key is not yet
-    /// verified. A verified Key runs the automatic Save Key step when the
-    /// policy allows it, then enters Clients; a failed or stale result stays
-    /// on Connection.
+    /// Check the key, store it when the user wants it remembered, and open the
+    /// client list. A key that was refused, or a result for a key that is no
+    /// longer the one entered, stays on this page.
     fn start_key_continue(&mut self, cx: &mut Context<Self>) {
         if self.session.state.screen != Screen::Key || !self.session.key_entry_can_continue() {
             return;
@@ -451,16 +445,7 @@ impl AllotoApp {
             cx.notify();
             return;
         }
-        self.start_key_test_job(cx, true);
-    }
-
-    fn start_key_test_job(&mut self, cx: &mut Context<Self>, continuing: bool) {
-        let job = if continuing {
-            self.session.begin_key_continue()
-        } else {
-            self.session.begin_key_test()
-        };
-        let Some(job) = job else {
+        let Some(job) = self.session.begin_key_continue() else {
             return;
         };
         let task = cx.background_spawn(async move { job.execute() });
@@ -478,8 +463,8 @@ impl AllotoApp {
         cx.notify();
     }
 
-    /// Run the ordinary Settings sync through the same background model
-    /// transport as an explicit Key Test. A core that answers inline (the
+    /// Read the model list again through the same background transport that
+    /// checked the key. A core that answers inline (the
     /// preview) returns no job and has already applied its own result.
     fn start_sync(&mut self, cx: &mut Context<Self>) {
         let Some(job) = self.session.sync_models_now() else {
@@ -613,13 +598,6 @@ impl AllotoApp {
         }
     }
 
-    fn start_key_save(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = self.session.begin_key_save() {
-            self.run_key_job(job, cx);
-        }
-        cx.notify();
-    }
-
     fn start_key_remove(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.session.begin_key_remove() {
             self.run_key_job(job, cx);
@@ -688,8 +666,8 @@ impl AllotoApp {
             return;
         };
         if !field.is_focused(window) {
-            // Key events bubble from the nested Save/Load/Paste controls. Only
-            // the field itself may edit the secret, so Space on Save never
+            // Key events bubble from the controls inside the field. Only the
+            // field itself may edit the secret, so Space on Paste never
             // appends a space.
             return;
         }
@@ -724,16 +702,6 @@ impl AllotoApp {
     #[cfg(test)]
     pub fn start_key_load_for_test(&mut self, cx: &mut Context<Self>) {
         self.start_key_load(cx);
-    }
-
-    #[cfg(test)]
-    pub fn start_key_save_for_test(&mut self, cx: &mut Context<Self>) {
-        self.start_key_save(cx);
-    }
-
-    #[cfg(test)]
-    pub fn start_key_test_for_test(&mut self, cx: &mut Context<Self>) {
-        self.start_key_test(cx);
     }
 
     /// Put the state machine into the real in-flight save state without calling
