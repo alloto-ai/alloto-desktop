@@ -164,6 +164,7 @@ fn a_file_from_the_first_run_is_evidence_but_an_empty_folder_is_not() {
         (".claude.json", "claude-code", "codex"),
         (".codex/auth.json", "codex", "claude-code"),
         (".codex/config.toml", "codex", "claude-code"),
+        (".codex/.codex-global-state.json", "codex", "claude-code"),
     ] {
         let tree = TempTree::new("first-run");
         // Skill managers create these folders without either client.
@@ -223,6 +224,45 @@ fn isolated_application_bundle_is_evidence_on_macos() {
         Some(true)
     );
     assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(false));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_codex_app_is_told_apart_from_the_chat_app_of_the_same_name() {
+    let tree = TempTree::new("codex-app");
+    tree.dir("Applications/ChatGPT.app/Contents/Resources");
+    let host = host(&tree, Platform::MacOs);
+    let chat = status_with(Platform::MacOs, &host);
+    assert_eq!(installed(&chat, "codex", SCOPE_NATIVE), Some(false));
+
+    tree.dir("Applications/ChatGPT.app/Contents/Resources/codex-cli");
+    let codex = status_with(Platform::MacOs, &host);
+    assert_eq!(installed(&codex, "codex", SCOPE_NATIVE), Some(true));
+}
+
+/// Apps from the Microsoft Store leave no uninstall entry.
+#[cfg(windows)]
+#[test]
+fn packaged_windows_apps_are_found_by_their_package_folder() {
+    for (package, client) in [
+        ("OpenAI.Codex_2p2nqsd0c76g0", "codex"),
+        ("Claude_pzs8sxrjxfjjc", "claude-desktop"),
+        ("AnthropicPBC.Claude_fnn82j28hfe8t", "claude-desktop"),
+    ] {
+        let tree = TempTree::new("package");
+        let host = LocalHost::for_user(Platform::Windows, Some(tree.root.join("home")), Vec::new());
+        assert!(!alloto_core::install::is_installed(
+            Platform::Windows,
+            &host,
+            client
+        ));
+        tree.dir(&format!("home/AppData/Local/Packages/{package}"));
+        assert!(alloto_core::install::is_installed(
+            Platform::Windows,
+            &host,
+            client
+        ));
+    }
 }
 
 #[cfg(unix)]

@@ -581,6 +581,13 @@ impl Copy {
                     "No permission to change this file. Fix its permission and retry; nothing was modified.",
                 )
                 .to_owned(),
+            // Only Claude Desktop turns down a key that has other models.
+            Some(issue) if issue.code == ErrorCode::NoModels => self
+                .text(
+                    "这个 Key 的套餐里没有 Claude 模型，而它只能用 Claude 模型。原来的配置没有动过。",
+                    "This key's plan has no Claude model, and this client works with nothing else. Nothing was modified.",
+                )
+                .to_owned(),
             Some(issue) => self.error(issue).combined(),
             None => self
                 .text(
@@ -591,8 +598,18 @@ impl Copy {
         }
     }
 
-    pub fn restart_client(self) -> &'static str {
-        self.text("重启这个客户端后生效。", "Restart this client to apply it.")
+    pub fn restart_client(self, client: ClientId) -> &'static str {
+        if client.as_str() == "codex" {
+            // The app and the command line share one configuration.
+            return self.text(
+                "桌面端要重启后生效，命令行重新打开就行。",
+                "Restart the desktop app to apply it. For the command line, start a new session.",
+            );
+        }
+        self.text(
+            "完全退出这个客户端，再打开后生效。",
+            "Quit this client completely, then open it again to apply it.",
+        )
     }
 
     pub fn confirm_in_client(self) -> &'static str {
@@ -633,18 +650,24 @@ impl Copy {
         )
     }
 
-    /// The required session-loss warning for Claude Desktop and Codex.
-    pub fn client_warning(self, client: ClientId) -> Option<String> {
-        if !matches!(client.as_str(), "claude-desktop" | "codex") {
+    /// Desktop apps list the sessions of the account they are signed in to.
+    /// One sentence for all of them; `None` when no such app is listed.
+    pub fn session_warning(self, clients: impl Iterator<Item = ClientId>) -> Option<String> {
+        let names: Vec<_> = clients
+            .filter(|client| matches!(client.as_str(), "claude-desktop" | "codex"))
+            .map(|client| self.client_name(client))
+            .collect();
+        if names.is_empty() {
             return None;
         }
-        let name = self.client_name(client);
         Some(match self.language {
             Language::Chinese => format!(
-                "{name}：切换后，桌面端看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。"
+                "{}：切换后，桌面端看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。",
+                names.join("、")
             ),
             Language::English => format!(
-                "{name}: after switching, the desktop app cannot see sessions from the original account. Switch back to the original login and they return; nothing is deleted."
+                "{}: after switching, the desktop app cannot see sessions from the original account. Switch back to the original login and they return; nothing is deleted.",
+                names.join(", ")
             ),
         })
     }

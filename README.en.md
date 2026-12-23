@@ -2,7 +2,8 @@
 
 English | [简体中文](README.md)
 
-Puts your Alloto API key into Claude Code and Codex, so you don't edit their settings by hand. For macOS and Windows.
+Puts your Alloto API key into Claude Code, Claude Desktop and Codex, so you don't edit their settings by hand. For macOS
+and Windows.
 
 ## Download
 
@@ -42,11 +43,11 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 
 | Client | How it is set up |
 | --- | --- |
-| Claude Code, Codex | Written for you, with Undo |
+| Claude Code, Claude Desktop, Codex (command line and desktop app) | Written for you, with Undo |
 | Cursor, Cline | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
-Others: Claude Desktop, OpenCode, Kilo Code, Roo Code, Cherry Studio, OpenClaw, Hermes Agent, CodeBuddy and WorkBuddy.
+Others: OpenCode, Kilo Code, Roo Code, Cherry Studio, OpenClaw, Hermes Agent, CodeBuddy and WorkBuddy.
 
 Clients inside WSL are not supported yet.
 
@@ -55,15 +56,17 @@ Clients inside WSL are not supported yet.
 | Client | File | Change |
 | --- | --- | --- |
 | Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env` |
+| Claude Desktop | `configLibrary` in its settings folder | Adds a connection named Alloto, with the service address and your key, and selects it |
 | Codex | `~/.codex/config.toml` | Sets the service address and the model |
 | Codex | `~/.codex/auth.json` | Replaced with your Alloto key; your original login is moved to the backup first |
 
 - Every write makes a backup first. Your other settings stay as they are.
-- If you change other settings later, Undo keeps them and only reverts what Alloto wrote. If the values Alloto wrote
-  were changed too, Undo stops and leaves the file alone.
+- If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
+- Claude Desktop's settings folder is `~/Library/Application Support/Claude-3p` on macOS and `%LOCALAPPDATA%\Claude-3p` on
+  Windows. The app works with Claude models only, so nothing is written if your plan has none.
 - If Codex is already set to use another model provider, the app leaves it alone and tells you why.
-- After switching Codex, its desktop app can't see sessions from your original account. Switch back to the original
-  login and they return; nothing is deleted.
+- After switching, Claude Desktop and the Codex desktop app can't see sessions from your original account. Switch back
+  to the original login and they return; nothing is deleted.
 
 Backups are kept here. They may contain your original key or login, so don't share them:
 
@@ -76,7 +79,7 @@ Backups are kept here. They may contain your original key or login, so don't sha
   off, the key is used only until you quit.
 - On Windows, other programs running under the same Windows account may be able to read it.
 - After setup, the key is also in the client files listed above, in plain text. The clients need it to connect to
-  Alloto.
+  Alloto. Claude Desktop encrypts its copy the next time it starts.
 
 ## Updating and uninstalling
 

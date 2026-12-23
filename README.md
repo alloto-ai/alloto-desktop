@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code 和 Codex，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端和 Codex，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -31,7 +31,7 @@ macOS 版已签名，并通过了 Apple 公证。
 
 1. 打开 Alloto，粘贴 API Key，点「继续」。还没有 Key 的话，去[控制台](https://alloto.ai/zh/console/keys)新建一个。
 2. 程序会找到电脑上的客户端并选好。确认后点「写入」。
-3. 重新打开客户端，就会用上 Alloto。
+3. 重新打开客户端，就会用上 Alloto。桌面端要完全退出再打开。
 
 想换回原来的配置，点「撤销」。
 
@@ -41,7 +41,7 @@ macOS 版已签名，并通过了 Apple 公证。
 
 | 客户端 | 怎么配置 |
 | --- | --- |
-| Claude Code、Codex | 一键写入，可以撤销 |
+| Claude Code、Claude 桌面端、Codex（命令行和桌面端） | 一键写入，可以撤销 |
 | Cursor、Cline | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
@@ -73,14 +73,16 @@ macOS 版已签名，并通过了 Apple 公证。
 | 客户端 | 文件 | 改动 |
 | --- | --- | --- |
 | Claude Code | `~/.claude/settings.json` | 在 `env` 里写入服务地址和 Key |
+| Claude 桌面端 | 配置文件夹里的 `configLibrary` | 加一条名叫 Alloto 的连接并选中它，里面有服务地址和 Key |
 | Codex | `~/.codex/config.toml` | 写入服务地址和模型 |
 | Codex | `~/.codex/auth.json` | 换成你的 Alloto Key，原来的登录信息先移到备份里 |
 
 - 每次写入前都会先备份，其他设置保持不变。
-- 写入后你又改过别的设置，撤销时会保留，只换回 Alloto 写的那几项。如果 Alloto 写的那几项也被改过，
-  撤销会停下来，不动文件。
+- 写入后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
+- Claude 桌面端的配置文件夹：macOS 是 `~/Library/Application Support/Claude-3p`，Windows 是 `%LOCALAPPDATA%\Claude-3p`。
+  它只能用 Claude 模型，套餐里没有 Claude 模型时不会写入。
 - Codex 已经设成用别的模型服务时，程序不会改它，会告诉你原因。
-- Codex 切换后，它的桌面端看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。
+- Claude 桌面端和 Codex 桌面端切换后，看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。
 
 备份在这里，里面可能有你原来的 Key 或登录信息，不要发给别人：
 
@@ -92,6 +94,7 @@ macOS 版已签名，并通过了 Apple 公证。
 - 勾选「在这台电脑上记住」时，Key 存在 macOS 钥匙串或 Windows 凭据管理器里。不勾选就只在这次运行中使用。
 - Windows 上，用同一个 Windows 账户运行的其他程序也可能读到它。
 - 写入配置后，Key 也会以明文出现在上面列出的客户端配置文件里，客户端要靠它连接 Alloto。
+  Claude 桌面端下次打开时会自己把它加密保存。
 
 ## 更新和卸载
 

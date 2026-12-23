@@ -517,7 +517,7 @@ async fn key_validation_and_configure_rerender_without_refetching(cx: &mut TestA
             assert!(app.session().all_written());
             assert_eq!(stats.borrow().fetch_calls, 1);
             assert_eq!(stats.borrow().configure_calls, 1);
-            assert_eq!(app.session().visible_warnings().len(), 1);
+            assert!(app.session().session_warning().is_some());
         })
         .expect("window update/read");
 }
@@ -705,7 +705,7 @@ async fn each_result_is_shown_in_its_own_row(cx: &mut TestAppContext) {
     };
     session.state.results = Some(Report {
         outcomes: vec![
-            row("claude-code", OutcomeStatus::NeedsRestart, None),
+            row("claude-desktop", OutcomeStatus::NeedsRestart, None),
             row(
                 "codex",
                 OutcomeStatus::Failed,
@@ -721,9 +721,10 @@ async fn each_result_is_shown_in_its_own_row(cx: &mut TestAppContext) {
         .read_with(cx, |app, _| {
             let snapshot = app.session().text_snapshot();
             let copy = app.session().copy();
-            assert!(snapshot.iter().any(|line| line == copy.restart_client()));
-            assert!(app.is_focus_mounted("btn-undo-claude-code"));
-            assert!(!app.is_focus_mounted("btn-retry-claude-code"));
+            let restart = copy.restart_client(ui::ClientId::from_static("claude-desktop"));
+            assert!(snapshot.iter().any(|line| line == restart));
+            assert!(app.is_focus_mounted("btn-undo-claude-desktop"));
+            assert!(!app.is_focus_mounted("btn-retry-claude-desktop"));
             assert!(app.is_focus_mounted("btn-retry-codex"));
             assert!(!app.is_focus_mounted("btn-undo-codex"));
         })
@@ -3585,7 +3586,7 @@ async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppCo
             )
         })
         .expect("window update/read");
-    assert_eq!(before_len, 2);
+    assert_eq!(before_len, 3);
 
     window
         .update(cx, |app, _window, cx| {

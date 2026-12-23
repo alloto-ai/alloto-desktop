@@ -78,7 +78,7 @@
         ],
         "extension_globs": [],
         "config_candidates": [
-          "~/.config/Claude-3p/configLibrary",
+          "~/Library/Application Support/Claude-3p/configLibrary",
           "~/Library/Application Support/Claude/claude_desktop_config.json"
         ]
       },
@@ -93,7 +93,7 @@
         ],
         "extension_globs": [],
         "config_candidates": [
-          "%APPDATA%\\Claude-3p\\configLibrary",
+          "%LOCALAPPDATA%\\Claude-3p\\configLibrary",
           "%APPDATA%\\Claude\\claude_desktop_config.json"
         ]
       },

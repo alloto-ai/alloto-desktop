@@ -695,13 +695,6 @@ impl Report {
         self.stats().manual
     }
 
-    pub fn warning_clients(&self) -> impl Iterator<Item = ClientId> + '_ {
-        self.outcomes
-            .iter()
-            .map(|outcome| outcome.target.client)
-            .filter(|client| matches!(client.as_str(), "claude-desktop" | "codex"))
-    }
-
     pub fn outcome_for(&self, target: &Target) -> Option<&TargetOutcome> {
         self.outcomes
             .iter()

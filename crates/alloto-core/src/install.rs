@@ -156,8 +156,9 @@ pub trait InstallHost {
         Ok(Vec::new())
     }
 
-    /// Application bundle directory names found directly inside the allowed
-    /// macOS application roots. Only real directories are evidence.
+    /// Names of installed apps: bundle directories found directly inside the
+    /// allowed macOS application roots, or the per-user folders Windows keeps
+    /// for packaged apps. Only real directories are evidence.
     fn application_bundles(&self) -> Result<Vec<String>, EvidenceError> {
         Ok(Vec::new())
     }
@@ -225,6 +226,13 @@ impl LocalHost {
                 app_roots.push(home.join("Applications"));
             }
         }
+        // A packaged Windows app has no uninstall entry. Windows creates this
+        // folder with the app and removes it with the app.
+        if platform == Platform::Windows
+            && let Some(home) = &home
+        {
+            app_roots.push(home.join("AppData/Local/Packages"));
+        }
 
         let mut extension_roots = Vec::new();
         if let Some(home) = &home {
@@ -279,7 +287,17 @@ impl LocalHost {
             let Some(root) = self.checked_directory(root)? else {
                 continue;
             };
-            bundles.extend(root.real_dir_names()?);
+            let names = root.real_dir_names()?;
+            // The Codex app carries the name of the older chat app, which has
+            // no command-line tool inside.
+            if names.iter().any(|name| name == "ChatGPT.app")
+                && root
+                    .below("ChatGPT.app/Contents/Resources/codex-cli")?
+                    .is_some()
+            {
+                bundles.push("Codex.app".to_owned());
+            }
+            bundles.extend(names);
         }
         Ok(bundles)
     }
@@ -687,6 +705,7 @@ fn row(client_id: &str, scope: &str, installed: bool) -> ClientInstall {
 enum EvidenceClass {
     Uninstall,
     Applications,
+    Packages,
     Commands,
     Extensions,
 }
@@ -708,10 +727,10 @@ fn collect_sources<H: InstallHost + ?Sized>(platform: Platform, host: &H) -> Sou
         } else {
             Ok(Vec::new())
         },
-        applications: if platform == Platform::MacOs {
-            host.application_bundles()
-        } else {
+        applications: if platform == Platform::Linux {
             Ok(Vec::new())
+        } else {
+            host.application_bundles()
         },
         commands: host.path_executables(),
         extensions: host.extension_directories(),
@@ -726,7 +745,7 @@ fn collect_sources<H: InstallHost + ?Sized>(platform: Platform, host: &H) -> Sou
 fn source(sources: &Sources, class: EvidenceClass) -> &Result<Vec<String>, EvidenceError> {
     match class {
         EvidenceClass::Uninstall => &sources.uninstall,
-        EvidenceClass::Applications => &sources.applications,
+        EvidenceClass::Applications | EvidenceClass::Packages => &sources.applications,
         EvidenceClass::Commands => &sources.commands,
         EvidenceClass::Extensions => &sources.extensions,
     }
@@ -736,6 +755,9 @@ fn classes_for(platform: Platform, names: &ClientEvidence) -> Vec<EvidenceClass>
     let mut classes = Vec::new();
     if platform == Platform::Windows && !names.uninstall.is_empty() {
         classes.push(EvidenceClass::Uninstall);
+    }
+    if platform == Platform::Windows && !names.packages.is_empty() {
+        classes.push(EvidenceClass::Packages);
     }
     if platform == Platform::MacOs && !names.applications.is_empty() {
         classes.push(EvidenceClass::Applications);
@@ -753,6 +775,7 @@ fn matches_found(class: EvidenceClass, found: &[String], names: &ClientEvidence)
     match class {
         EvidenceClass::Uninstall => labels_match(found, names.uninstall),
         EvidenceClass::Applications => labels_match(found, names.applications),
+        EvidenceClass::Packages => labels_match(found, names.packages),
         EvidenceClass::Commands => commands_match(found, names.commands),
         EvidenceClass::Extensions => extensions_match(found, names.extensions),
     }
@@ -777,6 +800,13 @@ fn source_issues(platform: Platform, sources: &Sources) -> Vec<Issue> {
         add(
             EvidenceClass::Uninstall,
             "the Windows uninstall registry",
+            "affected clients are omitted.",
+        );
+    }
+    if platform == Platform::Windows {
+        add(
+            EvidenceClass::Packages,
+            "Windows app packages",
             "affected clients are omitted.",
         );
     }
@@ -818,6 +848,9 @@ fn source_issues(platform: Platform, sources: &Sources) -> Vec<Issue> {
 struct ClientEvidence {
     uninstall: &'static [&'static str],
     applications: &'static [&'static str],
+    /// Package families of apps that Windows installs without an uninstall
+    /// entry, for example from the Microsoft Store.
+    packages: &'static [&'static str],
     commands: &'static [&'static str],
     extensions: &'static [&'static str],
 }
@@ -831,7 +864,7 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
     ) = match client_id {
         "claude-code" => (&[], &[], &["claude"], &[]),
         "claude-desktop" => (&["Claude", "Claude Desktop"], &["Claude.app"], &[], &[]),
-        "codex" => (&["Codex"], &[], &["codex"], &[]),
+        "codex" => (&["Codex"], &["Codex.app"], &["codex"], &[]),
         "opencode" => (&["OpenCode"], &[], &["opencode"], &[]),
         "kilo-code" => (&[], &[], &["kilo"], &["kilocode.kilo-code"]),
         "cline" => (&[], &[], &["cline"], &["saoudrizwan.claude-dev"]),
@@ -859,9 +892,15 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
         ),
         _ => (&[], &[], &[], &[]),
     };
+    let packages: &'static [&'static str] = match client_id {
+        "claude-desktop" => &["Claude_pzs8sxrjxfjjc", "AnthropicPBC.Claude_fnn82j28hfe8t"],
+        "codex" => &["OpenAI.Codex_2p2nqsd0c76g0"],
+        _ => &[],
+    };
     ClientEvidence {
         uninstall,
         applications,
+        packages,
         commands,
         extensions,
     }
@@ -880,6 +919,8 @@ const FIRST_RUN_FILES: &[(&str, &str, &str)] = &[
     ("", ".claude.json", "claude"),
     (".codex", "auth.json", "codex"),
     (".codex", "config.toml", "codex"),
+    // Written by the Codex app, which has no command of its own on `PATH`.
+    (".codex", ".codex-global-state.json", "codex"),
 ];
 
 /// Where client installers and package managers put commands, whether or not
@@ -1626,6 +1667,7 @@ mod tests {
             "cherry-studio",
             "codebuddy",
             "workbuddy",
+            "codex",
         ] {
             assert!(
                 !json.contains(&format!("\"client_id\":\"{client_id}\"")),
@@ -1634,7 +1676,7 @@ mod tests {
         }
         // Clients that do not depend on application bundles are still present.
         assert!(json.contains("\"client_id\":\"claude-code\""));
-        assert!(json.contains("\"client_id\":\"codex\""));
+        assert!(json.contains("\"client_id\":\"opencode\""));
         assert!(!json.contains("fixture"));
     }
 
