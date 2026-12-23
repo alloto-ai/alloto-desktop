@@ -584,33 +584,51 @@ fn line_from_span(text: &str, span: Option<std::ops::Range<usize>>) -> usize {
     text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1
 }
 
-/// Revert only the fields Alloto wrote, keeping every other later edit.
+/// Take Alloto's settings back out of a file, keeping every later edit.
 ///
-/// Each managed field must still hold exactly the value Alloto applied; a
-/// missing or changed managed field is a conflict and the caller changes
-/// nothing. The original value comes from the immutable baseline document:
-/// a field that existed before is restored to its original value and a field
-/// Alloto introduced is removed.
+/// The first managed field is the address. While it still holds Alloto's value
+/// the client is connected through Alloto, so every managed field goes back to
+/// its original value, including one changed since: Codex saves the model
+/// picked in its own menu, and that model only exists at Alloto. Once the
+/// address was changed the connection belongs to whoever changed it, and only
+/// values that are still exactly Alloto's are taken out.
+///
+/// The original value comes from the immutable baseline document: a field that
+/// existed before gets its original value back and any other field is removed.
 pub(crate) fn restore_managed(
     format: ManagedFormat,
     current: &[u8],
     baseline: Option<&[u8]>,
     managed: &[ManagedField],
 ) -> Result<Vec<u8>, Issue> {
-    if managed.is_empty() || format == ManagedFormat::None {
-        return Err(conflict(
-            "The configuration changed after Alloto wrote it; nothing was changed.",
-        ));
+    if managed.is_empty() {
+        return Err(whole_file_changed());
     }
     match format {
         ManagedFormat::Jsonc => restore_jsonc(current, baseline, managed),
         ManagedFormat::Toml => restore_toml(current, baseline, managed),
-        ManagedFormat::None => unreachable!("checked above"),
+        ManagedFormat::None => Err(whole_file_changed()),
     }
 }
 
-fn conflict(message: &str) -> Issue {
-    Issue::new(ErrorCode::Conflict, message.to_owned())
+fn whole_file_changed() -> Issue {
+    Issue::new(
+        ErrorCode::Conflict,
+        "The configuration changed after Alloto wrote it; nothing was changed.",
+    )
+}
+
+/// The managed fields that go back to their original value; see
+/// [`restore_managed`].
+fn fields_to_restore(
+    managed: &[ManagedField],
+    holds: impl Fn(&ManagedField) -> bool,
+) -> Vec<&ManagedField> {
+    let connected = managed.first().is_some_and(&holds);
+    managed
+        .iter()
+        .filter(|field| connected || holds(field))
+        .collect()
 }
 
 fn restore_jsonc(
@@ -625,17 +643,15 @@ fn restore_jsonc(
         None => None,
     };
     for field in managed {
-        let path = field_path(&field.path)?;
-        let value = doc
-            .get_str(&path)
-            .ok_or_else(|| conflict("A managed setting was removed; nothing was changed."))?;
-        if managed_value_hash(value) != field.value_hash {
-            return Err(conflict(
-                "A managed setting changed after Alloto wrote it; nothing was changed.",
-            ));
-        }
+        field_path(&field.path)?;
     }
-    for field in managed {
+    let fields = fields_to_restore(managed, |field| {
+        field_path(&field.path)
+            .ok()
+            .and_then(|path| doc.get_str(&path).map(managed_value_hash))
+            .is_some_and(|hash| hash == field.value_hash)
+    });
+    for field in fields {
         let path = field_path(&field.path)?;
         match original.as_ref().and_then(|doc| doc.get_str(&path)) {
             Some(value) => doc.set(&path, &json!(value)).map_err(jsonc_parse_issue)?,
@@ -668,18 +684,15 @@ fn restore_toml(
         None => None,
     };
     for field in managed {
-        let key = field_key(&field.path)?;
-        let value = document
-            .get(key)
-            .and_then(|item| item.as_str())
-            .ok_or_else(|| conflict("A managed setting was removed; nothing was changed."))?;
-        if managed_value_hash(value) != field.value_hash {
-            return Err(conflict(
-                "A managed setting changed after Alloto wrote it; nothing was changed.",
-            ));
-        }
+        field_key(&field.path)?;
     }
-    for field in managed {
+    let fields = fields_to_restore(managed, |field| {
+        document
+            .get(&field.path)
+            .and_then(|item| item.as_str())
+            .is_some_and(|value| managed_value_hash(value) == field.value_hash)
+    });
+    for field in fields {
         let key = field_key(&field.path)?;
         match original.as_ref().and_then(|document| document.get(key)) {
             Some(item) => {
@@ -1156,27 +1169,39 @@ mod restore_tests {
     }
 
     #[test]
-    fn jsonc_stops_when_a_managed_field_was_changed_or_removed() {
+    fn jsonc_keeps_another_address_and_still_takes_the_key_out() {
         let changed = JSON_APPLIED.replace("https://api.alloto.ai", "https://elsewhere.example");
-        let error = restore_managed(
-            ManagedFormat::Jsonc,
-            changed.as_bytes(),
-            Some(JSON_BASELINE.as_bytes()),
-            &json_fields(),
+        let text = String::from_utf8(
+            restore_managed(
+                ManagedFormat::Jsonc,
+                changed.as_bytes(),
+                Some(JSON_BASELINE.as_bytes()),
+                &json_fields(),
+            )
+            .unwrap(),
         )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Conflict);
-        assert!(!error.message.contains("elsewhere"));
+        .unwrap();
+        assert!(text.contains("https://elsewhere.example"), "{text}");
+        assert!(!text.contains("sk-test-synthetic-0123456789"), "{text}");
+        assert!(!text.contains("ALLOTO_MANAGED"), "{text}");
+    }
 
+    #[test]
+    fn jsonc_restores_the_rest_when_one_managed_field_was_removed() {
         let removed = JSON_APPLIED.replace("    \"ALLOTO_MANAGED\": \"1\"\n", "");
-        let error = restore_managed(
-            ManagedFormat::Jsonc,
-            removed.as_bytes(),
-            Some(JSON_BASELINE.as_bytes()),
-            &json_fields(),
+        assert_ne!(removed, JSON_APPLIED);
+        let text = String::from_utf8(
+            restore_managed(
+                ManagedFormat::Jsonc,
+                removed.as_bytes(),
+                Some(JSON_BASELINE.as_bytes()),
+                &json_fields(),
+            )
+            .unwrap(),
         )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Conflict);
+        .unwrap();
+        assert!(text.contains("https://anthropic.example"), "{text}");
+        assert!(!text.contains("sk-test-synthetic-0123456789"), "{text}");
     }
 
     #[test]
@@ -1205,8 +1230,8 @@ mod restore_tests {
 
     fn toml_fields() -> Vec<ManagedField> {
         vec![
-            field("model", "alloto-model-a"),
             field("openai_base_url", "https://api.alloto.ai/v1"),
+            field("model", "alloto-model-a"),
         ]
     }
 
@@ -1266,15 +1291,35 @@ mod restore_tests {
     }
 
     #[test]
-    fn toml_stops_when_a_managed_key_was_changed() {
-        let changed = TOML_APPLIED.replace("alloto-model-a", "gpt-6");
-        let error = restore_managed(
+    fn toml_puts_the_original_model_back_after_another_was_picked() {
+        let picked = TOML_APPLIED.replace("alloto-model-a", "alloto-model-b");
+        assert_ne!(picked, TOML_APPLIED);
+        let text = String::from_utf8(
+            restore_managed(
+                ManagedFormat::Toml,
+                picked.as_bytes(),
+                Some(TOML_BASELINE.as_bytes()),
+                &toml_fields(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("model = \"gpt-5\""), "{text}");
+        assert!(!text.contains("openai_base_url"), "{text}");
+    }
+
+    #[test]
+    fn toml_keeps_a_model_that_belongs_to_another_address() {
+        let moved = TOML_APPLIED
+            .replace("https://api.alloto.ai/v1", "https://elsewhere.example/v1")
+            .replace("alloto-model-a", "their-model");
+        let restored = restore_managed(
             ManagedFormat::Toml,
-            changed.as_bytes(),
+            moved.as_bytes(),
             Some(TOML_BASELINE.as_bytes()),
             &toml_fields(),
         )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Conflict);
+        .unwrap();
+        assert_eq!(String::from_utf8(restored).unwrap(), moved);
     }
 }

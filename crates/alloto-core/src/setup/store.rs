@@ -406,7 +406,8 @@ impl Store {
             || !matches!(record.operation.as_str(), "configure" | "undo")
             || (record.operation == "undo" && !record.undo_of.as_deref().is_some_and(valid_id))
             || (record.operation == "configure" && record.undo_of.is_some())
-            || record.files.is_empty()
+            // An undo has nothing to write once the user removed every file.
+            || (record.files.is_empty() && record.operation != "undo")
             || !(record.is_applied()
                 || record.status == "pending"
                     && matches!(record.phase.as_str(), "staged" | "written"))
@@ -807,7 +808,7 @@ impl Store {
         let Some(bytes) = fsops::read_optional(&path)? else {
             return Ok(None);
         };
-        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+        read_record(&bytes).map(Some).map_err(|error| {
             Issue::new(
                 ErrorCode::RecoveryRequired,
                 format!("The target record cannot be read: {error}"),
@@ -829,7 +830,7 @@ impl Store {
                 continue;
             }
             let bytes = fsops::read_private(&path)?;
-            let record: Record = serde_json::from_slice(&bytes).map_err(|error| {
+            let record = read_record(&bytes).map_err(|error| {
                 Issue::new(
                     ErrorCode::RecoveryRequired,
                     format!("A target record cannot be read: {error}"),
@@ -861,7 +862,7 @@ impl Store {
                 continue;
             }
             let parsed = fsops::read_private(&path).and_then(|bytes| {
-                serde_json::from_slice(&bytes).map_err(|error| {
+                read_record(&bytes).map_err(|error| {
                     Issue::new(
                         ErrorCode::RecoveryRequired,
                         format!("A target record cannot be read: {error}"),
@@ -1426,7 +1427,90 @@ fn parse_journal(
         complete = index + 1;
         start = index + 1;
     }
+    for event in unfinished.values_mut() {
+        if let Some(record) = &mut event.record {
+            refresh_devices(record);
+        }
+    }
     Ok((unfinished, complete))
+}
+
+fn read_record(bytes: &[u8]) -> Result<Record, serde_json::Error> {
+    let mut record = serde_json::from_slice(bytes)?;
+    refresh_devices(&mut record);
+    Ok(record)
+}
+
+/// Replace every saved device number by the number the same disk has now.
+///
+/// macOS and Linux number disks in the order they appear, so a number saved
+/// before a restart may belong to another disk, or to none, afterwards. A disk
+/// is recognised by folders in the record that are still the same object at the
+/// same path. When folders disagree the saved number stays, and the ordinary
+/// identity checks then refuse as before.
+fn refresh_devices(record: &mut Record) {
+    let mut today = std::collections::BTreeMap::new();
+    let files = record.files.iter();
+    let chains = files
+        .flat_map(|file| [&file.parents, &file.displacement_parents])
+        .chain(
+            record
+                .opaque
+                .iter()
+                .flat_map(|item| [&item.parents, &item.backup_parents]),
+        );
+    let mut seen = std::collections::HashSet::new();
+    for chain in chains {
+        let Some(folder) = chain.last().filter(|last| seen.insert(last.path.clone())) else {
+            continue;
+        };
+        let Ok(live) = fsops::capture_directory_chain(Path::new(&folder.path)) else {
+            continue;
+        };
+        for (saved, live) in chain.iter().zip(&live) {
+            if saved.path == live.path && saved.inode == live.inode {
+                today
+                    .entry(saved.device)
+                    .and_modify(|known| {
+                        if *known != Some(live.device) {
+                            *known = None;
+                        }
+                    })
+                    .or_insert(Some(live.device));
+            }
+        }
+    }
+    let current = |device: u64| today.get(&device).copied().flatten().unwrap_or(device);
+    let refresh = |identity: &mut serde_json::Value| {
+        if let Some(device) = identity.get("device").and_then(serde_json::Value::as_u64) {
+            identity["device"] = current(device).into();
+        }
+    };
+    let refresh_chain = |chain: &mut Vec<fsops::DirectoryIdentity>| {
+        for folder in chain {
+            folder.device = current(folder.device);
+        }
+    };
+    for file in &mut record.files {
+        refresh_chain(&mut file.parents);
+        refresh_chain(&mut file.displacement_parents);
+        for identity in [
+            &mut file.after_identity,
+            &mut file.rollback_identity,
+            &mut file.before_identity,
+            &mut file.stage_identity,
+            &mut file.restore_stage_identity,
+            &mut file.backup_identity,
+            &mut file.rollback_backup_identity,
+        ] {
+            identity.iter_mut().for_each(refresh);
+        }
+    }
+    for item in &mut record.opaque {
+        refresh_chain(&mut item.parents);
+        refresh_chain(&mut item.backup_parents);
+        refresh(&mut item.identity);
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -2380,6 +2464,45 @@ mod journal_tests {
         let (unfinished, complete) = parse_journal(text.as_bytes()).unwrap();
         assert_eq!(complete, good.len());
         assert!(unfinished.contains_key("m1"));
+    }
+
+    #[test]
+    fn a_disk_number_is_only_replaced_when_the_folders_agree() {
+        let temp = super::super::execute::test_tempdir();
+        let live = fsops::capture_directory_chain(temp.path()).unwrap();
+        let saved = |devices: &[u64]| {
+            let mut chain = live.clone();
+            for (folder, device) in chain.iter_mut().zip(devices.iter().cycle()) {
+                folder.device = *device;
+            }
+            Record {
+                files: vec![FileRecord {
+                    before_identity: Some(serde_json::json!({ "device": 7, "inode": 1 })),
+                    parents: chain,
+                    ..FileRecord::default()
+                }],
+                ..Record::default()
+            }
+        };
+        let last = live.last().unwrap().device;
+
+        let mut record = saved(&[7]);
+        // Every folder said 7, so 7 is a disk only if they are all on one.
+        let one_disk = live.iter().all(|folder| folder.device == last);
+        refresh_devices(&mut record);
+        let device = record.files[0].before_identity.as_ref().unwrap()["device"].clone();
+        assert_eq!(device, if one_disk { last } else { 7 });
+
+        // A folder that is another object now says nothing about its disk.
+        let mut record = saved(&[7]);
+        for folder in &mut record.files[0].parents {
+            folder.inode += 1;
+        }
+        refresh_devices(&mut record);
+        assert_eq!(
+            record.files[0].before_identity.as_ref().unwrap()["device"],
+            7
+        );
     }
 
     #[test]
