@@ -7,7 +7,10 @@
 //! without ever storing the user's key. Baseline copies are kept read-only
 //! under the private state directory.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+#[cfg(not(windows))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -643,7 +646,10 @@ impl Store {
                 let name = backup.file_name().and_then(|n| n.to_str());
                 name.is_some_and(|name| name.strip_prefix("official-").is_some_and(valid_id))
                     && item.backup_parents.last().is_some_and(|last| {
-                        Path::new(&last.path) == backup.parent().unwrap_or(Path::new(""))
+                        fsops::same_path(
+                            Path::new(&last.path),
+                            backup.parent().unwrap_or(Path::new("")),
+                        )
                     })
                     && backup_components_valid(
                         &self.backups_dir(),
@@ -693,7 +699,7 @@ impl Store {
             || file
                 .displacement_parents
                 .last()
-                .is_none_or(|last| Path::new(&last.path) != directory)
+                .is_none_or(|last| !fsops::same_path(Path::new(&last.path), directory))
         {
             return Err(recovery());
         }
@@ -782,6 +788,11 @@ impl Store {
             super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
             fsops::ensure_private_dirs(&directory)?;
             fsops::protect_directory(&directory);
+            // Windows cannot chmod an existing directory. Prove that every
+            // state directory is owner-only before a record or journal byte is
+            // written; an inherited ACL is refused, never widened or relaxed.
+            #[cfg(windows)]
+            fsops::verify_private_directory(&directory)?;
         }
         Ok(())
     }
@@ -878,9 +889,16 @@ impl Store {
     /// truncated or repaired here; CLI recovery keeps its own path.
     pub fn pending_target_keys(&self) -> Result<std::collections::BTreeSet<String>, Issue> {
         let path = self.journal_path();
+        #[cfg(not(windows))]
         let Some(bytes) = fsops::read_optional(&path)? else {
             return Ok(std::collections::BTreeSet::new());
         };
+        #[cfg(windows)]
+        let Some(mut journal) = fsops::PrivateJournal::open_existing(&path, false)? else {
+            return Ok(std::collections::BTreeSet::new());
+        };
+        #[cfg(windows)]
+        let (bytes, _) = journal.read()?;
         let (unfinished, complete) = parse_journal(&bytes).map_err(|()| {
             Issue::new(
                 ErrorCode::RecoveryRequired,
@@ -975,13 +993,15 @@ impl Store {
     }
 
     fn archive_record(&self, undo: &Record) -> Result<(), Issue> {
-        let active = self.load_record(&undo.target_key)?.ok_or_else(recovery)?;
-        if !Self::matches_undo_source(undo, &active) {
-            return Err(recovery());
-        }
         fsops::archive_noclobber(
             &self.record_path(&undo.target_key),
             &self.undo_archive_path(undo),
+            |bytes| {
+                let active: Record = serde_json::from_slice(bytes).map_err(|_| recovery())?;
+                Self::matches_undo_source(undo, &active)
+                    .then_some(())
+                    .ok_or_else(recovery)
+            },
         )
     }
 
@@ -1113,28 +1133,31 @@ impl Store {
     }
 
     fn append_journal(&self, line: &JournalLine) -> Result<(), Issue> {
-        let mut bytes = serde_json::to_vec(line)
-            .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
-        bytes.push(b'\n');
-        super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &self.journal_path())?;
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
+        let bytes = journal_bytes(line)?;
+        #[cfg(windows)]
+        return fsops::PrivateJournal::open_or_create(&self.journal_path())?.append(&bytes);
+        #[cfg(not(windows))]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &self.journal_path())?;
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = options
+                .open(self.journal_path())
+                .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+            file.write_all(&bytes)
+                .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+            file.sync_all()
+                .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+            fsops::sync_directory(&self.root)
         }
-        let mut file = options
-            .open(self.journal_path())
-            .map_err(|error| Issue::io(&self.journal_path(), &error))?;
-        file.write_all(&bytes)
-            .map_err(|error| Issue::io(&self.journal_path(), &error))?;
-        file.sync_all()
-            .map_err(|error| Issue::io(&self.journal_path(), &error))?;
-        fsops::sync_directory(&self.root)?;
-        Ok(())
     }
 
+    #[cfg(not(windows))]
     fn discard_journal_tail(&self, bytes: &[u8], complete: usize) -> Result<(), Issue> {
         fsops::replace_locked_state(
             &self.journal_path(),
@@ -1171,9 +1194,16 @@ impl Store {
         resolve: impl Fn(&Record) -> Result<TargetContext, Issue>,
     ) -> Result<RecoverReport, Issue> {
         let path = self.journal_path();
+        #[cfg(not(windows))]
         let Some(bytes) = fsops::read_optional(&path)? else {
             return Ok(RecoverReport::default());
         };
+        #[cfg(windows)]
+        let Some(mut journal) = fsops::PrivateJournal::open_existing(&path, true)? else {
+            return Ok(RecoverReport::default());
+        };
+        #[cfg(windows)]
+        let (bytes, version) = journal.read()?;
         let (unfinished, complete) = parse_journal(&bytes).map_err(|()| {
             Issue::new(
                 ErrorCode::RecoveryRequired,
@@ -1188,7 +1218,10 @@ impl Store {
             // those bytes so later appends start on a record boundary. A
             // complete but ambiguous entry is never rewritten: it is reported
             // per target below.
+            #[cfg(not(windows))]
             self.discard_journal_tail(&bytes, complete)?;
+            #[cfg(windows)]
+            journal.discard_tail(version, complete)?;
         }
         let mut report = RecoverReport::default();
         for (mutation_id, event) in unfinished {
@@ -1249,11 +1282,17 @@ impl Store {
                 self.try_finalize(&record, credential.as_deref())
             })();
             match outcome {
-                Ok(true) => {
-                    self.journal_commit(&mutation_id, &event.target_key)?;
-                }
-                Ok(false) => {
-                    self.journal_abort(&mutation_id, &event.target_key)?;
+                Ok(committed) => {
+                    let line = JournalLine {
+                        mutation_id,
+                        target_key: event.target_key,
+                        phase: if committed { "commit" } else { "abort" }.to_owned(),
+                        record: None,
+                    };
+                    #[cfg(not(windows))]
+                    self.append_journal(&line)?;
+                    #[cfg(windows)]
+                    journal.append(&journal_bytes(&line)?)?;
                 }
                 Err(issue) => {
                     report
@@ -1350,6 +1389,13 @@ impl Store {
         rollback_record(record, credential)?;
         Ok(false)
     }
+}
+
+fn journal_bytes(line: &JournalLine) -> Result<Vec<u8>, Issue> {
+    let mut bytes = serde_json::to_vec(line)
+        .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 /// Parse complete journal lines. Returns the unfinished mutations and the
@@ -2224,6 +2270,30 @@ mod tests {
 #[cfg(test)]
 mod journal_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_recovery_preserves_the_journal_object_when_discarding_a_torn_tail() {
+        let dir = crate::setup::execute::test_tempdir();
+        let store = Store::new(&dir.path().join("state"));
+        assert!(store.pending_target_keys().unwrap().is_empty());
+        assert!(!store.root.exists());
+        store.ensure_dirs().unwrap();
+        let path = store.journal_path();
+        let complete = commit("m1", "codex@native");
+        let torn = format!("{complete}{{");
+        fsops::write_private_bytes(&path, torn.as_bytes()).unwrap();
+        let before = fsops::identity(&path).unwrap();
+        assert_eq!(
+            store.pending_target_keys().unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+        assert_eq!(fs::read(&path).unwrap(), torn.as_bytes());
+        assert!(store.recover_all(|_| unreachable!()).unwrap().is_empty());
+        let after = fsops::identity(&path).unwrap();
+        assert_eq!((before.device, before.inode), (after.device, after.inode));
+        assert_eq!(fs::read(&path).unwrap(), complete.as_bytes());
+    }
 
     fn record(mutation: &str, target: &str) -> Record {
         Record {
@@ -3405,7 +3475,7 @@ mod validation_tests {
     /// On a platform without the pinned-parent primitives, rollback must refuse
     /// before touching anything: a structured fail-closed error, the target
     /// bytes unchanged, and no displacement or restore sibling created.
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     #[test]
     fn rollback_refuses_before_modifying_files_on_an_unsupported_platform() {
         let temp = test_tempdir();
@@ -3777,5 +3847,32 @@ mod validation_tests {
 
         std::fs::write(&config, b"later user edit").unwrap();
         assert!(!client_files_terminal(&record, Some(auth.as_path())).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn state_directories_are_created_private_and_inherited_ones_are_refused() {
+        let temp = test_tempdir();
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", temp.path(), &state, Platform::Windows);
+        let store = Store::for_context(&context);
+        store.ensure_dirs().unwrap();
+        for directory in [
+            state.clone(),
+            state.join("targets"),
+            state.join("backups"),
+            state.join("history"),
+            state.join("locks"),
+        ] {
+            fsops::verify_private_directory(&directory).unwrap();
+        }
+
+        let inherited = temp.path().join("inherited-state");
+        std::fs::create_dir(&inherited).unwrap();
+        let code = Store::new(&inherited).ensure_dirs().unwrap_err().code;
+        assert!(matches!(
+            code,
+            ErrorCode::UnsafePath | ErrorCode::PermissionDenied
+        ));
     }
 }

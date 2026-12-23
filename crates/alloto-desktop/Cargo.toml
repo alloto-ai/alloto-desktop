@@ -55,6 +55,18 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSPa
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+[target.'cfg(windows)'.dependencies]
+# The current-user LocalAppData known folder and the reparse-point flags used
+# by the durable preferences store. The same locked version is already used by
+# alloto-core and alloto-credentials.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
+
 [dev-dependencies]
 # The ordinary UI tests need the literal loopback model endpoint. Enabling the
 # feature here applies only to test/example targets; production builds keep the
@@ -67,7 +79,10 @@ alloto-core = { workspace = true, features = ["test-endpoint"] }
 # enables this feature. When it is enabled, the zero-argument installed launch
 # reads only the port in ALLOTO_TEST_ENDPOINT_PORT plus the four GitHub-hosted
 # macOS ARM64 runner markers. A valid hosted port uses literal loopback; all
-# other inputs stay Disabled. Neither route attaches a persistent store.
+# other inputs stay Disabled. A separate explicit `--manual-synthetic-home R`
+# argument runs the same ordinary window on a person's Mac against one validated
+# synthetic root and the fixed 127.0.0.1:47654 loopback fixture. Neither route
+# attaches a persistent store.
 test-endpoint = ["alloto-core/test-endpoint"]
 
 # Explicit opt-in for the hosted macOS updater acceptance observer. This is a

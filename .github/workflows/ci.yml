@@ -1,20 +1,21 @@
 # Pull-request and MergeSpan queue-candidate CI.
 #
 # Hosted macOS runners are the scarce resource (five at a time for the whole
-# organization), so they only run where a merge is decided:
+# organization), so the merge-blocking matrix runs on the Intel image:
 #
 #   * product code: Linux and three Windows jobs on the pull request; the same
-#     plus four macOS jobs on the queue candidate;
+#     plus two macOS jobs on the queue candidate;
 #   * only scripts, packaging or other workflows (the exact list is in
 #     `changes`): Linux jobs only, on both;
-#   * scheduled and manual runs: always everything.
+#   * the daily scheduled run always runs everything, including the two
+#     non-required ARM coverage lanes; a manual run runs the required matrix.
 #
 # Three statuses matter:
 #   * `ci-gate`   is the fail-closed aggregate. It works out from the event and
 #                 the resolved scope which jobs must have succeeded and which
-#                 must have been skipped, and fails on anything else. The five
-#                 images with a working desktop must also have uploaded a
-#                 validated screenshot.
+#                 must have been skipped, and fails on anything else. The three
+#                 required images with a working desktop must also have uploaded
+#                 a validated screenshot.
 #   * `ci`        is required by main's ruleset on the pull request. It mirrors
 #                 `ci-gate`.
 #   * `ci-full`   is required by the MergeSpan queue (.github/mergespan.toml). It
@@ -31,9 +32,14 @@
 #     embedded OS-minimum check of the actual executable, and (except on
 #     macos-26-intel and windows-11-arm) a real-window screenshot that the PNG
 #     validator accepts before it is uploaded.
-#   * `screenshots-macos-15` also runs the headless UI harness and the 25
-#     config-write cases (the Round 5 isolation standard). `ci-gate` requires
-#     both outcomes by name, so dropping them from the call fails the gate.
+#   * `screenshots-macos-15-intel` is the required macOS lane. It also runs the
+#     headless UI harness and the 25 config-write cases (the Round 5 isolation
+#     standard). `ci-gate` requires both outcomes by name, so dropping them from
+#     the call fails the gate.
+#   * `screenshots-macos-15` and `screenshots-xcode-27` remain real ARM lanes,
+#     but only for the daily scheduled run on main. Neither is in
+#     `ci-gate.needs`, so no pull request or MergeSpan candidate waits for, or
+#     claims, an ARM result.
 #   * `cli-setup-smoke` is an optional, manual-only diagnostic job. It runs the
 #     real compiled `alloto-desktop --features test-endpoint` setup CLI against
 #     the #74 loopback fixture on its own hosted macOS 15 ARM64 runner. It is
@@ -59,9 +65,11 @@ on:
     branches:
       - main
   schedule:
-    # Weekly full run, so a cold cache or a silently changed upstream dependency
-    # is exercised even when no code changed. Monday 03:41 UTC.
-    - cron: "41 3 * * 1"
+    # Daily run on main: a cold cache or a silently changed upstream dependency
+    # is exercised even when no code changed, and the two non-required ARM
+    # coverage lanes (macos-15, xcode-27) still get one real run a day.
+    # 03:41 UTC.
+    - cron: "41 3 * * *"
   workflow_dispatch:
     inputs:
       cli_setup_smoke:
@@ -74,8 +82,11 @@ on:
 permissions:
   contents: read
 
+# Keep scheduled runs in their own concurrency group. A manual dispatch on main
+# has no `event.created` and would otherwise share the scheduled group and
+# cancel the once-daily ARM lanes. Non-scheduled events keep the original group.
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event.created }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'schedule' && 'schedule' || github.event.created }}
   cancel-in-progress: true
 
 env:
@@ -256,26 +267,37 @@ jobs:
       - name: Check README client names against the code registry
         run: cargo test --locked -p alloto-core --test readme_clients
 
-  # Exactly one reusable call per required hosted image. Keeping them as seven
-  # explicitly named jobs (instead of one matrix) lets ci-gate require each job
-  # result and each non-empty artifact URL independently. Each call performs the
-  # full platform gate and the capture, so nothing builds twice in two separate
-  # jobs.
+  # Exactly one reusable call per hosted image. Keeping them as seven explicitly
+  # named jobs (instead of one matrix) lets ci-gate require each required job
+  # result and each required non-empty artifact URL independently. Each call
+  # performs the full platform gate and the capture, so nothing builds twice in
+  # two separate jobs.
   #
-  # The macOS images skip pull requests: a queue candidate always runs them
-  # before the merge.
+  # The five required macOS/Windows lanes run on every non-pull-request event
+  # (queue candidate, daily schedule, manual run) and skip pull requests. The two
+  # ARM lanes below are daily-only coverage and are not required.
+  #
+  # Daily-only non-required ARM64 lane. It is deliberately absent from
+  # `ci-gate.needs`, so its result can neither block nor satisfy a merge.
   screenshots-macos-15:
     name: screenshots (macos-15)
     needs: changes
-    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
+    if: >-
+      needs.changes.outputs.product == 'true' &&
+      github.event_name == 'schedule' &&
+      github.ref == 'refs/heads/main'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: macos-15
       native_platform_tests: true
-      macos_suites: true
 
+  # Required macOS lane. The headless UI harness and the 25 config-write cases
+  # (the Round 5 isolation standard) run here: their guards need only
+  # GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted, which this hosted
+  # Intel image provides, and the required screenshot already proves a real
+  # window on it. `ci-gate` requires both suite outcomes by name.
   screenshots-macos-15-intel:
     name: screenshots (macos-15-intel)
     needs: changes
@@ -286,6 +308,7 @@ jobs:
     with:
       os: macos-15-intel
       native_platform_tests: true
+      macos_suites: true
 
   screenshots-windows-2022:
     name: screenshots (windows-2022)
@@ -303,10 +326,14 @@ jobs:
   # which is why this label does not begin with `macos-`. Replace it with
   # `macos-27` once GitHub provides that label; the future D4 milestone uses the
   # same `xcode-27` label and is dependency-gated, so it is not created here.
+  # Daily-only non-required ARM64 lane, like `screenshots-macos-15`.
   screenshots-xcode-27:
     name: screenshots (xcode-27)
     needs: changes
-    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
+    if: >-
+      needs.changes.outputs.product == 'true' &&
+      github.event_name == 'schedule' &&
+      github.ref == 'refs/heads/main'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
@@ -1141,10 +1168,8 @@ jobs:
       - changes
       - actionlint
       - readme-parity
-      - screenshots-macos-15
       - screenshots-macos-15-intel
       - screenshots-windows-2022
-      - screenshots-xcode-27
       - screenshots-macos-26-intel
       - screenshots-windows-2025
       - screenshots-windows-11-arm
@@ -1168,12 +1193,10 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           README_SCOPE: ${{ needs.changes.outputs.readme }}
           PRODUCT_SCOPE: ${{ needs.changes.outputs.product }}
-          UI_HARNESS: ${{ needs.screenshots-macos-15.outputs.ui-harness }}
-          HOSTED_WRITES: ${{ needs.screenshots-macos-15.outputs.hosted-writes }}
-          MACOS_15_URL: ${{ needs.screenshots-macos-15.outputs.artifact-url }}
+          UI_HARNESS: ${{ needs.screenshots-macos-15-intel.outputs.ui-harness }}
+          HOSTED_WRITES: ${{ needs.screenshots-macos-15-intel.outputs.hosted-writes }}
           MACOS_15_INTEL_URL: ${{ needs.screenshots-macos-15-intel.outputs.artifact-url }}
           WINDOWS_2022_URL: ${{ needs.screenshots-windows-2022.outputs.artifact-url }}
-          XCODE_27_URL: ${{ needs.screenshots-xcode-27.outputs.artifact-url }}
           WINDOWS_2025_URL: ${{ needs.screenshots-windows-2025.outputs.artifact-url }}
         run: |
           set -euo pipefail
@@ -1183,10 +1206,8 @@ jobs:
             changes
             actionlint
             readme-parity
-            screenshots-macos-15
             screenshots-macos-15-intel
             screenshots-windows-2022
-            screenshots-xcode-27
             screenshots-macos-26-intel
             screenshots-windows-2025
             screenshots-windows-11-arm
@@ -1258,7 +1279,7 @@ jobs:
           {
             echo "### Desktop matrix"
             echo ""
-            echo "Event \`$EVENT_NAME\`, product change: $PRODUCT_SCOPE. macOS images run on queue candidates, scheduled and manual runs."
+            echo "Event \`$EVENT_NAME\`, product change: $PRODUCT_SCOPE. The required Intel macOS lane and the Windows lanes run on queue candidates, scheduled and manual runs; macos-15 and xcode-27 are daily-only lanes and are not checked here."
             echo ""
             echo "| Hosted image | Platform checks | Screenshot |"
             echo "| --- | --- | --- |"
@@ -1289,25 +1310,23 @@ jobs:
             echo "| $image | $result | $cell |" >>"$summary"
           }
 
-          check_desktop macos-15 "$macos_expected" "$MACOS_15_URL"
           check_desktop macos-15-intel "$macos_expected" "$MACOS_15_INTEL_URL"
-          check_desktop xcode-27 "$macos_expected" "$XCODE_27_URL"
           check_desktop macos-26-intel "$macos_expected"
           check_desktop windows-2022 "$windows_expected" "$WINDOWS_2022_URL"
           check_desktop windows-2025 "$windows_expected" "$WINDOWS_2025_URL"
           check_desktop windows-11-arm "$windows_expected"
 
-          # Both suites run inside the macos-15 job. Require them by name, so the
-          # job cannot pass without them.
+          # Both suites run inside the required macos-15-intel job. Require them
+          # by name, so the job cannot pass without them.
           echo "ui-harness=${UI_HARNESS:-<empty>} hosted-writes=${HOSTED_WRITES:-<empty>}"
           if [ "$macos_expected" = "success" ]; then
             if [ "$UI_HARNESS" != "success" ] || [ "$HOSTED_WRITES" != "success" ]; then
-              echo "::error::macos-15 did not pass both the UI harness ('$UI_HARNESS') and the config-write cases ('$HOSTED_WRITES')"
+              echo "::error::macos-15-intel did not pass both the UI harness ('$UI_HARNESS') and the config-write cases ('$HOSTED_WRITES')"
               exit 1
             fi
             {
               echo ""
-              echo "The headless UI harness and the 25 config-write cases passed on macos-15."
+              echo "The headless UI harness and the 25 config-write cases passed on macos-15-intel."
             } >>"$summary"
           fi
 

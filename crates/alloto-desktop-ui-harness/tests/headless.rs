@@ -103,6 +103,10 @@ impl UpdateBackend for HeadlessUpdateBackend {
         UpdateAvailability::Supported
     }
 
+    fn automatic_checks_supported(&self) -> bool {
+        true
+    }
+
     fn check(&self) -> Result<UpdateCheck, Issue> {
         self.check_calls.fetch_add(1, Ordering::SeqCst);
         Ok(UpdateCheck::Available(AvailableUpdate {

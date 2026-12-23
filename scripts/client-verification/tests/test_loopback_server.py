@@ -5,8 +5,11 @@ import http.client
 import inspect
 import io
 import json
+import os
 import socket
+import stat
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -109,6 +112,24 @@ class LoopbackBindingTests(unittest.TestCase):
         host, _ = server.server_address
         self.assertEqual(host, "127.0.0.1")
         self.assertEqual(server.server_name, "127.0.0.1")
+
+    def test_a_caller_may_pin_one_nonzero_literal_loopback_port(self) -> None:
+        # The manual window lane needs the app's fixed endpoint to match. The
+        # host is still the literal loopback address and the command line still
+        # exposes no port override.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+            holder.bind(("127.0.0.1", 0))
+            pinned = holder.getsockname()[1]
+        server = loopback.LoopbackServer(pinned)
+        server.start()
+        self.addCleanup(server.stop)
+        self.assertEqual(server.server_address, ("127.0.0.1", pinned))
+        self.assertEqual(server.origin, f"http://127.0.0.1:{pinned}")
+
+    def test_refuses_unusable_port_values(self) -> None:
+        for value in (-1, 65536, "47654", True):
+            with self.assertRaises(ValueError):
+                loopback.LoopbackServer(value)
 
     def test_fixture_config_matches_the_fixed_local_values_and_adapter_bases(
         self,
@@ -465,10 +486,12 @@ class SafetyTests(unittest.TestCase):
 
     def test_binding_and_limits_are_fixed_constants(self) -> None:
         # The fixture address, key, model, output, limits, and timeout are
-        # constants. Only the loopback host and the ephemeral port exist in the
-        # runtime configuration; the constructor takes no host or port.
+        # constants. The constructor accepts only an optional literal loopback
+        # port (default ephemeral); no host is configurable.
         self.assertEqual(loopback.HOST, "127.0.0.1")
-        self.assertEqual(list(inspect.signature(loopback.LoopbackServer).parameters), [])
+        self.assertEqual(
+            list(inspect.signature(loopback.LoopbackServer).parameters), ["port"]
+        )
         self.assertGreater(loopback.MAX_HEADER_BYTES, 0)
         self.assertGreater(loopback.MAX_BODY_BYTES, 0)
         self.assertGreater(loopback.REQUEST_TIMEOUT_SECONDS, 0)
@@ -490,6 +513,82 @@ class SafetyTests(unittest.TestCase):
             "create_connection(",
         ):
             self.assertNotIn(forbidden, source, forbidden)
+
+
+class EvidencePublishingTests(unittest.TestCase):
+    def _server(self, path: Path) -> loopback.LoopbackServer:
+        server = loopback.LoopbackServer()
+        self.addCleanup(server.server_close)
+        server.publish_evidence_to(path)
+        return server
+
+    def _row(self) -> dict:
+        return {
+            "method": "GET",
+            "path": "/v1/models",
+            "authenticated": True,
+            "model": None,
+            "status": 200,
+            "rejected": None,
+        }
+
+    def test_publishes_private_evidence_and_keeps_the_replaced_name_regular(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            server = self._server(path)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [])
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            server.record(self._row())
+            rows = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["request_id"], 1)
+            self.assertFalse(path.is_symlink())
+
+    def test_windows_fallback_uses_a_unique_exclusive_pending_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            fixed_pending = path.with_suffix(".pending")
+            fixed_pending.write_text("pre-existing sentinel", encoding="utf-8")
+            with mock.patch.object(loopback, "HAS_O_NOFOLLOW", False):
+                server = self._server(path)
+                server.record(self._row())
+            self.assertEqual(
+                fixed_pending.read_text(encoding="utf-8"), "pre-existing sentinel"
+            )
+            rows = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["request_id"], 1)
+            self.assertEqual(
+                [item.name for item in Path(directory).iterdir() if ".pending." in item.name],
+                [],
+            )
+
+    @unittest.skipIf(os.name == "nt", "symlink creation needs a Windows privilege")
+    def test_windows_fallback_does_not_follow_a_final_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.write_text("target sentinel", encoding="utf-8")
+            path = Path(directory) / "evidence.json"
+            path.symlink_to(target)
+            with mock.patch.object(loopback, "HAS_O_NOFOLLOW", False):
+                server = self._server(path)
+                server.record(self._row())
+            self.assertEqual(target.read_text(encoding="utf-8"), "target sentinel")
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(len(json.loads(path.read_text(encoding="utf-8"))), 1)
+
+    @unittest.skipUnless(loopback.HAS_O_NOFOLLOW, "POSIX O_NOFOLLOW path only")
+    def test_posix_keeps_no_follow_for_the_fixed_pending_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.write_text("target sentinel", encoding="utf-8")
+            path = Path(directory) / "evidence.json"
+            path.with_suffix(".pending").symlink_to(target)
+            with self.assertRaises(OSError):
+                self._server(path)
+            self.assertEqual(target.read_text(encoding="utf-8"), "target sentinel")
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":

@@ -145,6 +145,7 @@ button_labels! {
     Clear => "Clear", "清除";
     ViewSteps => "View steps", "查看步骤";
     ChangeKey => "Change key", "更换密钥";
+    RemoveKey => "Remove saved key", "删除已保存的 Key";
     UseDemoToken => "Use demo token", "使用演示令牌";
     OpenCherryStudio => "Open Cherry Studio", "打开 Cherry Studio";
     RestartClaudeDesktop => "Restart Claude Desktop", "重启 Claude 桌面端";
@@ -528,6 +529,12 @@ impl Copy {
                     "Saving to the system credential. If the system asks you to allow access, complete that first. A save already underway may finish after closing the window. If the app exits before confirming the save, the result is unknown.",
                 )
                 .to_owned(),
+            KeyEntryStatus::Removing => self
+                .text(
+                    "正在删除系统凭据中保存的 Key。若系统提示确认，请先完成。",
+                    "Removing the saved key from the system credential. If the system asks you to confirm, complete that first.",
+                )
+                .to_owned(),
             KeyEntryStatus::Loaded => self
                 .text(
                     "已从系统凭据读取已保存的 Key，本次运行可以使用。",
@@ -578,6 +585,12 @@ impl Copy {
                     .text("Key 太长。", "The key is too long.")
                     .to_owned(),
             },
+            KeyEntryStatus::ManualFixtureOnly => self
+                .text(
+                    "此手动测试窗口仅接受公开的测试 Key。",
+                    "This manual test window accepts only its public fixture key.",
+                )
+                .to_owned(),
             KeyEntryStatus::Unsaved(error) => {
                 let reason = match error {
                     CredentialError::AccessDenied => self.text(
@@ -1281,9 +1294,9 @@ impl Copy {
         self.text("在此设备上记住 API Key", "Remember API key on this device")
     }
 
-    /// Settings heading on native Windows. Credential Manager persists the key
-    /// for the current Windows account, but this build has no Windows
-    /// preference store, so there is no automatic remember choice to show.
+    /// Settings heading on native Windows when the preferences provider could
+    /// not be bound. Credential Manager still persists the key for the current
+    /// Windows account, so there is no automatic remember choice to show.
     pub fn settings_native_windows_heading(self) -> &'static str {
         self.text("Windows API Key 存储", "Windows API key storage")
     }
@@ -1305,6 +1318,22 @@ impl Copy {
 
     pub fn settings_key_present(self) -> &'static str {
         self.text("本次运行已使用 Key。", "Key in use for this run.")
+    }
+
+    /// Shown after an explicit Settings removal of the saved fixed item.
+    pub fn settings_key_removed(self) -> &'static str {
+        self.text(
+            "已删除系统凭据中保存的 Key；本次运行的副本也已清除。",
+            "The saved key was removed from the system credential, and this run's copy was cleared too.",
+        )
+    }
+
+    /// Shown when an explicit removal failed. The stored item may still exist.
+    pub fn settings_key_remove_failed(self) -> &'static str {
+        self.text(
+            "删除保存的 Key 失败；系统凭据中的项目可能仍然存在。",
+            "The saved key could not be removed; the system credential item may still exist.",
+        )
     }
 
     pub fn settings_key_missing(self) -> &'static str {

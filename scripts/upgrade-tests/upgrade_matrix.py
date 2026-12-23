@@ -24,7 +24,9 @@ differing pairs never make a whole pass. Until then a cell derives `pending`;
 the four post-upgrade-undo cells derive `blocked` only while a setup write gate
 is closed. The committed matrix records that gate open on main baseline #97, so
 those four cells are `pending` for their own evidence and #17, not gate-blocked.
-No Key pass is claimed for any historical probe.
+The only macOS Key pass is the independent hosted signed old/new isolated probe
+pair from run 51054669860 (old 0a8c74b -> new 7c39d64); no historical probe,
+#87 fixture, or #91 smoke is a Key pass.
 
 On macOS, a Key check passes only on signed old/new isolated probes that use
 the synthetic identifier `ai.alloto.desktop.keychain-test`, read the same
@@ -43,9 +45,10 @@ the setup write gate itself is verified open at main baseline #97
 core and desktop CLI `SETUP_WRITES_AVAILABLE` are true. Imported evidence still
 may not invent a passing check without that evidence. The
 per-macOS-architecture signing and notarization status is recorded outside the
-16 cells because the user
-macOS-signing environment and all its secrets are still outstanding; a
-transient #90 run is not Apple signing or notarization.
+16 cells. macOS x64 has one independent hosted Developer ID signature,
+notarization/staple, and Gatekeeper assessment pass from run 51054669860 at old
+0a8c74b -> new 7c39d64; macOS ARM64 stays blocked because no ARM64 signing
+result exists. A transient #90 run is not Apple signing or notarization.
 """
 
 from __future__ import annotations
@@ -105,11 +108,14 @@ KEYCHAIN_TEST_IDENTIFIER = "ai.alloto.desktop.keychain-test"
 KEY_PROBE_KIND = "signed-isolated-probes"
 KEY_PROBE_FIELDS = ("signed_old", "signed_new", "same_synthetic_item", "removal_absent")
 
-# Signing/notarization is tracked outside the 16 cells: the user macos-signing
-# environment and all of its secrets are still outstanding, so neither macOS
-# architecture may claim a signed or notarized package.
+# Signing/notarization is tracked outside the 16 cells. macOS x64 carries one
+# independent hosted Developer ID/notarization/Gatekeeper pass from run
+# 51054669860 at old 0a8c74b -> new 7c39d64; macOS ARM64 remains blocked because
+# no ARM64 signing result exists.
 SIGNING_TARGETS = ("macos-arm64", "macos-x64")
-VALID_SIGNING_STATUSES = {"blocked", "pending", "failed"}
+VALID_SIGNING_STATUSES = {"blocked", "pending", "failed", "passed"}
+SIGNING_GATEKEEPER_VALUES = {"assessments_enabled"}
+SIGNING_GATEKEEPER_ASSESSMENT_VALUES = {"notarized_developer_id"}
 
 # The setup write gate is a product flag, not matrix evidence. It is verified
 # open at main baseline #97, where both core and desktop CLI
@@ -587,13 +593,44 @@ def _validate_signing(root: dict[str, Any], errors: list[str]) -> None:
         if status and status not in VALID_SIGNING_STATUSES:
             errors.append(
                 f"{where}.status must be one of {sorted(VALID_SIGNING_STATUSES)}; "
-                "no macOS signing or notarization result is claimed"
+                "a passed signing status requires exact evidence, apple_signed=true, "
+                "notarized=true, Gatekeeper enabled, and a notarized assessment"
             )
-        if status in VALID_SIGNING_STATUSES:
+        if status in {"blocked", "pending", "failed"}:
             if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
                 errors.append(f"{where} needs a reason for status {status!r}")
-        if entry.get("apple_signed") is not False or entry.get("notarized") is not False:
-            errors.append(f"{where} must not claim Apple signing or notarization")
+            if entry.get("apple_signed") is not False or entry.get("notarized") is not False:
+                errors.append(
+                    f"{where} must not claim Apple signing or notarization without a passed status"
+                )
+            if "gatekeeper" in entry or "gatekeeper_assessment" in entry:
+                errors.append(
+                    f"{where}.gatekeeper fields are only valid for a passed signing status"
+                )
+            if "evidence" in entry:
+                errors.append(f"{where}.evidence is only valid for a passed signing status")
+        elif status == "passed":
+            if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+                errors.append(f"{where} needs a reason for status 'passed'")
+            if entry.get("apple_signed") is not True or entry.get("notarized") is not True:
+                errors.append(
+                    f"{where} passed requires apple_signed=true and notarized=true"
+                )
+            if entry.get("gatekeeper") not in SIGNING_GATEKEEPER_VALUES:
+                errors.append(
+                    f"{where}.gatekeeper must be one of {sorted(SIGNING_GATEKEEPER_VALUES)} "
+                    "for a passed signing status"
+                )
+            if entry.get("gatekeeper_assessment") not in SIGNING_GATEKEEPER_ASSESSMENT_VALUES:
+                errors.append(
+                    f"{where}.gatekeeper_assessment must be one of "
+                    f"{sorted(SIGNING_GATEKEEPER_ASSESSMENT_VALUES)} for a passed signing status"
+                )
+            evidence = entry.get("evidence")
+            if not isinstance(evidence, dict):
+                errors.append(f"{where} passed needs an evidence reference")
+            else:
+                _validate_evidence_ref(evidence, f"{where}.evidence", errors)
 
 
 def validate_matrix(matrix: Any) -> list[str]:
@@ -1103,7 +1140,7 @@ def render_markdown(
             f"- setup write gate: **open** at main baseline #{gate_baseline['pr']} "
             f"(`{gate_baseline['ref'][:7]}`); core and desktop CLI "
             "`SETUP_WRITES_AVAILABLE=true`, and this matrix does not change product code.",
-            "- a cell stays `pending` until every check passes and never becomes a whole pass from checks with different old/new pairs; a synthetic closed-gate fixture still exercises the blocked branch.",
+            "- a cell stays `pending` until every check passes; if all three pass with different old/new pairs it derives `blocked`, never a whole pass (synthetic closed-gate fixtures still exercise the gate-blocked branch).",
             "",
             "Evidence forms: `URL <https://github.com/.../actions/runs/<id>> @ <old>→<new>` or "
             "`local <relative path> @ <old>→<new>`; both carry exact source commits.",
@@ -1125,14 +1162,18 @@ def render_markdown(
             entry = signing.get(target["id"])
             if not isinstance(entry, dict):
                 continue
+            reason = str(entry.get("reason", ""))
+            evidence = _evidence_label(entry)
+            if evidence:
+                reason = f"{reason} ({evidence})"
             lines.append(
                 f"| {md_escape(target['label'])} | {md_escape(str(entry.get('status', 'pending')))} | "
-                f"{md_escape(str(entry.get('reason', '')))} |"
+                f"{md_escape(reason)} |"
             )
         lines.extend(
             [
                 "",
-                "- no Apple signing or notarization is claimed; a transient #90 run is not Apple signing or notarization.",
+                "- macOS x64 Developer ID signature, notarization/staple, and Gatekeeper `notarized_developer_id` assessment are claimed only from hosted 51054669860 (old `0a8c74b` → new `7c39d64`) as independent signing steps; macOS ARM64 remains blocked, a transient #90 run is not Apple signing or notarization, and no whole run, product, auto-update, recovery, or release is claimed.",
             ]
         )
 
@@ -1217,8 +1258,8 @@ def render_markdown(
             "- Windows NSIS execution is not attempted because it writes outside the isolated roots.",
             "- The four post-upgrade-undo cells remain `pending` (not passed): the setup write gate is verified open at main baseline #97, but #17 and per-check evidence are still outstanding.",
             "- A build, synthetic fixture (#87), or hosted smoke (#91) is not ordinary cross-version Key proof.",
-            "- No macOS or Windows Key pass is claimed for any historical probe; macOS re-authorization, re-entry, or refusal stays a manual non-pass.",
-            "- macOS signing/notarization is tracked outside the 16 cells; no Apple signing or notarization is claimed.",
+            "- The only macOS Key pass is the hosted signed old/new isolated probe pair from 51054669860 (old `0a8c74b` → new `7c39d64`); no historical probe, #87 fixture, or #91 smoke is a Key pass, Windows has no Key pass, and macOS re-authorization, re-entry, or refusal stays a manual non-pass.",
+            "- macOS signing/notarization is tracked outside the 16 cells; macOS x64 has an independent passed signing/notarization/Gatekeeper result from 51054669860, macOS ARM64 has none, and no whole run or product is claimed.",
             "",
         ]
     )

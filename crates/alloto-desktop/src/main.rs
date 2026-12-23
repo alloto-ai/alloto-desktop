@@ -125,12 +125,18 @@ struct ProbeOptions {
 enum Invocation {
     Run,
     Probe(ProbeOptions),
+    /// The manual acceptance window. Only a `test-endpoint` build compiles
+    /// this variant; every other build keeps rejecting the argument.
+    #[cfg(feature = "test-endpoint")]
+    Manual(PathBuf),
     Help,
 }
 
 fn parse_invocation(arguments: &[OsString]) -> Result<Invocation, String> {
     let mut probe = ProbeOptions::default();
     let mut saw_probe_argument = false;
+    #[cfg(feature = "test-endpoint")]
+    let mut manual_root: Option<PathBuf> = None;
     let mut index = 0;
 
     while index < arguments.len() {
@@ -139,6 +145,24 @@ fn parse_invocation(arguments: &[OsString]) -> Result<Invocation, String> {
             .ok_or_else(|| "argument must be valid Unicode".to_owned())?;
         match argument {
             "--help" | "-h" => return Ok(Invocation::Help),
+            "--manual-synthetic-home" => {
+                #[cfg(not(feature = "test-endpoint"))]
+                return Err(format!("unknown argument: {argument}"));
+                #[cfg(feature = "test-endpoint")]
+                {
+                    if manual_root.is_some() || saw_probe_argument {
+                        return Err(
+                            "--manual-synthetic-home cannot be combined with another launch argument"
+                                .to_owned(),
+                        );
+                    }
+                    index += 1;
+                    let path = arguments
+                        .get(index)
+                        .ok_or_else(|| "--manual-synthetic-home needs a path".to_owned())?;
+                    manual_root = Some(PathBuf::from(path.as_os_str()));
+                }
+            }
             "--probe" => saw_probe_argument = true,
             "--probe-ready-file" => {
                 index += 1;
@@ -167,6 +191,17 @@ fn parse_invocation(arguments: &[OsString]) -> Result<Invocation, String> {
         index += 1;
     }
 
+    #[cfg(feature = "test-endpoint")]
+    if let Some(path) = manual_root {
+        if saw_probe_argument {
+            return Err(
+                "--manual-synthetic-home cannot be combined with another launch argument"
+                    .to_owned(),
+            );
+        }
+        return Ok(Invocation::Manual(path));
+    }
+
     if saw_probe_argument {
         Ok(Invocation::Probe(probe))
     } else {
@@ -189,6 +224,15 @@ fn print_help() {
          --help                   Show this help.\n\
          \n\
          WSL2 inventory is unsupported_or_unverified in this install-only build."
+    );
+    #[cfg(feature = "test-endpoint")]
+    println!(
+        "\
+         \n\
+         --manual-synthetic-home R  Manual acceptance window against the exact validated synthetic root R;\n\
+         \x20                         reaches only the fixed 127.0.0.1:{} loopback fixture. Bad arguments or\n\
+         \x20                         environment exit before any inventory, key, preference, store, or network.",
+        alloto_desktop::ui::ordinary::MANUAL_WINDOW_PORT
     );
 }
 
@@ -264,7 +308,11 @@ fn open_probe_window(cx: &mut App, ready_file: Option<PathBuf>) {
     .detach_and_log_err(cx);
 }
 
-fn open_ordinary_window(cx: &mut App, ready: Option<UpdateReady>) {
+fn open_ordinary_window(
+    cx: &mut App,
+    ready: Option<UpdateReady>,
+    manual_session: Option<UiSession>,
+) {
     let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
     let window_options = WindowOptions {
         titlebar: Some(TitlebarOptions {
@@ -279,7 +327,10 @@ fn open_ordinary_window(cx: &mut App, ready: Option<UpdateReady>) {
         if let Some(ready) = ready {
             arm_update_ready(window, ready);
         }
-        cx.new(|_| ordinary_app())
+        cx.new(move |_| match manual_session {
+            Some(session) => AllotoApp::new(session),
+            None => ordinary_app(),
+        })
     })
     .detach_and_log_err(cx);
 }
@@ -477,13 +528,27 @@ fn main() {
         }
     };
 
-    let probe = match invocation {
+    let (probe, manual_session) = match invocation {
         Invocation::Help => {
             print_help();
             return;
         }
-        Invocation::Run => None,
-        Invocation::Probe(probe) => Some(probe),
+        Invocation::Run => (None, None),
+        Invocation::Probe(probe) => (Some(probe), None),
+        #[cfg(feature = "test-endpoint")]
+        Invocation::Manual(path) => {
+            // The shared root/environment proof runs before the GPUI app, any
+            // install inventory read, any key read, a preference or credential
+            // store, or a network request. A refusal exits; there is no
+            // fallback to the hosted or production launch.
+            match alloto_desktop::ui::ordinary::manual_window_session(&path) {
+                Ok(session) => (None, Some(session)),
+                Err(error) => {
+                    eprintln!("manual window launch refused: {:?}", error.code);
+                    std::process::exit(1);
+                }
+            }
+        }
     };
 
     let probe_mode = probe.is_some();
@@ -521,7 +586,7 @@ fn main() {
             if probe_mode {
                 open_probe_window(cx, ready_file);
             } else {
-                open_ordinary_window(cx, update_ready);
+                open_ordinary_window(cx, update_ready, manual_session);
             }
             cx.activate(true);
         });
@@ -632,5 +697,41 @@ mod tests {
             }
             _ => panic!("probe arguments must select the probe path"),
         }
+    }
+
+    #[test]
+    #[cfg(not(feature = "test-endpoint"))]
+    fn manual_home_argument_does_not_exist_in_a_production_build() {
+        // The default build keeps its unknown-argument path and never gains a
+        // manual or endpoint override.
+        assert!(
+            parse_invocation(&[
+                OsString::from("--manual-synthetic-home"),
+                OsString::from("/tmp/alloto-installed-smoke-Ab12cd"),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "test-endpoint")]
+    fn manual_home_argument_is_exclusive_and_requires_a_path() {
+        let path = std::path::PathBuf::from("/tmp/alloto-installed-smoke-Ab12cd");
+        match parse_invocation(&[
+            OsString::from("--manual-synthetic-home"),
+            path.clone().into_os_string(),
+        ]) {
+            Ok(Invocation::Manual(parsed)) => assert_eq!(parsed, path),
+            _ => panic!("the manual argument must select the manual launch"),
+        }
+        assert!(parse_invocation(&[OsString::from("--manual-synthetic-home")]).is_err());
+        assert!(
+            parse_invocation(&[
+                OsString::from("--manual-synthetic-home"),
+                path.into_os_string(),
+                OsString::from("--probe"),
+            ])
+            .is_err()
+        );
     }
 }

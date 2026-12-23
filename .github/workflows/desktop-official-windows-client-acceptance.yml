@@ -1,0 +1,364 @@
+# Manual, non-release acceptance for the two official Windows clients.
+#
+# Dispatch from `main` only. One dispatch runs both official clients as
+# independent hosted Windows jobs (`fail-fast: false`). The first supported
+# dispatch is `windows-2022` (x64). A separate, explicit `windows-11-arm`
+# dispatch may follow only after both x64 lanes pass; this matrix never adds
+# ARM64 automatically and never orders clients across dispatches.
+#
+# The lane proves, on a disposable GitHub-hosted runner:
+#   * the compiled `alloto-desktop --features test-endpoint` CLI (the only
+#     product write route) configures one client from a key on standard input
+#     and later undoes it;
+#   * the exact managed settings values (Claude Code) or top-level TOML plus
+#     opaque auth.json (Codex) are present;
+#   * the official native `.exe` (no `.cmd`/`.bat`/`node` wrapper) sends one
+#     authenticated request with the expected model to the #74 loopback fixture
+#     from a first process and from a fresh restarted process;
+#   * `undo` restores the exact original settings/TOML/auth bytes even when the
+#     client process failed;
+#   * the real runner profile is unchanged before and after the lane.
+#
+# Every install, client state, temp file, CLI and root lives under a private
+# `RUNNER_TEMP/alloto-installed-smoke-XXXXXX` root created by the adapter, which
+# also sets the protected owner-only DACLs on the three private directories and
+# the owned AppData children. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are unset.
+# The real hosted markers are read from the runner; no step forges them.
+#
+# It uses no secrets, no environment, no paid runner, `contents: read`, and no
+# artifact upload. It never uses a production client flag, production endpoint,
+# real credential, signing, release, or publication. The #74 fixture binds only
+# literal 127.0.0.1. This workflow is not referenced by ci.yml and does not
+# change the required merge gate.
+#
+# Actual compliance awaits the sibling Windows storage/executor in `main`. Until
+# it lands, the compiled CLI fails closed with its structured unsupported
+# result and no acceptance is claimed.
+
+name: desktop-official-windows-client-acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Hosted Windows image. Use windows-2022 (x64) first; windows-11-arm only after both x64 lanes pass.
+        required: true
+        type: choice
+        default: windows-2022
+        options:
+          - windows-2022
+          - windows-11-arm
+      reviewed_sha:
+        description: Independently reviewed lowercase 40- or 64-hex commit SHA (must equal the main dispatch SHA).
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}\target
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+concurrency:
+  group: desktop-official-windows-client-acceptance-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  official-client:
+    name: official-client-${{ matrix.client }} (${{ inputs.image }})
+    # A dispatch from any other ref is a skipped no-op, never a run.
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        client:
+          - claude-code
+          - codex
+    runs-on: ${{ inputs.image }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Guard exact workflow, repository, main dispatch, runner, and reviewed SHA
+        id: guard
+        shell: pwsh
+        env:
+          EXPECTED_IMAGE: ${{ inputs.image }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Fail([string]$message) { throw "FAIL: $message" }
+          if ($env:GITHUB_WORKFLOW -cne 'desktop-official-windows-client-acceptance') {
+            Fail "unexpected workflow name: $env:GITHUB_WORKFLOW"
+          }
+          if ($env:GITHUB_WORKFLOW_REF -cne 'alloto-ai/alloto-desktop/.github/workflows/desktop-official-windows-client-acceptance.yml@refs/heads/main') {
+            Fail "workflow ref is not the exact protected main workflow: $env:GITHUB_WORKFLOW_REF"
+          }
+          if ($env:GITHUB_REPOSITORY -cne 'alloto-ai/alloto-desktop') {
+            Fail "unexpected repository: $env:GITHUB_REPOSITORY"
+          }
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') {
+            Fail "this acceptance requires a manual workflow_dispatch: $env:GITHUB_EVENT_NAME"
+          }
+          if ($env:GITHUB_REF -cne 'refs/heads/main') {
+            Fail "this acceptance must be dispatched from main: $env:GITHUB_REF"
+          }
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            Fail "this acceptance requires the real GitHub-hosted runner markers"
+          }
+          if ($env:RUNNER_OS -cne 'Windows') {
+            Fail "this acceptance requires RUNNER_OS=Windows, got $env:RUNNER_OS"
+          }
+          if ($env:REVIEWED_SHA -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+            Fail "reviewed_sha must be a full lowercase 40- or 64-hex commit SHA"
+          }
+          if ($env:REVIEWED_SHA -cne $env:GITHUB_SHA) {
+            Fail "reviewed_sha must equal the main dispatch GITHUB_SHA"
+          }
+          if ($env:EXPECTED_IMAGE -ceq 'windows-11-arm') {
+            if ($env:RUNNER_ARCH -cne 'ARM64') { Fail "windows-11-arm requires RUNNER_ARCH=ARM64, got $env:RUNNER_ARCH" }
+            $arch = 'arm64'
+          } elseif ($env:EXPECTED_IMAGE -ceq 'windows-2022') {
+            if ($env:RUNNER_ARCH -cne 'X64') { Fail "windows-2022 requires RUNNER_ARCH=X64, got $env:RUNNER_ARCH" }
+            $arch = 'x64'
+          } else {
+            Fail "unsupported hosted Windows image: $env:EXPECTED_IMAGE"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "arch=$arch" -Encoding ascii
+          Write-Output "guard=passed workflow=$env:GITHUB_WORKFLOW ref=$env:GITHUB_WORKFLOW_REF sha=$env:REVIEWED_SHA arch=$env:RUNNER_ARCH image=$env:EXPECTED_IMAGE"
+
+      - name: Checkout the reviewed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out HEAD is the reviewed commit
+        shell: pwsh
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $head = (& git rev-parse --verify 'HEAD^{commit}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:REVIEWED_SHA) {
+            throw "FAIL: checked-out HEAD is not the reviewed SHA"
+          }
+          if ((& git status --porcelain)) {
+            throw "FAIL: the reviewed checkout is dirty"
+          }
+          Write-Output "verified HEAD=$env:REVIEWED_SHA"
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) { throw "rust-toolchain.toml has no pinned channel" }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$($match.Groups[1].Value)" -Encoding ascii
+
+      - name: Setup Rust (native rustup)
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) { throw "pinned Rust toolchain channel is empty" }
+          rustup toolchain install $channel --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed for $channel" }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) { throw "pinned Rust toolchain $channel is not usable" }
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-official-windows-client
+          save-if: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run the inert Windows acceptance contract tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B -m unittest discover -s scripts/client-verification/tests -p 'test_windows_official_clients.py' -v
+          if ($LASTEXITCODE -ne 0) { throw "Windows acceptance contract tests failed" }
+          python -B -m py_compile scripts/client-verification/windows_official_clients.py
+          if ($LASTEXITCODE -ne 0) { throw "Windows acceptance adapter did not compile" }
+
+      - name: Hash the real runner profile before the lane
+        id: profile-before
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $hash = (python -B scripts/client-verification/windows_official_clients.py profile-hash --profile $env:USERPROFILE).Trim()
+          if ($LASTEXITCODE -ne 0 -or $hash -notmatch '^[0-9a-f]{64}$') {
+            throw "cannot snapshot the original hosted runner profile"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_WINDOWS_PROFILE_BEFORE=$hash" -Encoding ascii
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "hash=$hash" -Encoding ascii
+          Write-Output "original profile pre-hash: $hash"
+
+      - name: Build the test-endpoint CLI
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked -p alloto-desktop --features test-endpoint --bin alloto-desktop
+          if ($LASTEXITCODE -ne 0) { throw "test-endpoint CLI build failed" }
+          $binary = Join-Path $env:GITHUB_WORKSPACE 'target\debug\alloto-desktop.exe'
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+            throw "test-endpoint CLI is missing at the expected path"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_TEST_ENDPOINT_BINARY=$binary" -Encoding ascii
+          Write-Output "test-endpoint CLI built; compilation alone is not an acceptance result"
+
+      # Install exactly one latest official client from the public npm registry
+      # under a private runner-temp root. No package lifecycle hook runs, and no
+      # client is launched here. The genuine win32 platform executable is
+      # resolved by the adapter and its PE machine checked before use.
+      - name: Select and install the latest official win32 client
+        id: install
+        shell: pwsh
+        env:
+          CLIENT: ${{ matrix.client }}
+          ARCH: ${{ steps.guard.outputs.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          switch ($env:CLIENT) {
+            'claude-code' { $package = '@anthropic-ai/claude-code' }
+            'codex' { $package = '@openai/codex' }
+            default { throw "unsupported official client" }
+          }
+          $root = Join-Path $env:RUNNER_TEMP "alloto-official-windows-${{ github.run_id }}-$($env:CLIENT)"
+          if (Test-Path -LiteralPath $root) { throw "private install root already exists" }
+          $fixtureHome = Join-Path $root 'home'
+          $roaming = Join-Path $fixtureHome 'AppData\Roaming'
+          $local = Join-Path $fixtureHome 'AppData\Local'
+          $temp = Join-Path $root 'tmp'
+          $cache = Join-Path $root 'npm-cache'
+          $config = Join-Path $root 'npm-config'
+          $clients = Join-Path $root 'clients'
+          $null = New-Item -ItemType Directory -Force -Path $fixtureHome, $roaming, $local, $temp, $cache, $config, $clients
+          $userConfig = Join-Path $config 'user.npmrc'
+          $globalConfig = Join-Path $config 'global.npmrc'
+          $null = New-Item -ItemType File -Force -Path $userConfig, $globalConfig
+          $env:HOME = $fixtureHome
+          $env:USERPROFILE = $fixtureHome
+          $env:APPDATA = $roaming
+          $env:LOCALAPPDATA = $local
+          $env:TEMP = $temp
+          $env:TMP = $temp
+          $env:NPM_CONFIG_USERCONFIG = $userConfig
+          $env:NPM_CONFIG_GLOBALCONFIG = $globalConfig
+          $env:NPM_CONFIG_CACHE = $cache
+          $env:NPM_CONFIG_REGISTRY = 'https://registry.npmjs.org/'
+          $env:NPM_CONFIG_IGNORE_SCRIPTS = 'true'
+          $env:NPM_CONFIG_FUND = 'false'
+          $env:NPM_CONFIG_AUDIT = 'false'
+          $env:NPM_CONFIG_UPDATE_NOTIFIER = 'false'
+
+          $versionJson = & npm view --silent --json $package version
+          if ($LASTEXITCODE -ne 0) { throw "npm view version failed" }
+          $version = ($versionJson | ConvertFrom-Json).ToString()
+          $tarballJson = & npm view --silent --json $package dist.tarball
+          if ($LASTEXITCODE -ne 0) { throw "npm view tarball failed" }
+          $tarball = ($tarballJson | ConvertFrom-Json).ToString()
+          python -B scripts/client-verification/windows_official_clients.py registry-check `
+            --client $env:CLIENT --version $version --tarball $tarball
+          if ($LASTEXITCODE -ne 0) { throw "official registry metadata is not acceptable" }
+
+          & npm install --global --prefix $clients --include=optional --ignore-scripts `
+            --no-audit --no-fund --loglevel=error "$package@$version"
+          if ($LASTEXITCODE -ne 0) { throw "official client install failed" }
+          Remove-Item -LiteralPath (Join-Path $clients 'bin') -Recurse -Force -ErrorAction SilentlyContinue
+
+          $artifactJson = python -B scripts/client-verification/windows_official_clients.py verify-install `
+            --root $clients --client $env:CLIENT --version $version --arch $env:ARCH
+          if ($LASTEXITCODE -ne 0) { throw "official native artifact was not resolved" }
+          $artifact = $artifactJson | ConvertFrom-Json
+          $binary = $artifact.path
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "official native binary is missing" }
+          if (-not ($binary.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase))) {
+            throw "official client is not a native .exe"
+          }
+          if (-not ($binary.StartsWith($clients, [System.StringComparison]::OrdinalIgnoreCase))) {
+            throw "official client resolves outside the private clients root"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_OFFICIAL_VERSION=$version" -Encoding ascii
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_OFFICIAL_BINARY=$binary" -Encoding ascii
+          Write-Output "official $($env:CLIENT) $version native binary resolved without hooks"
+
+      - name: Configure, prove first and restarted processes, and Undo
+        id: accept
+        shell: pwsh
+        env:
+          CLIENT: ${{ matrix.client }}
+          ARCH: ${{ steps.guard.outputs.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $output = python -B scripts/client-verification/windows_official_clients.py accept `
+            --client $env:CLIENT `
+            --runner-temp $env:RUNNER_TEMP `
+            --alloto-binary $env:ALLOTO_TEST_ENDPOINT_BINARY `
+            --client-binary $env:ALLOTO_OFFICIAL_BINARY `
+            --version $env:ALLOTO_OFFICIAL_VERSION `
+            --arch $env:ARCH 2>&1
+          $code = $LASTEXITCODE
+          $output | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($code -ne 0) { throw "official-client acceptance failed with $code" }
+
+      - name: Verify the real hosted profile is unchanged
+        id: profile-after
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $before = $env:ALLOTO_WINDOWS_PROFILE_BEFORE
+          if ([string]::IsNullOrWhiteSpace($before)) {
+            throw "the profile pre-hash did not complete; cannot prove profile isolation"
+          }
+          $after = (python -B scripts/client-verification/windows_official_clients.py profile-hash --profile $env:USERPROFILE).Trim()
+          if ($LASTEXITCODE -ne 0 -or $after -notmatch '^[0-9a-f]{64}$') {
+            throw "cannot snapshot the hosted runner profile after the lane"
+          }
+          if ($after -cne $before) {
+            throw "the hosted runner profile changed during the lane (before=$before after=$after)"
+          }
+          $line = "- Real hosted profile (``.claude``, ``.codex``, ``AppData\Roaming\Claude*``, ``AppData\Local\AnthropicClaude``, ``AppData\Local\Alloto``): unchanged (sha256 ``$after``)."
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $line -Encoding utf8
+          Write-Output "hosted profile unchanged (sha256 $after)"
+
+      - name: Record capability limits and non-claims
+        if: always()
+        shell: pwsh
+        env:
+          CLIENT: ${{ matrix.client }}
+          IMAGE: ${{ inputs.image }}
+          PREPARE_OUTCOME: ${{ steps.profile-before.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          ACCEPT_OUTCOME: ${{ steps.accept.outcome }}
+          PROFILE_OUTCOME: ${{ steps.profile-after.outcome }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $lines = @("", "### Windows official-client acceptance capability record", "")
+          if ($env:PREPARE_OUTCOME -eq 'success' -and $env:BUILD_OUTCOME -eq 'success' -and $env:INSTALL_OUTCOME -eq 'success' -and $env:ACCEPT_OUTCOME -eq 'success' -and $env:PROFILE_OUTCOME -eq 'success') {
+            $lines += "Observed on this fresh hosted $($env:IMAGE) runner for $($env:CLIENT): the compiled test-endpoint CLI configured the client, the native official executable sent authenticated expected-model requests from a first and a fresh restarted process to the #74 loopback fixture, and Undo restored the exact original settings/TOML/auth bytes."
+          } else {
+            $lines += "No Windows official-client acceptance is claimed: prepare, build, install, configure/prove/undo, or the hosted-profile verification did not pass. Compilation or installation alone is never an acceptance result."
+          }
+          $lines += "Not claimed: production endpoint or traffic, real credentials, login, telemetry absence, updater behavior, signing, notarization, packaging, release, publication, upload, or Windows runtime behavior outside this synthetic loopback root."
+          $lines += "Both official clients run independently on $($env:IMAGE). windows-2022 (x64) is the first supported image; windows-11-arm is a separate explicit dispatch and is never added automatically, and x64 must pass both clients first."
+          $lines += "This workflow is manual, uses no secrets or environment, requests only contents: read, uploads nothing, and does not change the required merge gate."
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

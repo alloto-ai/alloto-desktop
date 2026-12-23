@@ -24,6 +24,12 @@ NEW_REF = "b" * 40
 HOSTED_50949185554_OLD = "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f"
 HOSTED_50949185554_NEW = "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
 HOSTED_50949185554_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554"
+HOSTED_50967979897_OLD = HOSTED_50949185554_OLD
+HOSTED_50967979897_NEW = "eaae0c646f69823c494c7d8e14dd7e35021ab563cd447b1608cefc5063cfd6e4"
+HOSTED_50967979897_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/50967979897"
+HOSTED_51054669860_OLD = HOSTED_50949185554_OLD
+HOSTED_51054669860_NEW = "7c39d64ab578eddb3adf7260afe9128d36a8ffb784b9d59a677e8b98da98c307"
+HOSTED_51054669860_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/51054669860"
 GATE_BASELINE_REF = "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0"
 CLOSED_GATE = {"post-upgrade-undo": {"gate": "setup-write-gate", "open": False}}
 
@@ -115,14 +121,14 @@ class MatrixValidationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.matrix = um._load_valid_matrix(um.DEFAULT_MATRIX)
 
-    def test_committed_matrix_is_valid_with_16_pending_and_no_gate_blocked_cells(self) -> None:
+    def test_committed_matrix_is_valid_with_15_pending_and_one_mixed_pair_blocked_cell(self) -> None:
         self.assertEqual(len(self.matrix["targets"]), 4)
         self.assertEqual(len(self.matrix["modes"]), 4)
         self.assertEqual(len(self.matrix["cells"]), 16)
         self.assertNotEqual(self.matrix["old"]["version"], self.matrix["new"]["version"])
         statuses = [cell["status"] for cell in self.matrix["cells"]]
-        self.assertEqual(statuses.count("pending"), 16)
-        self.assertEqual(statuses.count("blocked"), 0)
+        self.assertEqual(statuses.count("pending"), 15)
+        self.assertEqual(statuses.count("blocked"), 1)
         self.assertEqual(statuses.count("failed"), 0)
         self.assertEqual(statuses.count("passed"), 0)
         self.assertEqual(statuses.count("passed-reauth"), 0)
@@ -133,7 +139,13 @@ class MatrixValidationTests(unittest.TestCase):
                 self.assertIn(cell["checks"][check_id]["status"], um.VALID_CHECK_STATUSES)
             derived = um.derive_cell_status(cell["checks"], cell["mode"])
             self.assertEqual(cell["status"], derived)
-            self.assertEqual(cell["status"], "pending")
+            if (cell["target"], cell["mode"]) == ("macos-x64", "manual-overlay"):
+                self.assertEqual(cell["status"], "blocked")
+                self.assertIsNone(um.common_source_pair(cell["checks"]))
+                for check_id in um.CHECK_IDS:
+                    self.assertEqual(cell["checks"][check_id]["status"], "passed")
+            else:
+                self.assertEqual(cell["status"], "pending")
             if cell["mode"] == "post-upgrade-undo":
                 self.assertIn("主基线 #97", cell["reason"])
                 self.assertIn("SETUP_WRITES_AVAILABLE=true", cell["reason"])
@@ -174,14 +186,47 @@ class MatrixValidationTests(unittest.TestCase):
         self.assertIn("连接你的 Alloto 账号", settings["reason"])
         self.assertIn("71d56f7", settings["reason"])
         x64_manual = by_key[("macos-x64", "manual-overlay")]["checks"]["settings"]
-        self.assertEqual(x64_manual["status"], "blocked")
+        self.assertEqual(x64_manual["status"], "passed")
+        self.assertEqual(x64_manual["evidence"]["kind"], "hosted-actions")
+        self.assertEqual(x64_manual["evidence"]["run_url"], HOSTED_50967979897_URL)
+        self.assertEqual(x64_manual["evidence"]["source"]["old_ref"], HOSTED_50967979897_OLD)
+        self.assertEqual(x64_manual["evidence"]["source"]["new_ref"], HOSTED_50967979897_NEW)
+        self.assertIn("人工", x64_manual["reason"])
+        self.assertIn("OCR", x64_manual["reason"])
         self.assertIn("unproven", x64_manual["reason"])
+        x64_cell = by_key[("macos-x64", "manual-overlay")]
+        self.assertEqual(x64_cell["status"], "blocked")
+        self.assertIn("不同 exact pair", x64_cell["reason"])
+        self.assertIn("Key", x64_cell["reason"])
+        x64_key = x64_cell["checks"]["key"]
+        self.assertEqual(x64_key["status"], "passed")
+        self.assertEqual(x64_key["evidence"]["kind"], "hosted-actions")
+        self.assertEqual(x64_key["evidence"]["run_url"], HOSTED_51054669860_URL)
+        self.assertEqual(x64_key["evidence"]["source"]["old_ref"], HOSTED_51054669860_OLD)
+        self.assertEqual(x64_key["evidence"]["source"]["new_ref"], HOSTED_51054669860_NEW)
+        self.assertTrue(x64_key["old_item_present"])
+        self.assertTrue(x64_key["silent"])
+        self.assertEqual(x64_key["prompt"], "none")
+        self.assertFalse(x64_key["manual_prompt"])
+        self.assertFalse(x64_key["production_inputs"])
+        probe = x64_key["key_probe"]
+        self.assertEqual(probe["identifier"], "ai.alloto.desktop.keychain-test")
+        for field in um.KEY_PROBE_FIELDS:
+            self.assertIs(probe[field], True)
+        self.assertIn("静默", x64_key["reason"])
+        self.assertIn("absence verified", x64_key["reason"])
+        self.assertIn("51054669860", x64_key["reason"])
         for target in ("macos-arm64", "macos-x64"):
             manual = by_key[(target, "manual-overlay")]["checks"]["install-relaunch"]
             self.assertEqual(manual["status"], "passed")
-            self.assertEqual(manual["evidence"]["run_url"], HOSTED_50949185554_URL)
-            self.assertEqual(manual["evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
-            self.assertEqual(manual["evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
+            if target == "macos-arm64":
+                self.assertEqual(manual["evidence"]["run_url"], HOSTED_50949185554_URL)
+                self.assertEqual(manual["evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
+                self.assertEqual(manual["evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
+            else:
+                self.assertEqual(manual["evidence"]["run_url"], HOSTED_50967979897_URL)
+                self.assertEqual(manual["evidence"]["source"]["old_ref"], HOSTED_50967979897_OLD)
+                self.assertEqual(manual["evidence"]["source"]["new_ref"], HOSTED_50967979897_NEW)
             for mode in ("auto-update-restart", "interrupted-recovery"):
                 check = by_key[(target, mode)]["checks"]["install-relaunch"]
                 self.assertEqual(check["status"], "pending")
@@ -222,19 +267,38 @@ class MatrixValidationTests(unittest.TestCase):
                         cell["checks"][check_id]["status"], {"passed", "passed-reauth"}
                     )
         for cell in self.matrix["cells"]:
-            self.assertEqual(cell["checks"]["key"]["status"], "blocked")
+            if (cell["target"], cell["mode"]) == ("macos-x64", "manual-overlay"):
+                self.assertEqual(cell["checks"]["key"]["status"], "passed")
+            else:
+                self.assertEqual(cell["checks"]["key"]["status"], "blocked")
             self.assertNotEqual(cell["status"], "passed-reauth")
 
     def test_committed_matrix_records_macos_signing_status_without_extra_cells(self) -> None:
         self.assertEqual(len(self.matrix["cells"]), 16)
         signing = self.matrix["signing"]
         self.assertEqual(set(signing), {"macos-arm64", "macos-x64"})
-        for target in ("macos-arm64", "macos-x64"):
-            entry = signing[target]
-            self.assertEqual(entry["status"], "blocked")
-            self.assertIn("macos-signing", entry["reason"])
-            self.assertIn("#90", entry["reason"])
-            self.assertIn("签名", entry["reason"])
+        arm = signing["macos-arm64"]
+        self.assertEqual(arm["status"], "blocked")
+        self.assertIs(arm["apple_signed"], False)
+        self.assertIs(arm["notarized"], False)
+        self.assertIn("ARM64", arm["reason"])
+        self.assertIn("#90", arm["reason"])
+        self.assertIn("签名", arm["reason"])
+        x64 = signing["macos-x64"]
+        self.assertEqual(x64["status"], "passed")
+        self.assertIs(x64["apple_signed"], True)
+        self.assertIs(x64["notarized"], True)
+        self.assertEqual(x64["gatekeeper"], "assessments_enabled")
+        self.assertEqual(x64["gatekeeper_assessment"], "notarized_developer_id")
+        self.assertEqual(x64["evidence"]["kind"], "hosted-actions")
+        self.assertEqual(x64["evidence"]["run_url"], HOSTED_51054669860_URL)
+        self.assertEqual(x64["evidence"]["source"]["old_ref"], HOSTED_51054669860_OLD)
+        self.assertEqual(x64["evidence"]["source"]["new_ref"], HOSTED_51054669860_NEW)
+        self.assertIn("macos-signing", x64["reason"])
+        self.assertIn("Developer ID", x64["reason"])
+        self.assertIn("公证", x64["reason"])
+        self.assertIn("Gatekeeper", x64["reason"])
+        self.assertIn("failure", x64["reason"])
 
     def test_equal_versions_are_rejected(self) -> None:
         broken = copy.deepcopy(self.matrix)
@@ -460,11 +524,28 @@ class MatrixValidationTests(unittest.TestCase):
         self.assertTrue(any("unknown target id" in error for error in errors), errors)
         self.assertTrue(any("unknown mode id" in error for error in errors), errors)
 
-    def test_macos_signing_cannot_be_claimed_as_passed(self) -> None:
+    def test_macos_signing_pass_requires_explicit_evidence_and_proof(self) -> None:
         broken = copy.deepcopy(self.matrix)
         broken["signing"]["macos-arm64"]["status"] = "passed"
         errors = um.validate_matrix(broken)
-        self.assertTrue(any("matrix.signing[macos-arm64].status" in error for error in errors), errors)
+        self.assertTrue(
+            any("apple_signed=true and notarized=true" in error for error in errors), errors
+        )
+        self.assertTrue(any(".gatekeeper must be one of" in error for error in errors), errors)
+        self.assertTrue(
+            any(".gatekeeper_assessment must be one of" in error for error in errors), errors
+        )
+        self.assertTrue(any("needs an evidence reference" in error for error in errors), errors)
+
+        broken = copy.deepcopy(self.matrix)
+        broken["signing"]["macos-arm64"]["evidence"] = copy.deepcopy(
+            broken["signing"]["macos-x64"]["evidence"]
+        )
+        errors = um.validate_matrix(broken)
+        self.assertTrue(
+            any("evidence is only valid for a passed signing status" in error for error in errors),
+            errors,
+        )
 
     def test_macos_signing_requires_both_arches_with_reasons(self) -> None:
         broken = copy.deepcopy(self.matrix)
@@ -873,9 +954,11 @@ class RecordAndRenderTests(unittest.TestCase):
         self.assertIn("| install/relaunch |", markdown)
         self.assertIn("URL https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157", markdown)
 
-    def test_render_shows_16_pending_and_no_gate_blocked_cells(self) -> None:
+    def test_render_shows_15_pending_and_one_mixed_pair_blocked_cell(self) -> None:
         markdown = um.render_markdown(self.matrix, None)
-        self.assertIn("| **Whole cells** | 0 | 0 | 0 | 16 | 0 |", markdown)
+        self.assertIn("| **Whole cells** | 0 | 0 | 1 | 15 | 0 |", markdown)
+        self.assertIn("| Key | 1 | 0 | 15 | 0 | 0 |", markdown)
+        self.assertIn("51054669860", markdown)
         self.assertIn("main baseline #97 (`e1c2f25`)", markdown)
         self.assertIn("`SETUP_WRITES_AVAILABLE=true`", markdown)
         self.assertIn("macOS signing / notarization", markdown)

@@ -27,6 +27,17 @@
 //! instead of Production. Neither test launch attaches preferences or a
 //! credential store.
 //!
+//! The same compiled feature also accepts one explicit manual opt-in,
+//! `--manual-synthetic-home R`, for a person running the ordinary window on
+//! their own Mac. It requires `R` to be the exact canonical synthetic root that
+//! the environment already proves, uses the fixed literal `127.0.0.1:47654`
+//! endpoint with the private #74 fixture, and ignores the hosted markers and
+//! `ALLOTO_TEST_ENDPOINT_PORT` entirely. The window accepts only its compiled
+//! public fixture key; other clipboard input is not kept, sent, or stored.
+//! A bad argument or environment exits before any inventory, key,
+//! preference, credential-store, or network access; the zero-argument and
+//! production launches are unchanged.
+//!
 //! The production launch opens the setup handoff: a validated
 //! `configure_validated` or `undo` call routes the key-bound catalog and the
 //! validated native target set to the public
@@ -61,6 +72,8 @@ enum ModelRoute {
     Disabled,
     #[cfg(any(test, feature = "test-endpoint"))]
     Loopback(model_api::Endpoint),
+    #[cfg(feature = "test-endpoint")]
+    ManualLoopback(model_api::Endpoint),
 }
 
 /// The single read-only model request used by the ordinary launch.
@@ -88,13 +101,30 @@ impl ModelValidator {
         }
     }
 
+    #[cfg(feature = "test-endpoint")]
+    fn manual_loopback(endpoint: model_api::Endpoint) -> Self {
+        Self {
+            route: ModelRoute::ManualLoopback(endpoint),
+        }
+    }
+
     fn fetch(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        #[cfg(feature = "test-endpoint")]
+        if matches!(self.route, ModelRoute::ManualLoopback(_))
+            && key.expose() != MANUAL_WINDOW_FIXTURE_KEY
+        {
+            return Err(Issue::new(ErrorCode::InvalidKey));
+        }
         let key = model_api::ApiKey::parse(key.expose()).map_err(map_models_issue)?;
         let catalog = match &self.route {
             ModelRoute::Production => model_api::fetch_models(&key).map_err(map_models_issue),
             ModelRoute::Disabled => Err(not_wired()),
             #[cfg(any(test, feature = "test-endpoint"))]
             ModelRoute::Loopback(endpoint) => {
+                model_api::fetch_models_at(&key, endpoint).map_err(map_models_issue)
+            }
+            #[cfg(feature = "test-endpoint")]
+            ModelRoute::ManualLoopback(endpoint) => {
                 model_api::fetch_models_at(&key, endpoint).map_err(map_models_issue)
             }
         };
@@ -579,6 +609,25 @@ impl OrdinaryCore {
         })
     }
 
+    /// The fixed manual loopback route, with the same synthetic-root recheck
+    /// before each setup mutation as in the hosted lane.
+    #[cfg(feature = "test-endpoint")]
+    fn with_validated_hosted_manual_endpoint(
+        detection: Detection,
+        root: alloto_core::setup::hosted::HostedRoot,
+    ) -> Result<Self, Issue> {
+        let endpoint =
+            model_api::Endpoint::test_loopback(MANUAL_WINDOW_PORT).map_err(map_models_issue)?;
+        Ok(Self {
+            detection: Some(detection),
+            validator: Arc::new(ModelValidator::manual_loopback(endpoint)),
+            routes: Arc::new(PublicSetupRoutes),
+            inventory: None,
+            setup_writes_enabled: true,
+            hosted_root: Some(root),
+        })
+    }
+
     /// Fail-closed test build with no model route. It never falls back to
     /// Production, so an absent or malformed test port cannot perform
     /// production I/O.
@@ -963,6 +1012,29 @@ impl CoreApi for OrdinaryCore {
 #[cfg(feature = "test-endpoint")]
 pub const TEST_ENDPOINT_PORT_ENV: &str = "ALLOTO_TEST_ENDPOINT_PORT";
 
+/// The explicit opt-in argument for a manual, user-run acceptance window.
+///
+/// It is compiled only with the explicit desktop `test-endpoint` feature, so a
+/// production build has no such argument and its unknown-argument path is
+/// unchanged. The value is one synthetic root; it never names a port, a
+/// client directory, or a hosted marker.
+#[cfg(feature = "test-endpoint")]
+pub const MANUAL_HOME_ARG: &str = "--manual-synthetic-home";
+
+/// The one fixed literal loopback port the manual window may reach.
+///
+/// The private #74 fixture binds exactly this port on `127.0.0.1`; the manual
+/// launch accepts no port argument and never reads `ALLOTO_TEST_ENDPOINT_PORT`,
+/// so a manual run cannot choose another endpoint.
+#[cfg(feature = "test-endpoint")]
+pub const MANUAL_WINDOW_PORT: u16 = 47654;
+
+/// Public synthetic input for the manual window only, not a credential.
+/// Must match the manual loopback fixture and launcher contract test.
+#[cfg(feature = "test-endpoint")]
+pub(super) const MANUAL_WINDOW_FIXTURE_KEY: &str =
+    "alloto-public-manual-window-fixture-not-a-credential";
+
 /// Accept only a port. The host is the fixed literal `127.0.0.1`, so the whole
 /// input is a bare base-10 `u16`; a nonzero check is repeated by
 /// `Endpoint::test_loopback`.
@@ -1001,28 +1073,53 @@ enum TestEndpointLaunch {
     Closed,
 }
 
-/// The three host markers every hosted acceptance launch must present exactly.
-/// These are environment values, not proof that a native store is isolated.
+/// The two hosted runner markers every hosted acceptance launch must present
+/// exactly. The OS and architecture are checked separately because the ordinary
+/// window and the setup CLI accept different images.
 #[cfg(any(test, feature = "test-endpoint"))]
-fn hosted_markers_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
+fn hosted_runner_markers_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
     value("GITHUB_ACTIONS").as_deref() == Some("true")
         && value("RUNNER_ENVIRONMENT").as_deref() == Some("github-hosted")
-        && value("RUNNER_OS").as_deref() == Some("macOS")
 }
 
-/// The ordinary window accepts only the hosted macOS ARM64 image.
+/// The ordinary window accepts only the hosted macOS ARM64 image. The OS marker
+/// must agree with the compiled binary, so a Windows or Linux build cannot open
+/// the window route.
 #[cfg(any(test, feature = "test-endpoint"))]
 fn hosted_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
-    hosted_markers_from(&mut value) && value("RUNNER_ARCH").as_deref() == Some("ARM64")
+    hosted_runner_markers_from(&mut value)
+        && cfg!(target_os = "macos")
+        && value("RUNNER_OS").as_deref() == Some("macOS")
+        && value("RUNNER_ARCH").as_deref() == Some("ARM64")
 }
 
-/// The test-feature setup CLI also runs on the hosted macOS X64 image, which
-/// has no ordinary-window acceptance lane. The ordinary window above stays
-/// ARM64-only, and the architecture token must still be exact.
+/// The test-feature setup CLI also runs on the hosted macOS X64 image and on the
+/// native Windows X64/ARM64 images, which have no ordinary-window acceptance
+/// lane. The `RUNNER_OS` marker must agree with the compiled binary, and a
+/// Windows `RUNNER_ARCH` must match the native architecture. The ordinary
+/// window above stays macOS ARM64-only.
 #[cfg(any(test, feature = "test-endpoint"))]
 fn hosted_cli_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
-    hosted_markers_from(&mut value)
-        && matches!(value("RUNNER_ARCH").as_deref(), Some("ARM64" | "X64"))
+    if !hosted_runner_markers_from(&mut value) {
+        return false;
+    }
+    let arch = value("RUNNER_ARCH");
+    match value("RUNNER_OS").as_deref() {
+        Some("macOS") => {
+            cfg!(target_os = "macos") && matches!(arch.as_deref(), Some("ARM64" | "X64"))
+        }
+        Some("Windows") => {
+            if !cfg!(windows) {
+                return false;
+            }
+            match arch.as_deref() {
+                Some("X64") => cfg!(target_arch = "x86_64"),
+                Some("ARM64") => cfg!(target_arch = "aarch64"),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 #[cfg(feature = "test-endpoint")]
@@ -1098,6 +1195,28 @@ fn session_for_core(core: OrdinaryCore, language: Language) -> UiSession {
         .with_key_entry(Arc::new(super::credentials::SessionOnlyCredentials))
 }
 
+#[cfg(feature = "test-endpoint")]
+fn manual_session_for_core(core: OrdinaryCore, language: Language) -> UiSession {
+    UiSession::new(Box::new(core), language).with_manual_fixture_key_entry()
+}
+
+/// Build the manual acceptance window for one explicit synthetic root.
+///
+/// This is the only manual entry point. The shared Core proof of the exact
+/// canonical root and its environment runs before inventory. Nothing falls
+/// back to Production or the hosted marker launch. Key entry and transport
+/// both enforce the compiled public fixture key. A valid root keeps the
+/// ordinary GUI and setup paths: real install
+/// detection, the ordinary setup routes, the hosted-root recheck before every
+/// mutation, the session-only credential store, and no preference provider.
+#[cfg(feature = "test-endpoint")]
+pub fn manual_window_session(root: &std::path::Path) -> Result<UiSession, Issue> {
+    let root =
+        alloto_core::setup::hosted::HostedRoot::validate_at(root).map_err(map_setup_issue)?;
+    let core = OrdinaryCore::with_validated_hosted_manual_endpoint(current_detection(), root)?;
+    Ok(manual_session_for_core(core, detect_system_language()))
+}
+
 /// The test-only hosted fixture session. It exercises the closed/guarded launch
 /// shapes without a real validated root; it is never a shipped entry point.
 #[cfg(test)]
@@ -1129,10 +1248,12 @@ fn production_session(core: Box<dyn CoreApi>) -> UiSession {
 ///
 /// This zero-argument start is the only caller that binds the platform
 /// preferences store: on macOS it resolves the effective account's
-/// `Library/Application Support/Alloto/desktop/preferences`. The builders below
-/// are explicit test/acceptance entry points and never resolve that path; a
-/// caller that needs persisted values injects its own temporary store with
-/// [`UiSession::with_preferences`].
+/// `Library/Application Support/Alloto/desktop/preferences`; on Windows it
+/// resolves the current user's `LocalAppData\AllotoData\desktop\preferences`,
+/// outside the NSIS install root. The
+/// builders below are explicit test/acceptance entry points and never resolve
+/// that path; a caller that needs persisted values injects its own temporary
+/// store with [`UiSession::with_preferences`].
 ///
 /// An installed build compiled with the explicit `test-endpoint` feature instead
 /// reads only `ALLOTO_TEST_ENDPOINT_PORT` and the four hosted runner markers. A
@@ -2197,7 +2318,11 @@ mod tests {
                     .map(|(_, value)| value.clone())
             }
         };
-        assert!(hosted_acceptance_from(lookup(&complete)));
+        assert_eq!(
+            hosted_acceptance_from(lookup(&complete)),
+            cfg!(target_os = "macos"),
+            "the macOS ARM64 window marker must agree with the compiled OS"
+        );
         for index in 0..complete.len() {
             let mut missing = complete.to_vec();
             missing.remove(index);
@@ -2227,14 +2352,21 @@ mod tests {
     }
 
     #[test]
-    fn setup_cli_guard_accepts_hosted_macos_x64_and_arm64_exactly() {
+    fn setup_cli_guard_accepts_hosted_macos_and_windows_exactly() {
         // The setup CLI is the only lane that may run on the hosted macOS X64
-        // image. Every marker value is exact; no environment read can stand in
-        // for a marker, and the ordinary window keeps ARM64 only.
-        let complete = [
+        // image and on the native Windows X64/ARM64 images. Every marker value
+        // is exact; no environment read can stand in for a marker, and the
+        // ordinary window keeps macOS ARM64 only.
+        let macos = [
             ("GITHUB_ACTIONS", "true"),
             ("RUNNER_ENVIRONMENT", "github-hosted"),
             ("RUNNER_OS", "macOS"),
+            ("RUNNER_ARCH", "X64"),
+        ];
+        let windows = [
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "Windows"),
             ("RUNNER_ARCH", "X64"),
         ];
         let lookup = |values: &[(&str, &str)]| {
@@ -2250,47 +2382,76 @@ mod tests {
             }
         };
         for arch in ["ARM64", "X64"] {
-            let mut values = complete.to_vec();
+            let mut values = macos.to_vec();
             values[3].1 = arch;
-            assert!(
+            assert_eq!(
                 hosted_cli_acceptance_from(lookup(&values)),
-                "the setup CLI must accept hosted macOS {arch}"
+                cfg!(target_os = "macos"),
+                "hosted macOS {arch} is accepted only by a macOS binary"
             );
         }
-        for index in 0..complete.len() {
-            let mut missing = complete.to_vec();
-            missing.remove(index);
+        for arch in ["X64", "ARM64"] {
+            let mut values = windows.to_vec();
+            values[3].1 = arch;
+            let native = match arch {
+                "X64" => cfg!(target_arch = "x86_64"),
+                "ARM64" => cfg!(target_arch = "aarch64"),
+                _ => false,
+            };
+            assert_eq!(
+                hosted_cli_acceptance_from(lookup(&values)),
+                cfg!(windows) && native,
+                "hosted Windows {arch} needs the matching native Windows binary"
+            );
             assert!(
-                !hosted_cli_acceptance_from(lookup(&missing)),
-                "a missing {} must not be accepted by the setup CLI",
-                complete[index].0
+                !hosted_acceptance_from(lookup(&values)),
+                "the ordinary window must stay macOS-only"
             );
         }
-        for wrong in [
-            ("GITHUB_ACTIONS", "false"),
-            ("RUNNER_ENVIRONMENT", "self-hosted"),
-            ("RUNNER_OS", "macos"),
-        ] {
-            let mut values = complete.to_vec();
-            for entry in &mut values {
-                if entry.0 == wrong.0 {
-                    entry.1 = wrong.1;
-                }
+        for complete in [&macos, &windows] {
+            for index in 0..complete.len() {
+                let mut missing = complete.to_vec();
+                missing.remove(index);
+                assert!(
+                    !hosted_cli_acceptance_from(lookup(&missing)),
+                    "a missing {} must not be accepted by the setup CLI",
+                    complete[index].0
+                );
             }
+            for wrong in [
+                ("GITHUB_ACTIONS", "false"),
+                ("RUNNER_ENVIRONMENT", "self-hosted"),
+                ("RUNNER_OS", "macos"),
+            ] {
+                let mut values = complete.to_vec();
+                for entry in &mut values {
+                    if entry.0 == wrong.0 {
+                        entry.1 = wrong.1;
+                    }
+                }
+                assert!(
+                    !hosted_cli_acceptance_from(lookup(&values)),
+                    "{wrong:?} must not be accepted by the setup CLI"
+                );
+            }
+        }
+        for os in ["linux", "windows", "MacOS", "Windows ", ""] {
+            let mut values = windows.to_vec();
+            values[2].1 = os;
             assert!(
                 !hosted_cli_acceptance_from(lookup(&values)),
-                "{wrong:?} must not be accepted by the setup CLI"
+                "the setup CLI must not accept RUNNER_OS={os:?}"
             );
         }
-        for arch in ["x64", "amd64", "X86_64", "arm64", "", "X64 ", "M1"] {
-            let mut values = complete.to_vec();
+        for arch in ["x64", "amd64", "X86_64", "arm64", "ARM64 ", "", "ARM", "M1"] {
+            let mut values = windows.to_vec();
             values[3].1 = arch;
             assert!(
                 !hosted_cli_acceptance_from(lookup(&values)),
                 "the setup CLI must not accept RUNNER_ARCH={arch:?}"
             );
         }
-        let mut window = complete.to_vec();
+        let mut window = macos.to_vec();
         window[3].1 = "X64";
         assert!(
             !hosted_acceptance_from(lookup(&window)),
@@ -2382,7 +2543,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn forged_hosted_markers_with_a_valid_port_cannot_bind_default_stores() {
         use crate::ui::credentials::CredentialAvailability;
@@ -2417,5 +2578,64 @@ mod tests {
             session.key_entry_can_test(),
             "loopback Test remains available without persistence"
         );
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn manual_window_rejects_non_fixture_paste_without_retaining_a_draft() {
+        let mut session = manual_session_for_core(test_endpoint_core(None), Language::English);
+        let fixture = "alloto-public-manual-window-fixture-not-a-credential";
+        for wrong in ["not-the-fixture", &fixture[..fixture.len() - 1], " "] {
+            assert!(session.paste_key_text(wrong).is_err());
+            assert!(session.key_entry_mask().is_none());
+        }
+        assert!(session.paste_key_text(&format!("{fixture} ")).is_err());
+        assert!(session.key_entry_mask().is_none());
+        session
+            .paste_key_text(fixture)
+            .expect("exact fixture paste");
+        assert!(session.key_entry_can_test());
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn manual_window_cannot_test_or_activate_a_non_fixture_typed_draft() {
+        let mut session = manual_session_for_core(test_endpoint_core(None), Language::English);
+        session.append_key_text("alloto-public-");
+        session.append_key_text("not-the-fixture");
+        assert!(!session.key_entry_can_test());
+        assert!(session.begin_key_test().is_none());
+        assert!(!session.key_entry_can_save());
+        assert!(session.begin_key_save().is_none());
+        session.clear_key_draft();
+        assert!(session.key_entry_mask().is_none(), "no active key");
+
+        session.append_key_text("alloto-public-");
+        session.append_key_text("manual-window-fixture-not-a-credential");
+        assert!(session.key_entry_can_test(), "exact key can be typed");
+        assert!(session.key_entry_can_save());
+        assert!(session.begin_key_save().is_none(), "no durable storage job");
+        assert!(
+            session.key_entry_mask().is_some(),
+            "fixture is active this run"
+        );
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn manual_validator_refuses_a_non_fixture_key_before_any_request() {
+        let endpoint =
+            model_api::Endpoint::test_loopback(MANUAL_WINDOW_PORT).expect("loopback endpoint");
+        let validator = ModelValidator::manual_loopback(endpoint);
+        let padded = format!("{MANUAL_WINDOW_FIXTURE_KEY} ");
+        for candidate in ["fixture-bearer-token-not-a-credential", &padded, ""] {
+            // The gate runs before the transport, so this cannot make a
+            // request even though the loopback fixture is not running.
+            let error = match validator.fetch(&ApiKey::new(candidate)) {
+                Ok(_) => panic!("a non-fixture key must be refused"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code, ErrorCode::InvalidKey);
+        }
     }
 }

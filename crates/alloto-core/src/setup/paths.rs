@@ -57,6 +57,10 @@ pub struct TargetContext {
     /// Explicit client directories taken from the client's own environment
     /// variable, keyed by client id.
     pub(crate) dirs: BTreeMap<&'static str, PathBuf>,
+    /// Whether this context was built from an already validated hosted root.
+    /// A hosted context resolves every client and state path from the synthetic
+    /// home only and must never consult a native Known Folder.
+    pub(crate) hosted: bool,
 }
 
 impl TargetContext {
@@ -82,6 +86,37 @@ impl TargetContext {
             state_root,
             platform,
             dirs,
+            hosted: false,
+        })
+    }
+
+    /// Build a context for an explicit acceptance build from the already
+    /// validated hosted root. Every path comes from the synthetic home and the
+    /// rooted state directory; the process environment is not read again, so a
+    /// client-directory override cannot redirect a write and no native Known
+    /// Folder can stand in for the synthetic layout.
+    ///
+    /// A WSL scope is refused before any store, lock, journal, or recovery path
+    /// is resolved, so a pending `undo --all` record can never make the hosted
+    /// route touch a distribution interior. Native remains supported.
+    #[cfg(any(test, feature = "test-endpoint"))]
+    pub(crate) fn resolve_hosted(
+        target: &Target,
+        home: &Path,
+        state_root: PathBuf,
+        platform: Platform,
+    ) -> Result<Self, Issue> {
+        if matches!(target.scope, Scope::Wsl { .. }) {
+            return Err(unsupported_wsl());
+        }
+        Ok(Self {
+            client: target.client.clone(),
+            scope: target.scope.clone(),
+            home: home.to_path_buf(),
+            state_root,
+            platform,
+            dirs: BTreeMap::new(),
+            hosted: true,
         })
     }
 
@@ -114,11 +149,13 @@ impl TargetContext {
     }
 
     /// The roots a target may read and write. Explicit client-directory
-    /// overrides are roots because the client itself uses them.
+    /// overrides are roots because the client itself uses them. A hosted
+    /// context stays strictly inside its synthetic home and rooted state; it
+    /// never adds a native Windows app-data Known Folder.
     pub(crate) fn allowed_roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.home.clone(), self.state_root.clone()];
         roots.extend(self.dirs.values().cloned());
-        if self.scope == Scope::Native && self.platform == Platform::Windows {
+        if !self.hosted && self.scope == Scope::Native && self.platform == Platform::Windows {
             roots.extend([self.app_support(), self.local_app_data()]);
         }
         roots
@@ -212,6 +249,29 @@ pub fn state_root(home: &Path, platform: Platform) -> PathBuf {
                 .join("Alloto")
                 .join("desktop")
         }
+        Platform::Linux => home.join(".local").join("state").join("alloto-desktop"),
+    }
+}
+
+/// The Core state directory under a synthetic hosted home.
+///
+/// This is the pure, OS-API-free derivation used by the `test-endpoint`
+/// acceptance root. It deliberately never queries a Known Folder, so a hosted
+/// Windows process cannot resolve state outside the validated synthetic home
+/// even when `FOLDERID_LocalAppData` would name the real profile.
+#[cfg(any(test, feature = "test-endpoint"))]
+pub fn hosted_state_root(home: &Path, platform: Platform) -> PathBuf {
+    match platform {
+        Platform::MacOs => home
+            .join("Library")
+            .join("Application Support")
+            .join("Alloto")
+            .join("desktop"),
+        Platform::Windows => home
+            .join("AppData")
+            .join("Local")
+            .join("Alloto")
+            .join("desktop"),
         Platform::Linux => home.join(".local").join("state").join("alloto-desktop"),
     }
 }
@@ -342,6 +402,62 @@ mod tests {
         assert_eq!(
             scope_home(&Scope::Native, Path::new("/tmp/home")).unwrap(),
             Path::new("/tmp/home")
+        );
+    }
+
+    #[test]
+    fn hosted_context_stays_inside_the_synthetic_home_only() {
+        let home = PathBuf::from("/runner/alloto-installed-smoke-Ab12cd/home");
+        let state = hosted_state_root(&home, Platform::Windows);
+        assert_eq!(
+            state,
+            home.join("AppData")
+                .join("Local")
+                .join("Alloto")
+                .join("desktop")
+        );
+
+        let target = Target::native("claude-code").expect("registered client");
+        let context =
+            TargetContext::resolve_hosted(&target, &home, state.clone(), Platform::Windows)
+                .expect("a native hosted context");
+        assert_eq!(context.home, home);
+        assert_eq!(context.state_root, state);
+        assert!(context.hosted);
+        assert_eq!(
+            context.allowed_roots(),
+            vec![home.clone(), state],
+            "a hosted Windows context never adds a native app-data Known Folder"
+        );
+        assert_eq!(
+            context.client_dir(|| context.home.join(".claude")),
+            home.join(".claude"),
+            "no ambient client-directory override is consulted"
+        );
+
+        // A WSL scope is refused before any hosted store or recovery path.
+        let error = TargetContext::resolve_hosted(
+            &Target::wsl("codex", "Ubuntu").expect("registered client"),
+            &home,
+            context.state_root.clone(),
+            Platform::Windows,
+        )
+        .expect_err("WSL has no hosted resolution");
+        assert_eq!(error.code, ErrorCode::UnsupportedReplace);
+
+        // The production resolver keeps the native Windows app-data roots.
+        let native = TargetContext {
+            client: target.client.clone(),
+            scope: Scope::Native,
+            home: home.clone(),
+            state_root: context.state_root.clone(),
+            platform: Platform::Windows,
+            dirs: BTreeMap::new(),
+            hosted: false,
+        };
+        assert!(
+            native.allowed_roots().len() > 2,
+            "the native resolution still carries its app-data roots"
         );
     }
 }

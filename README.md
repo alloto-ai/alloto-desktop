@@ -4,9 +4,39 @@ Desktop app for Alloto.
 
 Pull requests merge through the MergeSpan queue: add the `queue` label once CI passes.
 
-## 当前状态：D0 仓库骨架 + D1 安装状态
+## 下载与安装
 
-这是 D0 的仓库骨架，加上 D1 的**只读安装状态**里程碑，包含：
+只从官方来源下载：[GitHub Releases](https://github.com/alloto-ai/alloto-desktop/releases)
+或 [alloto.ai](https://alloto.ai) 的下载页。**如果 GitHub Releases 上还没有带版本号的
+安装包，说明正式发布尚未发生**；发布之后，安装包会出现在 GitHub Releases，校验值以官方
+`https://dl.alloto.ai/desktop/downloads.json` 为准。不要使用第三方镜像、转载链接或
+重新打包的安装器。
+
+正式发布包含四个安装包，按系统和架构选择：
+
+| 系统 | 架构 | 安装包 |
+| --- | --- | --- |
+| macOS 12.0 及以上 | Apple 芯片 | `.dmg` |
+| macOS 12.0 及以上 | Intel | `.dmg` |
+| Windows 10 1903 及以上 | x64 | per-user `-setup.exe` |
+| Windows 10 1903 及以上 | ARM64 | per-user `-setup.exe` |
+
+发布后从官方 `https://dl.alloto.ai/desktop/downloads.json` 读取每个文件的 SHA-256；
+GitHub Releases 提供安装包本体。下载后先核对：macOS 用
+`shasum -a 256 <下载的文件>`，Windows 用 PowerShell 的
+`Get-FileHash <下载的文件> -Algorithm SHA256`。和官方清单的值不一致就停止：不要运行、
+不要安装，也不要用其它方式绕过系统保护。
+
+Windows 安装包目前没有代码签名，首次运行时 SmartScreen 可能显示「Windows 已保护你的
+电脑」。只有文件确实来自上面的官方来源、且 SHA-256 与官方清单一致时，才点「更多信息」→
+「仍要运行」。不要全局关闭 SmartScreen 或 Defender，也不要对来源不明或校验失败的文件
+选择运行。
+
+安装后能配置的范围见下一节；Windows 目前只能查看安装状态，不能写入客户端配置。
+
+## 当前状态：安装状态与设置写入
+
+这是最初的 D0 仓库骨架，加上后续的安装检测和设置写入，包含：
 
 - 一个最小 Rust workspace；
 - 一个真实可运行的 GPUI 窗口（`cargo run -p alloto-desktop`）；
@@ -15,20 +45,20 @@ Pull requests merge through the MergeSpan queue: add the `queue` label once CI p
 - CI 骨架：七个固定版本的托管 runner 镜像都跑编译、测试和实际可执行文件的最低系统检查；
   其中五个镜像还必须抓到并校验一张真实窗口截图。
 
-**这是安装状态里程碑，不是完整产品。** 目前唯一受支持的安装证据是 Windows 卸载注册表中
-匹配的 `DisplayName`（只读，分别查询当前用户、本机的 32/64 位视图）。不会探测任何文件系统
-路径，包括应用程序包和 `PATH` 上的命令：只有能在查找前确认路径位于本地文件系统、并能用
-固定的句柄逐级查找且不跟随链接时，才会启用这类探测。macOS 和 Linux 的 13 项均返回 `false`；
-Windows 上只有匹配到卸载注册表名称的客户端才返回 `true`。它不读客户端配置或凭据、不启动
-客户端、不联网、不写文件。
+**这是安装状态与设置写入的里程碑，不是完整产品。** `status` 是只读的安装清单：macOS
+检查 `/Applications` 和 `~/Applications` 里的应用程序包、`PATH` 命令以及 VS Code 系
+扩展目录；Linux 检查 `PATH` 命令和 VS Code 系扩展目录；Windows 检查卸载注册表、
+`PATH`、VS Code 系扩展目录和 WSL2 注册状态。它不读客户端配置或凭据、不启动客户端、
+不联网、不写文件。
 
-`installed: false` 表示**没有找到受支持的证据**，不是确认“没装”。Cline、Roo Code 是
-VS Code 扩展，本里程碑没有经过验证的扩展清单，因此固定为 `false`，不根据 VS Code 或配置
-目录猜测。WSL2 清单同样是 `unsupported_or_unverified`，留给 D4 用真实的 WSL2 环境验证。
-配置写入和撤销在桌面应用和 `alloto-core` 的公开接口中均已禁用；自动更新和发布流程仍未接通。
-配置写入草案计划将被替换的旧文件保留在原目录，方便编辑器通过已打开的句柄继续写入。
-这些文件可能含凭据或稍后写入的编辑，不能自动清理。启用前仍需验证所有权和原生 ACL 检查
-确实适用于被移走的文件及其目录，并证明暂存文件能安全创建和清理。本仓库当前不声称能配置任何客户端。
+`installed: false` 表示**没有找到受支持的证据**，不是确认“没装”。某个来源读不全时，
+依赖它的客户端会从报告里省略并带 `error`，不会把“检测不完整”写成“没装”。WSL2 证据
+按发行版分别报告。
+
+配置写入和撤销只在 macOS 和 Linux 的原生范围对 Claude Code 和 Codex 启用；其余客户端
+没有写入路径，Claude 桌面端只有尚未启用的 profile 编辑准备，Windows 和 WSL 目标的写入
+返回不支持。自动更新和发布流程仍未接通。被替换的旧文件保留在原目录，方便编辑器通过
+已打开的句柄继续写入；这些文件可能含凭据或稍后写入的编辑，不能自动清理。
 `LICENSE` 是仓库初始文件，本里程碑没有改动它。
 
 ### 安装状态（命令行）
@@ -43,8 +73,8 @@ cargo run -p alloto-desktop -- status
 {"schema_version":1,"command":"status","results":[{"client_id":"claude-code","scope":"native","installed":false},{"client_id":"claude-desktop","scope":"native","installed":true},…]}
 ```
 
-`scope` 目前只有 `native`；WSL2 的发行版清单不在本里程碑猜测或预演。出错时保留同一
-外层结构并带 `error`，进程退出码为 1。
+`scope` 是 `native`，或在 Windows 上为 `wsl:<发行版>`；WSL2 只报告已注册的发行版，
+不扫描发行版内部文件系统。出错时保留同一外层结构并带 `error`，进程退出码为 1。
 
 ## 目标客户端（13 个）
 
@@ -95,10 +125,11 @@ GPUI 来自 `zed-industries/gpui`，固定在完整 commit
   `macos-26-intel`（macOS 26，Intel）、`windows-2025`、`windows-11-arm`。标签写死具体版本，
   不用 `*-latest`；GitHub 下线最老镜像时，换成下一个最老的托管镜像。`xcode-27` 是当前
   GitHub 公开托管提供的 macOS 27（Apple 芯片）镜像标签，所以不以 `macos-` 开头。
-- `macos-15`、`macos-15-intel`、`xcode-27`、`windows-2022`、`windows-2025` 的截图抓取、
-  PNG 校验和上传是必需检查。`macos-26-intel`、`windows-11-arm` 不截图（试运行两百多次
-  没有一次成功），它们的 fmt、clippy、nextest、构建和实际可执行文件最低系统检查同样
-  严格必需。
+- `macos-15-intel`、`windows-2022`、`windows-2025` 的截图抓取、PNG 校验和上传是必需
+  检查；`macos-15`、`xcode-27` 仍是真实托管镜像，但只在每天 `main` 的定时运行里各跑一次，
+  不参与 PR 或合并队列，也不计入必需结果。`macos-26-intel`、`windows-11-arm` 不截图
+  （试运行两百多次没有一次成功），它们的 fmt、clippy、nextest、构建和实际可执行文件
+  最低系统检查同样严格必需。
 - 维护者注意：等 GitHub 提供 `macos-27` 标签后，把 `xcode-27` 换成 `macos-27`。后续 D4
   里程碑使用同一个 `xcode-27` 标签；D4 受依赖门控，本次不创建。
 - macOS 12 和 Windows 10 1903 本身没有在 CI 里启动测试；上面的实测范围是当前能拿到的
@@ -135,10 +166,10 @@ GitHub 托管的 macOS 机器整个组织同时最多用五台，还经常缺货
 
 | 改动 | PR | 合并队列的候选 |
 | --- | --- | --- |
-| 产品代码 | Linux + 3 个 Windows job | Linux + 3 个 Windows job + 4 个 macOS job |
+| 产品代码 | Linux + 3 个 Windows job | Linux + 3 个 Windows job + 2 个 macOS job |
 | 只改 `scripts/`、`packaging/`、其他 workflow | 只有 Linux | 只有 Linux |
 
-每周定时和手动运行总是跑全套。
+每天定时运行跑全套（含只在定时运行里跑的 `macos-15`、`xcode-27`）；手动运行只跑必需矩阵。
 
 - `changes`：判断改动范围。候选和 PR 的检出都是以 `main` 为第一父提交的合并提交，所以
   直接看它相对第一父提交改了哪些文件。只有全部文件都在豁免名单里才跳过七个平台 job；
@@ -155,17 +186,18 @@ GitHub 托管的 macOS 机器整个组织同时最多用五台，还经常缺货
   `cargo clippy --locked --workspace --all-targets -- -D warnings`、
   `cargo nextest run --locked --workspace --profile ci`、构建真实可执行文件、检查
   可执行文件里写死的最低系统，再抓屏、校验 PNG 并上传（`macos-26-intel`、
-  `windows-11-arm` 除外）。`screenshots-macos-15` 另外跑无窗口的 UI harness 和 25 项
-  写配置测试，省下两台 macOS 机器；
-- `ci-gate`：`always()` 汇总全部上游结果。它按事件和改动范围算出每个 job 应该是
-  `success` 还是 `skipped`，不符就失败；五个截图镜像跑了就必须带有以 `https://` 开头的
-  非空 artifact URL，`macos-15` 跑了就必须两组附加测试都通过；
+  `windows-11-arm` 除外）。`screenshots-macos-15-intel` 是必需的 macOS job，另外跑无窗口的
+  UI harness 和 25 项写配置测试；`screenshots-macos-15`、`screenshots-xcode-27` 只在每天
+  `main` 的定时运行里各跑一次，不在 `ci-gate.needs` 里，不能阻塞或满足合并；
+- `ci-gate`：`always()` 汇总全部必需上游结果。它按事件和改动范围算出每个必需 job 应该是
+  `success` 还是 `skipped`，不符就失败；三个必需截图镜像跑了就必须带有以 `https://` 开头的
+  非空 artifact URL，`macos-15-intel` 跑了就必须 UI harness 和 25 项写配置测试都通过；
 - `ci`：复核 `ci-gate.result == success`，是 `main` 的 ruleset 对 PR 要求的必需状态；
 - `ci-full`：同样复核 `ci-gate`，但只在候选上产生，是 MergeSpan 要求的检查。PR 上没有
   成功的 `ci-full`，所以 MergeSpan 不会拿没跑过 macOS 的 PR 结果直接合并。
 
 Windows 上只把编译目录 `target` 排除出 Defender 实时扫描，不改用户级
-`~/.cargo`。每周一定时全量跑一次。PR 使用 `pull_request`（不是
+`~/.cargo`。每天 UTC 03:41 定时全量跑一次。PR 使用 `pull_request`（不是
 `pull_request_target`），权限只有 `contents: read`，不读取任何 secret，只使用
 GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 的
 “Approve and run workflows”流程决定是否执行。
@@ -174,12 +206,15 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
 
 `.github/workflows/desktop-probe.yml` 是可复用工作流，`ci.yml` 用七个具名 job 各调用
 一次，分别对应 `macos-15`、`macos-15-intel`、`windows-2022`、`xcode-27`、
-`macos-26-intel`、`windows-2025`、`windows-11-arm`。可复用调用的布尔输入
+`macos-26-intel`、`windows-2025`、`windows-11-arm`（其中 `macos-15`、`xcode-27` 只在
+每天定时运行里调用）。可复用调用的布尔输入
 `screenshot` 默认 `true`；`ci.yml` 只对 `macos-26-intel`、`windows-11-arm` 传 `false`。
 它：
 
 - 由 `ci.yml` 按上面的表调用；也可直接 `workflow_dispatch` 手动运行，在输入里选择要排查
-  的单个镜像。工作流本身不监听 `pull_request`，避免重复跑两遍；
+  的单个镜像。它是独立的诊断工作流，有自己的并发组，和 `ci.yml` 的定时/普通运行分开，
+  不能作为 `ci.yml` 的镜像选择入口，也不会取消或阻塞定时 CI；工作流本身不监听
+  `pull_request`，避免重复跑两遍；
 - `screenshot: true` 时，抓屏、PNG 校验、上传和 summary 都 fail-closed；
 - 在每个镜像上先跑 fmt、clippy、nextest，再构建实际可执行文件；macOS 读取
   `LC_BUILD_VERSION` 的 minos（必须是 12.0），Windows 读取可执行文件里嵌入的清单
@@ -198,7 +233,7 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
   step 的 outcome 是 success，校验失败不会发布失败或可疑的截图。上传不到文件或拿不到
   artifact URL 都会让 job 失败。失败时另传一个只含探针 stdout/stderr 日志的 diagnostics
   artifact，不包含 PNG、进程列表、命令行、环境变量或任何凭据。summary 只在截图真正上传
-  成功后给出链接，绝不链接不存在的图片；`ci-gate` 再独立确认五个截图镜像的非空
+  成功后给出链接，绝不链接不存在的图片；`ci-gate` 再独立确认三个必需截图镜像的非空
   `https://` 链接；
 - 不修改任何客户端或用户配置，不读 secret，只有 `contents: read`，没有
   `pull_request_target`，只使用 GitHub 托管 runner；
