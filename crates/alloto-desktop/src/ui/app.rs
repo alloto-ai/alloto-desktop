@@ -14,19 +14,23 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardItem,
-    Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight, KeyBinding,
-    KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription, TimedTransformation,
-    Transformation, Window, WindowAppearance, actions, canvas, div, point, px, size, svg,
+    Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight, KeyDownEvent, Pixels,
+    ScrollHandle, SharedString, Subscription, TimedTransformation, Transformation, Window,
+    WindowAppearance, canvas, div, point, px, size, svg,
 };
 use zeroize::Zeroizing;
 
 use super::assets;
+use super::clipboard;
 use super::contract::{
     ClientId, ClientStatus, ConfigureMethod, NetworkState, OutcomeStatus, Scope, Target,
     TargetOutcome,
 };
-use super::copy::{ButtonLabel, Copy, ErrorText, LanguageSetting};
+use super::copy::{ButtonLabel, Copy, ErrorText, Language, LanguageSetting};
 use super::credentials::{CredentialAvailability, CredentialJob, KeyEntryStatus};
+use super::menu::{
+    self, CloseWindow, FocusNext, FocusPrevious, MinimizeWindow, OpenSettings, Paste,
+};
 use super::model::{KeyState, ManualField, Screen, UiSession, UpdateJob, UpdateState};
 use super::theme::{ButtonState, Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 
@@ -53,8 +57,6 @@ const MOTION_PAGE_MS: u64 = 220;
 const MOTION_ROW_MS: u64 = 220;
 const MOTION_ROW_STAGGER_MS: u64 = 40;
 const MOTION_FOCUS_MS: u64 = 120;
-
-actions!(alloto_ui, [FocusNext, FocusPrevious]);
 
 /// One frame's worth of focus bookkeeping.
 ///
@@ -118,6 +120,7 @@ pub struct AllotoApp {
     active_validation_attempt: Option<u64>,
     next_validation_attempt: u64,
     keys_bound: Cell<bool>,
+    menu_language: Cell<Option<Language>>,
     last_screen: Cell<Option<Screen>>,
     page_animation_enabled: Cell<bool>,
     startup_key_load_started: bool,
@@ -144,6 +147,7 @@ impl AllotoApp {
             active_validation_attempt: None,
             next_validation_attempt: 0,
             keys_bound: Cell::new(false),
+            menu_language: Cell::new(None),
             last_screen: Cell::new(None),
             page_animation_enabled: Cell::new(false),
             startup_key_load_started: false,
@@ -594,40 +598,51 @@ impl AllotoApp {
         cx.notify();
     }
 
-    /// Reading the clipboard only happens from this explicit action or the
-    /// explicit paste shortcut. GPUI's converted clipboard item is not proof
-    /// of what was on the native clipboard.
-    fn paste_key_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        if !KEY_PASTE_SUPPORTED || !self.session.key_entry_accepts_edits() {
+    /// Read the clipboard only for an explicit Paste: the button, the menu
+    /// item, or its shortcut.
+    fn paste_key_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.state.screen != Screen::Key
+            || !KEY_PASTE_SUPPORTED
+            || !self.session.key_entry_accepts_edits()
+        {
             return;
         }
+        self.focus_for("key-input-field", cx).focus(window, cx);
 
-        #[cfg(all(not(test), target_os = "macos"))]
-        let bytes = read_macos_key_clipboard();
-        #[cfg(all(not(test), target_os = "windows"))]
-        let bytes = read_windows_key_clipboard();
-        #[cfg(all(not(test), not(any(target_os = "macos", target_os = "windows"))))]
-        let bytes: Option<Zeroizing<Vec<u8>>> = None;
+        #[cfg(not(test))]
+        let bytes = clipboard::read_clipboard_text();
         #[cfg(test)]
-        let bytes = self.key_clipboard_metadata.and_then(|(count, formats)| {
-            read_single_plain_item(
-                count,
-                formats
-                    .iter()
-                    .map(|format| *format == "public.utf8-plain-text"),
-                || {
-                    let item = cx.read_from_clipboard()?;
-                    let [gpui::ClipboardEntry::String(value)]: [_; 1] =
-                        item.entries.try_into().ok()?
-                    else {
-                        return None;
-                    };
-                    Some(Zeroizing::new(value.text.into_bytes()))
-                },
-            )
-        });
+        let bytes = self.read_test_clipboard(cx);
 
         apply_key_clipboard_bytes(&mut self.session, bytes);
+        cx.notify();
+    }
+
+    /// The test application's clipboard has no native flavor list, so the test
+    /// supplies one and the production rule decides whether to read.
+    #[cfg(test)]
+    fn read_test_clipboard(&self, cx: &App) -> Option<Zeroizing<Vec<u8>>> {
+        let (count, flavors) = self.key_clipboard_metadata?;
+        if !clipboard::is_single_text_item(count, flavors.iter().copied()) {
+            return None;
+        }
+        let text = cx.read_from_clipboard()?.text()?;
+        Some(Zeroizing::new(text.into_bytes()))
+    }
+
+    fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_key_from_clipboard(window, cx);
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_screen(Screen::Settings, cx);
+    }
+
+    fn open_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        if screen != Screen::Key {
+            self.active_validation_attempt = None;
+        }
+        self.session.set_screen(screen);
         cx.notify();
     }
 
@@ -650,35 +665,31 @@ impl AllotoApp {
             return;
         }
 
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        #[cfg(target_os = "windows")]
-        let paste_shortcut = windows_key_paste_shortcut(key, modifiers);
-        #[cfg(not(target_os = "windows"))]
-        let paste_shortcut = modifiers.secondary(cx) && key.eq_ignore_ascii_case("v");
-        if paste_shortcut {
-            self.paste_key_from_clipboard(cx);
-            return;
-        }
         // Printable Shift input is allowed. Command/Control, Alt, and Function
         // combinations are not; copy, cut, reveal, and select-all are
         // intentionally unavailable for the secret.
+        let modifiers = event.keystroke.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
             return;
         }
-        match key {
-            "backspace" => {
-                self.session.backspace_key();
-                cx.notify();
-            }
-            "enter" => self.start_key_save(cx),
+        match event.keystroke.key.as_str() {
+            "backspace" => self.session.backspace_key(),
+            "enter" => self.start_key_continue(cx),
             _ => {
-                if let Some(text) = event.keystroke.key_char.as_deref() {
-                    self.session.append_key_text(text);
-                    cx.notify();
+                let Some(text) = event.keystroke.key_char.as_deref() else {
+                    return;
+                };
+                if text.chars().any(char::is_control) {
+                    return;
                 }
+                self.session.append_key_text(text);
             }
         }
+        // The key is used up here. Passing it on would also hand it to the
+        // system input method, which opens a candidate window over the field
+        // when a Chinese or Japanese input source is active.
+        cx.stop_propagation();
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -794,6 +805,10 @@ impl AllotoApp {
             .track_focus(&root_focus)
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_previous))
+            .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| window.minimize_window()))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .child(self.sidebar(copy, theme, cx))
             .child(
                 div()
@@ -887,11 +902,7 @@ impl AllotoApp {
         let id = format!("nav-{}", screen.name());
         let focus = self.focus_for(&id, cx);
         let handler = cx.listener(move |this, _: &ClickEvent, _, cx| {
-            if screen != Screen::Key {
-                this.active_validation_attempt = None;
-            }
-            this.session.set_screen(screen);
-            cx.notify();
+            this.open_screen(screen, cx);
         });
 
         div()
@@ -1059,6 +1070,7 @@ impl AllotoApp {
                 | KeyEntryStatus::Unsaved(_)
                 | KeyEntryStatus::Failed(_)
                 | KeyEntryStatus::ManualFixtureOnly
+                | KeyEntryStatus::NothingToPaste
                 | KeyEntryStatus::Invalid(_) => (
                     theme.danger,
                     Some(assets::ICON_X_CIRCLE),
@@ -1166,15 +1178,23 @@ impl AllotoApp {
             1.0
         };
 
-        let masked = self.session.masked_key();
-        let value = masked
-            .clone()
-            .unwrap_or_else(|| copy.key_placeholder().to_owned());
-        let value_tone = if masked.is_some() {
-            theme.text
+        // One dot per typed character, so typing is visible. A stored key
+        // keeps the fixed mask.
+        let draft_chars = self.session.key_entry_draft_chars();
+        let masked = if draft_chars > 0 {
+            Some("•".repeat(draft_chars))
         } else {
-            theme.muted
+            self.session.masked_key()
         };
+        let has_value = masked.is_some();
+        let caret = (key_entry && focused && key_accepts_edits).then(|| {
+            div()
+                .debug_selector(|| "key-input-caret".to_owned())
+                .flex_none()
+                .w(px(1.5))
+                .h(px(18.))
+                .bg(color(theme.accent))
+        });
 
         let mut field = div()
             .id("key-input-field")
@@ -1211,13 +1231,42 @@ impl AllotoApp {
             .child(self.focus_probe("key-input-field"))
             .child(icon(assets::ICON_KEY, 18.0, theme.muted))
             .child(
+                // The content is at least as wide as the field, so short input
+                // starts at the left; longer input keeps its end and the caret
+                // in view.
                 div()
                     .flex_1()
                     .min_w(px(0.))
+                    .overflow_hidden()
+                    .flex()
+                    .justify_end()
                     .text_size(px(14.))
-                    .text_color(color(value_tone))
-                    .when(masked.is_some(), |this| this.font(mono()))
-                    .child(value),
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .whitespace_nowrap()
+                            .when_some(masked, |this, masked| {
+                                this.child(
+                                    div()
+                                        .debug_selector(|| "key-input-value".to_owned())
+                                        .font(mono())
+                                        .text_color(color(theme.text))
+                                        .child(masked),
+                                )
+                            })
+                            .children(caret)
+                            .when(!has_value, |this| {
+                                this.child(
+                                    div()
+                                        .text_color(color(theme.muted))
+                                        .child(copy.key_placeholder()),
+                                )
+                            }),
+                    ),
             )
             .when_some(trailing, |this, trailing| {
                 this.child(if trailing == assets::ICON_SPINNER {
@@ -1504,8 +1553,8 @@ impl AllotoApp {
                     None,
                     theme.muted,
                     theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.paste_key_from_clipboard(cx);
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.paste_key_from_clipboard(window, cx);
                     }),
                 ));
             }
@@ -3354,10 +3403,7 @@ impl AllotoApp {
 impl Render for AllotoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.keys_bound.get() {
-            cx.bind_keys([
-                KeyBinding::new("tab", FocusNext, None),
-                KeyBinding::new("shift-tab", FocusPrevious, None),
-            ]);
+            menu::install(cx);
             self.keys_bound.set(true);
         }
         // One subscription keeps the cached theme in sync when the system
@@ -3384,10 +3430,20 @@ impl Render for AllotoApp {
             self.start_automatic_update_check(cx);
         }
         let copy = self.session.copy();
+        if self.menu_language.replace(Some(copy.language)) != Some(copy.language) {
+            cx.set_menus(menu::menus(copy));
+        }
         let theme = Theme::from_appearance(window_appearance(window));
-        let root_focus = self.root_focus(cx);
         if window.focused(cx).is_none() {
-            window.focus(&root_focus, cx);
+            // The first thing to do is to enter a key, so its field is ready
+            // for typing without a click. Other screens start at the root.
+            let first =
+                if self.session.state.screen == Screen::Key && self.session.key_entry_can_input() {
+                    self.focus_for("key-input-field", cx)
+                } else {
+                    self.root_focus(cx)
+                };
+            window.focus(&first, cx);
         }
         let root = self.shell(copy, theme, window, cx);
         self.restore_focus_if_unmounted(window, cx);
@@ -4075,202 +4131,18 @@ fn settings_row(
         .into_any_element()
 }
 
-#[cfg(any(test, target_os = "macos"))]
-fn read_single_plain_item(
-    item_count: usize,
-    mut is_plain_text: impl Iterator<Item = bool>,
-    read: impl FnOnce() -> Option<Zeroizing<Vec<u8>>>,
-) -> Option<Zeroizing<Vec<u8>>> {
-    if item_count != 1 || is_plain_text.next() != Some(true) || is_plain_text.next().is_some() {
-        return None;
-    }
-    read()
-}
-
 /// Apply an explicitly requested clipboard payload to the private key draft.
 ///
-/// Malformed UTF-8 is ignored, and form/size/credential validation remains in
-/// the session so a rejected paste never replaces the previous draft.
+/// A clipboard without readable text says so instead of doing nothing. Form,
+/// size and credential validation remain in the session, so a rejected paste
+/// never replaces the previous draft.
 fn apply_key_clipboard_bytes(session: &mut UiSession, bytes: Option<Zeroizing<Vec<u8>>>) {
-    if let Some(bytes) = bytes
-        && let Ok(text) = std::str::from_utf8(&bytes)
-    {
-        let _ = session.paste_key_text(text);
-    }
-}
-
-/// Match only Windows Ctrl+V: Ctrl is held and no other modifier is present.
-/// Windows AltGr arrives as Ctrl+Alt and must never trigger a secret paste.
-#[cfg(any(test, target_os = "windows"))]
-fn windows_key_paste_shortcut(key: &str, modifiers: gpui::Modifiers) -> bool {
-    key.eq_ignore_ascii_case("v")
-        && modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
-        && !modifiers.platform
-        && !modifiers.function
-}
-
-#[cfg(any(test, target_os = "windows"))]
-const WINDOWS_KEY_CLIPBOARD_MAX_UNITS: usize = alloto_credentials::MAX_SECRET_BYTES + 1;
-#[cfg(any(test, target_os = "windows"))]
-const WINDOWS_KEY_CLIPBOARD_MAX_BYTES: usize =
-    WINDOWS_KEY_CLIPBOARD_MAX_UNITS * std::mem::size_of::<u16>();
-
-/// Decode one clipboard allocation that was requested as `CF_UNICODETEXT`.
-///
-/// `bytes` is the OS-reported allocation, not a trusted string length. Only
-/// the first `MAX_SECRET_BYTES + 1` UTF-16 units are examined: enough for a
-/// maximum-length key plus its NUL terminator. A missing terminator inside
-/// that bound, an odd allocation, or malformed UTF-16 is rejected instead of
-/// being truncated or replaced. The returned UTF-8 bytes are zeroized on drop.
-#[cfg(any(test, target_os = "windows"))]
-fn decode_windows_key_clipboard(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let units = (bytes.len() / 2).min(WINDOWS_KEY_CLIPBOARD_MAX_UNITS);
-    let bounded = &bytes[..units * 2];
-    let (pairs, _) = bounded.as_chunks::<2>();
-    let terminator = pairs.iter().position(|unit| unit[0] == 0 && unit[1] == 0)?;
-    // One BMP UTF-16 unit encodes to at most 3 UTF-8 bytes (a surrogate pair
-    // uses 2 units for 4 bytes). Allocate once before decoding so plaintext is
-    // never left in a freed growth allocation.
-    let mut utf8 = Zeroizing::new(Vec::with_capacity(terminator * 3));
-    for decoded in char::decode_utf16(
-        pairs[..terminator]
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair)),
-    ) {
-        let character = decoded.ok()?;
-        let mut scratch = Zeroizing::new([0u8; 4]);
-        let encoded = character.encode_utf8(&mut scratch[..]);
-        utf8.extend_from_slice(encoded.as_bytes());
-    }
-    Some(utf8)
-}
-
-#[cfg(all(not(test), target_os = "windows"))]
-fn read_windows_key_clipboard() -> Option<Zeroizing<Vec<u8>>> {
-    use windows_sys::Win32::Foundation::HGLOBAL;
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    struct ClipboardGuard;
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            // SAFETY: the guard is created only after OpenClipboard succeeds
-            // and closes that one open clipboard on every exit path.
-            unsafe { CloseClipboard() };
+    match bytes.as_deref().map(|bytes| std::str::from_utf8(bytes)) {
+        Some(Ok(text)) => {
+            let _ = session.paste_key_text(text);
         }
+        _ => session.note_nothing_to_paste(),
     }
-
-    struct GlobalLockGuard(HGLOBAL);
-    impl Drop for GlobalLockGuard {
-        fn drop(&mut self) {
-            // SAFETY: the guard is created only after GlobalLock succeeds for
-            // this clipboard-owned handle, and unlocks it exactly once.
-            unsafe { GlobalUnlock(self.0) };
-        }
-    }
-
-    // SAFETY: null associates the clipboard with this task. Opening does not
-    // modify clipboard contents.
-    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
-        return None;
-    }
-    let _clipboard = ClipboardGuard;
-
-    // SAFETY: the clipboard is open. Request only CF_UNICODETEXT; no other
-    // clipboard format is enumerated, inspected, or converted explicitly.
-    let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) };
-    if handle.is_null() {
-        return None;
-    }
-    // SAFETY: handle is a clipboard-owned HGLOBAL valid while the clipboard is
-    // open. GlobalSize only reads its allocation size; the handle is never
-    // freed or used after CloseClipboard.
-    let allocation = unsafe { GlobalSize(handle) };
-    if allocation == 0 || !allocation.is_multiple_of(2) {
-        return None;
-    }
-    // GlobalSize may include allocation rounding; never examine past the
-    // declared key limit even if the reported block is larger.
-    let bounded_bytes = allocation.min(WINDOWS_KEY_CLIPBOARD_MAX_BYTES);
-
-    // SAFETY: the handle is still owned by the open clipboard. GlobalLock
-    // returns null on failure and otherwise a pointer valid for the allocation.
-    let pointer = unsafe { GlobalLock(handle) };
-    if pointer.is_null() {
-        return None;
-    }
-    let _locked = GlobalLockGuard(handle);
-
-    // Copy bytes with ReadProcessMemory instead of making a Rust slice over
-    // clipboard-owned capacity: GlobalSize may include padding the producer
-    // did not initialize. The current-process pseudo handle has
-    // PROCESS_ALL_ACCESS and must not be closed. Only this locked clipboard
-    // HGLOBAL address is read; there is no other-process path or fallback.
-    let mut bytes = Zeroizing::new(vec![0u8; bounded_bytes]);
-    let mut copied = 0usize;
-    // SAFETY: GetCurrentProcess returns the current-process pseudo handle.
-    // `pointer` is the GlobalLock address of this clipboard HGLOBAL and
-    // `bounded_bytes <= GlobalSize(handle)`. `bytes` is a distinct,
-    // initialized, writable buffer of exactly bounded_bytes, and `copied` is
-    // a valid out-pointer. The clipboard stays open and the global locked
-    // until after the copy and decode.
-    let copied_all = unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            pointer.cast_const(),
-            bytes.as_mut_ptr().cast(),
-            bounded_bytes,
-            &mut copied,
-        )
-    };
-    if copied_all == 0 || copied != bounded_bytes {
-        // `bytes` is zeroized on drop, before the global is unlocked and the
-        // clipboard is closed.
-        return None;
-    }
-    decode_windows_key_clipboard(&bytes)
-}
-
-#[cfg(all(not(test), target_os = "macos"))]
-fn read_macos_key_clipboard() -> Option<Zeroizing<Vec<u8>>> {
-    use objc2::{class, msg_send, rc::Retained};
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-
-    // SAFETY: This is AppKit's class getter. Accept nil as unavailable rather
-    // than asserting that a general pasteboard exists.
-    let pasteboard: Option<Retained<NSPasteboard>> =
-        unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
-    let pasteboard = pasteboard?;
-    let revision = pasteboard.changeCount();
-    let items = pasteboard.pasteboardItems()?;
-    let item = items.firstObject()?;
-    // Inspect every advertised format (including legacy flavors); the gate
-    // requires exactly one native item, not one GPUI entry.
-    let types = pasteboard.types()?;
-    // SAFETY: AppKit exports this immutable NSString constant.
-    let text_type = unsafe { NSPasteboardTypeString };
-    read_single_plain_item(
-        items.len(),
-        types.iter().map(|kind| &*kind == text_type),
-        || {
-            if pasteboard.changeCount() != revision {
-                return None;
-            }
-            // Read the inspected item, not the pasteboard's aggregate text.
-            let data = item.dataForType(text_type)?;
-            (pasteboard.changeCount() == revision).then(|| Zeroizing::new(data.to_vec()))
-        },
-    )
 }
 
 fn switch(
@@ -4436,129 +4308,6 @@ mod tests {
         assert!(row_reveal_easing(1)(0.3) > 0.0);
     }
 
-    fn windows_clipboard_bytes(text: &str, nul_terminated: bool) -> Vec<u8> {
-        let mut bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        if nul_terminated {
-            bytes.extend_from_slice(&[0, 0]);
-        }
-        bytes
-    }
-
-    #[test]
-    fn windows_clipboard_decodes_utf16_and_ignores_trailing_allocation_bytes() {
-        let bytes = windows_clipboard_bytes("sk-密钥-🔑", true);
-        let decoded = decode_windows_key_clipboard(&bytes).expect("valid UTF-16 clipboard");
-        assert_eq!(
-            std::str::from_utf8(&decoded).expect("decoded UTF-8"),
-            "sk-密钥-🔑"
-        );
-
-        let mut padded = bytes;
-        padded.extend_from_slice(&[0x41, 0x00, 0x42, 0x00]);
-        let decoded = decode_windows_key_clipboard(&padded).expect("terminated UTF-16 clipboard");
-        assert_eq!(
-            std::str::from_utf8(&decoded).expect("decoded UTF-8"),
-            "sk-密钥-🔑"
-        );
-    }
-
-    #[test]
-    fn windows_clipboard_allocates_fixed_utf8_capacity_before_decode() {
-        let text = "密".repeat(1000);
-        let bytes = windows_clipboard_bytes(&text, true);
-        let decoded = decode_windows_key_clipboard(&bytes).expect("non-ASCII UTF-16 clipboard");
-        assert_eq!(std::str::from_utf8(&decoded).expect("decoded UTF-8"), text);
-        assert_eq!(
-            decoded.capacity(),
-            text.encode_utf16().count() * 3,
-            "UTF-8 output must be preallocated once instead of reallocating plaintext"
-        );
-    }
-
-    #[test]
-    fn windows_key_paste_shortcut_is_exact_control_v() {
-        let control = gpui::Modifiers {
-            control: true,
-            ..Default::default()
-        };
-        assert!(windows_key_paste_shortcut("v", control));
-        assert!(windows_key_paste_shortcut("V", control));
-        for modifiers in [
-            gpui::Modifiers {
-                control: true,
-                alt: true,
-                ..Default::default()
-            },
-            gpui::Modifiers {
-                control: true,
-                shift: true,
-                ..Default::default()
-            },
-            gpui::Modifiers {
-                control: true,
-                platform: true,
-                ..Default::default()
-            },
-            gpui::Modifiers {
-                control: true,
-                function: true,
-                ..Default::default()
-            },
-            gpui::Modifiers {
-                alt: true,
-                ..Default::default()
-            },
-            gpui::Modifiers {
-                platform: true,
-                ..Default::default()
-            },
-            gpui::Modifiers {
-                shift: true,
-                ..Default::default()
-            },
-            gpui::Modifiers::default(),
-        ] {
-            assert!(
-                !windows_key_paste_shortcut("v", modifiers),
-                "accepted {modifiers:?}"
-            );
-        }
-        assert!(!windows_key_paste_shortcut("c", control));
-    }
-
-    #[test]
-    fn windows_clipboard_rejects_malformed_utf16() {
-        assert!(decode_windows_key_clipboard(&[]).is_none());
-        assert!(decode_windows_key_clipboard(&[b'a', 0, b'b']).is_none());
-        assert!(
-            decode_windows_key_clipboard(&windows_clipboard_bytes("sk-unterminated", false))
-                .is_none()
-        );
-        assert!(decode_windows_key_clipboard(&[0x3d, 0xd8, 0, 0]).is_none());
-        assert!(decode_windows_key_clipboard(&[0x00, 0xdc, 0, 0]).is_none());
-        assert!(
-            decode_windows_key_clipboard(&[0x00, 0xdc, 0x3d, 0xd8, 0, 0]).is_none(),
-            "a reversed surrogate pair is not valid UTF-16"
-        );
-    }
-
-    #[test]
-    fn windows_clipboard_bounds_reads_by_declared_key_limit() {
-        let max = alloto_credentials::MAX_SECRET_BYTES;
-        let at_limit = windows_clipboard_bytes(&"a".repeat(max), true);
-        let decoded = decode_windows_key_clipboard(&at_limit).expect("at the key limit");
-        assert_eq!(decoded.len(), max);
-
-        let over_limit = windows_clipboard_bytes(&"a".repeat(max + 1), true);
-        assert!(
-            decode_windows_key_clipboard(&over_limit).is_none(),
-            "a terminator beyond the declared key limit must not be reached"
-        );
-
-        let large_unterminated = vec![0x61; (max + 4096) * 2];
-        assert!(decode_windows_key_clipboard(&large_unterminated).is_none());
-    }
-
     #[test]
     fn windows_clipboard_paste_uses_existing_validation_and_preserves_the_draft() {
         use crate::ui::copy::Language;
@@ -4573,20 +4322,26 @@ mod tests {
 
         apply_key_clipboard_bytes(
             &mut session,
-            decode_windows_key_clipboard(&windows_clipboard_bytes("sk-good-draft", true)),
+            clipboard::decode_windows_key_clipboard(&clipboard::windows_clipboard_bytes(
+                "sk-good-draft",
+                true,
+            )),
         );
         assert!(session.key_entry_has_draft());
 
         apply_key_clipboard_bytes(
             &mut session,
-            decode_windows_key_clipboard(&[0x3d, 0xd8, 0, 0]),
+            clipboard::decode_windows_key_clipboard(&[0x3d, 0xd8, 0, 0]),
         );
         assert!(
             session.key_entry_has_draft(),
             "malformed UTF-16 must keep the draft"
         );
 
-        apply_key_clipboard_bytes(&mut session, decode_windows_key_clipboard(&[0, 0]));
+        apply_key_clipboard_bytes(
+            &mut session,
+            clipboard::decode_windows_key_clipboard(&[0, 0]),
+        );
         assert!(session.key_entry_has_draft());
         assert_eq!(
             session.key_entry_status(),
@@ -4595,7 +4350,10 @@ mod tests {
 
         apply_key_clipboard_bytes(
             &mut session,
-            decode_windows_key_clipboard(&windows_clipboard_bytes("sk-one\r\nsk-two", true)),
+            clipboard::decode_windows_key_clipboard(&clipboard::windows_clipboard_bytes(
+                "sk-one\r\nsk-two",
+                true,
+            )),
         );
         assert!(session.key_entry_has_draft());
         assert_eq!(
@@ -4604,8 +4362,11 @@ mod tests {
         );
 
         let oversized_utf8 = "密".repeat(1000);
-        let decoded = decode_windows_key_clipboard(&windows_clipboard_bytes(&oversized_utf8, true))
-            .expect("within the UTF-16 read bound");
+        let decoded = clipboard::decode_windows_key_clipboard(&clipboard::windows_clipboard_bytes(
+            &oversized_utf8,
+            true,
+        ))
+        .expect("within the UTF-16 read bound");
         assert!(decoded.len() > alloto_credentials::MAX_SECRET_BYTES);
         apply_key_clipboard_bytes(&mut session, Some(decoded));
         assert!(session.key_entry_has_draft());

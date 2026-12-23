@@ -1048,6 +1048,17 @@ impl UiSession {
         self.key_entry.as_ref().is_some_and(KeyEntry::has_draft)
     }
 
+    /// Only for drawing one dot per typed character inside the key field.
+    pub fn key_entry_draft_chars(&self) -> usize {
+        self.key_entry.as_ref().map_or(0, KeyEntry::draft_chars)
+    }
+
+    pub fn note_nothing_to_paste(&mut self) {
+        if let Some(entry) = self.key_entry.as_mut() {
+            entry.note_nothing_to_paste();
+        }
+    }
+
     pub fn key_entry_has_active(&self) -> bool {
         self.key_entry.as_ref().is_some_and(KeyEntry::has_active)
     }

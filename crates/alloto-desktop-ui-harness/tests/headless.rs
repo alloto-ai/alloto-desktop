@@ -355,6 +355,18 @@ fn has_debug_bounds(
     visual.debug_bounds(selector).is_some()
 }
 
+fn debug_bounds(
+    cx: &TestAppContext,
+    window: &WindowHandle<AllotoApp>,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+    visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not painted"))
+}
+
 fn draw<W: Render + 'static>(window: &WindowHandle<W>, cx: &mut TestAppContext) {
     let handle: gpui::AnyWindowHandle = (*window).into();
     cx.update_window(handle, |_, window, cx| {
@@ -1621,8 +1633,7 @@ async fn ordinary_key_entry_tabs_and_types_and_saves_through_the_background_job(
         })
         .expect("window update/read");
 
-    // Five sidebar stops, then the editable field.
-    keystrokes(cx, &window, "tab tab tab tab tab tab");
+    // The field has the focus at launch; nobody has to click it first.
     let field = window
         .read_with(cx, |app, _| app.focus_handle_for("key-input-field"))
         .expect("window update/read")
@@ -1655,7 +1666,9 @@ async fn ordinary_key_entry_tabs_and_types_and_saves_through_the_background_job(
         })
         .expect("window update/read");
 
-    press(cx, &window, "enter");
+    window
+        .update(cx, |app, _window, cx| app.start_key_save_for_test(cx))
+        .expect("window update");
     cx.background_executor.run_until_parked();
     draw(&window, cx);
     window
@@ -1686,7 +1699,6 @@ async fn ordinary_key_accepts_shift_input_and_save_button_space_never_edits(
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    keystrokes(cx, &window, "tab tab tab tab tab tab");
     type_text(cx, &window, "ab");
     type_shifted(cx, &window, "c", "C");
     draw(&window, cx);
@@ -1809,7 +1821,6 @@ async fn ordinary_key_paste_is_explicit_single_line_and_never_snapshots_plaintex
     #[cfg(not(target_os = "macos"))]
     let paste = "ctrl-v";
 
-    keystrokes(cx, &window, "tab tab tab tab tab tab");
     keystrokes(cx, &window, paste);
     draw(&window, cx);
     window
@@ -1854,8 +1865,15 @@ async fn ordinary_key_paste_is_explicit_single_line_and_never_snapshots_plaintex
         .expect("window update/read");
 }
 
+#[cfg(target_os = "macos")]
+const PASTE: &str = "cmd-v";
+#[cfg(not(target_os = "macos"))]
+const PASTE: &str = "ctrl-v";
+
 #[gpui::test]
-async fn ordinary_key_paste_shortcut_requires_key_field_focus(cx: &mut TestAppContext) {
+async fn paste_shortcut_reaches_the_key_field_only_on_the_connection_screen(
+    cx: &mut TestAppContext,
+) {
     let api = Arc::new(SyntheticCredentials::persistent(None));
     let session = ordinary_key_session(api.clone());
     let window = cx.add_window(|_, _| {
@@ -1868,83 +1886,242 @@ async fn ordinary_key_paste_shortcut_requires_key_field_focus(cx: &mut TestAppCo
     ));
     draw(&window, cx);
 
-    #[cfg(target_os = "macos")]
-    let paste = "cmd-v";
-    #[cfg(not(target_os = "macos"))]
-    let paste = "ctrl-v";
-
-    // Launch focus is on the root, not the Key field; the shortcut is not a
-    // global clipboard read.
-    keystrokes(cx, &window, paste);
-    draw(&window, cx);
+    // No other screen reads the clipboard.
     window
-        .read_with(cx, |app, _| {
-            assert!(!app.session().key_entry_has_draft());
-            assert!(api.calls().is_empty());
+        .update(cx, |app, _, cx| {
+            app.session_mut().set_screen(Screen::Settings);
+            cx.notify();
         })
-        .expect("window read");
+        .expect("window update");
+    draw(&window, cx);
+    keystrokes(cx, &window, PASTE);
+    window
+        .update(cx, |app, _, cx| {
+            assert!(!app.session().key_entry_has_draft());
+            app.session_mut().set_screen(Screen::Key);
+            cx.notify();
+        })
+        .expect("window update");
+    draw(&window, cx);
 
-    // Another focused control does not receive the Key field's paste shortcut.
+    // With the focus on a sidebar entry, the field still gets the key and the
+    // focus moves to it.
     keystrokes(cx, &window, "tab");
-    keystrokes(cx, &window, paste);
+    keystrokes(cx, &window, PASTE);
     draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert!(!app.session().key_entry_has_draft());
-            assert!(api.calls().is_empty());
-        })
-        .expect("window read");
-
-    // Only the focused Key field turns the same explicit shortcut into a draft.
-    keystrokes(cx, &window, "tab tab tab tab tab");
-    keystrokes(cx, &window, paste);
-    draw(&window, cx);
-    window
+    let field = window
         .read_with(cx, |app, _| {
             assert!(app.session().key_entry_has_draft());
             assert!(api.calls().is_empty());
+            app.focus_handle_for("key-input-field")
         })
         .expect("window read");
+    assert_eq!(focused(cx, &window), field);
+}
+
+/// macOS lists several flavors for every copied text. The rule once accepted
+/// only a list of exactly one, which no real copy produces, so paste never
+/// worked while a one-entry test list passed.
+#[gpui::test]
+async fn ordinary_key_paste_accepts_real_macos_flavor_lists(cx: &mut TestAppContext) {
+    let shapes: [&[&str]; 4] = [
+        &["public.utf8-plain-text", "NSStringPboardType"],
+        &[
+            "public.rtf",
+            "NeXT Rich Text Format v1.0 pasteboard type",
+            "public.utf8-plain-text",
+            "NSStringPboardType",
+        ],
+        &["public.html", "public.utf8-plain-text"],
+        &["public.utf8-plain-text", "public.png"],
+    ];
+    for flavors in shapes {
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let session = ordinary_key_session(api.clone());
+        let window = cx.add_window(|_, _| {
+            let mut app = AllotoApp::new(session);
+            app.set_key_clipboard_metadata_for_test(Some((1, flavors)));
+            app
+        });
+        // A line copied from a terminal brings its line end along.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("copied-key\n".into()));
+        draw(&window, cx);
+        keystrokes(cx, &window, PASTE);
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.session().key_entry_has_draft(), "refused {flavors:?}");
+                assert_eq!(app.session().key_entry_draft_chars(), "copied-key".len());
+                assert!(api.calls().is_empty());
+            })
+            .expect("window read");
+    }
 }
 
 #[gpui::test]
-async fn ordinary_key_paste_does_not_trust_a_lossy_clipboard_projection(cx: &mut TestAppContext) {
+async fn ordinary_key_paste_without_text_says_so_and_keeps_the_draft(cx: &mut TestAppContext) {
     let api = Arc::new(SyntheticCredentials::persistent(None));
     let session = ordinary_key_session(api.clone());
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
+    type_text(cx, &window, "draft");
 
-    #[cfg(target_os = "macos")]
-    let paste = "cmd-v";
-    #[cfg(not(target_os = "macos"))]
-    let paste = "ctrl-v";
-    keystrokes(cx, &window, "tab tab tab tab tab tab");
-
-    // GPUI can produce the same single text entry for each unsafe native shape.
+    // GPUI projects each of these native shapes to the same single text entry.
     cx.write_to_clipboard(gpui::ClipboardItem::new_string("projected-text".into()));
-    let unsafe_shapes: [Option<(usize, &[&str])>; 5] = [
+    let shapes: [Option<(usize, &[&str])>; 5] = [
         None,
         Some((0, &[])),
+        Some((1, &["public.png"])),
         Some((2, &["public.utf8-plain-text"])),
         Some((1, &["public.utf8-plain-text", "public.file-url"])),
-        Some((1, &["public.utf8-plain-text", "public.png"])),
     ];
-    for metadata in unsafe_shapes {
+    for metadata in shapes {
         window
             .update(cx, |app, _, _| {
                 app.set_key_clipboard_metadata_for_test(metadata)
             })
             .expect("window update");
-        keystrokes(cx, &window, paste);
+        keystrokes(cx, &window, PASTE);
         window
-            .read_with(cx, |app, _| {
+            .update(cx, |app, _, _| {
+                assert_eq!(
+                    app.session().key_entry_draft_chars(),
+                    "draft".len(),
+                    "changed by {metadata:?}"
+                );
+                assert_eq!(
+                    app.session().key_entry_status(),
+                    Some(&KeyEntryStatus::NothingToPaste)
+                );
                 assert!(
-                    !app.session().key_entry_has_draft(),
-                    "accepted {metadata:?}"
+                    app.session()
+                        .text_snapshot()
+                        .iter()
+                        .any(|line| line.contains("剪贴板里没有文字"))
                 );
                 assert!(api.calls().is_empty());
+                // The next edit clears the message.
+                app.session_mut().append_key_text("x");
+                app.session_mut().backspace_key();
+                assert_eq!(
+                    app.session().key_entry_status(),
+                    Some(&KeyEntryStatus::Idle)
+                );
+            })
+            .expect("window update");
+    }
+}
+
+#[gpui::test]
+async fn typing_a_key_is_visible_and_long_input_keeps_the_caret_in_view(cx: &mut TestAppContext) {
+    let session = ordinary_key_session(Arc::new(SyntheticCredentials::persistent(None)));
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    assert!(
+        has_debug_bounds(cx, &window, "key-input-caret"),
+        "the field shows a caret at launch, before any click"
+    );
+
+    let mut previous = gpui::px(0.);
+    for _ in 0..3 {
+        type_text(cx, &window, "s");
+        draw(&window, cx);
+        let width = debug_bounds(cx, &window, "key-input-value").size.width;
+        assert!(width > previous, "one more character must be visible");
+        previous = width;
+    }
+
+    type_text(cx, &window, &"k".repeat(120));
+    draw(&window, cx);
+    let field = debug_bounds(cx, &window, "key-input-field");
+    let caret = debug_bounds(cx, &window, "key-input-caret");
+    assert!(
+        caret.left() >= field.left() && caret.right() <= field.right(),
+        "caret {caret:?} left the field {field:?}"
+    );
+}
+
+#[gpui::test]
+async fn enter_in_the_key_field_runs_continue(cx: &mut TestAppContext) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    // Nothing entered: Enter does nothing.
+    press(cx, &window, "enter");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+        })
+        .expect("window read");
+
+    type_text(cx, &window, "sk-test-1234");
+    press(cx, &window, "enter");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+        })
+        .expect("window read");
+}
+
+/// Command-Q once did nothing: macOS sends it to the application menu, and
+/// there was none.
+#[gpui::test]
+async fn application_menu_follows_the_language_and_its_shortcuts_work(cx: &mut TestAppContext) {
+    fn titles(cx: &mut TestAppContext) -> Vec<String> {
+        let menus = cx.update(|cx| cx.get_menus()).expect("the menu is set");
+        menus
+            .iter()
+            .flat_map(|menu| &menu.items)
+            .filter_map(|item| match item {
+                gpui::OwnedMenuItem::Action { name, .. } => Some(name.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let session = ordinary_key_session(Arc::new(SyntheticCredentials::persistent(None)));
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    for title in ["设置…", "退出 Alloto", "粘贴", "最小化", "关闭"] {
+        assert!(titles(cx).iter().any(|item| item == title), "no {title}");
+    }
+    window
+        .update(cx, |app, _, cx| {
+            app.session_mut()
+                .set_language_setting(LanguageSetting::English);
+            cx.notify();
+        })
+        .expect("window update");
+    draw(&window, cx);
+    for title in ["Settings…", "Quit Alloto", "Paste", "Minimize", "Close"] {
+        assert!(titles(cx).iter().any(|item| item == title), "no {title}");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let quits = Rc::new(RefCell::new(0));
+        cx.update(|cx| {
+            let quits = quits.clone();
+            cx.on_action(move |_: &ui::menu::Quit, cx| {
+                *quits.borrow_mut() += 1;
+                cx.propagate();
+            });
+        });
+        keystrokes(cx, &window, "cmd-q");
+        assert_eq!(*quits.borrow(), 1, "Command-Q must reach Quit");
+
+        keystrokes(cx, &window, "cmd-,");
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(app.session().state.screen, Screen::Settings);
             })
             .expect("window read");
+        keystrokes(cx, &window, "cmd-w");
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "Command-W must close the window");
     }
 }
 
@@ -2896,9 +3073,10 @@ async fn ordinary_key_synthetic_session_only_says_it_is_not_saved(cx: &mut TestA
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    keystrokes(cx, &window, "tab tab tab tab tab tab");
     type_text(cx, &window, "session-only-secret");
-    press(cx, &window, "enter");
+    window
+        .update(cx, |app, _window, cx| app.start_key_save_for_test(cx))
+        .expect("window update");
     cx.background_executor.run_until_parked();
     draw(&window, cx);
     window

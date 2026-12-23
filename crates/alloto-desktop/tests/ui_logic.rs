@@ -26,7 +26,7 @@ use ui::contract::{
     UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
 use ui::copy::{
-    ButtonLabel, Copy, CopyPlatform, Language, LanguageSetting, detect_system_language_from_env,
+    ButtonLabel, Copy, CopyPlatform, Language, LanguageSetting, language_from_preferences,
 };
 use ui::credential_recovery::RecoveryReadKind;
 use ui::credentials::{
@@ -311,27 +311,30 @@ impl ClipboardStandIn {
 }
 
 #[test]
-fn system_language_follows_locale_with_lc_all_winning() {
-    assert_eq!(
-        detect_system_language_from_env(Some("zh_CN.UTF-8"), None, None),
-        Language::Chinese
-    );
-    assert_eq!(
-        detect_system_language_from_env(Some("zh-Hans"), Some("en_US.UTF-8"), None),
-        Language::English
-    );
-    assert_eq!(
-        detect_system_language_from_env(Some("en_US.UTF-8"), None, Some("zh_TW.UTF-8")),
-        Language::Chinese
-    );
-    assert_eq!(
-        detect_system_language_from_env(None, None, None),
-        Language::English
-    );
-    assert_eq!(
-        detect_system_language_from_env(Some("ZH_hans"), None, None),
-        Language::Chinese
-    );
+fn system_language_is_the_first_supported_preferred_language() {
+    use Language::{Chinese, English};
+    for (preferred, expected) in [
+        // Recorded shapes: macOS, Windows, and POSIX.
+        (&["zh-Hans-CN", "en-CN"][..], Chinese),
+        (&["en-CN", "zh-Hans-CN"], English),
+        (&["zh-CN"], Chinese),
+        (&["zh-Hant-TW"], Chinese),
+        (&["ZH_hans"], Chinese),
+        (&["zh_CN.UTF-8"], Chinese),
+        (&["en-US"], English),
+        // A language the app does not have is skipped, like the system does.
+        (&["ja-JP", "zh-Hans-JP", "en-JP"], Chinese),
+        (&["fr-FR", "de-DE"], English),
+        (&["zha-CN"], English),
+        (&["C"], English),
+        (&[], English),
+    ] {
+        assert_eq!(
+            language_from_preferences(preferred),
+            expected,
+            "{preferred:?}"
+        );
+    }
 }
 
 #[test]

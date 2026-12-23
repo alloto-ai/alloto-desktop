@@ -2683,14 +2683,19 @@ mod tests {
     fn manual_window_rejects_non_fixture_paste_without_retaining_a_draft() {
         let mut session = manual_session_for_core(test_endpoint_core(None), Language::English);
         let fixture = "alloto-public-manual-window-fixture-not-a-credential";
-        for wrong in ["not-the-fixture", &fixture[..fixture.len() - 1], " "] {
+        let longer = format!("{fixture}x");
+        for wrong in [
+            "not-the-fixture",
+            &fixture[..fixture.len() - 1],
+            &longer,
+            " ",
+        ] {
             assert!(session.paste_key_text(wrong).is_err());
             assert!(session.key_entry_mask().is_none());
         }
-        assert!(session.paste_key_text(&format!("{fixture} ")).is_err());
-        assert!(session.key_entry_mask().is_none());
+        // Copying the line from a terminal brings its line end along.
         session
-            .paste_key_text(fixture)
+            .paste_key_text(&format!("{fixture}\n"))
             .expect("exact fixture paste");
         assert!(session.key_entry_can_test());
     }

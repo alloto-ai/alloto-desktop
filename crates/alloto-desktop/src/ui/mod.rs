@@ -19,10 +19,12 @@
 
 pub mod app;
 pub mod assets;
+mod clipboard;
 pub mod contract;
 pub mod copy;
 pub mod credential_recovery;
 pub mod credentials;
+pub mod menu;
 pub mod mock;
 pub mod model;
 pub mod ordinary;
