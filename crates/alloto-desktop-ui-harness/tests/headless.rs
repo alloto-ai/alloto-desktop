@@ -3732,7 +3732,7 @@ fn storage_notice_session(
                 .save_remember_key(false)
                 .expect("record an explicit off");
         }
-        StorageNoticeCase::WindowsPreferencesUnreadable => preferences.fail_next_load(),
+        StorageNoticeCase::WindowsPreferencesUnreadable => preferences.fail_every_load(),
         StorageNoticeCase::WindowsAutoLoad => {}
     }
     let mut session = UiSession::new(
