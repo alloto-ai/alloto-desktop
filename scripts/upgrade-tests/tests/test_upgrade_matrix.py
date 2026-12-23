@@ -32,6 +32,12 @@ HOSTED_50967979897_URL = "https://github.com/alloto-ai/alloto-desktop/actions/ru
 HOSTED_51054669860_OLD = HOSTED_50949185554_OLD
 HOSTED_51054669860_NEW = "7c39d64ab578eddb3adf7260afe9128d36a8ffb784b9d59a677e8b98da98c307"
 HOSTED_51054669860_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/51054669860"
+HOSTED_50929679660_OLD = "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3"
+HOSTED_50929679660_NEW = "981822abc82a8499c6479e30e07be558e0b892a7c156a285b8c0e565f49fb113"
+HOSTED_50929679660_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660"
+HOSTED_51223260749_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749"
+HOSTED_51223260749_REF = "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408"
+HOSTED_51223260749_HARNESS = "bf521dfd1e530234437d714a2bae1ee59e3a49f8baf51c5f9366c823f74de010"
 GATE_BASELINE_REF = "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0"
 CLOSED_GATE = {"post-upgrade-undo": {"gate": "setup-write-gate", "open": False}}
 WINDOWS_MANUAL_CELLS = {("windows-x64", "manual-overlay"), ("windows-arm64", "manual-overlay")}
@@ -47,6 +53,32 @@ def hosted_evidence(old_ref: str = OLD_REF, new_ref: str = NEW_REF) -> dict:
 
 def stamped_source() -> dict:
     return {"ref": OLD_REF, "old_version": "0.1.0", "new_version": "0.1.1", "harness_ref": "c" * 40}
+
+
+def legacy_windows_manual_matrix(matrix: dict) -> dict:
+    """Committed Windows manual-overlay cells before run 51223260749 was recorded."""
+    legacy = copy.deepcopy(matrix)
+    for target in ("windows-x64", "windows-arm64"):
+        cell = legacy["cells"][cell_index(legacy, target, "manual-overlay")]
+        cell["status"] = "pending"
+        cell["reason"] = f"{target} manual-overlay: legacy 50929679660 install pass, Settings/Key pending"
+        cell["checks"] = {
+            "settings": {"status": "blocked", "reason": "legacy 50929679660 did not prove application Settings"},
+            "key": {"status": "blocked", "reason": "legacy 50929679660 did not prove Key"},
+            "install-relaunch": {
+                "status": "passed",
+                "evidence": {
+                    "kind": "hosted-actions",
+                    "run_url": HOSTED_50929679660_URL,
+                    "source": {
+                        "old_ref": HOSTED_50929679660_OLD,
+                        "new_ref": HOSTED_50929679660_NEW,
+                    },
+                },
+                "reason": "legacy 50929679660 same-path install and relaunch",
+            },
+        }
+    return legacy
 
 
 def key_probe(**overrides) -> dict:
@@ -403,6 +435,57 @@ class MatrixValidationTests(unittest.TestCase):
                 self.assertTrue(um.validate_matrix(matrix))
                 imported = {"schema": 1, "kind": um.EVIDENCE_KIND, "cells": {"windows-x64|manual-overlay": cell}}
                 self.assertTrue(um.validate_evidence(imported, self.matrix))
+
+    def test_bound_hosted_run_requires_known_installer_source_and_harness(self) -> None:
+        good_source = {
+            "ref": HOSTED_51223260749_REF,
+            "old_version": "0.1.0",
+            "new_version": "0.1.1",
+            "harness_ref": HOSTED_51223260749_HARNESS,
+        }
+        for label, source in (
+            ("omitted harness", {k: v for k, v in good_source.items() if k != "harness_ref"}),
+            (
+                "harness as installer source and omitted harness",
+                {
+                    k: v
+                    for k, v in good_source.items()
+                    if k != "harness_ref"
+                }
+                | {"ref": HOSTED_51223260749_HARNESS},
+            ),
+            ("wrong installer source", dict(good_source, ref=OLD_REF)),
+            ("wrong harness", dict(good_source, harness_ref="c" * 64)),
+            (
+                "legacy distinct refs",
+                {"old_ref": HOSTED_50929679660_OLD, "new_ref": HOSTED_50929679660_NEW},
+            ),
+        ):
+            with self.subTest(label=label):
+                matrix = copy.deepcopy(self.matrix)
+                cell = matrix["cells"][cell_index(matrix, "windows-x64", "manual-overlay")]
+                for check in cell["checks"].values():
+                    check["evidence"]["source"] = copy.deepcopy(source)
+                errors = um.validate_matrix(matrix)
+                self.assertTrue(any("51223260749" in error for error in errors), errors)
+                imported = {
+                    "schema": 1,
+                    "kind": um.EVIDENCE_KIND,
+                    "cells": {"windows-x64|manual-overlay": copy.deepcopy(cell)},
+                    "builds": {},
+                }
+                errors = um.validate_evidence(imported, self.matrix)
+                self.assertTrue(any("51223260749" in error for error in errors), errors)
+
+        matrix = copy.deepcopy(self.matrix)
+        cell = matrix["cells"][cell_index(matrix, "windows-x64", "manual-overlay")]
+        for check in cell["checks"].values():
+            check["evidence"]["run_url"] = HOSTED_51223260749_URL + "/attempts/2"
+            check["evidence"]["source"] = {
+                k: v for k, v in check["evidence"]["source"].items() if k != "harness_ref"
+            }
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("51223260749" in error for error in errors), errors)
 
     def test_passed_reauth_key_is_distinct_and_rendered(self) -> None:
         matrix = copy.deepcopy(self.matrix)
@@ -798,6 +881,165 @@ class RecordAndRenderTests(unittest.TestCase):
         self.assertEqual(cell["status"], "passed")
         self.assertEqual(cell["checks"]["settings"]["evidence"]["source"], stamped_source())
         self.assertIn("@ aaaaaaa (0.1.0→0.1.1)", rendered.getvalue())
+
+    def test_record_bound_hosted_run_requires_known_source_and_harness(self) -> None:
+        base_kwargs = dict(
+            target="windows-x64",
+            mode="manual-overlay",
+            check="settings",
+            status="passed",
+            run_url=HOSTED_51223260749_URL,
+            source_ref=HOSTED_51223260749_REF,
+            source_old_version="0.1.0",
+            source_new_version="0.1.1",
+            source_harness_ref=HOSTED_51223260749_HARNESS,
+        )
+        for label, overrides in (
+            ("omitted harness", {"source_harness_ref": None}),
+            (
+                "harness as source",
+                {"source_ref": HOSTED_51223260749_HARNESS, "source_harness_ref": None},
+            ),
+            ("wrong source", {"source_ref": OLD_REF}),
+            ("wrong harness", {"source_harness_ref": "c" * 64}),
+        ):
+            with self.subTest(label=label):
+                evidence = self.base / f"bound-{label.replace(' ', '-')}.json"
+                with self.assertRaises(um.HarnessError):
+                    um.record(self.matrix, evidence, **dict(base_kwargs, **overrides))
+                self.assertFalse(evidence.exists())
+        um.record(self.matrix, self.evidence, **base_kwargs)
+        recorded = um.load_json(self.evidence)
+        self.assertEqual(um.validate_evidence(recorded, self.matrix), [])
+
+        cli_evidence = self.base / "bound-cli.json"
+        cli_args = [
+            "record", "--evidence", str(cli_evidence), "--target", "windows-x64",
+            "--mode", "manual-overlay", "--check", "settings", "--status", "passed",
+            "--run-url", HOSTED_51223260749_URL,
+            "--source-ref", HOSTED_51223260749_HARNESS,
+            "--source-old-version", "0.1.0", "--source-new-version", "0.1.1",
+        ]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(um.main(cli_args), 1)
+        self.assertFalse(cli_evidence.exists())
+        self.assertIn("51223260749", stderr.getvalue())
+
+    def test_legacy_windows_overlay_record_validates_and_renders_without_becoming_a_pass(self) -> None:
+        legacy_matrix = legacy_windows_manual_matrix(self.matrix)
+        self.assertEqual(um.validate_matrix(legacy_matrix), [])
+        for target in ("windows-x64", "windows-arm64"):
+            um.record(
+                legacy_matrix,
+                self.evidence,
+                target=target,
+                mode="manual-overlay",
+                check="install-relaunch",
+                status="passed",
+                reason="legacy 50929679660 Windows overlay install/relaunch",
+                run_url=HOSTED_50929679660_URL,
+                source_old_ref=HOSTED_50929679660_OLD,
+                source_new_ref=HOSTED_50929679660_NEW,
+            )
+        legacy_record = um.load_json(self.evidence)
+        self.assertEqual(um.validate_evidence(legacy_record, legacy_matrix), [])
+        for target in ("windows-x64", "windows-arm64"):
+            cell = legacy_record["cells"][f"{target}|manual-overlay"]
+            self.assertEqual(cell["status"], "pending")
+            self.assertEqual(cell["checks"]["install-relaunch"]["status"], "passed")
+            self.assertEqual(
+                cell["checks"]["install-relaunch"]["evidence"]["run_url"], HOSTED_50929679660_URL
+            )
+
+        # The amended matrix now has 51223260749 passes in the other checks, so
+        # the legacy pending status is stale and the merged cell derives blocked
+        # from mixed pairs; it must validate and render without becoming a pass
+        # or dropping the source-specific 50929679660 install/relaunch pass.
+        self.assertEqual(um.validate_evidence(legacy_record, self.matrix), [])
+        evidence_arg = ["--evidence", str(self.evidence)]
+        with redirect_stdout(io.StringIO()) as validated, redirect_stderr(io.StringIO()) as validate_err:
+            self.assertEqual(um.main(["validate", *evidence_arg]), 0, validate_err.getvalue())
+        self.assertIn("PASS  evidence", validated.getvalue())
+        with redirect_stdout(io.StringIO()) as rendered, redirect_stderr(io.StringIO()) as render_err:
+            self.assertEqual(um.main(["render", *evidence_arg]), 0, render_err.getvalue())
+        markdown = rendered.getvalue()
+        self.assertIn("| **Windows x64** | pending | blocked | pending | pending |", markdown)
+        self.assertIn("| **Windows ARM64** | pending | blocked | pending | pending |", markdown)
+        self.assertIn(
+            "URL https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660 @ 9beb297→981822a",
+            markdown,
+        )
+        self.assertIn("| **Whole cells** | 0 | 0 | 3 | 13 | 0 |", markdown)
+        self.assertEqual(
+            legacy_record["cells"]["windows-x64|manual-overlay"]["checks"]["install-relaunch"]["status"],
+            "passed",
+        )
+
+    def test_stale_evidence_status_only_relaxes_pending_and_blocked(self) -> None:
+        def evidence_for(cell_key: str, status: str, checks: dict | None = None) -> dict:
+            cell = {"status": status, "checks": checks or {}}
+            if status in {"blocked", "pending", "failed"}:
+                cell["reason"] = "stale non-pass status"
+            return {
+                "schema": um.SCHEMA,
+                "kind": um.EVIDENCE_KIND,
+                "cells": {cell_key: cell},
+                "builds": {},
+            }
+
+        # Non-pass pending/blocked staleness is accepted in both directions.
+        self.assertEqual(
+            um.validate_evidence(evidence_for("macos-arm64|post-upgrade-undo", "blocked"), self.matrix),
+            [],
+        )
+        self.assertEqual(
+            um.validate_evidence(evidence_for("macos-x64|manual-overlay", "pending"), self.matrix),
+            [],
+        )
+
+        # A stale non-pass status must not become a pass.
+        errors = um.validate_evidence(evidence_for("windows-x64|manual-overlay", "pending"), self.matrix)
+        self.assertTrue(any("must be 'passed'" in error for error in errors), errors)
+        errors = um.validate_evidence(evidence_for("windows-x64|manual-overlay", "blocked"), self.matrix)
+        self.assertTrue(any("must be 'passed'" in error for error in errors), errors)
+
+        # A saved pass claim must not be silently downgraded to blocked when
+        # the merged checks pair different sources.
+        mixed_key = silent_key(hosted_evidence())
+        errors = um.validate_evidence(
+            evidence_for(
+                "windows-x64|manual-overlay",
+                "passed",
+                {"key": mixed_key},
+            ),
+            self.matrix,
+        )
+        self.assertTrue(any("must be 'blocked'" in error for error in errors), errors)
+
+        # Failed evidence must not pass or be treated as a stale non-pass.
+        failed_install = {
+            "status": "failed",
+            "reason": "replacement failed",
+            "evidence": hosted_evidence(),
+        }
+        errors = um.validate_evidence(
+            evidence_for(
+                "windows-x64|manual-overlay",
+                "pending",
+                {"install-relaunch": failed_install},
+            ),
+            self.matrix,
+        )
+        self.assertTrue(any("must be 'failed'" in error for error in errors), errors)
+        errors = um.validate_evidence(
+            evidence_for(
+                "windows-x64|manual-overlay",
+                "passed",
+                {"install-relaunch": failed_install},
+            ),
+            self.matrix,
+        )
+        self.assertTrue(any("must be 'failed'" in error for error in errors), errors)
 
     def test_record_passed_reauth_key_requires_manual_prompt_and_denial_proof(self) -> None:
         with self.assertRaises(um.HarnessError):

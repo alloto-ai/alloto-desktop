@@ -109,6 +109,20 @@ KEYCHAIN_TEST_IDENTIFIER = "ai.alloto.desktop.keychain-test"
 KEY_PROBE_KIND = "signed-isolated-probes"
 KEY_PROBE_FIELDS = ("signed_old", "signed_new", "same_synthetic_item", "removal_absent")
 
+# Admitted hosted runs whose same-source evidence uses one installer commit plus
+# a separate harness commit. The run URL alone is not provenance: each bound run
+# must cite these exact fields, so omitting harness_ref or substituting the
+# harness commit for the installer source cannot pass.
+HOSTED_RUN_SOURCE_BINDINGS = {
+    "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749": {
+        "run_id": "51223260749",
+        "ref": "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408",
+        "old_version": "0.1.0",
+        "new_version": "0.1.1",
+        "harness_ref": "bf521dfd1e530234437d714a2bae1ee59e3a49f8baf51c5f9366c823f74de010",
+    },
+}
+
 # Signing/notarization is tracked outside the 16 cells. macOS x64 carries one
 # independent hosted Developer ID/notarization/Gatekeeper pass from run
 # 51054669860 at old 0a8c74b -> new 7c39d64; macOS ARM64 remains blocked because
@@ -311,8 +325,20 @@ def _is_relative_path(value: str) -> bool:
     return bool(value) and bool(RELATIVE_PATH.fullmatch(value))
 
 
+def _hosted_run_source_binding(run_url: str | None) -> dict[str, str] | None:
+    if not isinstance(run_url, str):
+        return None
+    base = re.sub(r"/attempts/[1-9]\d*$", "", run_url)
+    return HOSTED_RUN_SOURCE_BINDINGS.get(base)
+
+
 def _validate_source_refs(
-    raw: Any, where: str, errors: list[str], versions: tuple[str, str] | None
+    raw: Any,
+    where: str,
+    errors: list[str],
+    versions: tuple[str, str] | None,
+    *,
+    run_url: str | None = None,
 ) -> None:
     source = _require_mapping(raw, f"{where}.source", errors)
     stamped = any(field in source for field in ("ref", "old_version", "new_version"))
@@ -340,6 +366,14 @@ def _validate_source_refs(
             errors.append(f"{where}.source.harness_ref must be a 40- or 64-hex commit")
         elif harness_ref in refs:
             errors.append(f"{where}.source.harness_ref must not be used as an installer source commit")
+    binding = _hosted_run_source_binding(run_url)
+    if binding is not None:
+        for field in ("ref", "old_version", "new_version", "harness_ref"):
+            expected = binding[field]
+            if source.get(field) != expected:
+                errors.append(
+                    f"{where}.source.{field} must be {expected!r} for bound hosted run {binding['run_id']}"
+                )
 
 
 def _validate_evidence_ref(
@@ -354,8 +388,10 @@ def _validate_evidence_ref(
     kind = _require_string(ref.get("kind"), f"{where}.kind", errors)
     if kind and kind not in EVIDENCE_KINDS:
         errors.append(f"{where}.kind must be one of {EVIDENCE_KINDS}")
+    hosted_run_url: str | None = None
     if kind == "hosted-actions":
         run_url = _require_string(ref.get("run_url"), f"{where}.run_url", errors)
+        hosted_run_url = run_url
         if run_url and not HOSTED_RUN_URL.fullmatch(run_url):
             errors.append(f"{where}.run_url must be an exact HTTPS GitHub Actions run URL")
         if "path" in ref:
@@ -370,7 +406,7 @@ def _validate_evidence_ref(
                 errors.append(f"{where}.artifact must be a relative path without '..'")
         if "run_url" in ref:
             errors.append(f"{where} must not carry both a hosted run URL and a local path")
-    _validate_source_refs(ref.get("source"), where, errors, versions)
+    _validate_source_refs(ref.get("source"), where, errors, versions, run_url=hosted_run_url)
 
 
 def _key_is_macos(target_id: str | None) -> bool:
@@ -866,9 +902,15 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
         else:
             derived = derive_cell_status(merged, mode_id)
             if status and status != derived:
-                errors.append(
-                    f"evidence.cells[{key}].status must be {derived!r} from Settings/Key/install-relaunch, got {status!r}"
-                )
+                # Evidence recorded against an earlier matrix revision may carry
+                # a stale non-pass status when committed checks move between
+                # pending and blocked. Never relax a pass claim or let a stale
+                # non-pass status match passed/failed evidence.
+                stale_non_pass = status in {"pending", "blocked"} and derived in {"pending", "blocked"}
+                if not stale_non_pass:
+                    errors.append(
+                        f"evidence.cells[{key}].status must be {derived!r} from Settings/Key/install-relaunch, got {status!r}"
+                    )
         if status in {"blocked", "pending", "failed"}:
             if not isinstance(cell.get("reason"), str) or not cell["reason"].strip():
                 errors.append(f"evidence.cells[{key}] needs a reason for status {status!r}")
