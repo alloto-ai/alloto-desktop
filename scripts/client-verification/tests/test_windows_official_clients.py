@@ -12,7 +12,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest import mock
 
@@ -417,6 +417,253 @@ class WindowsPrivateDirectoryTests(unittest.TestCase):
             self.assertEqual(bind.call_count, 2)
             for call in bind.call_args_list:
                 self.assertIn(base, call.args[0].parents)
+
+
+class WindowsAclDiagnosticTests(unittest.TestCase):
+    TOKEN_SID = "S-1-5-21-4444444444-5555555555-6666666666-1002"
+    OWNER_SID = "S-1-5-21-1111111111-2222222222-3333333333-1001"
+    ROOT = PureWindowsPath(r"C:\runner\alloto-installed-smoke-Ab12cd")
+
+    @classmethod
+    def _root(cls) -> windows.HostedRoot:
+        root = cls.ROOT
+        home = root / "home"
+        app_data = home / "AppData"
+        return windows.HostedRoot(
+            root.parent,
+            root,
+            home,
+            root / "tmp",
+            app_data,
+            app_data / "Roaming",
+            app_data / "Local",
+        )
+
+    @staticmethod
+    def _windows_os() -> SimpleNamespace:
+        return SimpleNamespace(
+            name="nt",
+            path=SimpleNamespace(
+                join=lambda *parts: "\\".join(parts),
+                exists=lambda _path: True,
+            ),
+            environ={"SystemRoot": r"C:\Windows"},
+        )
+
+    @staticmethod
+    def _completed(
+        stdout: bytes | str = b"", stderr: bytes | str = b"", returncode: int = 0
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            stdout=stdout,
+            stderr=stderr,
+            returncode=returncode,
+        )
+
+    def _whoami(self) -> SimpleNamespace:
+        return self._completed(
+            stdout=f"RUNNER\\runneruser,{self.TOKEN_SID}\r\n"
+        )
+
+    def _acl_payload(self, **overrides: object) -> bytes:
+        data: dict[str, object] = {
+            "owner_sid": self.OWNER_SID,
+            "sddl": (
+                f"O:{self.OWNER_SID}G:{self.OWNER_SID}"
+                f"D:PAI(A;OICI;FA;;;{self.OWNER_SID})"
+            ),
+            "protected": True,
+            "canonical": True,
+            "entries": [
+                {
+                    "identity": self.OWNER_SID,
+                    "rights": "FullControl",
+                    "access": "Allow",
+                    "inherited": False,
+                    "inheritance": "ContainerInherit, ObjectInherit",
+                    "propagation": "None",
+                }
+            ],
+        }
+        data.update(overrides)
+        return json.dumps(data).encode("utf-8")
+
+    def test_targets_are_exact_and_scoped_to_the_generated_root(self) -> None:
+        root = self._root()
+        config = root.home / ".codex" / "config.toml"
+        self.assertEqual(
+            windows._windows_acl_targets(root, "claude-code"),
+            (("root", root.root),),
+        )
+        self.assertEqual(
+            windows._windows_acl_targets(root, "codex"),
+            (
+                ("root", root.root),
+                ("codex-config-toml", config),
+                ("codex-config-parent", config.parent),
+            ),
+        )
+        for _label, path in windows._windows_acl_targets(root, "codex"):
+            self.assertTrue(path == root.root or root.root in path.parents)
+
+    def test_is_inert_off_windows_or_outside_hosted_x64(self) -> None:
+        root = self._root()
+        for os_module, arch in (
+            (SimpleNamespace(name="posix"), "x64"),
+            (self._windows_os(), "arm64"),
+        ):
+            with (
+                self.subTest(arch=arch),
+                mock.patch.object(windows, "os", os_module),
+                mock.patch.object(windows.subprocess, "run") as run,
+                contextlib.redirect_stdout(io.StringIO()) as capture,
+            ):
+                windows.emit_windows_fixture_acl_diagnostic(root, "codex", arch)
+            run.assert_not_called()
+            self.assertEqual(capture.getvalue(), "")
+
+    def test_prints_token_owner_sddl_control_and_entries_for_exact_paths(self) -> None:
+        root = self._root()
+        acl = self._acl_payload()
+        results = [self._whoami(), self._completed(acl), self._completed(acl), self._completed(acl)]
+        with (
+            mock.patch.object(windows, "os", self._windows_os()),
+            mock.patch.object(windows.subprocess, "run", side_effect=results) as run,
+            contextlib.redirect_stdout(io.StringIO()) as capture,
+        ):
+            windows.emit_windows_fixture_acl_diagnostic(root, "codex", "x64")
+        text = capture.getvalue()
+        self.assertIn(
+            f"[windows-fixture-acl] client=codex arch=x64 token_sid={self.TOKEN_SID}",
+            text,
+        )
+        self.assertEqual(text.count("owner_sid="), 3)
+        self.assertEqual(text.count("sddl="), 3)
+        self.assertEqual(text.count("entry=0 "), 3)
+        self.assertIn("protected=true canonical=true", text)
+        self.assertIn("inherited=false", text)
+        self.assertIn("inheritance=ContainerInherit, ObjectInherit", text)
+        self.assertIn("propagation=None", text)
+        for label, path in windows._windows_acl_targets(root, "codex"):
+            safe_path = windows._safe_acl_value(path)
+            self.assertIn(f"[windows-fixture-acl] target={label} path={safe_path}", text)
+
+        powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        power_calls = run.call_args_list[1:]
+        self.assertEqual(len(power_calls), 3)
+        self.assertEqual(
+            [call.args[0][0] for call in power_calls], [powershell] * 3
+        )
+        for call, (_label, path) in zip(
+            power_calls, windows._windows_acl_targets(root, "codex")
+        ):
+            arguments = call.args[0]
+            self.assertIn("-NoLogo", arguments)
+            self.assertIn("-NoProfile", arguments)
+            self.assertIn("-NonInteractive", arguments)
+            self.assertIn("Get-Acl -LiteralPath $env:ALLOTO_ACL_TARGET", arguments[-1])
+            self.assertNotIn("Get-Content", arguments[-1])
+            self.assertNotIn("USERPROFILE", arguments[-1])
+            self.assertNotIn(str(path), arguments[-1])
+            self.assertEqual(call.kwargs["env"]["ALLOTO_ACL_TARGET"], str(path))
+            self.assertEqual(
+                call.kwargs["env"]["PSModulePath"],
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+            )
+            for name in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA"):
+                self.assertNotIn(name, call.kwargs["env"])
+            self.assertEqual(call.kwargs["stdin"], windows.subprocess.DEVNULL)
+            self.assertTrue(call.kwargs["capture_output"])
+            self.assertFalse(call.kwargs["check"])
+
+    def test_output_is_bounded_and_neutralizes_workflow_syntax(self) -> None:
+        root = self._root()
+        entries = [
+            {
+                "identity": "I" * 300 + f"::error::injected-{index}",
+                "rights": "FullControl",
+                "access": "Allow",
+                "inherited": False,
+                "inheritance": "None",
+                "propagation": "None",
+            }
+            for index in range(20)
+        ]
+        payload = self._acl_payload(
+            owner_sid="S-1-5-21\n::error::owner\r##[warning]legacy\x1b\x00#",
+            sddl="D:PAI" + ":" * 5000 + "::add-mask::#",
+            entries=entries,
+        )
+        with (
+            mock.patch.object(windows, "os", self._windows_os()),
+            mock.patch.object(
+                windows.subprocess,
+                "run",
+                side_effect=[self._whoami(), self._completed(payload)],
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as capture,
+        ):
+            windows.emit_windows_fixture_acl_diagnostic(root, "claude-code", "x64")
+        text = capture.getvalue()
+        for forbidden in ("::", "##[", "#", "\x1b", "\x00", "\r"):
+            self.assertNotIn(forbidden, text)
+        self.assertIn(r"\x3a\x3aerror", text)
+        self.assertIn(r"\x23\x23[warning]", text)
+        self.assertIn("...", text)
+        self.assertIn("truncated=true", text)
+        self.assertLessEqual(len(text.encode("utf-8")), windows.DIAGNOSTIC_LIMIT + 256)
+
+    def test_acl_entries_are_capped(self) -> None:
+        root = self._root()
+        entries = [
+            {
+                "identity": self.OWNER_SID,
+                "rights": "FullControl",
+                "access": "Allow",
+                "inherited": False,
+                "inheritance": "None",
+                "propagation": "None",
+            }
+            for _ in range(20)
+        ]
+        payload = self._acl_payload(entries=entries)
+        with (
+            mock.patch.object(windows, "os", self._windows_os()),
+            mock.patch.object(
+                windows.subprocess,
+                "run",
+                side_effect=[self._whoami(), self._completed(payload)],
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as capture,
+        ):
+            windows.emit_windows_fixture_acl_diagnostic(root, "claude-code", "x64")
+        text = capture.getvalue()
+        self.assertIn("entry=15 ", text)
+        self.assertNotIn("entry=16 ", text)
+        self.assertIn("entries_truncated=4", text)
+
+    def test_acl_read_failure_is_safe_and_nonfatal(self) -> None:
+        root = self._root()
+        failure = self._completed(
+            stdout=b"stdout::error::#\x1b",
+            stderr=b"denied\n::warning::injected##[\x00",
+            returncode=5,
+        )
+        with (
+            mock.patch.object(windows, "os", self._windows_os()),
+            mock.patch.object(
+                windows.subprocess,
+                "run",
+                side_effect=[self._whoami(), failure],
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as capture,
+        ):
+            windows.emit_windows_fixture_acl_diagnostic(root, "claude-code", "x64")
+        text = capture.getvalue()
+        self.assertIn("target=root", text)
+        self.assertIn("acl_read_failed exit=5", text)
+        for forbidden in ("::", "##[", "#", "\x1b", "\x00", "\r"):
+            self.assertNotIn(forbidden, text)
 
 
 class FixtureTests(unittest.TestCase):
@@ -1170,6 +1417,53 @@ class AcceptanceOrchestrationTests(unittest.TestCase):
                     arch="arm64",
                 )
             self.assertIn("runner_arch_mismatch", str(caught.exception))
+
+    def test_acl_diagnostic_runs_before_configure_without_hiding_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cli = self._write(root / "alloto-fake.exe", _FAKE_CLI)
+            binary = self._write(root / "client-fake.exe", _FAKE_CLIENT)
+            events: list[tuple[object, ...]] = []
+            original_run = windows.run_product_cli
+
+            def diagnostic(hosted_root, client_id, arch):
+                events.append(("diagnostic", client_id, arch, hosted_root.root))
+
+            def run_cli(binary, argv, **kwargs):
+                events.append(("cli", argv[0]))
+                if argv[0] == "configure":
+                    return windows.subprocess.CompletedProcess(
+                        [str(binary), *argv],
+                        1,
+                        stdout=b"",
+                        stderr=b"configure refused",
+                    )
+                return original_run(binary, argv, **kwargs)
+
+            with (
+                mock.patch.object(
+                    windows, "emit_windows_fixture_acl_diagnostic", diagnostic
+                ),
+                mock.patch.object(windows, "run_product_cli", run_cli),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaisesRegex(
+                    windows.AcceptanceError, "configure_failed"
+                ):
+                    windows.accept(
+                        client_id="codex",
+                        runner_temp=root,
+                        runner_env=self._env(root),
+                        alloto_binary=cli,
+                        client_binary=binary,
+                        version="0.179.0",
+                        arch="x64",
+                    )
+            self.assertEqual(events[0][0], "diagnostic")
+            self.assertEqual(events[0][1:3], ("codex", "x64"))
+            self.assertEqual(Path(events[0][3]).parent, root)
+            self.assertEqual(events[1], ("cli", "configure"))
 
     def test_configure_two_fresh_processes_and_undo_restore_exact_bytes(self) -> None:
         for client in ("claude-code", "codex"):
