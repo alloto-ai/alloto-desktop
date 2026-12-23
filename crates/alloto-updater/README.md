@@ -1,12 +1,10 @@
 # alloto-updater (D3 updater slice)
 
 Deterministic, signed update-catalog verification, bounded read-only transport,
-and artifact selection for Alloto Desktop. This is the D3 updater logic and
-transport slice. It never installs or activates a release. The bounded macOS
-product slice in `alloto-desktop/src/updater.rs` wires check, verified download,
-and scoped staging into the ordinary session; product-owned install, restart,
-rollback, and activation remain unimplemented and no restart action is offered.
-Packaging and the release workflow are unchanged.
+and artifact selection for Alloto Desktop. This crate never installs or
+activates a release. `alloto-desktop/src/updater.rs` does that part of the
+product: it checks at launch and every few hours, downloads in the background,
+and on **Restart to update** replaces the installed app and opens the new one.
 
 ## What is implemented
 
@@ -510,32 +508,25 @@ updater acceptance workflows keep running this crate's own `--locked` manifest.
 The root `Cargo.lock` records only the path dependency's actual library edges;
 it does not replace this crate's pinned lock.
 
-The bounded macOS product slice lives in `alloto-desktop/src/updater.rs`. It
-attaches an `UpdateBackend` only for the exact installed `Alloto.app` whose
-bundle version matches the running product, on the real macOS version and
-native hardware architecture. It:
+`alloto-desktop/src/updater.rs` is the product side. It attaches an
+`UpdateBackend` only when the build has the release public key and runs as an
+installed app: on macOS from an `Alloto.app` that is neither on a disk image nor
+a temporary translocated copy, on Windows from the installer's folder. It:
 
-1. calls `check_update_persisted_with_acceptance` with the real host and an
-   updater-owned private state root, and retains the exact immutable selected
-   `UpdatePlan` together with the acceptance identity recorded for that same
-   catalog (a check never requests an artifact);
-2. on the explicit download action, re-reads the durable accepted identity,
-   refuses a stale or superseded offer, fetches only the exact plan with bounded
-   progress, verifies size, SHA-256, and the detached signature, then holds the
-   store's cross-process lock across the final identity check and the guarded
-   staging commit;
-3. reports a safe scoped staged state only. The restart action is refused and no
-   UI restart control, launch-time check, or automatic-update write is offered
-   until a product-owned handoff exists.
+1. calls `check_update_persisted` with the real host and a private state folder,
+   and remembers the exact selected `UpdatePlan`;
+2. downloads only that plan, verifies size, SHA-256 and the detached signature,
+   and keeps the one package in its folder;
+3. on a restart verifies the file again and then
+   - macOS: copies the app out of the disk image, requires that it satisfies the
+     installed app's own designated requirement and has the offered version,
+     swaps the two in one step and opens the new one;
+   - Windows: runs the installer with `/P /R /NS`, which closes the app,
+     replaces it in the same folder and opens it again.
 
-With no build-time production key the ordinary launch attaches no backend, so
-the formal build performs no update network request, state write, or staging.
-The nondefault `update-test` feature is a separate hosted acceptance seam with
-the inert library fixture public key and a literal `127.0.0.1` transport; it
-never enables production trust or source.
-
-Still unimplemented here: installer invocation, replacement, restart, rollback
-helper, release activation, and scheduling.
+There is no automatic return to an older version: a broken release is replaced
+by a newer one. `InstallTrial` is not used by the product; the hosted signing
+workflow still runs its tests.
 
 Do not load a public key or download URL from the catalog itself.
 

@@ -192,8 +192,7 @@ impl SyntheticUpdateBackend {
         }
     }
 
-    /// A supported backend that refuses the saved launch-time opt-in, like the
-    /// explicit-only product updater.
+    /// A supported backend that only works on a click.
     fn explicit_only() -> Self {
         Self {
             availability: UpdateAvailability::Supported,
@@ -7035,7 +7034,7 @@ fn explicit_only_backend_blocks_launch_check_and_auto_update_writes() {
         .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
 
     // The saved opt-in is visible but cannot enable either the switch or an
-    // automatic check for this explicit-only backend.
+    // automatic check for a backend that only works on a click.
     assert!(session.state.settings.auto_update);
     assert!(!session.auto_update_toggle_available());
     assert!(!session.auto_update_on());
