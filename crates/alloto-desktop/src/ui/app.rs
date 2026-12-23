@@ -41,8 +41,9 @@ const FIELD_RADIUS: f32 = 16.0;
 const BUTTON_RADIUS: f32 = 10.0;
 const LOGO_RADIUS: f32 = 9.0;
 const SEGMENT_RADIUS: f32 = 10.0;
-// Without native metadata there is no safe Key paste, but typing still works.
-const KEY_PASTE_SUPPORTED: bool = cfg!(any(test, target_os = "macos"));
+// Paste is available only where the native clipboard can be inspected and
+// decoded without GPUI's lossy text projection; typing still works everywhere.
+const KEY_PASTE_SUPPORTED: bool = cfg!(any(test, target_os = "macos", target_os = "windows"));
 
 // Motion timings from the approved motion table. They are only ever applied to
 // opacity, offset and (for SVG) scale, and all use the same ease-out curve.
@@ -603,7 +604,9 @@ impl AllotoApp {
 
         #[cfg(all(not(test), target_os = "macos"))]
         let bytes = read_macos_key_clipboard();
-        #[cfg(all(not(test), not(target_os = "macos")))]
+        #[cfg(all(not(test), target_os = "windows"))]
+        let bytes = read_windows_key_clipboard();
+        #[cfg(all(not(test), not(any(target_os = "macos", target_os = "windows"))))]
         let bytes: Option<Zeroizing<Vec<u8>>> = None;
         #[cfg(test)]
         let bytes = self.key_clipboard_metadata.and_then(|(count, formats)| {
@@ -624,11 +627,7 @@ impl AllotoApp {
             )
         });
 
-        if let Some(bytes) = bytes
-            && let Ok(text) = std::str::from_utf8(&bytes)
-        {
-            let _ = self.session.paste_key_text(text);
-        }
+        apply_key_clipboard_bytes(&mut self.session, bytes);
         cx.notify();
     }
 
@@ -4084,6 +4083,118 @@ fn read_single_plain_item(
     read()
 }
 
+/// Apply an explicitly requested clipboard payload to the private key draft.
+///
+/// Malformed UTF-8 is ignored, and form/size/credential validation remains in
+/// the session so a rejected paste never replaces the previous draft.
+fn apply_key_clipboard_bytes(session: &mut UiSession, bytes: Option<Zeroizing<Vec<u8>>>) {
+    if let Some(bytes) = bytes
+        && let Ok(text) = std::str::from_utf8(&bytes)
+    {
+        let _ = session.paste_key_text(text);
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+const WINDOWS_KEY_CLIPBOARD_MAX_UNITS: usize = alloto_credentials::MAX_SECRET_BYTES + 1;
+#[cfg(any(test, target_os = "windows"))]
+const WINDOWS_KEY_CLIPBOARD_MAX_BYTES: usize =
+    WINDOWS_KEY_CLIPBOARD_MAX_UNITS * std::mem::size_of::<u16>();
+
+/// Decode one clipboard allocation that was requested as `CF_UNICODETEXT`.
+///
+/// `bytes` is the OS-reported allocation, not a trusted string length. Only
+/// the first `MAX_SECRET_BYTES + 1` UTF-16 units are examined: enough for a
+/// maximum-length key plus its NUL terminator. A missing terminator inside
+/// that bound, an odd allocation, or malformed UTF-16 is rejected instead of
+/// being truncated or replaced. The returned UTF-8 bytes are zeroized on drop.
+#[cfg(any(test, target_os = "windows"))]
+fn decode_windows_key_clipboard(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units = (bytes.len() / 2).min(WINDOWS_KEY_CLIPBOARD_MAX_UNITS);
+    let bounded = &bytes[..units * 2];
+    let (pairs, _) = bounded.as_chunks::<2>();
+    let terminator = pairs.iter().position(|unit| unit[0] == 0 && unit[1] == 0)?;
+    let mut utf8 = Zeroizing::new(Vec::with_capacity(terminator));
+    for decoded in char::decode_utf16(
+        pairs[..terminator]
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair)),
+    ) {
+        let character = decoded.ok()?;
+        let mut buffer = [0u8; 4];
+        utf8.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+    }
+    Some(utf8)
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+fn read_windows_key_clipboard() -> Option<Zeroizing<Vec<u8>>> {
+    use windows_sys::Win32::Foundation::HGLOBAL;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: the guard is created only after OpenClipboard succeeds
+            // and closes that one open clipboard on every exit path.
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    struct GlobalLockGuard(HGLOBAL);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            // SAFETY: the guard is created only after GlobalLock succeeds for
+            // this clipboard-owned handle, and unlocks it exactly once.
+            unsafe { GlobalUnlock(self.0) };
+        }
+    }
+
+    // SAFETY: null associates the clipboard with this task. Opening does not
+    // modify clipboard contents.
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return None;
+    }
+    let _clipboard = ClipboardGuard;
+
+    // SAFETY: the clipboard is open. Request only CF_UNICODETEXT; no other
+    // clipboard format is enumerated, inspected, or converted explicitly.
+    let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: handle is a clipboard-owned HGLOBAL valid while the clipboard is
+    // open. GlobalSize only reads its allocation size; the handle is never
+    // freed or used after CloseClipboard.
+    let allocation = unsafe { GlobalSize(handle) };
+    if allocation == 0 || !allocation.is_multiple_of(2) {
+        return None;
+    }
+    // GlobalSize may include allocation rounding; never examine past the
+    // declared key limit even if the reported block is larger.
+    let bounded_bytes = allocation.min(WINDOWS_KEY_CLIPBOARD_MAX_BYTES);
+
+    // SAFETY: the handle is still owned by the open clipboard. GlobalLock
+    // returns null on failure and otherwise a pointer valid for the allocation.
+    let pointer = unsafe { GlobalLock(handle) };
+    if pointer.is_null() {
+        return None;
+    }
+    let _locked = GlobalLockGuard(handle);
+    // SAFETY: GlobalLock succeeded and `bounded_bytes <= allocation`. The
+    // clipboard remains open and the global remains locked until after this
+    // read-only borrow ends; the handle is unlocked and closed by the guards.
+    let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), bounded_bytes) };
+    decode_windows_key_clipboard(bytes)
+}
+
 #[cfg(all(not(test), target_os = "macos"))]
 fn read_macos_key_clipboard() -> Option<Zeroizing<Vec<u8>>> {
     use objc2::{class, msg_send, rc::Retained};
@@ -4277,5 +4388,125 @@ mod tests {
         // The second row waits for the first 40 ms slice before moving.
         assert_eq!(row_reveal_easing(1)(0.1), 0.0);
         assert!(row_reveal_easing(1)(0.3) > 0.0);
+    }
+
+    fn windows_clipboard_bytes(text: &str, nul_terminated: bool) -> Vec<u8> {
+        let mut bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        if nul_terminated {
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn windows_clipboard_decodes_utf16_and_ignores_trailing_allocation_bytes() {
+        let bytes = windows_clipboard_bytes("sk-密钥-🔑", true);
+        let decoded = decode_windows_key_clipboard(&bytes).expect("valid UTF-16 clipboard");
+        assert_eq!(
+            std::str::from_utf8(&decoded).expect("decoded UTF-8"),
+            "sk-密钥-🔑"
+        );
+
+        let mut padded = bytes;
+        padded.extend_from_slice(&[0x41, 0x00, 0x42, 0x00]);
+        let decoded = decode_windows_key_clipboard(&padded).expect("terminated UTF-16 clipboard");
+        assert_eq!(
+            std::str::from_utf8(&decoded).expect("decoded UTF-8"),
+            "sk-密钥-🔑"
+        );
+    }
+
+    #[test]
+    fn windows_clipboard_rejects_malformed_utf16() {
+        assert!(decode_windows_key_clipboard(&[]).is_none());
+        assert!(decode_windows_key_clipboard(&[b'a', 0, b'b']).is_none());
+        assert!(
+            decode_windows_key_clipboard(&windows_clipboard_bytes("sk-unterminated", false))
+                .is_none()
+        );
+        assert!(decode_windows_key_clipboard(&[0x3d, 0xd8, 0, 0]).is_none());
+        assert!(decode_windows_key_clipboard(&[0x00, 0xdc, 0, 0]).is_none());
+        assert!(
+            decode_windows_key_clipboard(&[0x00, 0xdc, 0x3d, 0xd8, 0, 0]).is_none(),
+            "a reversed surrogate pair is not valid UTF-16"
+        );
+    }
+
+    #[test]
+    fn windows_clipboard_bounds_reads_by_declared_key_limit() {
+        let max = alloto_credentials::MAX_SECRET_BYTES;
+        let at_limit = windows_clipboard_bytes(&"a".repeat(max), true);
+        let decoded = decode_windows_key_clipboard(&at_limit).expect("at the key limit");
+        assert_eq!(decoded.len(), max);
+
+        let over_limit = windows_clipboard_bytes(&"a".repeat(max + 1), true);
+        assert!(
+            decode_windows_key_clipboard(&over_limit).is_none(),
+            "a terminator beyond the declared key limit must not be reached"
+        );
+
+        let large_unterminated = vec![0x61; (max + 4096) * 2];
+        assert!(decode_windows_key_clipboard(&large_unterminated).is_none());
+    }
+
+    #[test]
+    fn windows_clipboard_paste_uses_existing_validation_and_preserves_the_draft() {
+        use crate::ui::copy::Language;
+        use crate::ui::credentials::SyntheticCredentials;
+        use crate::ui::mock::FakeCore;
+        use alloto_credentials::KeyIssue;
+
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let mut session =
+            UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+                .with_key_entry(api.clone());
+
+        apply_key_clipboard_bytes(
+            &mut session,
+            decode_windows_key_clipboard(&windows_clipboard_bytes("sk-good-draft", true)),
+        );
+        assert!(session.key_entry_has_draft());
+
+        apply_key_clipboard_bytes(
+            &mut session,
+            decode_windows_key_clipboard(&[0x3d, 0xd8, 0, 0]),
+        );
+        assert!(
+            session.key_entry_has_draft(),
+            "malformed UTF-16 must keep the draft"
+        );
+
+        apply_key_clipboard_bytes(&mut session, decode_windows_key_clipboard(&[0, 0]));
+        assert!(session.key_entry_has_draft());
+        assert_eq!(
+            session.key_entry_status(),
+            Some(&KeyEntryStatus::Invalid(KeyIssue::Empty))
+        );
+
+        apply_key_clipboard_bytes(
+            &mut session,
+            decode_windows_key_clipboard(&windows_clipboard_bytes("sk-one\r\nsk-two", true)),
+        );
+        assert!(session.key_entry_has_draft());
+        assert_eq!(
+            session.key_entry_status(),
+            Some(&KeyEntryStatus::Invalid(KeyIssue::ControlCharacter))
+        );
+
+        let oversized_utf8 = "密".repeat(1000);
+        let decoded = decode_windows_key_clipboard(&windows_clipboard_bytes(&oversized_utf8, true))
+            .expect("within the UTF-16 read bound");
+        assert!(decoded.len() > alloto_credentials::MAX_SECRET_BYTES);
+        apply_key_clipboard_bytes(&mut session, Some(decoded));
+        assert!(session.key_entry_has_draft());
+        assert_eq!(
+            session.key_entry_status(),
+            Some(&KeyEntryStatus::Invalid(KeyIssue::TooLong))
+        );
+
+        assert!(
+            api.calls().is_empty(),
+            "pasting only edits the draft and never persists it"
+        );
     }
 }
