@@ -1998,12 +1998,11 @@ run_local_window_setup() {
 
 The ordinary window is open. In this order, using the visible buttons:
   1. Copy the public fixture key printed above, then click Paste
-  2. Test key         (wait until the key is accepted)
-  3. Clients
-  4. tick Claude Code and Codex
-  5. Configure selected (wait for both per-client checks to finish)
-  6. Undo             (wait for the UI Undo result)
-  7. Close the window normally (Command-Q or close the last window)
+  2. Continue         (let it validate; success opens Clients, failure stays on Connection and shows the reason)
+  3. Tick Claude Code and Codex
+  4. Configure selected (wait for both per-client checks to finish)
+  5. Undo             (wait for the UI Undo result)
+  6. Close the window normally (Command-Q or close the last window)
 
 This script waits for the authenticated Models request and the parsed managed
 settings while you configure. It never closes the window for you. After you
