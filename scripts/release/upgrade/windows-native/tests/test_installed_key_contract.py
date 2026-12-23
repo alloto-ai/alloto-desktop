@@ -169,6 +169,7 @@ def valid_observation() -> dict:
                     "theme": "light",
                     "border_state": scenario["expect_border"],
                     "value_pattern": scenario["expect_value"],
+                    "helper_failed_checks": [],
                     "metrics": {
                         "helper_ink_pixels": 120,
                         "value_cluster_count": 8 if loaded else 6,
@@ -567,6 +568,7 @@ class VerdictTests(unittest.TestCase):
         add(lambda o: o["scenarios"][1]["witness"].update({"value_pattern": "placeholder"}), "value_pattern")
         add(lambda o: o["scenarios"][1]["witness"].update({"pid": 9999}), "bound to the launched PID")
         add(lambda o: o["scenarios"][1]["witness"]["metrics"].update({"helper_ink_pixels": 0}), "helper_ink_pixels")
+        add(lambda o: o["scenarios"][1]["witness"].update({"helper_failed_checks": ["raw_text"]}), "helper_failed_checks")
         add(lambda o: o["scenarios"][1]["stop"].update({"terminated": False}), "not terminated")
         add(lambda o: o["cleanup"].update({"egress_rule_removed": False}), "egress_rule_removed")
         add(lambda o: o["cleanup"].update({"credential_deleted_only_if_a": False}), "credential_deleted_only_if_a")

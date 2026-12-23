@@ -276,6 +276,7 @@ class FakeBackend:
             "theme": "light",
             "border_state": border,
             "value_pattern": value,
+            "helper_failed_checks": [],
             "metrics": {
                 "helper_ink_pixels": 120,
                 "value_cluster_count": 8 if value == "masked_key" else 6,
@@ -834,6 +835,42 @@ class CaptureIntegrityTests(unittest.TestCase):
                 record, called = self._capture(foreground=foreground)
                 self.assertEqual(record, {"captured": False, "reason": "window_not_foreground"})
                 self.assertFalse(called)
+
+
+class DiagnosticLineTests(unittest.TestCase):
+    def test_scenario_diagnostic_is_numeric_enum_only(self) -> None:
+        scenario = {
+            "name": "remember_on",
+            "expected": "loaded",
+            "witness": {
+                "verdict": "unproven",
+                "reason": "helper_obstructed",
+                "stable": False,
+                "attempts": 24,
+                "theme": "light",
+                "border_state": "loaded",
+                "value_pattern": "masked_key",
+                "helper_failed_checks": ["horizontal_run", "not_allowlisted"],
+                "metrics": {
+                    "helper_ink_pixels": 240,
+                    "helper_column_clusters": 10,
+                    "helper_max_cluster_width_logical": 48.0,
+                    "helper_max_horizontal_run_logical": 40.0,
+                    "helper_vertical_span_logical": 11.0,
+                    "helper_row_bands": 1,
+                    "helper_max_row_fraction": 0.25,
+                    "helper_coverage": 0.06,
+                },
+            },
+        }
+        line = runner._scenario_diagnostic(scenario)
+        self.assertIn("candidate loaded", line)
+        self.assertIn("helper_failed horizontal_run ", line)
+        self.assertNotIn("not_allowlisted", line)
+        self.assertIn("helper_max_run 40.0", line)
+        self.assertIn("helper_max_cluster 48.0", line)
+        self.assertNotIn("bgra", line.lower())
+        self.assertNotIn("png", line.lower())
 
 
 if __name__ == "__main__":

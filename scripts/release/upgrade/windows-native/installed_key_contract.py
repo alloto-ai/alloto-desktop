@@ -553,6 +553,12 @@ def _witness_errors(
     helper_ink = metrics.get("helper_ink_pixels")
     if not isinstance(helper_ink, int) or isinstance(helper_ink, bool) or helper_ink < 12:
         errors.append(f"{label}: helper_ink_pixels is missing or below the witness floor")
+    failed_checks = record.get("helper_failed_checks", [])
+    if not isinstance(failed_checks, list) or any(
+        not isinstance(item, str) or item not in visual.HELPER_CHECK_NAMES
+        for item in failed_checks
+    ):
+        errors.append(f"{label}: helper_failed_checks contains an unknown diagnostic")
     history = record.get("attempt_verdicts")
     if not isinstance(history, list) or not history:
         errors.append(f"{label}: attempt_verdicts must be a non-empty list")

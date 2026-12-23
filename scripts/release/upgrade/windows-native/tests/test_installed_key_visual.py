@@ -39,6 +39,7 @@ def make_client(
     field_state: str = "loaded",
     value: str = "mask",
     helper: bool = True,
+    helper_words: tuple[float, ...] | None = None,
     helper_bar: float = 0.0,
     helper_bar_height: float = 10.0,
     foreground: bool = True,
@@ -141,9 +142,56 @@ def make_client(
     if helper:
         helper_color = colors["success"] if field_state == "loaded" else colors["muted"]
         top = FIELD_TOP + FIELD_HEIGHT + visual.HELPER_GAP + 4.0
-        for index in range(26):
-            x = left + 8.0 + index * 9.0
-            fill_rect(x, top, x + 1.6, top + 9.0, helper_color)
+        # Real 12 px prose can have word-wide ink clusters once ClearType-like
+        # fringes bridge glyph gaps, but each row still contains only short
+        # glyph strokes. Model both properties instead of thin isolated bars.
+        words = helper_words or (
+            18.0,
+            34.0,
+            18.0,
+            22.0,
+            18.0,
+            24.0,
+            38.0,
+            20.0,
+            30.0,
+            18.0,
+        )
+        cursor = left + 8.0
+        for word_width in words:
+            offset = 0.0
+            while offset < word_width:
+                stroke_width = min(2.0, word_width - offset)
+                fill_rect(
+                    cursor + offset,
+                    top,
+                    cursor + offset + stroke_width,
+                    top + 9.0,
+                    helper_color,
+                )
+                offset += 3.0
+            offset = 2.0
+            row = 0
+            while offset < word_width:
+                fill_rect(
+                    cursor + offset,
+                    top + float(row % 8),
+                    cursor + offset + 1.0,
+                    top + float(row % 8) + 1.0,
+                    helper_color,
+                )
+                offset += 3.0
+                row += 1
+            # A short glyph-like crossbar keeps the fixture's longest ink run
+            # well above a single bridge pixel but still far below a solid bar.
+            fill_rect(
+                cursor + 2.0,
+                top + 4.0,
+                cursor + min(word_width - 2.0, 14.0),
+                top + 5.0,
+                helper_color,
+            )
+            cursor += word_width + 4.0
     if helper_bar > 0.0:
         top = FIELD_TOP + FIELD_HEIGHT + visual.HELPER_GAP + 4.0
         bar_left = left + 8.0
@@ -171,6 +219,14 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(result["value_pattern"], "masked_key")
         self.assertEqual(result["metrics"]["value_cluster_count"], 8)
         self.assertGreaterEqual(result["metrics"]["helper_ink_pixels"], 12)
+        self.assertGreaterEqual(
+            result["metrics"]["helper_max_cluster_width_logical"], 30.0
+        )
+        self.assertLessEqual(
+            result["metrics"]["helper_max_horizontal_run_logical"],
+            visual.HELPER_MAX_HORIZONTAL_RUN,
+        )
+        self.assertEqual(result["helper_failed_checks"], [])
 
     def test_loaded_masked_key_dark(self) -> None:
         result = visual.classify_client(make_client("dark"))
@@ -307,17 +363,60 @@ class ClassifierTests(unittest.TestCase):
                 result = visual.classify_client(bitmap)
                 self.assertEqual(result["verdict"], "unproven", result)
 
+    def test_word_wide_helper_clusters_are_accepted(self) -> None:
+        # The pinned English copy's longest words ("available", "checked;") are
+        # under 50 logical px at 12 px; a word can be one contiguous cluster.
+        words = (12.0, 28.0, 48.0, 16.0, 32.0, 18.0, 26.0, 14.0, 22.0)
+        for field_state, value, expected in (
+            ("loaded", "mask", "loaded"),
+            ("blank", "placeholder", "blank"),
+        ):
+            with self.subTest(field_state=field_state):
+                result = visual.classify_client(
+                    make_client(
+                        "light",
+                        field_state=field_state,
+                        value=value,
+                        helper_words=words,
+                    )
+                )
+                self.assertEqual(result["verdict"], expected, result)
+                self.assertEqual(result["helper_failed_checks"], [])
+                self.assertGreaterEqual(
+                    result["metrics"]["helper_max_cluster_width_logical"], 45.0
+                )
+                self.assertGreaterEqual(
+                    result["metrics"]["helper_max_horizontal_run_logical"], 10.0
+                )
+                self.assertLessEqual(
+                    result["metrics"]["helper_max_horizontal_run_logical"],
+                    visual.HELPER_MAX_HORIZONTAL_RUN,
+                )
+
     def test_solid_bar_or_block_in_helper_region_is_unproven(self) -> None:
         full_bar = visual.classify_client(make_client("light", helper_bar=WIDTH))
         self.assertEqual(full_bar["verdict"], "unproven", full_bar)
         self.assertEqual(full_bar["reason"], "helper_obstructed")
-        for width, height in ((120.0, 10.0), (40.0, 10.0), (10.0, 20.0)):
+        self.assertIn("horizontal_run", full_bar["helper_failed_checks"])
+        for width, height in (
+            (120.0, 10.0),
+            (40.0, 10.0),
+            (30.0, 10.0),
+            (10.0, 20.0),
+        ):
             with self.subTest(width=width, height=height):
                 block = visual.classify_client(
                     make_client("light", helper_bar=width, helper_bar_height=height)
                 )
                 self.assertEqual(block["verdict"], "unproven", block)
                 self.assertEqual(block["reason"], "helper_obstructed")
+                if (
+                    height <= visual.HELPER_MAX_VERTICAL_SPAN
+                    and width > visual.HELPER_MAX_HORIZONTAL_RUN
+                ):
+                    self.assertIn("horizontal_run", block["helper_failed_checks"])
+                if height > visual.HELPER_MAX_VERTICAL_SPAN:
+                    self.assertIn("vertical_span", block["helper_failed_checks"])
 
     def test_missing_helper_line_is_unproven(self) -> None:
         result = visual.classify_client(

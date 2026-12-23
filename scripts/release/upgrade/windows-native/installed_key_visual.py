@@ -104,10 +104,27 @@ HELPER_MIN_INK_PER_AREA = 12.0
 HELPER_MAX_COVERAGE = 0.30
 HELPER_MAX_ROW_FRACTION = 0.75
 HELPER_MIN_COLUMN_CLUSTERS = 6
-HELPER_MAX_CLUSTER_WIDTH = 28.0
+# The pinned English helper prose is 12 px. Under ClearType-like subpixel
+# coverage, adjacent glyphs can join into one contiguous word cluster; the
+# longest words in the expected states ("available", "checked;") are under
+# 50 logical px. This bound admits a real word, while HELPER_MAX_HORIZONTAL_RUN
+# rejects the long solid runs of a bar or block without shrinking it.
+HELPER_MAX_CLUSTER_WIDTH = 64.0
+# Preserve the original 28 px solid-bar bound, now measured against a single
+# row's contiguous ink run (12 px glyph strokes stay well below it).
+HELPER_MAX_HORIZONTAL_RUN = 28.0
 HELPER_MIN_VERTICAL_SPAN = 4.0
 HELPER_MAX_VERTICAL_SPAN = 18.0
 HELPER_MAX_ROW_BANDS = 2
+HELPER_CHECK_NAMES = (
+    "coverage",
+    "column_clusters",
+    "cluster_width",
+    "vertical_span",
+    "row_bands",
+    "max_row_fraction",
+    "horizontal_run",
+)
 
 VERDICTS = ("loaded", "blank", "unproven")
 
@@ -148,6 +165,7 @@ def _unproven(reason: str, **extra: Any) -> dict[str, Any]:
         "theme": None,
         "border_state": "not_found",
         "value_pattern": "unclassified",
+        "helper_failed_checks": [],
         "metrics": {},
     }
     result.update(extra)
@@ -482,8 +500,10 @@ def _helper_metrics(
     columns = [0] * region_width
     rows = [0] * region_height
     ink = 0
+    max_horizontal_run = 0
     for yy in range(y0, y1 + 1):
         row_base = yy * width
+        run = 0
         for xx in range(x0, x1 + 1):
             offset = (row_base + xx) * 4
             if (
@@ -494,6 +514,11 @@ def _helper_metrics(
                 ink += 1
                 columns[xx - x0] += 1
                 rows[yy - y0] += 1
+                run += 1
+                if run > max_horizontal_run:
+                    max_horizontal_run = run
+            else:
+                run = 0
     clusters = _clusters(columns)
     widths = [(end - start + 1) / scale for start, end in clusters]
     inked_rows = [index for index, count in enumerate(rows) if count > 0]
@@ -512,6 +537,7 @@ def _helper_metrics(
         "coverage": ink / area if area else 0.0,
         "column_clusters": len(clusters),
         "max_cluster_width": max(widths) if widths else 0.0,
+        "max_horizontal_run": max_horizontal_run / scale,
         "vertical_span": vertical_span,
         "row_bands": row_bands,
         "max_row_fraction": max(rows) / region_width if region_width else 0.0,
@@ -661,6 +687,9 @@ def classify_client(bitmap: dict[str, Any]) -> dict[str, Any]:
     metrics["helper_coverage"] = round(helper["coverage"], 4)
     metrics["helper_column_clusters"] = helper["column_clusters"]
     metrics["helper_max_cluster_width_logical"] = round(helper["max_cluster_width"], 2)
+    metrics["helper_max_horizontal_run_logical"] = round(
+        helper["max_horizontal_run"], 2
+    )
     metrics["helper_vertical_span_logical"] = round(helper["vertical_span"], 2)
     metrics["helper_row_bands"] = helper["row_bands"]
     metrics["helper_max_row_fraction"] = round(helper["max_row_fraction"], 3)
@@ -676,22 +705,32 @@ def classify_client(bitmap: dict[str, Any]) -> dict[str, Any]:
             value_pattern=value["pattern"],
             metrics=metrics,
         )
-    helper_ok = (
-        helper["coverage"] <= HELPER_MAX_COVERAGE
-        and helper["column_clusters"] >= HELPER_MIN_COLUMN_CLUSTERS
-        and helper["max_cluster_width"] <= HELPER_MAX_CLUSTER_WIDTH
-        and HELPER_MIN_VERTICAL_SPAN
+    helper_failed: list[str] = []
+    if helper["coverage"] > HELPER_MAX_COVERAGE:
+        helper_failed.append("coverage")
+    if helper["column_clusters"] < HELPER_MIN_COLUMN_CLUSTERS:
+        helper_failed.append("column_clusters")
+    if helper["max_cluster_width"] > HELPER_MAX_CLUSTER_WIDTH:
+        helper_failed.append("cluster_width")
+    if not (
+        HELPER_MIN_VERTICAL_SPAN
         <= helper["vertical_span"]
         <= HELPER_MAX_VERTICAL_SPAN
-        and helper["row_bands"] <= HELPER_MAX_ROW_BANDS
-        and helper["max_row_fraction"] <= HELPER_MAX_ROW_FRACTION
-    )
-    if not helper_ok:
+    ):
+        helper_failed.append("vertical_span")
+    if helper["row_bands"] > HELPER_MAX_ROW_BANDS:
+        helper_failed.append("row_bands")
+    if helper["max_row_fraction"] > HELPER_MAX_ROW_FRACTION:
+        helper_failed.append("max_row_fraction")
+    if helper["max_horizontal_run"] > HELPER_MAX_HORIZONTAL_RUN:
+        helper_failed.append("horizontal_run")
+    if helper_failed:
         return _unproven(
             "helper_obstructed",
             theme=theme_name,
             border_state=border_state,
             value_pattern=value["pattern"],
+            helper_failed_checks=helper_failed,
             metrics=metrics,
         )
 
@@ -703,6 +742,7 @@ def classify_client(bitmap: dict[str, Any]) -> dict[str, Any]:
             "theme": theme_name,
             "border_state": border_state,
             "value_pattern": value["pattern"],
+            "helper_failed_checks": [],
             "metrics": metrics,
         }
     if border_state == "blank" and value["pattern"] == "placeholder":
@@ -713,6 +753,7 @@ def classify_client(bitmap: dict[str, Any]) -> dict[str, Any]:
             "theme": theme_name,
             "border_state": border_state,
             "value_pattern": value["pattern"],
+            "helper_failed_checks": [],
             "metrics": metrics,
         }
     return {
@@ -722,5 +763,6 @@ def classify_client(bitmap: dict[str, Any]) -> dict[str, Any]:
         "theme": theme_name,
         "border_state": border_state,
         "value_pattern": value["pattern"],
+        "helper_failed_checks": [],
         "metrics": metrics,
     }

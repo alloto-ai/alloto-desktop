@@ -120,6 +120,7 @@ def _unproven_witness(reason: str, pid: Any = None, hwnd: Any = None) -> dict[st
         "theme": None,
         "border_state": "not_found",
         "value_pattern": "unclassified",
+        "helper_failed_checks": [],
         "metrics": {},
     }
 
@@ -704,6 +705,7 @@ $result | ConvertTo-Json -Compress
                     "theme": None,
                     "border_state": "not_found",
                     "value_pattern": "unclassified",
+                    "helper_failed_checks": [],
                     "metrics": {},
                 }
                 meta: dict[str, Any] = {"captured": False}
@@ -715,6 +717,7 @@ $result | ConvertTo-Json -Compress
                         "theme": None,
                         "border_state": "not_found",
                         "value_pattern": "unclassified",
+                        "helper_failed_checks": [],
                         "metrics": {},
                     }
                     meta = {"captured": False}
@@ -756,6 +759,7 @@ $result | ConvertTo-Json -Compress
             "theme": last.get("theme"),
             "border_state": last.get("border_state", "not_found"),
             "value_pattern": last.get("value_pattern", "unclassified"),
+            "helper_failed_checks": last.get("helper_failed_checks", []),
             "metrics": last.get("metrics", {}),
             "capture": {
                 "width": last.get("width"),
@@ -1297,6 +1301,43 @@ def run_trial(
     return observation, run_errors
 
 
+def _scenario_diagnostic(scenario: dict[str, Any]) -> str:
+    """Render allowlisted numeric/enum diagnostics from one typed witness."""
+    witness = scenario.get("witness") or {}
+    metrics = witness.get("metrics") or {}
+    border = witness.get("border_state", "not_found")
+    value = witness.get("value_pattern", "unclassified")
+    if border == "loaded" and value == "masked_key":
+        candidate = "loaded"
+    elif border == "blank" and value == "placeholder":
+        candidate = "blank"
+    else:
+        candidate = "ambiguous"
+    failed = witness.get("helper_failed_checks")
+    if not isinstance(failed, list):
+        failed = []
+    failed_text = ",".join(
+        item
+        for item in failed
+        if isinstance(item, str) and item in visual.HELPER_CHECK_NAMES
+    ) or "none"
+    return (
+        f"scenario  {scenario.get('name')}: expected {scenario.get('expected')} "
+        f"observed {witness.get('verdict')} reason {witness.get('reason')} "
+        f"stable {witness.get('stable')} attempts {witness.get('attempts')} "
+        f"theme {witness.get('theme')} border {border} value {value} "
+        f"candidate {candidate} helper_failed {failed_text} "
+        f"helper_ink {metrics.get('helper_ink_pixels')} "
+        f"helper_clusters {metrics.get('helper_column_clusters')} "
+        f"helper_max_cluster {metrics.get('helper_max_cluster_width_logical')} "
+        f"helper_max_run {metrics.get('helper_max_horizontal_run_logical')} "
+        f"helper_vertical_span {metrics.get('helper_vertical_span_logical')} "
+        f"helper_row_bands {metrics.get('helper_row_bands')} "
+        f"helper_row_fraction {metrics.get('helper_max_row_fraction')} "
+        f"helper_coverage {metrics.get('helper_coverage')}"
+    )
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--reviewed-sha", required=True)
@@ -1326,12 +1367,7 @@ def main(argv: list[str]) -> int:
         print(f"REFUSED  {exc}", file=sys.stderr)
         return 1
     for scenario in observation.get("scenarios", []):
-        witness = scenario.get("witness") or {}
-        print(
-            f"scenario  {scenario.get('name')}: expected {scenario.get('expected')} "
-            f"observed {witness.get('verdict')} reason {witness.get('reason')} "
-            f"stable {witness.get('stable')} attempts {witness.get('attempts')}"
-        )
+        print(_scenario_diagnostic(scenario))
     print(f"observation written: {args.observation}")
     for error in run_errors:
         print(f"FAIL  {error}", file=sys.stderr)
