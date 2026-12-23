@@ -704,6 +704,11 @@ impl AllotoApp {
         self.start_key_load(cx);
     }
 
+    #[cfg(test)]
+    pub fn hovered_for_test(&self, id: &str) -> bool {
+        self.hovered.borrow().contains(id)
+    }
+
     /// Put the state machine into the real in-flight save state without calling
     /// a backend. Used only to inspect the Saving UI deterministically.
     #[cfg(test)]
@@ -797,6 +802,11 @@ impl AllotoApp {
                 self.sidebar_moves.set(true);
             }
             self.content_scroll.set_offset(point(px(0.), px(0.)));
+            if [previous, Some(page)].contains(&Some(Page::Gate)) {
+                // Every control is new and somewhere else, although some keep
+                // their name. The pointer is not over the old ones any more.
+                self.hovered.borrow_mut().clear();
+            }
         }
         let theme = look.theme;
         let root_focus = self.root_focus(cx);
