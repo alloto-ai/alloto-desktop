@@ -721,7 +721,9 @@ class ToolingTextTests(unittest.TestCase):
         self.assertNotRegex(text, r"(?m)^\s*secrets:\s*$")
         self.assertNotRegex(text, r"\$\{\{\s*secrets\.")
         self.assertNotRegex(text, r"(?m)^\s*environment:\s*$")
-        self.assertNotRegex(text, r"uses:\s*actions/[^\s]*artifact")
+        package_job = text.split("  windows-installed-key-startup:\n", 1)[0]
+        self.assertNotRegex(package_job, r"uses:\s*actions/[^\s]*artifact")
+        self.assertEqual(text.count("@ea165f8d65b6e75b540449e92b4886f43607fa02"), 1)
         self.assertNotIn("gh release", text)
         self.assertNotIn("aws s3", text)
         self.assertNotIn("r2.cloudflarestorage", text)
@@ -742,7 +744,9 @@ class ToolingTextTests(unittest.TestCase):
         self.assertIn('--github-summary "$env:GITHUB_STEP_SUMMARY"', text)
         self.assertIn("Verify and summarize updater payload (Unix)", text)
         self.assertIn("Verify and summarize updater payload (Windows)", text)
-        self.assertNotIn("upload-artifact", text)
+        package_job = text.split("  windows-installed-key-startup:\n", 1)[0]
+        self.assertNotIn("upload-artifact", package_job)
+        self.assertEqual(text.count("@ea165f8d65b6e75b540449e92b4886f43607fa02"), 1)
 
     def test_windows_packager_uses_the_single_path_resolver(self):
         text = (REPO_ROOT / "scripts" / "release" / "package-windows.ps1").read_text(encoding="utf-8")

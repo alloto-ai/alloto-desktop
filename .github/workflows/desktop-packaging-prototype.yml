@@ -10,9 +10,10 @@
 #     windows-11-arm. No xlarge/paid image, no self-hosted runner,
 #   * permissions: contents: read, no secrets, no environment, no write token,
 #   * no artifact upload, no GitHub Release, no R2/DNS/registry step, and no
-#     publication of any kind. Outputs stay on the runner and are printed as
-#     names and SHA-256 digests only; the job summary records observed updater
-#     payload bytes separately from the configured 128 MiB trial ceiling,
+#     publication of any kind for the packaging matrix below. Outputs stay on
+#     the runner and are printed as names and SHA-256 digests only; the job
+#     summary records observed updater payload bytes separately from the
+#     configured 128 MiB trial ceiling,
 #   * no machine-wide configuration (no Defender exclusions), and the exact
 #     cargo-packager 0.11.8 release (never a pre-release) is required.
 #
@@ -20,17 +21,22 @@
 # it is intentionally not created in this slice.
 #
 # Manual verification-branch job (same registered workflow and dispatch-only
-# trigger, still contents: read and no uploads): when dispatched from the exact
+# trigger, still contents: read and no secrets): when dispatched from the exact
 # branch desktop-verify/windows-installed-key-startup, the packaging matrix is
-# skipped and only the windows-2022 installed-key startup witness job runs. It
+# skipped and only the windows-2022 installed-key startup evidence job runs. It
 # builds the package from the pinned exact product archive commit (separate from
 # the reviewed harness dispatch commit), installs it with the proven guarded
 # silent installer, seeds synthetic key A through the fixture-only credentials
 # helper at the actual product entry, seeds the actual LocalAppData preferences
 # record in the disposable hosted profile, temporarily blocks outbound egress
 # for the exact installed executable, launches ordinary zero-argument windows,
-# and records typed in-memory pixel-witness verdicts only (no PNG, no image or
-# key-value upload). The normal packaging prototype on main is unchanged.
+# and after the existing readiness wait saves exactly one verified foreground,
+# unobstructed cropped app-client PNG per scenario in the confined run
+# directory. Only those five PNGs are uploaded as one short-lived artifact for
+# human visual inspection; the automated verdict checks setup, controls,
+# cleanup and capture provenance only and never judges the Key state
+# (待人工目视，未判定 Key 状态). No desktop grabs, extra uploads, real Key, or
+# product/UI clicks occur. The normal packaging prototype on main is unchanged.
 
 name: desktop-packaging-prototype
 
@@ -417,37 +423,56 @@ jobs:
             throw "exact product archive build refused or failed"
           }
 
-      - name: Run the installed-key startup witness trial
+      - name: Run the installed-key startup evidence trial
         id: trial
         shell: pwsh
         env:
           INSTALLED_KEY_MANIFEST: ${{ runner.temp }}\alloto-installed-key\build\manifest.json
           INSTALLED_KEY_OBSERVATION: ${{ runner.temp }}\alloto-installed-key\observation\observation.json
+          INSTALLED_KEY_EVIDENCE: ${{ runner.temp }}\alloto-installed-key\evidence
         run: |
           $ErrorActionPreference = "Stop"
           python -B scripts/release/upgrade/windows-native/run_installed_key_trial.py `
             --reviewed-sha "$env:GITHUB_SHA" `
             --manifest "$env:INSTALLED_KEY_MANIFEST" `
-            --observation "$env:INSTALLED_KEY_OBSERVATION"
+            --observation "$env:INSTALLED_KEY_OBSERVATION" `
+            --evidence-dir "$env:INSTALLED_KEY_EVIDENCE"
           if ($LASTEXITCODE -ne 0) {
             throw "installed-key startup trial did not complete"
           }
 
-      - name: Evaluate the observed startup witness and controls
+      - name: Validate automated setup, controls, and captured evidence
         id: verdict
         if: always() && steps.bind-dispatch.outcome == 'success'
         shell: pwsh
         env:
           INSTALLED_KEY_OBSERVATION: ${{ runner.temp }}\alloto-installed-key\observation\observation.json
+          INSTALLED_KEY_EVIDENCE: ${{ runner.temp }}\alloto-installed-key\evidence
         run: |
           $ErrorActionPreference = "Stop"
           python -B scripts/release/upgrade/windows-native/installed_key_contract.py `
             --reviewed-sha "$env:GITHUB_SHA" `
             --observation "$env:INSTALLED_KEY_OBSERVATION" `
+            --evidence-dir "$env:INSTALLED_KEY_EVIDENCE" `
             --github-summary "$env:GITHUB_STEP_SUMMARY"
           if ($LASTEXITCODE -ne 0) {
-            throw "installed-key startup verdict failed"
+            throw "installed-key startup automated verdict failed"
           }
+
+      - name: Upload the five installed-key startup evidence PNGs
+        id: evidence-upload
+        if: steps.build.outcome == 'success' && steps.trial.outcome == 'success' && steps.verdict.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-windows-installed-key-startup-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/alloto-installed-key/evidence/absent_entry.png
+            ${{ runner.temp }}/alloto-installed-key/evidence/remember_on.png
+            ${{ runner.temp }}/alloto-installed-key/evidence/remember_unset.png
+            ${{ runner.temp }}/alloto-installed-key/evidence/explicit_off.png
+            ${{ runner.temp }}/alloto-installed-key/evidence/locked_prefs.png
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Record capability limits and non-claims
         if: always()
@@ -456,14 +481,18 @@ jobs:
           BUILD_OUTCOME: ${{ steps.build.outcome }}
           TRIAL_OUTCOME: ${{ steps.trial.outcome }}
           VERDICT_OUTCOME: ${{ steps.verdict.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.evidence-upload.outcome }}
+          ARTIFACT_URL: ${{ steps.evidence-upload.outputs.artifact-url }}
         run: |
           $lines = @("", "### Windows installed-key startup witness capability record", "")
-          if ($env:BUILD_OUTCOME -eq "success" -and $env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
-            $lines += "Observed on this fresh hosted windows-2022 runner for the reviewed harness commit $env:GITHUB_SHA and the exact pinned product archive commit 06e2ef2a7cd1471b9d6ea1e8247ae56325c0a6d08361bf062965cfa30b4c6447: the exact product archive was built with the guarded package-windows.ps1 and the witnessed external makensis; the package was installed silently with /S /NS; synthetic key A was seeded through the fixture-only credentials helper at the actual product entry only after a missing preflight and deleted only when exactly A; the actual LocalAppData preferences record used the two safe switches off; each ordinary zero-argument installed window's exact-PID visible client area was classified in memory only (no PNG or image upload), showing the masked loaded state for readable remember on/unset and blank controls for explicit off, exclusively locked preferences, and an absent entry."
-            $lines += "Not claimed: human visual review, OCR, accessibility-tree text, keyboard or mouse interaction, Settings clicks, macOS or ARM64 behavior, signed or released packages, network behavior beyond the temporary exact-program outbound firewall block, or any production contact. An unavailable desktop, occlusion, privacy obstruction, or ambiguous pixel pattern is unproven and never passes."
+          if ($env:BUILD_OUTCOME -eq "success" -and $env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success" -and $env:UPLOAD_OUTCOME -eq "success") {
+            $lines += "Automated setup and controls passed on this fresh hosted windows-2022 runner for the reviewed harness commit $env:GITHUB_SHA and the exact pinned product archive commit 06e2ef2a7cd1471b9d6ea1e8247ae56325c0a6d08361bf062965cfa30b4c6447: the exact product archive was built with the guarded package-windows.ps1 and the witnessed external makensis; the package was installed silently with /S /NS; synthetic key A was seeded through the fixture-only credentials helper at the actual product entry only after a missing preflight and deleted only when exactly A; the actual LocalAppData preferences record used the two safe switches off; each ordinary zero-argument installed window's exact-PID verified foreground unobstructed client area was captured once as a cropped PNG for absent_entry, remember_on, remember_unset, explicit_off, and locked_prefs, and only those five PNGs were uploaded as one short-lived artifact."
+            $lines += "Key state: 待人工目视，未判定 Key 状态. Expected states for the human reviewer: remember_on and remember_unset = masked loaded state (eight-dot mask, loaded border); absent_entry, explicit_off, and locked_prefs = blank placeholder (no key loaded). The automated verdict does not interpret pixels, thresholds, or OCR."
+            $lines += "Evidence artifact: $env:ARTIFACT_URL"
+            $lines += "Not claimed: Key state judgement, human visual review, OCR, accessibility-tree text, keyboard or mouse interaction, Settings clicks, macOS or ARM64 behavior, signed or released packages, network behavior beyond the temporary exact-program outbound firewall block, or any production contact. Missing evidence, an unavailable desktop, occlusion, or a privacy obstruction is unproven and never passes."
           } else {
-            $lines += "No installed-key startup witness result is claimed: the build, trial, or independent verdict did not pass. Helpers or packaging may also have passed without proving an installed startup load."
+            $lines += "No automated installed-key startup result is claimed: the build, trial, automated verdict, or evidence upload did not pass. Helpers or packaging may also have passed without proving an installed startup load. Key state: 待人工目视，未判定 Key 状态."
           }
-          $lines += "This workflow is manual, runs only on a fresh hosted Windows runner, uses no secrets, uploads nothing, and does not change the required merge gate."
+          $lines += "This workflow is manual, runs only on a fresh hosted Windows runner, uses no secrets, uploads only the five evidence PNGs as one short-lived artifact when the automated checks pass, and does not change the required merge gate."
           $lines += ""
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

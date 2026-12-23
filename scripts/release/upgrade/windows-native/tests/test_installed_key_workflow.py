@@ -38,7 +38,6 @@ class InstalledKeyWorkflowTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", text)
         self.assertNotIn("${{ secrets.", text)
         self.assertNotIn("environment:", text)
-        self.assertNotIn("upload-artifact", text)
         self.assertNotIn("gh release", text)
         self.assertNotRegex(text, r"(?m)^\s*runs-on:.*self-hosted")
         self.assertNotRegex(text, r"(?m)^\s*runs-on:.*xlarge")
@@ -100,8 +99,9 @@ class InstalledKeyWorkflowTests(unittest.TestCase):
             "Prefer image NSIS, else pinned Chocolatey NSIS",
             "Install pinned cargo-packager",
             "Build the exact product archive package and the fixture-only helper",
-            "Run the installed-key startup witness trial",
-            "Evaluate the observed startup witness and controls",
+            "Run the installed-key startup evidence trial",
+            "Validate automated setup, controls, and captured evidence",
+            "Upload the five installed-key startup evidence PNGs",
             "Record capability limits and non-claims",
         ]
         positions = [job.index(name) for name in ordered]
@@ -121,7 +121,12 @@ class InstalledKeyWorkflowTests(unittest.TestCase):
             job,
         )
         self.assertIn(
-            "name: Evaluate the observed startup witness and controls\n"
+            "INSTALLED_KEY_EVIDENCE: ${{ runner.temp }}\\alloto-installed-key\\evidence",
+            job,
+        )
+        self.assertIn('--evidence-dir "$env:INSTALLED_KEY_EVIDENCE"', job)
+        self.assertIn(
+            "name: Validate automated setup, controls, and captured evidence\n"
             "        id: verdict\n"
             "        if: always() && steps.bind-dispatch.outcome == 'success'",
             job,
@@ -130,6 +135,46 @@ class InstalledKeyWorkflowTests(unittest.TestCase):
         self.assertIn("cargo install cargo-packager --version '=0.11.8' --locked", job)
         self.assertIn(contract.PRODUCT_ARCHIVE_SHA, job)
         self.assertIn("unproven", job)
+        self.assertIn("待人工目视，未判定 Key 状态", job)
+
+    def test_upload_step_is_one_short_lived_pinned_artifact_of_exactly_five_pngs(self) -> None:
+        job = job_text()
+        self.assertEqual(
+            job.count(
+                "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2"
+            ),
+            1,
+        )
+        self.assertEqual(job.count("uses: actions/"), 3)  # checkout, python, upload
+        upload = job.split("      - name: Upload the five installed-key startup evidence PNGs\n", 1)[1]
+        upload = upload.split("      - name: Record capability limits", 1)[0]
+        self.assertIn(
+            "if: steps.build.outcome == 'success' && steps.trial.outcome == 'success' && steps.verdict.outcome == 'success'",
+            upload,
+        )
+        self.assertIn(
+            "name: alloto-windows-installed-key-startup-evidence-${{ github.run_id }}-${{ github.run_attempt }}",
+            upload,
+        )
+        self.assertIn("if-no-files-found: error", upload)
+        self.assertIn("retention-days: 1", upload)
+        paths = re.findall(
+            r"\$\{\{ runner\.temp \}\}/alloto-installed-key/evidence/([a-z_]+\.png)",
+            upload,
+        )
+        self.assertEqual(
+            paths,
+            [
+                "absent_entry.png",
+                "remember_on.png",
+                "remember_unset.png",
+                "explicit_off.png",
+                "locked_prefs.png",
+            ],
+        )
+        self.assertEqual(upload.count(".png"), 5)
+        self.assertNotIn("alloto-installed-key/evidence\n", upload)
+        self.assertNotIn("evidence/*", upload)
 
     def test_existing_packaging_prototype_contract_is_preserved(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -179,7 +224,7 @@ class InstalledKeyHelperStaticTests(unittest.TestCase):
         self.assertIn('"installed": False', text)
         self.assertIn('"launched": False', text)
 
-    def test_trial_script_has_no_input_clicks_or_png_writes(self) -> None:
+    def test_trial_script_has_no_input_clicks_desktop_grabs_or_real_key(self) -> None:
         text = RUNNER.read_text(encoding="utf-8")
         for forbidden in (
             "SendInput",
@@ -192,13 +237,15 @@ class InstalledKeyHelperStaticTests(unittest.TestCase):
             "ImageFormat",
             "Bitmap.Save",
             "WriteAllBytes",
-            ".png",
+            "PrintWindow",
+            "GetDC(0)",
             '"/R"',
             "'/R'",
             '"/D=',
         ):
             self.assertNotIn(forbidden, text)
         self.assertNotIn("screenshot", text.lower())
+        self.assertNotIn("classify_client", text)
         self.assertNotRegex(text, r"(?i)os\.environ\[.LOCALAPPDATA.\]")
         self.assertNotRegex(text, r"(?i)LOCALAPPDATA\s*=")
 
@@ -213,6 +260,7 @@ class InstalledKeyHelperStaticTests(unittest.TestCase):
         self.assertIn("trial.choose_registry_root", text)
         self.assertIn("trial.prepare_observation_path", text)
         self.assertIn("trial._write_observation", text)
+        self.assertIn("trial.confined_scratch_path", text)
         self.assertIn("subprocess.Popen", text)
         self.assertIn("[exe_path]", text)
         self.assertIn("New-NetFirewallRule", text)
@@ -224,14 +272,19 @@ class InstalledKeyHelperStaticTests(unittest.TestCase):
         self.assertIn("BitBlt", text)
         self.assertIn("CreateDIBSection", text)
         self.assertIn("installed_key_visual", text)
-        self.assertIn("visual.classify_client", text)
+        self.assertIn("visual.encode_client_png", text)
+        self.assertIn("visual.png_dimensions", text)
+        self.assertNotIn("visual.classify_client", text)
+        self.assertIn("capture_startup_evidence", text)
+        self.assertIn("contract.evidence_file_name", text)
+        self.assertIn("prepare_evidence_dir", text)
         for command in ("preflight", "seed", "verify-a", "delete-if-a"):
             self.assertIn(f'"{command}"', text)
         self.assertIn("contract.preferences_payload", text)
         self.assertIn("lock_preferences_exclusive", text)
         self.assertIn("WITNESS_SETTLE_SECONDS", text)
-        self.assertIn("pixels_in_memory", text)
-        self.assertIn("image_written", text)
+        self.assertIn("attempt_results", text)
+        self.assertIn("captured_before_stop", text)
 
     def test_fixture_helper_is_nondefault_and_never_prints_the_key(self) -> None:
         examples = sorted(REPO_ROOT.glob("crates/*/examples/windows_installed_key_fixture.rs"))
@@ -271,7 +324,12 @@ class InstalledKeyHelperStaticTests(unittest.TestCase):
         self.assertNotIn("PIL", text)
         self.assertNotIn("cv2", text)
         self.assertNotIn("numpy", text)
-        self.assertIn("unproven", text)
+        self.assertNotIn("classify_client", text)
+        self.assertNotIn("THEMES", text)
+        self.assertNotIn("HELPER_", text)
+        self.assertIn("PNG_SIGNATURE", text)
+        self.assertIn("encode_client_png", text)
+        self.assertIn("png_dimensions", text)
 
 
 if __name__ == "__main__":

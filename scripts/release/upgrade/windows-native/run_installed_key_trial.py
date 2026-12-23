@@ -6,11 +6,14 @@ silent installer path (``/S /NS``), seeds the actual LocalAppData preferences
 record in the disposable profile, seeds synthetic key A at the actual product
 Credential Manager entry through the fixture-only credentials helper, blocks
 the installed executable's outbound egress temporarily, and launches the
-installed product as ordinary zero-argument windows. For each launch it
-captures the exact PID's visible client area in memory only (no PNG, no file)
-and records a typed pixel-witness verdict. It then deletes only synthetic A,
-removes the firewall rule, removes the preferences record it created, and
-writes a raw observation. The companion ``installed_key_contract.py`` decides.
+installed product as ordinary zero-argument windows. For each launch, after the
+existing readiness wait, it verifies the exact PID/HWND foreground unobstructed
+app-client surface, saves exactly one cropped client PNG in the confined
+evidence directory, and records capture provenance only. It never interprets
+pixels or judges the Key state. It then deletes only synthetic A, removes the
+firewall rule, removes the preferences record it created, and writes a raw
+observation. The companion ``installed_key_contract.py`` checks the automated
+setup, controls, and evidence provenance; a human inspects the PNGs.
 
 Safety rules enforced before any write:
 
@@ -36,16 +39,20 @@ Safety rules enforced before any write:
   deletes only when the stored value is exactly synthetic A;
 * the product is launched only with zero arguments as the ordinary window and
   stopped by exact PID. The fixture helper is never the launched product;
-* the witness reads only pixels already in memory. An unavailable desktop,
-  occlusion, privacy obstruction, or an ambiguous pattern yields ``unproven``.
+* the evidence directory is fresh, empty and confined below the runner temp
+  root; exactly one cropped app-client PNG per planned scenario is saved, and
+  an unavailable desktop, occlusion, or privacy obstruction leaves that
+  scenario unproven with no image invented.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -64,8 +71,8 @@ import run_overlay_trial as overlay_runner  # noqa: E402
 
 REPO_ROOT = Path(__file__).absolute().parents[4]
 LAUNCH_TIMEOUT_SECONDS = 90.0
-WITNESS_SETTLE_SECONDS = 3.0
-WITNESS_ATTEMPT_INTERVAL = 0.7
+WITNESS_SETTLE_SECONDS = contract.READINESS_SETTLE_SECONDS
+WITNESS_ATTEMPT_INTERVAL = contract.READINESS_ATTEMPT_INTERVAL
 HELPER_TIMEOUT_SECONDS = 120
 FIREWALL_TIMEOUT_SECONDS = 120
 SRCCOPY = 0x00CC0020
@@ -105,23 +112,28 @@ class _Abort(RuntimeError):
 def _unproven_witness(reason: str, pid: Any = None, hwnd: Any = None) -> dict[str, Any]:
     return {
         "captured": False,
-        "pixels_in_memory": True,
-        "image_written": False,
-        "captured_before_stop": True,
+        "captured_before_stop": False,
         "pid": pid,
         "hwnd": hwnd,
         "title": None,
         "mechanism": contract.WITNESS_MECHANISM,
         "attempts": 0,
-        "attempt_verdicts": [],
-        "stable": False,
-        "verdict": "unproven",
+        "attempt_results": [],
+        "settle_seconds": WITNESS_SETTLE_SECONDS,
+        "attempt_interval_seconds": WITNESS_ATTEMPT_INTERVAL,
+        "foreground": False,
+        "covered": None,
+        "width": None,
+        "height": None,
+        "scale": None,
+        "png_width": None,
+        "png_height": None,
+        "client": None,
+        "visible_rect": None,
+        "file": None,
+        "bytes": None,
+        "sha256": None,
         "reason": reason,
-        "theme": None,
-        "border_state": "not_found",
-        "value_pattern": "unclassified",
-        "helper_failed_checks": [],
-        "metrics": {},
     }
 
 
@@ -689,84 +701,105 @@ $result | ConvertTo-Json -Compress
             "title": title,
         }
 
-    def observe_startup_witness(self, pid: int, hwnd: int, title: str) -> dict[str, Any]:
-        """Capture and classify the live client until a stable typed verdict."""
-        verdicts: list[str] = []
-        last: dict[str, Any] | None = None
-        stable = False
+    def write_evidence_file(self, destination: Path, payload: bytes) -> dict[str, Any]:
+        """Write one PNG exclusively inside the prepared confined evidence dir."""
+        text = str(destination)
+        if os.path.lexists(text):
+            raise TrialRefused(f"evidence file already exists: {text}")
+        if self.redirected_component(text) is not None:
+            raise TrialRefused(f"evidence path is redirected: {text}")
+        try:
+            with open(text, "xb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError:
+            try:
+                if os.path.lexists(text) and not os.path.islink(text):
+                    os.unlink(text)
+            except OSError:
+                pass
+            raise
+        return self.snapshot_file(text)
+
+    def capture_startup_evidence(
+        self, pid: int, hwnd: int, title: str, destination: Path
+    ) -> dict[str, Any]:
+        """Save exactly one verified unobstructed app-client PNG after readiness wait."""
+        attempt_results: list[str] = []
+        last_reason = "capture_unavailable"
         for attempt in range(1, contract.CAPTURE_ATTEMPTS_MAX + 1):
             self.sleep(WITNESS_SETTLE_SECONDS if attempt == 1 else WITNESS_ATTEMPT_INTERVAL)
             try:
                 bitmap = self.capture_client_pixels(pid, hwnd, title)
             except Exception as exc:  # an unavailable desktop is unproven, never a pass
-                result = {
-                    "verdict": "unproven",
-                    "reason": f"capture_failed:{type(exc).__name__}",
-                    "theme": None,
-                    "border_state": "not_found",
-                    "value_pattern": "unclassified",
-                    "helper_failed_checks": [],
-                    "metrics": {},
-                }
-                meta: dict[str, Any] = {"captured": False}
-            else:
-                if bitmap.get("captured") is not True:
-                    result = {
-                        "verdict": "unproven",
-                        "reason": str(bitmap.get("reason", "capture_unavailable")),
-                        "theme": None,
-                        "border_state": "not_found",
-                        "value_pattern": "unclassified",
-                        "helper_failed_checks": [],
-                        "metrics": {},
-                    }
-                    meta = {"captured": False}
-                else:
-                    result = visual.classify_client(bitmap)
-                    meta = {
-                        "captured": True,
-                        "width": bitmap["width"],
-                        "height": bitmap["height"],
-                        "scale": round(bitmap["scale"], 4),
-                        "foreground": bitmap["foreground"],
-                        "covered": bitmap["covered"],
-                    }
-                    del bitmap
-            verdicts.append(result["verdict"])
-            last = {**result, **meta}
-            if (
-                result["verdict"] in ("loaded", "blank")
-                and len(verdicts) >= 2
-                and verdicts[-2] == result["verdict"]
-            ):
-                stable = True
+                last_reason = f"capture_failed:{type(exc).__name__}"
+                attempt_results.append(last_reason)
+                continue
+            if bitmap.get("captured") is not True:
+                last_reason = str(bitmap.get("reason", "capture_unavailable"))
+                attempt_results.append(last_reason)
+                continue
+            try:
+                png = visual.encode_client_png(bitmap)
+            except Exception as exc:
+                last_reason = f"encode_failed:{type(exc).__name__}"
+                attempt_results.append(last_reason)
                 break
-        assert last is not None
+            if visual.png_dimensions(png) != (bitmap["width"], bitmap["height"]):
+                last_reason = "dimension_mismatch"
+                attempt_results.append(last_reason)
+                break
+            try:
+                snapshot = self.write_evidence_file(destination, png)
+            except Exception as exc:
+                last_reason = f"evidence_write_failed:{type(exc).__name__}"
+                attempt_results.append(last_reason)
+                break
+            if snapshot != {
+                "exists": True,
+                "sha256": hashlib.sha256(png).hexdigest(),
+                "bytes": len(png),
+            }:
+                try:
+                    if os.path.lexists(str(destination)) and not os.path.islink(str(destination)):
+                        os.unlink(str(destination))
+                except OSError:
+                    pass
+                last_reason = "evidence_readback_mismatch"
+                attempt_results.append(last_reason)
+                break
+            attempt_results.append("captured")
+            return {
+                "captured": True,
+                "captured_before_stop": True,
+                "pid": pid,
+                "hwnd": hwnd,
+                "title": title,
+                "mechanism": contract.WITNESS_MECHANISM,
+                "attempts": attempt,
+                "attempt_results": attempt_results,
+                "settle_seconds": WITNESS_SETTLE_SECONDS,
+                "attempt_interval_seconds": WITNESS_ATTEMPT_INTERVAL,
+                "foreground": bitmap["foreground"],
+                "covered": bitmap["covered"],
+                "width": bitmap["width"],
+                "height": bitmap["height"],
+                "scale": round(bitmap["scale"], 4),
+                "png_width": bitmap["width"],
+                "png_height": bitmap["height"],
+                "client": bitmap["client"],
+                "visible_rect": bitmap["visible_rect"],
+                "file": destination.name,
+                "bytes": len(png),
+                "sha256": hashlib.sha256(png).hexdigest(),
+                "reason": "captured_verified_client",
+            }
         return {
-            "captured": bool(last.get("captured")),
-            "pixels_in_memory": True,
-            "image_written": False,
-            "captured_before_stop": True,
-            "pid": pid,
-            "hwnd": hwnd,
+            **_unproven_witness(last_reason, pid, hwnd),
             "title": title,
-            "mechanism": contract.WITNESS_MECHANISM,
-            "attempts": len(verdicts),
-            "attempt_verdicts": verdicts,
-            "stable": stable,
-            "verdict": last["verdict"],
-            "reason": last["reason"],
-            "theme": last.get("theme"),
-            "border_state": last.get("border_state", "not_found"),
-            "value_pattern": last.get("value_pattern", "unclassified"),
-            "helper_failed_checks": last.get("helper_failed_checks", []),
-            "metrics": last.get("metrics", {}),
-            "capture": {
-                "width": last.get("width"),
-                "height": last.get("height"),
-                "scale": last.get("scale"),
-                "foreground": last.get("foreground"),
-            },
+            "attempts": len(attempt_results),
+            "attempt_results": attempt_results,
         }
 
 
@@ -828,6 +861,47 @@ def _load_and_verify_manifest(
     return manifest
 
 
+def prepare_evidence_dir(evidence_dir: Path) -> Path:
+    """Create or verify a fresh, empty evidence directory confined to RUNNER_TEMP."""
+    temp_root = trial._observation_temp_root()
+    try:
+        _root, real_dir = trial.confined_scratch_path(Path(evidence_dir), temp_root)
+    except trial.TrialRefused as exc:
+        raise TrialRefused(str(exc)) from exc
+    parent = real_dir.parent
+    if not os.path.lexists(parent):
+        try:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise TrialRefused(
+                f"cannot create evidence parent directory {parent}: {exc}"
+            ) from exc
+    if os.path.lexists(real_dir):
+        info = os.lstat(real_dir)
+        if trial._is_redirected(info) or not stat.S_ISDIR(info.st_mode):
+            raise TrialRefused(
+                f"evidence directory must be a non-redirected directory: {real_dir}"
+            )
+        try:
+            with os.scandir(real_dir) as entries:
+                if any(True for _ in entries):
+                    raise TrialRefused(
+                        f"evidence directory must be fresh (empty): {real_dir}"
+                    )
+        except OSError as exc:
+            raise TrialRefused(
+                f"cannot read evidence directory {real_dir}: {exc}"
+            ) from exc
+        return real_dir
+    try:
+        os.mkdir(real_dir, 0o700)
+    except OSError as exc:
+        raise TrialRefused(
+            f"cannot create evidence directory {real_dir}: {exc}"
+        ) from exc
+    return real_dir
+
+
 def _install_summary_files(root: str | None) -> dict[str, Any]:
     if root is None:
         return {
@@ -848,6 +922,7 @@ def run_trial(
     reviewed_sha: str,
     manifest_path: Path,
     observation_path: Path,
+    evidence_dir: Path,
     backend: Any,
 ) -> tuple[dict[str, Any], list[str]]:
     runner_errors = trial.hosted_runner_errors()
@@ -969,6 +1044,12 @@ def run_trial(
             "root_created_by_trial": False,
             "cleanup_removed": False,
         },
+        "evidence": {
+            "directory": None,
+            "files": list(contract.EVIDENCE_FILE_NAMES),
+            "human_review": contract.HUMAN_KEY_STATE,
+            "mechanism": contract.WITNESS_MECHANISM,
+        },
         "scenarios": [],
         "cleanup": {
             "credential_deleted_only_if_a": False,
@@ -989,6 +1070,8 @@ def run_trial(
         )
 
     observation_path = trial.prepare_observation_path(Path(observation_path))
+    prepared_evidence_dir = prepare_evidence_dir(Path(evidence_dir))
+    observation["evidence"]["directory"] = str(prepared_evidence_dir)
     run_errors: list[str] = []
     egress_rule = (
         f"alloto-installed-key-startup-{os.environ.get('GITHUB_RUN_ID', '0')}-"
@@ -1197,11 +1280,18 @@ def run_trial(
             visible = backend.wait_visible_window(pid, LAUNCH_TIMEOUT_SECONDS)
             launch["visible_window"] = visible
             if visible.get("found") is True:
-                witness = backend.observe_startup_witness(
-                    pid, int(visible["hwnd"]), str(visible["title"])
+                witness = backend.capture_startup_evidence(
+                    pid,
+                    int(visible["hwnd"]),
+                    str(visible["title"]),
+                    prepared_evidence_dir / contract.evidence_file_name(name),
                 )
             else:
                 witness = _unproven_witness("no_visible_window", pid, None)
+            if witness.get("captured") is not True:
+                run_errors.append(
+                    f"{name}: visible evidence is unproven ({witness.get('reason')!r})"
+                )
             stop = stop_owned(pid)
             if lock_handle is not None:
                 backend.unlock_preferences(lock_handle)
@@ -1302,39 +1392,19 @@ def run_trial(
 
 
 def _scenario_diagnostic(scenario: dict[str, Any]) -> str:
-    """Render allowlisted numeric/enum diagnostics from one typed witness."""
+    """Render allowlisted capture provenance only; never interpret pixels."""
     witness = scenario.get("witness") or {}
-    metrics = witness.get("metrics") or {}
-    border = witness.get("border_state", "not_found")
-    value = witness.get("value_pattern", "unclassified")
-    if border == "loaded" and value == "masked_key":
-        candidate = "loaded"
-    elif border == "blank" and value == "placeholder":
-        candidate = "blank"
-    else:
-        candidate = "ambiguous"
-    failed = witness.get("helper_failed_checks")
-    if not isinstance(failed, list):
-        failed = []
-    failed_text = ",".join(
-        item
-        for item in failed
-        if isinstance(item, str) and item in visual.HELPER_CHECK_NAMES
-    ) or "none"
+    name = scenario.get("name")
+    expected_label = next(
+        (item["expect_label"] for item in contract.SCENARIOS if item["name"] == name),
+        "unknown",
+    )
     return (
-        f"scenario  {scenario.get('name')}: expected {scenario.get('expected')} "
-        f"observed {witness.get('verdict')} reason {witness.get('reason')} "
-        f"stable {witness.get('stable')} attempts {witness.get('attempts')} "
-        f"theme {witness.get('theme')} border {border} value {value} "
-        f"candidate {candidate} helper_failed {failed_text} "
-        f"helper_ink {metrics.get('helper_ink_pixels')} "
-        f"helper_clusters {metrics.get('helper_column_clusters')} "
-        f"helper_max_cluster {metrics.get('helper_max_cluster_width_logical')} "
-        f"helper_max_run {metrics.get('helper_max_horizontal_run_logical')} "
-        f"helper_vertical_span {metrics.get('helper_vertical_span_logical')} "
-        f"helper_row_bands {metrics.get('helper_row_bands')} "
-        f"helper_row_fraction {metrics.get('helper_max_row_fraction')} "
-        f"helper_coverage {metrics.get('helper_coverage')}"
+        f"scenario  {name}: expected_for_human {expected_label} "
+        f"captured {witness.get('captured')} reason {witness.get('reason')} "
+        f"attempts {witness.get('attempts')} "
+        f"file {witness.get('file')} bytes {witness.get('bytes')} "
+        f"size {witness.get('width')}x{witness.get('height')}"
     )
 
 
@@ -1343,6 +1413,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--reviewed-sha", required=True)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--observation", required=True, type=Path)
+    parser.add_argument("--evidence-dir", required=True, type=Path)
     return parser.parse_args(argv)
 
 
@@ -1361,6 +1432,7 @@ def main(argv: list[str]) -> int:
             args.reviewed_sha,
             args.manifest,
             args.observation,
+            args.evidence_dir,
             InstalledKeyBackend(),
         )
     except (TrialRefused, trial.TrialRefused, base.ContractError, OSError) as exc:
@@ -1374,8 +1446,9 @@ def main(argv: list[str]) -> int:
     if run_errors:
         return 1
     print(
-        "ok    installed-key observations recorded; run installed_key_contract.py for "
-        "the independent verdict"
+        "ok    installed-key observations and evidence captured; run "
+        "installed_key_contract.py for the automated setup/control verdict; "
+        "Key state: 待人工目视，未判定 Key 状态"
     )
     return 0
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Offline tests for the installed-key startup contract and verdict."""
+"""Offline tests for the installed-key startup contract and automated verdict."""
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,30 @@ DATA_ROOT = KNOWN + r"\AllotoData\desktop"
 DATA_PARENT = KNOWN + r"\AllotoData"
 PREFS = DATA_ROOT + r"\preferences"
 CONFIG = {"version": "0.1.0", "productName": "Alloto"}
+EVIDENCE_WIDTH = 64
+EVIDENCE_HEIGHT = 40
+
+
+def evidence_png_bytes() -> bytes:
+    return visual.encode_client_png(
+        {
+            "width": EVIDENCE_WIDTH,
+            "height": EVIDENCE_HEIGHT,
+            "bgra": bytes([10, 20, 30, 255]) * (EVIDENCE_WIDTH * EVIDENCE_HEIGHT),
+        }
+    )
+
+
+PNG_BYTES = evidence_png_bytes()
+PNG_SHA = hashlib.sha256(PNG_BYTES).hexdigest()
+
+
+def write_evidence_dir(root: Path) -> Path:
+    evidence = root / "evidence"
+    evidence.mkdir()
+    for name in contract.EVIDENCE_FILE_NAMES:
+        (evidence / name).write_bytes(PNG_BYTES)
+    return evidence
 
 
 def valid_helper() -> dict:
@@ -108,7 +133,7 @@ def _credential_commands() -> list[dict]:
     return commands
 
 
-def valid_observation() -> dict:
+def valid_observation(evidence_dir: Path) -> dict:
     scenarios = []
     for index, scenario in enumerate(contract.SCENARIOS):
         digest = contract.preferences_digest(scenario["remember"])
@@ -119,7 +144,6 @@ def valid_observation() -> dict:
             "outcome": "missing" if scenario["credential"] == "missing" else "match",
             "exit_code": 0,
         }
-        loaded = scenario["expect"] == "loaded"
         scenarios.append(
             {
                 "name": scenario["name"],
@@ -154,27 +178,38 @@ def valid_observation() -> dict:
                 },
                 "witness": {
                     "captured": True,
-                    "pixels_in_memory": True,
-                    "image_written": False,
                     "captured_before_stop": True,
                     "pid": pid,
                     "hwnd": hwnd,
                     "title": contract.ORDINARY_WINDOW_TITLE,
                     "mechanism": contract.WITNESS_MECHANISM,
                     "attempts": 2,
-                    "attempt_verdicts": [scenario["expect"], scenario["expect"]],
-                    "stable": True,
-                    "verdict": scenario["expect"],
-                    "reason": scenario["expect_reason"],
-                    "theme": "light",
-                    "border_state": scenario["expect_border"],
-                    "value_pattern": scenario["expect_value"],
-                    "helper_failed_checks": [],
-                    "metrics": {
-                        "helper_ink_pixels": 120,
-                        "value_cluster_count": 8 if loaded else 6,
-                        "value_vertical_span_logical": 6.0 if loaded else 10.5,
+                    "attempt_results": ["window_occluded", "captured"],
+                    "settle_seconds": contract.READINESS_SETTLE_SECONDS,
+                    "attempt_interval_seconds": contract.READINESS_ATTEMPT_INTERVAL,
+                    "foreground": True,
+                    "covered": False,
+                    "width": EVIDENCE_WIDTH,
+                    "height": EVIDENCE_HEIGHT,
+                    "scale": 1.0,
+                    "png_width": EVIDENCE_WIDTH,
+                    "png_height": EVIDENCE_HEIGHT,
+                    "client": {
+                        "left": 20,
+                        "top": 40,
+                        "width": EVIDENCE_WIDTH,
+                        "height": EVIDENCE_HEIGHT,
                     },
+                    "visible_rect": {
+                        "left": 20,
+                        "top": 40,
+                        "right": 20 + EVIDENCE_WIDTH,
+                        "bottom": 40 + EVIDENCE_HEIGHT,
+                    },
+                    "file": contract.evidence_file_name(scenario["name"]),
+                    "bytes": len(PNG_BYTES),
+                    "sha256": PNG_SHA,
+                    "reason": "captured_verified_client",
                 },
                 "stop": {"terminated": True, "exit_code": 1},
                 "credential_after": dict(before),
@@ -267,6 +302,12 @@ def valid_observation() -> dict:
             "root_created_by_trial": True,
             "cleanup_removed": True,
         },
+        "evidence": {
+            "directory": str(evidence_dir),
+            "files": list(contract.EVIDENCE_FILE_NAMES),
+            "human_review": contract.HUMAN_KEY_STATE,
+            "mechanism": contract.WITNESS_MECHANISM,
+        },
         "scenarios": scenarios,
         "cleanup": {
             "credential_deleted_only_if_a": True,
@@ -349,7 +390,9 @@ class HelperOutcomeTests(unittest.TestCase):
         )
         self.assertFalse(contract.helper_stderr_is_typed(""))
         self.assertFalse(
-            contract.helper_stderr_is_typed("alloto-synthetic-windows-installed-key-startup-a-1-1-X64\n")
+            contract.helper_stderr_is_typed(
+                "alloto-synthetic-windows-installed-key-startup-a-1-1-X64\n"
+            )
         )
 
 
@@ -495,116 +538,217 @@ class BuildManifestTests(unittest.TestCase):
 
 
 class VerdictTests(unittest.TestCase):
-    def test_valid_observation_passes(self) -> None:
-        errors, verdict = contract.evaluate(valid_observation(), CONFIG, reviewed_sha=REVIEWED)
-        self.assertEqual(errors, [])
-        self.assertEqual(verdict["verdict"], "PASS")
-        self.assertEqual(
-            [entry["name"] for entry in verdict["scenarios"]],
-            list(contract.SCENARIO_NAMES),
-        )
+    def _valid(self, root: Path) -> tuple[dict, Path]:
+        evidence = write_evidence_dir(root)
+        return valid_observation(evidence), evidence
 
-    def test_unproven_witness_never_passes(self) -> None:
-        observation = valid_observation()
-        observation["scenarios"][1]["witness"].update(
-            {
-                "verdict": "unproven",
-                "reason": "background_mismatch",
-                "attempt_verdicts": ["unproven", "unproven"],
-                "stable": False,
-                "border_state": "not_found",
-                "value_pattern": "unclassified",
-            }
-        )
-        errors, verdict = contract.evaluate(observation, CONFIG, reviewed_sha=REVIEWED)
-        self.assertEqual(verdict["verdict"], "FAIL")
-        self.assertTrue(any("unproven" in error for error in errors), errors)
+    def test_valid_observation_is_setup_ok_and_never_judges_key_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observation, evidence = self._valid(root)
+            errors, verdict = contract.evaluate(
+                observation,
+                CONFIG,
+                reviewed_sha=REVIEWED,
+                evidence_dir=evidence,
+                temp_root=root,
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(verdict["verdict"], "SETUP_OK")
+            self.assertEqual(verdict["automated_setup"], "passed")
+            self.assertEqual(verdict["key_state"], "待人工目视，未判定 Key 状态")
+            self.assertEqual(
+                [entry["name"] for entry in verdict["scenarios"]],
+                list(contract.SCENARIO_NAMES),
+            )
+            self.assertEqual(
+                [entry["file"] for entry in verdict["scenarios"]],
+                list(contract.EVIDENCE_FILE_NAMES),
+            )
+            self.assertEqual(
+                [entry["expected_label"] for entry in verdict["scenarios"]],
+                [scenario["expect_label"] for scenario in contract.SCENARIOS],
+            )
+            # A solid single-color PNG passes the automated setup verdict:
+            # no pixel content is interpreted and no Key state is judged.
+            self.assertTrue(all(entry["captured"] is True for entry in verdict["scenarios"]))
+
+    def test_missing_evidence_directory_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observation, _evidence = self._valid(root)
+            errors, verdict = contract.evaluate(
+                observation, CONFIG, reviewed_sha=REVIEWED, temp_root=root
+            )
+            self.assertEqual(verdict["verdict"], "FAIL")
+            self.assertTrue(any("evidence directory is required" in error for error in errors), errors)
+
+    def test_unproven_capture_never_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observation, evidence = self._valid(root)
+            observation["scenarios"][1]["witness"].update(
+                {
+                    "captured": False,
+                    "reason": "window_occluded",
+                    "attempt_results": ["window_occluded"],
+                    "attempts": 1,
+                    "file": None,
+                    "bytes": None,
+                    "sha256": None,
+                }
+            )
+            errors, verdict = contract.evaluate(
+                observation,
+                CONFIG,
+                reviewed_sha=REVIEWED,
+                evidence_dir=evidence,
+                temp_root=root,
+            )
+            self.assertEqual(verdict["verdict"], "FAIL")
+            self.assertTrue(any("unproven" in error for error in errors), errors)
+
+    def test_evidence_directory_must_be_confined_to_runner_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observation, evidence = self._valid(root)
+            other_root = root / "other"
+            other_root.mkdir()
+            errors, verdict = contract.evaluate(
+                observation,
+                CONFIG,
+                reviewed_sha=REVIEWED,
+                evidence_dir=evidence,
+                temp_root=other_root,
+            )
+            self.assertEqual(verdict["verdict"], "FAIL")
+            self.assertTrue(
+                any("not confined" in error for error in errors), errors
+            )
 
     def test_observation_mutations_fail(self) -> None:
         mutations: list[tuple[object, str]] = []
 
         def add(mutator, needle: str) -> None:
-            observation = valid_observation()
-            mutator(observation)
-            mutations.append((observation, needle))
+            mutations.append((mutator, needle))
 
-        add(lambda o: o.update({"aborted": "install failed"}), "aborted")
-        add(lambda o: o["harness"].update({"reviewed_sha": "9" * 64}), "reviewed_sha")
-        add(lambda o: o["harness"].update({"clean_tree": False}), "clean_tree")
-        add(lambda o: o["harness"]["helper"].update({"source_sha": "9" * 64}), "source_sha")
-        add(lambda o: o["product"].update({"archive_sha": "9" * 64}), "product.archive_sha")
-        add(lambda o: o["product"].update({"separate_from_harness": False}), "separate_from_harness")
-        add(lambda o: o["product"].update({"installed_exe_sha256": "9" * 64}), "installed_exe_sha256")
-        add(lambda o: o["product"]["registry"].update({"observed_install_root": r"C:\Other\Alloto"}), "observed_install_root")
-        add(lambda o: o["preconditions"].update({"data_parent_absent": False}), "data_parent_absent")
-        add(lambda o: o["install"].update({"args": ["/S", "/NS", "/R"]}), "install.args")
-        add(lambda o: o["egress_block"].update({"verified": False}), "egress_block.verified")
-        add(lambda o: o["egress_block"].update({"removed_verified": False}), "removed_verified")
-        add(lambda o: o["egress_block"].update({"safe_flags": {"sync_new_models": True, "auto_update": False}}), "safe_flags")
-        add(lambda o: o["credential"]["preflight_before_seed"].update({"outcome": "present"}), "preflight")
-        add(lambda o: o["credential"]["seed"].update({"outcome": "seeded"}), "seed")
-        add(lambda o: o["credential"]["commands"][2].update({"outcome": "missing"}), "verify-a")
-        add(lambda o: o["credential"]["cleanup_delete_if_a"].update({"outcome": "already-missing"}), "credential cleanup")
-        add(lambda o: o["credential"]["final_preflight"].update({"outcome": "present"}), "final preflight")
-        add(lambda o: o["preferences"].update({"path": r"C:\Other\preferences"}), "preferences.path")
-        add(lambda o: o["preferences"].update({"cleanup_removed": False}), "cleanup_removed")
-        add(lambda o: o["scenarios"].pop(), "planned order")
-        add(lambda o: o["scenarios"][0]["preferences"].update({"unchanged": False}), "preferences changed")
-        add(lambda o: o["scenarios"][1]["preferences"].update({"payload_sha256": "9" * 64}), "preferences payload digest")
-        add(lambda o: o["scenarios"][2]["preferences"].update({"safe_flags": {"sync_new_models": False, "auto_update": True}}), "safe flags")
-        add(lambda o: o["scenarios"][4]["preferences"].update({"exclusive_lock_verified": False}), "exclusive_lock_verified")
-        add(lambda o: o["scenarios"][0]["credential_after"].update({"outcome": "match"}), "credential after launch")
-        add(lambda o: o["scenarios"][1]["launch"].update({"args": ["--probe"]}), "launch arguments")
-        add(lambda o: o["scenarios"][1]["launch"].update({"probe": True}), "ordinary zero-argument")
-        add(lambda o: o["scenarios"][1]["launch"]["visible_window"].update({"title": contract.PROBE_WINDOW_TITLE}), "window title")
-        add(lambda o: o["scenarios"][1]["launch"]["visible_window"].update({"pid": 9999}), "bound to the launched PID")
-        add(lambda o: o["scenarios"][1]["witness"].update({"captured": False}), "in-memory capture")
-        add(lambda o: o["scenarios"][1]["witness"].update({"pixels_in_memory": False}), "captured in memory")
-        add(lambda o: o["scenarios"][1]["witness"].update({"image_written": True}), "must not write an image")
-        add(lambda o: o["scenarios"][1]["witness"].update({"captured_before_stop": False}), "before the exact-PID stop")
-        add(lambda o: o["scenarios"][1]["witness"].update({"stable": False}), "stable")
-        add(lambda o: o["scenarios"][1]["witness"].update({"verdict": "blank", "reason": "blank_placeholder", "attempt_verdicts": ["blank", "blank"], "border_state": "blank", "value_pattern": "placeholder"}), "observed verdict")
-        add(lambda o: o["scenarios"][1]["witness"].update({"border_state": "blank"}), "border_state")
-        add(lambda o: o["scenarios"][1]["witness"].update({"value_pattern": "placeholder"}), "value_pattern")
-        add(lambda o: o["scenarios"][1]["witness"].update({"pid": 9999}), "bound to the launched PID")
-        add(lambda o: o["scenarios"][1]["witness"]["metrics"].update({"helper_ink_pixels": 0}), "helper_ink_pixels")
-        add(lambda o: o["scenarios"][1]["witness"].update({"helper_failed_checks": ["raw_text"]}), "helper_failed_checks")
-        add(lambda o: o["scenarios"][1]["stop"].update({"terminated": False}), "not terminated")
-        add(lambda o: o["cleanup"].update({"egress_rule_removed": False}), "egress_rule_removed")
-        add(lambda o: o["cleanup"].update({"credential_deleted_only_if_a": False}), "credential_deleted_only_if_a")
-        add(lambda o: o.update({"note": contract.SYNTHETIC_KEY_PREFIX + "1-1-X64"}), "forbidden marker")
-        add(lambda o: o["product"].update({"artifact": "window.png"}), "forbidden marker")
-        add(lambda o: o["scenarios"][1]["witness"].update({"raw": "bgra-bytes"}), "forbidden marker")
+        add(lambda o, e: o.update({"aborted": "install failed"}), "aborted")
+        add(lambda o, e: o["harness"].update({"reviewed_sha": "9" * 64}), "reviewed_sha")
+        add(lambda o, e: o["harness"].update({"clean_tree": False}), "clean_tree")
+        add(lambda o, e: o["harness"]["helper"].update({"source_sha": "9" * 64}), "source_sha")
+        add(lambda o, e: o["product"].update({"archive_sha": "9" * 64}), "product.archive_sha")
+        add(lambda o, e: o["product"].update({"separate_from_harness": False}), "separate_from_harness")
+        add(lambda o, e: o["product"].update({"installed_exe_sha256": "9" * 64}), "installed_exe_sha256")
+        add(lambda o, e: o["product"]["registry"].update({"observed_install_root": r"C:\Other\Alloto"}), "observed_install_root")
+        add(lambda o, e: o["preconditions"].update({"data_parent_absent": False}), "data_parent_absent")
+        add(lambda o, e: o["install"].update({"args": ["/S", "/NS", "/R"]}), "install.args")
+        add(lambda o, e: o["egress_block"].update({"verified": False}), "egress_block.verified")
+        add(lambda o, e: o["egress_block"].update({"removed_verified": False}), "removed_verified")
+        add(lambda o, e: o["egress_block"].update({"safe_flags": {"sync_new_models": True, "auto_update": False}}), "safe_flags")
+        add(lambda o, e: o["credential"]["preflight_before_seed"].update({"outcome": "present"}), "preflight")
+        add(lambda o, e: o["credential"]["seed"].update({"outcome": "seeded"}), "seed")
+        add(lambda o, e: o["credential"]["commands"][2].update({"outcome": "missing"}), "verify-a")
+        add(lambda o, e: o["credential"]["cleanup_delete_if_a"].update({"outcome": "already-missing"}), "credential cleanup")
+        add(lambda o, e: o["credential"]["final_preflight"].update({"outcome": "present"}), "final preflight")
+        add(lambda o, e: o["preferences"].update({"path": r"C:\Other\preferences"}), "preferences.path")
+        add(lambda o, e: o["preferences"].update({"cleanup_removed": False}), "cleanup_removed")
+        add(lambda o, e: o["scenarios"].pop(), "planned order")
+        add(lambda o, e: o["scenarios"][0]["preferences"].update({"unchanged": False}), "preferences changed")
+        add(lambda o, e: o["scenarios"][1]["preferences"].update({"payload_sha256": "9" * 64}), "preferences payload digest")
+        add(lambda o, e: o["scenarios"][2]["preferences"].update({"safe_flags": {"sync_new_models": False, "auto_update": True}}), "safe flags")
+        add(lambda o, e: o["scenarios"][4]["preferences"].update({"exclusive_lock_verified": False}), "exclusive_lock_verified")
+        add(lambda o, e: o["scenarios"][0]["credential_after"].update({"outcome": "match"}), "credential after launch")
+        add(lambda o, e: o["scenarios"][1]["launch"].update({"args": ["--probe"]}), "launch arguments")
+        add(lambda o, e: o["scenarios"][1]["launch"].update({"probe": True}), "ordinary zero-argument")
+        add(lambda o, e: o["scenarios"][1]["launch"]["visible_window"].update({"title": contract.PROBE_WINDOW_TITLE}), "window title")
+        add(lambda o, e: o["scenarios"][1]["launch"]["visible_window"].update({"pid": 9999}), "bound to the launched PID")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"captured_before_stop": False}), "before the exact-PID stop")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"foreground": False}), "foreground window")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"covered": True}), "unobstructed")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"settle_seconds": 0}), "readiness settle wait")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"attempt_interval_seconds": 0}), "readiness retry interval")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"attempt_results": ["window_occluded"]}), "final capture attempt")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"attempt_results": ["raw pixels"]}), "unknown result token")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"file": "other.png"}), "evidence file")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"bytes": 0}), "byte count")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"sha256": "9" * 64}), "sha256")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"pid": 9999}), "bound to the launched PID")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"mechanism": "other"}), "mechanism")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"png_width": 1}), "PNG dimensions")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"scale": 9.0}), "capture scale")
+        add(lambda o, e: o["scenarios"][1]["witness"]["visible_rect"].update({"right": 21}), "captured client crop")
+        add(lambda o, e: o["scenarios"][1]["witness"]["visible_rect"].update({"left": 0}), "outside the app client area")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"client": None}), "client")
+        add(lambda o, e: o["scenarios"][1]["stop"].update({"terminated": False}), "not terminated")
+        add(lambda o, e: o["cleanup"].update({"egress_rule_removed": False}), "egress_rule_removed")
+        add(lambda o, e: o["cleanup"].update({"credential_deleted_only_if_a": False}), "credential_deleted_only_if_a")
+        add(lambda o, e: o["evidence"].update({"human_review": "judged"}), "human_review")
+        add(lambda o, e: o["evidence"].update({"files": list(contract.EVIDENCE_FILE_NAMES[:-1])}), "exact five")
+        add(lambda o, e: o["evidence"].update({"directory": str(e.parent / "other")}), "validated evidence directory")
+        add(lambda o, e: (e / contract.EVIDENCE_FILE_NAMES[0]).unlink(), "missing")
+        add(lambda o, e: (e / "extra.png").write_bytes(PNG_BYTES), "exactly the five planned PNG files")
+        add(lambda o, e: (e / contract.EVIDENCE_FILE_NAMES[0]).write_bytes(b""), "empty or out of bounds")
+        add(lambda o, e: (e / contract.EVIDENCE_FILE_NAMES[0]).write_bytes(b"not a png"), "sha256")
+        add(lambda o, e: (e / contract.EVIDENCE_FILE_NAMES[0]).write_bytes(PNG_BYTES[:-4]), "not a readable PNG")
+        add(lambda o, e: o.update({"note": contract.SYNTHETIC_KEY_PREFIX + "1-1-X64"}), "forbidden marker")
+        add(lambda o, e: o["product"].update({"artifact": "window.png"}), "unexpected PNG marker")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"raw": "bgra-bytes"}), "forbidden marker")
+        add(lambda o, e: o["scenarios"][1]["witness"].update({"raw": "image_base64"}), "forbidden marker")
 
-        for observation, needle in mutations:
+        for mutator, needle in mutations:
             with self.subTest(needle=needle):
-                errors, verdict = contract.evaluate(observation, CONFIG, reviewed_sha=REVIEWED)
-                self.assertEqual(verdict["verdict"], "FAIL")
-                self.assertTrue(any(needle in error for error in errors), errors)
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    observation, evidence = self._valid(root)
+                    mutator(observation, evidence)
+                    errors, verdict = contract.evaluate(
+                        observation,
+                        CONFIG,
+                        reviewed_sha=REVIEWED,
+                        evidence_dir=evidence,
+                        temp_root=root,
+                    )
+                    self.assertEqual(verdict["verdict"], "FAIL")
+                    self.assertTrue(any(needle in error for error in errors), errors)
 
-    def test_summary_is_typed_and_has_no_value_or_image(self) -> None:
-        observation = valid_observation()
-        errors, verdict = contract.evaluate(observation, CONFIG, reviewed_sha=REVIEWED)
-        self.assertEqual(errors, [])
-        summary = contract.render_summary(verdict, observation)
-        self.assertIn("Windows installed-key startup trial", summary)
-        self.assertIn("remember_on", summary)
-        self.assertIn("masked_key", summary)
-        for forbidden in (".png", "bgra", contract.SYNTHETIC_KEY_PREFIX):
-            self.assertNotIn(forbidden, summary.lower())
+    def test_summary_records_human_review_pending_and_expected_states(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observation, evidence = self._valid(root)
+            errors, verdict = contract.evaluate(
+                observation,
+                CONFIG,
+                reviewed_sha=REVIEWED,
+                evidence_dir=evidence,
+                temp_root=root,
+            )
+            self.assertEqual(errors, [])
+            summary = contract.render_summary(verdict, observation)
+            self.assertIn("Windows installed-key startup trial", summary)
+            self.assertIn("remember_on", summary)
+            self.assertIn("masked loaded state", summary)
+            self.assertIn("blank placeholder", summary)
+            self.assertIn("待人工目视，未判定 Key 状态", summary)
+            self.assertIn("absent_entry.png", summary)
+            self.assertIn("SETUP_OK", summary)
+            for forbidden in ("bgra", "image_base64", contract.SYNTHETIC_KEY_PREFIX):
+                self.assertNotIn(forbidden, summary.lower())
 
-    def test_visual_witness_constants_stay_aligned(self) -> None:
-        # The contract expects exactly these verdict reasons from the witness.
-        for scenario in contract.SCENARIOS:
-            if scenario["expect"] == "loaded":
-                self.assertEqual(scenario["expect_reason"], "loaded_masked_key")
-                self.assertEqual(scenario["expect_border"], "loaded")
-                self.assertEqual(scenario["expect_value"], "masked_key")
-            else:
-                self.assertEqual(scenario["expect_reason"], "blank_placeholder")
-                self.assertEqual(scenario["expect_border"], "blank")
-                self.assertEqual(scenario["expect_value"], "placeholder")
-        self.assertEqual(set(visual.VERDICTS), {"loaded", "blank", "unproven"})
+    def test_evidence_file_names_are_the_exact_five_scenarios(self) -> None:
+        self.assertEqual(
+            contract.EVIDENCE_FILE_NAMES,
+            (
+                "absent_entry.png",
+                "remember_on.png",
+                "remember_unset.png",
+                "explicit_off.png",
+                "locked_prefs.png",
+            ),
+        )
+        for name in contract.SCENARIO_NAMES:
+            self.assertEqual(contract.evidence_file_name(name), f"{name}.png")
+        with self.assertRaises(contract.InstalledKeyContractError):
+            contract.evidence_file_name("other")
 
 
 if __name__ == "__main__":

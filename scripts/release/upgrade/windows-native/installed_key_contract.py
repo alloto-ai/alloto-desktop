@@ -3,8 +3,8 @@
 
 This module is host-agnostic and imports no Windows-only module. It holds the
 pinned identities, the typed preferences payloads, the build-manifest checks,
-the dispatch binding, and the independent PASS/FAIL/unproven verdict for the
-manual hosted lane.
+the dispatch binding, and the automated setup/control verdict for the manual
+hosted lane.
 
 The trial answers one narrow question on a fresh GitHub-hosted ``windows-2022``
 runner, using the registered ``desktop-packaging-prototype`` workflow
@@ -13,15 +13,19 @@ dispatched from ``desktop-verify/windows-installed-key-startup``:
     When the installed default product package is built from the exact product
     archive commit (separate from the reviewed harness commit), installed with
     the proven guarded silent installer, and launched as an ordinary
-    zero-argument window, does startup load a synthetic key A stored at the
-    actual product credential entry and show the masked loaded state? And do
-    the controls stay blank: explicit remember off, exclusively locked
-    preferences, and an absent credential entry?
+    zero-argument window, does the automated setup succeed and capture exactly
+    one verified foreground, unobstructed cropped app-client PNG for each of
+    the five scenarios for a human to inspect?
 
+The automated verdict checks setup, controls, cleanup, and evidence provenance
+only. It never interprets pixels, thresholds, or OCR and never judges the Key
+state. The summary always records the human-review-pending state
+(``待人工目视，未判定 Key 状态``) with the expected state for each scenario.
 The reviewed harness SHA is the dispatched commit (``GITHUB_SHA``, equal to the
 checked-out HEAD). The product archive SHA is the pinned exact base commit and
-is never replaced by the harness commit. No key value, image bytes, or PNG is
-recorded; the witness is a typed in-memory verdict only.
+is never replaced by the harness commit. No key value or image bytes are
+recorded in the observation; only the five evidence PNG files and their
+provenance digests are kept in the confined run directory.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -42,9 +47,10 @@ if str(HELPER_DIR) not in sys.path:
 
 import layout_contract as base  # noqa: E402
 import installed_key_visual as visual  # noqa: E402
+import run_native_trial as trial  # noqa: E402
 
 REPO_ROOT = Path(__file__).absolute().parents[4]
-SCHEMA = "alloto.windows-installed-key-startup.observation.v1"
+SCHEMA = "alloto.windows-installed-key-startup.observation.v2"
 BUILD_SCHEMA = "alloto.windows-installed-key-startup.build.v1"
 
 # The exact product/base commit archived for the package. It is intentionally
@@ -84,12 +90,18 @@ PREFERENCES_FILE_NAME = "preferences"
 LANGUAGE = "english"
 SAFE_FLAGS = {"sync_new_models": False, "auto_update": False}
 
-WITNESS_MECHANISM = "gdi-bitblt-screen-in-memory"
+WITNESS_MECHANISM = "gdi-bitblt-visible-client-png"
+READINESS_SETTLE_SECONDS = 3.0
+READINESS_ATTEMPT_INTERVAL = 0.7
 CAPTURE_ATTEMPTS_MIN = 1
 CAPTURE_ATTEMPTS_MAX = 24
+EVIDENCE_MAX_BYTES = 32 * 1024 * 1024
+HUMAN_KEY_STATE = "待人工目视，未判定 Key 状态"
 
 # Scenario order: the absent-entry control runs before A is seeded; the loaded
 # and opt-out/locked controls run with A present; cleanup deletes only A.
+# ``expect`` and ``expect_label`` are the expected states for the human
+# reviewer only; the automated verdict never judges the Key state.
 SCENARIOS: tuple[dict[str, Any], ...] = (
     {
         "name": "absent_entry",
@@ -97,9 +109,7 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         "exclusive_lock": False,
         "credential": "missing",
         "expect": "blank",
-        "expect_reason": "blank_placeholder",
-        "expect_border": "blank",
-        "expect_value": "placeholder",
+        "expect_label": "blank placeholder (no key loaded)",
     },
     {
         "name": "remember_on",
@@ -107,9 +117,7 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         "exclusive_lock": False,
         "credential": "seeded_a",
         "expect": "loaded",
-        "expect_reason": "loaded_masked_key",
-        "expect_border": "loaded",
-        "expect_value": "masked_key",
+        "expect_label": "masked loaded state (eight-dot mask, loaded border)",
     },
     {
         "name": "remember_unset",
@@ -117,9 +125,7 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         "exclusive_lock": False,
         "credential": "seeded_a",
         "expect": "loaded",
-        "expect_reason": "loaded_masked_key",
-        "expect_border": "loaded",
-        "expect_value": "masked_key",
+        "expect_label": "masked loaded state (eight-dot mask, loaded border)",
     },
     {
         "name": "explicit_off",
@@ -127,9 +133,7 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         "exclusive_lock": False,
         "credential": "seeded_a",
         "expect": "blank",
-        "expect_reason": "blank_placeholder",
-        "expect_border": "blank",
-        "expect_value": "placeholder",
+        "expect_label": "blank placeholder (no key loaded)",
     },
     {
         "name": "locked_prefs",
@@ -137,12 +141,11 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         "exclusive_lock": True,
         "credential": "seeded_a",
         "expect": "blank",
-        "expect_reason": "blank_placeholder",
-        "expect_border": "blank",
-        "expect_value": "placeholder",
+        "expect_label": "blank placeholder (no key loaded)",
     },
 )
 SCENARIO_NAMES = tuple(scenario["name"] for scenario in SCENARIOS)
+EVIDENCE_FILE_NAMES = tuple(f"{name}.png" for name in SCENARIO_NAMES)
 REQUIRED_PRECONDITIONS = (
     "data_parent_absent",
     "default_install_root_absent",
@@ -173,21 +176,28 @@ HELPER_STDERR_RE = re.compile(
 )
 
 # Strings that must never appear in the observation or build manifest: key
-# values, image bytes/PNG material, or screenshot artefacts.
+# values, image bytes, or screenshot artefacts. The observation may name the
+# five exact evidence PNG files only in their validated provenance records.
 FORBIDDEN_OBSERVATION_MARKERS = (
     SYNTHETIC_KEY_PREFIX,
-    ".png",
-    "png_",
     "iVBORw0KGgo",
     "image_bytes",
     "image_base64",
     "bgra",
     "screenshot",
+    "base64",
 )
+FORBIDDEN_BUILD_MARKERS = FORBIDDEN_OBSERVATION_MARKERS + (".png", "png_")
 
 
 class InstalledKeyContractError(ValueError):
     """A manifest, observation, or dispatch binding violates the contract."""
+
+
+def evidence_file_name(scenario_name: str) -> str:
+    if scenario_name not in SCENARIO_NAMES:
+        raise InstalledKeyContractError(f"unknown scenario name: {scenario_name!r}")
+    return f"{scenario_name}.png"
 
 
 def is_full_commit(value: Any) -> bool:
@@ -375,17 +385,71 @@ def _positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _forbidden_markers(value: Any, label: str) -> list[str]:
+def _forbidden_markers(
+    value: Any,
+    label: str,
+    markers: tuple[str, ...] = FORBIDDEN_OBSERVATION_MARKERS,
+) -> list[str]:
     try:
         text = json.dumps(value, sort_keys=True)
     except (TypeError, ValueError) as exc:
         return [f"{label}: cannot serialize for the no-value/no-image check: {exc}"]
     lowered = text.lower()
     return [
-        f"{label}: contains forbidden marker {marker!r} (key value, PNG, or image bytes)"
-        for marker in FORBIDDEN_OBSERVATION_MARKERS
+        f"{label}: contains forbidden marker {marker!r} (key value or image bytes)"
+        for marker in markers
         if marker.lower() in lowered
     ]
+
+
+def _unexpected_png_markers(value: Any) -> list[str]:
+    """Allow a .png name only in each scenario's validated evidence.file field."""
+    errors: list[str] = []
+
+    def visit(node: Any, path: tuple[Any, ...]) -> None:
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if isinstance(key, str) and (
+                    ".png" in key.lower()
+                    or ("png_" in key.lower() and key not in ("png_width", "png_height"))
+                ):
+                    errors.append(
+                        f"observation: contains unexpected PNG marker in key {key!r}"
+                    )
+                visit(child, path + (key,))
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                visit(child, path + (index,))
+        elif isinstance(node, str):
+            lowered = node.lower()
+            if ".png" not in lowered and "png_" not in lowered:
+                return
+            allowed = (
+                (
+                    len(path) == 4
+                    and path[0] == "scenarios"
+                    and isinstance(path[1], int)
+                    and path[2] == "witness"
+                    and path[3] == "file"
+                    and 0 <= path[1] < len(EVIDENCE_FILE_NAMES)
+                    and node == EVIDENCE_FILE_NAMES[path[1]]
+                )
+                or (
+                    len(path) == 3
+                    and path[0] == "evidence"
+                    and path[1] == "files"
+                    and isinstance(path[2], int)
+                    and 0 <= path[2] < len(EVIDENCE_FILE_NAMES)
+                    and node == EVIDENCE_FILE_NAMES[path[2]]
+                )
+            )
+            if not allowed:
+                errors.append(
+                    f"observation: contains unexpected PNG marker at {'.'.join(map(str, path))}"
+                )
+
+    visit(value, ())
+    return errors
 
 
 def build_errors(
@@ -399,7 +463,7 @@ def build_errors(
     record = _mapping(manifest, "build", errors)
     if not record:
         return errors
-    errors.extend(_forbidden_markers(record, "build"))
+    errors.extend(_forbidden_markers(record, "build", FORBIDDEN_BUILD_MARKERS))
     if record.get("schema") != BUILD_SCHEMA:
         errors.append(f"build.schema {record.get('schema')!r} is not {BUILD_SCHEMA!r}")
     if record.get("reviewed_sha") != reviewed_sha:
@@ -492,84 +556,231 @@ def build_errors(
     return errors
 
 
-def _witness_errors(
+def _int_value(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _evidence_record_errors(
     witness: Any,
     scenario: dict[str, Any],
     launch_pid: Any,
     launch_hwnd: Any,
     label: str,
 ) -> list[str]:
+    """Validate capture provenance only; never interpret pixels or Key state."""
     errors: list[str] = []
     record = _mapping(witness, label, errors)
     if not record:
         return errors
-    expect = scenario["expect"]
     if record.get("captured") is not True:
-        errors.append(f"{label}: in-memory capture was not observed")
-    if record.get("pixels_in_memory") is not True:
-        errors.append(f"{label}: witness must be captured in memory")
-    if record.get("image_written") is not False:
-        errors.append(f"{label}: the witness must not write an image")
+        errors.append(
+            f"{label}: visible evidence is unproven ({record.get('reason')!r}); "
+            "missing capture or occlusion never passes"
+        )
     if record.get("captured_before_stop") is not True:
-        errors.append(f"{label}: witness was not captured before the exact-PID stop")
+        errors.append(f"{label}: capture was not recorded before the exact-PID stop")
     if record.get("mechanism") != WITNESS_MECHANISM:
         errors.append(f"{label}: mechanism {record.get('mechanism')!r} is not {WITNESS_MECHANISM!r}")
     if record.get("pid") != launch_pid or record.get("hwnd") != launch_hwnd:
-        errors.append(f"{label}: witness is not bound to the launched PID and HWND")
+        errors.append(f"{label}: capture is not bound to the launched PID and HWND")
     if record.get("title") != ORDINARY_WINDOW_TITLE:
-        errors.append(f"{label}: witness window title is not {ORDINARY_WINDOW_TITLE!r}")
-    if record.get("stable") is not True:
-        errors.append(f"{label}: witness verdict was not stable across consecutive captures")
+        errors.append(f"{label}: capture window title is not {ORDINARY_WINDOW_TITLE!r}")
+    if record.get("foreground") is not True:
+        errors.append(f"{label}: capture was not verified as the foreground window")
+    if record.get("covered") is not False:
+        errors.append(f"{label}: capture was not verified as unobstructed")
     attempts = record.get("attempts")
     if not _positive_int(attempts) or not (
         CAPTURE_ATTEMPTS_MIN <= attempts <= CAPTURE_ATTEMPTS_MAX
     ):
-        errors.append(f"{label}: witness attempts must be in 1..{CAPTURE_ATTEMPTS_MAX}")
-    verdict = record.get("verdict")
-    if verdict == "unproven":
+        errors.append(f"{label}: capture attempts must be in 1..{CAPTURE_ATTEMPTS_MAX}")
+    if record.get("settle_seconds") != READINESS_SETTLE_SECONDS:
         errors.append(
-            f"{label}: visible evidence is unproven ({record.get('reason')!r}); "
-            "no desktop, occlusion, privacy obstruction, or ambiguous pixels never pass"
+            f"{label}: readiness settle wait {record.get('settle_seconds')!r} is not "
+            f"{READINESS_SETTLE_SECONDS}"
         )
-    elif verdict != expect:
-        errors.append(f"{label}: observed verdict {verdict!r} is not the expected {expect!r}")
-    if record.get("reason") != scenario["expect_reason"]:
+    if record.get("attempt_interval_seconds") != READINESS_ATTEMPT_INTERVAL:
         errors.append(
-            f"{label}: reason {record.get('reason')!r} is not {scenario['expect_reason']!r}"
+            f"{label}: readiness retry interval {record.get('attempt_interval_seconds')!r} "
+            f"is not {READINESS_ATTEMPT_INTERVAL}"
         )
-    if record.get("theme") not in ("light", "dark"):
-        errors.append(f"{label}: theme {record.get('theme')!r} is not light or dark")
-    if record.get("border_state") != scenario["expect_border"]:
-        errors.append(
-            f"{label}: border_state {record.get('border_state')!r} is not "
-            f"{scenario['expect_border']!r}"
-        )
-    if record.get("value_pattern") != scenario["expect_value"]:
-        errors.append(
-            f"{label}: value_pattern {record.get('value_pattern')!r} is not "
-            f"{scenario['expect_value']!r}"
-        )
-    metrics = _mapping(record.get("metrics"), f"{label}.metrics", errors)
-    helper_ink = metrics.get("helper_ink_pixels")
-    if not isinstance(helper_ink, int) or isinstance(helper_ink, bool) or helper_ink < 12:
-        errors.append(f"{label}: helper_ink_pixels is missing or below the witness floor")
-    failed_checks = record.get("helper_failed_checks", [])
-    if not isinstance(failed_checks, list) or any(
-        not isinstance(item, str) or item not in visual.HELPER_CHECK_NAMES
-        for item in failed_checks
-    ):
-        errors.append(f"{label}: helper_failed_checks contains an unknown diagnostic")
-    history = record.get("attempt_verdicts")
+    history = record.get("attempt_results")
     if not isinstance(history, list) or not history:
-        errors.append(f"{label}: attempt_verdicts must be a non-empty list")
+        errors.append(f"{label}: attempt_results must be a non-empty list")
     else:
-        if any(item not in visual.VERDICTS for item in history):
-            errors.append(f"{label}: attempt_verdicts contains an unknown verdict")
-        if history[-1] != expect:
-            errors.append(f"{label}: the final attempt verdict is not {expect!r}")
-        if len(history) >= 2 and history[-2] != expect:
-            errors.append(f"{label}: the last two attempt verdicts are not both {expect!r}")
+        if any(
+            not isinstance(item, str)
+            or len(item) > 80
+            or re.fullmatch(r"[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)?", item) is None
+            for item in history
+        ):
+            errors.append(f"{label}: attempt_results contains an unknown result token")
+        if history[-1] != "captured":
+            errors.append(f"{label}: the final capture attempt did not record captured")
+        if isinstance(attempts, int) and not isinstance(attempts, bool) and len(history) != attempts:
+            errors.append(f"{label}: attempt_results length does not match attempts")
+    width = record.get("width")
+    height = record.get("height")
+    if not _positive_int(width) or not _positive_int(height):
+        errors.append(f"{label}: captured client dimensions must be positive integers")
+    if record.get("png_width") != width or record.get("png_height") != height:
+        errors.append(f"{label}: PNG dimensions are not the captured client dimensions")
+    scale = record.get("scale")
+    if (
+        not isinstance(scale, (int, float))
+        or isinstance(scale, bool)
+        or not (0.75 <= float(scale) <= 3.0)
+    ):
+        errors.append(f"{label}: capture scale must be in 0.75..3.0")
+    if record.get("file") != evidence_file_name(scenario["name"]):
+        errors.append(
+            f"{label}: evidence file {record.get('file')!r} is not "
+            f"{evidence_file_name(scenario['name'])!r}"
+        )
+    if not _positive_int(record.get("bytes")) or record.get("bytes", 0) > EVIDENCE_MAX_BYTES:
+        errors.append(f"{label}: evidence byte count is missing or out of bounds")
+    if not base.is_sha256(record.get("sha256")):
+        errors.append(f"{label}: evidence sha256 is not a lowercase 64-hex digest")
+    client = _mapping(record.get("client"), f"{label}.client", errors)
+    visible = _mapping(record.get("visible_rect"), f"{label}.visible_rect", errors)
+    geometry_ok = bool(client) and bool(visible)
+    if client:
+        for key in ("left", "top", "width", "height"):
+            if not _int_value(client.get(key)):
+                geometry_ok = False
+                errors.append(f"{label}.client.{key} must be an integer")
+    if visible:
+        for key in ("left", "top", "right", "bottom"):
+            if not _int_value(visible.get(key)):
+                geometry_ok = False
+                errors.append(f"{label}.visible_rect.{key} must be an integer")
+    if geometry_ok:
+        c_left = client["left"]
+        c_top = client["top"]
+        c_width = client["width"]
+        c_height = client["height"]
+        v_left = visible["left"]
+        v_top = visible["top"]
+        v_right = visible["right"]
+        v_bottom = visible["bottom"]
+        if c_width <= 0 or c_height <= 0:
+            errors.append(f"{label}: client rectangle must be positive")
+        if v_right - v_left != width or v_bottom - v_top != height:
+            errors.append(f"{label}: visible rectangle is not the captured client crop")
+        if (
+            v_left < c_left
+            or v_top < c_top
+            or v_right > c_left + c_width
+            or v_bottom > c_top + c_height
+        ):
+            errors.append(f"{label}: visible rectangle is outside the app client area")
     return errors
+
+
+def _validate_evidence_file(
+    path: Path,
+    witness: Any,
+    label: str,
+    errors: list[str],
+) -> None:
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        errors.append(f"{label}: evidence file is missing or unreadable: {exc}")
+        return
+    if trial._is_redirected(info) or not stat.S_ISREG(info.st_mode):
+        errors.append(f"{label}: evidence file is not a regular non-redirected file")
+        return
+    if info.st_size <= 0 or info.st_size > EVIDENCE_MAX_BYTES:
+        errors.append(f"{label}: evidence file size is empty or out of bounds")
+        return
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        errors.append(f"{label}: evidence file could not be read: {exc}")
+        return
+    record = witness if isinstance(witness, dict) else {}
+    if len(data) != record.get("bytes"):
+        errors.append(f"{label}: evidence file byte count does not match the observation")
+    if hashlib.sha256(data).hexdigest() != record.get("sha256"):
+        errors.append(f"{label}: evidence file sha256 does not match the observation")
+    dimensions = visual.png_dimensions(data)
+    if dimensions is None:
+        errors.append(f"{label}: evidence file is not a readable PNG")
+        return
+    width, height = dimensions
+    if width <= 0 or height <= 0:
+        errors.append(f"{label}: PNG dimensions must be positive")
+    if (width, height) != (record.get("width"), record.get("height")):
+        errors.append(f"{label}: PNG dimensions do not match the captured client dimensions")
+
+
+def _evidence_directory_errors(
+    evidence_dir: Path | None,
+    temp_root: Path | None,
+    observation: Any,
+    scenarios: list[Any],
+    errors: list[str],
+) -> None:
+    if evidence_dir is None:
+        errors.append("evidence directory is required to validate the five PNG files")
+        return
+    try:
+        root, real_dir = trial.confined_scratch_path(
+            Path(evidence_dir), temp_root or trial._observation_temp_root()
+        )
+    except Exception as exc:
+        errors.append(f"evidence directory is not confined to the runner temp root: {exc}")
+        return
+    try:
+        info = os.lstat(real_dir)
+    except OSError as exc:
+        errors.append(f"evidence directory is missing or unreadable: {exc}")
+        return
+    if trial._is_redirected(info) or not stat.S_ISDIR(info.st_mode):
+        errors.append("evidence directory is not a regular non-redirected directory")
+        return
+    record = observation if isinstance(observation, dict) else {}
+    evidence = record.get("evidence")
+    if not isinstance(evidence, dict):
+        errors.append("observation.evidence must be an object")
+        evidence = {}
+    recorded_dir = evidence.get("directory")
+    if not isinstance(recorded_dir, str) or os.path.normcase(
+        os.path.realpath(recorded_dir)
+    ) != os.path.normcase(str(real_dir)):
+        errors.append("observation.evidence.directory is not the validated evidence directory")
+    if evidence.get("files") != list(EVIDENCE_FILE_NAMES):
+        errors.append("observation.evidence.files is not the exact five evidence filenames")
+    if evidence.get("human_review") != HUMAN_KEY_STATE:
+        errors.append(
+            f"observation.evidence.human_review must record {HUMAN_KEY_STATE!r}"
+        )
+    try:
+        with os.scandir(real_dir) as iterator:
+            entries = sorted(iterator, key=lambda entry: entry.name)
+    except OSError as exc:
+        errors.append(f"evidence directory could not be listed: {exc}")
+        return
+    names = [entry.name for entry in entries]
+    if len(entries) != len(EVIDENCE_FILE_NAMES) or set(names) != set(EVIDENCE_FILE_NAMES):
+        errors.append(
+            f"evidence directory must contain exactly the five planned PNG files, got {names!r}"
+        )
+    for index, scenario in enumerate(SCENARIOS):
+        entry = scenarios[index] if index < len(scenarios) and isinstance(scenarios[index], dict) else {}
+        witness = entry.get("witness") if isinstance(entry, dict) else None
+        expected_name = evidence_file_name(scenario["name"])
+        if expected_name not in names:
+            errors.append(f"scenario {scenario['name']}: evidence file {expected_name} is missing")
+            continue
+        _validate_evidence_file(
+            real_dir / expected_name,
+            witness,
+            f"scenario {scenario['name']} evidence",
+            errors,
+        )
+    return
 
 
 def _credential_command(
@@ -604,13 +815,20 @@ def evaluate(
     config: dict[str, Any],
     *,
     reviewed_sha: str | None = None,
+    evidence_dir: Path | None = None,
+    temp_root: Path | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Return (errors, typed verdict record) for one observation."""
+    """Return (errors, automated setup/control verdict) for one observation."""
     errors: list[str] = []
     record = _mapping(observation, "observation", errors)
     if not record:
-        return errors, {"verdict": "FAIL", "scenarios": []}
+        return errors, {
+            "verdict": "FAIL",
+            "key_state": HUMAN_KEY_STATE,
+            "scenarios": [],
+        }
     errors.extend(_forbidden_markers(record, "observation"))
+    errors.extend(_unexpected_png_markers(record))
     if record.get("aborted") is not None:
         errors.append(f"observation aborted: {record.get('aborted')!r}")
     if record.get("schema") != SCHEMA:
@@ -879,26 +1097,29 @@ def evaluate(
         if not _positive_int(hwnd):
             errors.append(f"{label}: visible window hwnd must be positive")
 
-        errors.extend(_witness_errors(entry.get("witness"), scenario, pid, hwnd, f"{label}.witness"))
+        errors.extend(
+            _evidence_record_errors(
+                entry.get("witness"), scenario, pid, hwnd, f"{label}.witness"
+            )
+        )
 
         stop = _mapping(entry.get("stop"), f"{label}.stop", errors)
         if stop.get("terminated") is not True:
             errors.append(f"{label}: the launched PID was not terminated")
         if not isinstance(stop.get("exit_code"), int) or isinstance(stop.get("exit_code"), bool):
             errors.append(f"{label}: stop.exit_code must be recorded")
+        witness = entry.get("witness") if isinstance(entry.get("witness"), dict) else {}
         observed_summary.append(
             {
                 "name": scenario["name"],
                 "expected": scenario["expect"],
-                "verdict": (entry.get("witness") or {}).get("verdict")
-                if isinstance(entry.get("witness"), dict)
-                else None,
-                "reason": (entry.get("witness") or {}).get("reason")
-                if isinstance(entry.get("witness"), dict)
-                else None,
-                "stable": (entry.get("witness") or {}).get("stable")
-                if isinstance(entry.get("witness"), dict)
-                else None,
+                "expected_label": scenario["expect_label"],
+                "file": witness.get("file"),
+                "captured": witness.get("captured"),
+                "width": witness.get("width"),
+                "height": witness.get("height"),
+                "bytes": witness.get("bytes"),
+                "sha256": witness.get("sha256"),
             }
         )
 
@@ -912,8 +1133,12 @@ def evaluate(
         if cleanup.get(flag) is not True:
             errors.append(f"cleanup.{flag} must be true")
 
+    _evidence_directory_errors(evidence_dir, temp_root, record, scenarios, errors)
+
     verdict = {
-        "verdict": "PASS" if not errors else "FAIL",
+        "verdict": "SETUP_OK" if not errors else "FAIL",
+        "automated_setup": "passed" if not errors else "failed",
+        "key_state": HUMAN_KEY_STATE,
         "errors": errors,
         "scenarios": observed_summary,
         "reviewed_sha": harness_sha,
@@ -937,22 +1162,36 @@ def render_summary(verdict: dict[str, Any], observation: Any) -> str:
         "",
         "### Windows installed-key startup trial",
         "",
-        f"- verdict: **{verdict.get('verdict')}**",
+        f"- automated setup and controls: **{verdict.get('verdict')}**",
+        f"- key state: **{verdict.get('key_state', HUMAN_KEY_STATE)}**",
         f"- harness reviewed SHA: `{harness.get('reviewed_sha')}`",
         f"- exact product archive SHA: `{product.get('archive_sha')}`",
         f"- installer SHA-256: `{(product.get('installer') or {}).get('sha256') if isinstance(product.get('installer'), dict) else None}`",
         f"- installed executable SHA-256: `{product.get('installed_exe_sha256')}`",
         "",
-        "| scenario | expected | observed | reason | stable |",
+        "| scenario | expected state for human review | evidence file | captured client | capture |",
         "| --- | --- | --- | --- | --- |",
     ]
     for scenario in verdict.get("scenarios", []):
+        size = (
+            f"{scenario.get('width')}x{scenario.get('height')}"
+            if scenario.get("width") and scenario.get("height")
+            else "missing"
+        )
+        captured = "captured" if scenario.get("captured") is True else "unproven"
         lines.append(
-            f"| {scenario.get('name')} | {scenario.get('expected')} | "
-            f"{scenario.get('verdict')} | {scenario.get('reason')} | {scenario.get('stable')} |"
+            f"| {scenario.get('name')} | {scenario.get('expected_label')} | "
+            f"{scenario.get('file')} | {size} | {captured} |"
         )
     lines.extend(
         [
+            "",
+            "The automated verdict checks only the hosted setup, fixture/credential and "
+            "preferences controls, cleanup, and capture provenance (exactly one verified "
+            "foreground, unobstructed cropped app-client PNG per scenario). It does not "
+            "interpret pixels, thresholds, or OCR and does not judge the Key state: "
+            f"**{HUMAN_KEY_STATE}**. Inspect the five uploaded PNGs against the expected "
+            "states in the table above.",
             "",
             "Observed only on this fresh GitHub-hosted windows-2022 runner: the exact pinned "
             "product archive was built with the guarded package-windows.ps1 and rebuilt with "
@@ -960,14 +1199,14 @@ def render_summary(verdict: dict[str, Any], observation: Any) -> str:
             "synthetic key A was seeded through the fixture-only credentials helper at the "
             "actual product entry after a missing preflight, and deleted only when exactly A; "
             "the actual LocalAppData preferences record was seeded with the two safe switches "
-            "off; each launch was the ordinary zero-argument installed window, and the typed "
-            "in-memory pixel witness classified the loaded masked state and the blank controls.",
+            "off; each launch was the ordinary zero-argument installed window.",
             "",
-            "Not claimed: human visual review, OCR, accessibility-tree text, keyboard or mouse "
-            "interaction, Settings clicks, macOS or ARM64 behavior, signed or released packages, "
-            "network egress beyond the temporary exact-program outbound firewall block, or any "
-            "production contact. An unavailable desktop, occlusion, privacy obstruction, or an "
-            "ambiguous pixel pattern is reported as unproven and never passes.",
+            "Not claimed: Key state judgement, human visual review, OCR, accessibility-tree "
+            "text, keyboard or mouse interaction, Settings clicks, macOS or ARM64 behavior, "
+            "signed or released packages, network egress beyond the temporary exact-program "
+            "outbound firewall block, or any production contact. Missing evidence, an "
+            "unavailable desktop, occlusion, or a privacy obstruction is unproven and never "
+            "passes.",
             "",
         ]
     )
@@ -990,6 +1229,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--bind-dispatch", action="store_true")
     parser.add_argument("--reviewed-sha", required=True)
     parser.add_argument("--observation", type=Path)
+    parser.add_argument("--evidence-dir", type=Path)
     parser.add_argument("--github-summary", type=Path)
     return parser.parse_args(argv)
 
@@ -1031,6 +1271,9 @@ def main(argv: list[str]) -> int:
     if args.observation is None:
         print("FAIL  --observation is required unless --bind-dispatch is used", file=sys.stderr)
         return 2
+    if args.evidence_dir is None:
+        print("FAIL  --evidence-dir is required for the automated verdict", file=sys.stderr)
+        return 2
     try:
         observation = _load_json(args.observation, "observation")
         config = base.load_config()
@@ -1043,24 +1286,32 @@ def main(argv: list[str]) -> int:
                     "",
                     "### Windows installed-key startup trial",
                     "",
-                    "- verdict: **FAIL**",
+                    "- automated setup and controls: **FAIL**",
+                    f"- key state: **{HUMAN_KEY_STATE}**",
                     f"- the observation could not be evaluated: {type(exc).__name__}",
-                    "- no installed-key startup result is claimed.",
+                    "- no automated installed-key startup result is claimed.",
                     "",
                 ]
             )
             + "\n",
         )
         return 1
-    errors, verdict = evaluate(observation, config, reviewed_sha=args.reviewed_sha)
+    errors, verdict = evaluate(
+        observation,
+        config,
+        reviewed_sha=args.reviewed_sha,
+        evidence_dir=args.evidence_dir,
+    )
     for scenario in verdict.get("scenarios", []):
         print(
-            f"scenario  {scenario['name']}: expected {scenario['expected']} observed "
-            f"{scenario['verdict']} reason {scenario['reason']} stable {scenario['stable']}"
+            f"scenario  {scenario['name']}: expected {scenario['expected_label']} "
+            f"evidence {scenario['file']} captured {scenario['captured']} "
+            f"size {scenario['width']}x{scenario['height']}"
         )
     for error in errors:
         print(f"FAIL  {error}", file=sys.stderr)
     print(f"verdict={verdict['verdict']}")
+    print(f"key_state={verdict['key_state']}")
     _append_summary(args.github_summary, render_summary(verdict, observation))
     return 0 if not errors else 1
 

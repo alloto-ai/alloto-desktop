@@ -25,6 +25,7 @@ if str(NATIVE_DIR) not in sys.path:
     sys.path.insert(0, str(NATIVE_DIR))
 
 import installed_key_contract as contract  # noqa: E402
+import installed_key_visual as visual  # noqa: E402
 import run_installed_key_trial as runner  # noqa: E402
 
 REVIEWED = "1" * 64
@@ -32,6 +33,15 @@ KNOWN = r"C:\Users\runneradmin\AppData\Local"
 DEFAULT_ROOT = KNOWN + r"\Alloto"
 DATA_ROOT = KNOWN + r"\AllotoData\desktop"
 CONFIG = {"version": "0.1.0", "productName": "Alloto"}
+EVIDENCE_WIDTH = 64
+EVIDENCE_HEIGHT = 40
+EVIDENCE_PNG = visual.encode_client_png(
+    {
+        "width": EVIDENCE_WIDTH,
+        "height": EVIDENCE_HEIGHT,
+        "bgra": bytes([10, 20, 30, 255]) * (EVIDENCE_WIDTH * EVIDENCE_HEIGHT),
+    }
+)
 
 
 def fake_pe() -> bytes:
@@ -45,6 +55,9 @@ def fake_pe() -> bytes:
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+EVIDENCE_SHA = sha256(EVIDENCE_PNG)
 
 
 class FakeBackend:
@@ -229,59 +242,72 @@ class FakeBackend:
             "visible": True,
         }
 
-    def observe_startup_witness(self, pid: int, hwnd: int, title: str) -> dict:
+    def capture_startup_evidence(self, pid: int, hwnd: int, title: str, destination: Path) -> dict:
         if self.witness_error is not None:
             raise self.witness_error
         if self.fail_unproven:
-            verdict, reason, border, value = (
-                "unproven",
-                "background_mismatch",
-                "not_found",
-                "unclassified",
-            )
-            attempts = ["unproven", "unproven"]
-            stable = False
-        else:
-            loaded = self.seeded and not self.locked and self.remember in ("on", "unset")
-            if loaded:
-                verdict, reason, border, value = (
-                    "loaded",
-                    "loaded_masked_key",
-                    "loaded",
-                    "masked_key",
-                )
-            else:
-                verdict, reason, border, value = (
-                    "blank",
-                    "blank_placeholder",
-                    "blank",
-                    "placeholder",
-                )
-            attempts = [verdict, verdict]
-            stable = True
+            self.events.append(("capture_unproven", destination.name))
+            return {
+                "captured": False,
+                "captured_before_stop": False,
+                "pid": pid,
+                "hwnd": hwnd,
+                "title": title,
+                "mechanism": contract.WITNESS_MECHANISM,
+                "attempts": 1,
+                "attempt_results": ["window_occluded"],
+                "settle_seconds": contract.READINESS_SETTLE_SECONDS,
+                "attempt_interval_seconds": contract.READINESS_ATTEMPT_INTERVAL,
+                "foreground": False,
+                "covered": True,
+                "width": None,
+                "height": None,
+                "scale": None,
+                "png_width": None,
+                "png_height": None,
+                "client": None,
+                "visible_rect": None,
+                "file": None,
+                "bytes": None,
+                "sha256": None,
+                "reason": "window_occluded",
+            }
+        destination.write_bytes(EVIDENCE_PNG)
+        self.events.append(("capture", destination.name))
         return {
             "captured": True,
-            "pixels_in_memory": True,
-            "image_written": False,
             "captured_before_stop": True,
             "pid": pid,
             "hwnd": hwnd,
             "title": title,
             "mechanism": contract.WITNESS_MECHANISM,
-            "attempts": len(attempts),
-            "attempt_verdicts": attempts,
-            "stable": stable,
-            "verdict": verdict,
-            "reason": reason,
-            "theme": "light",
-            "border_state": border,
-            "value_pattern": value,
-            "helper_failed_checks": [],
-            "metrics": {
-                "helper_ink_pixels": 120,
-                "value_cluster_count": 8 if value == "masked_key" else 6,
+            "attempts": 2,
+            "attempt_results": ["window_occluded", "captured"],
+            "settle_seconds": contract.READINESS_SETTLE_SECONDS,
+            "attempt_interval_seconds": contract.READINESS_ATTEMPT_INTERVAL,
+            "foreground": True,
+            "covered": False,
+            "width": EVIDENCE_WIDTH,
+            "height": EVIDENCE_HEIGHT,
+            "scale": 1.0,
+            "png_width": EVIDENCE_WIDTH,
+            "png_height": EVIDENCE_HEIGHT,
+            "client": {
+                "left": 20,
+                "top": 40,
+                "width": EVIDENCE_WIDTH,
+                "height": EVIDENCE_HEIGHT,
             },
-            "capture": {"width": 1080, "height": 700, "scale": 1.0, "foreground": True},
+            "visible_rect": {
+                "left": 20,
+                "top": 40,
+                "right": 20 + EVIDENCE_WIDTH,
+                "bottom": 40 + EVIDENCE_HEIGHT,
+            },
+            "file": destination.name,
+            "bytes": len(EVIDENCE_PNG),
+            "sha256": EVIDENCE_SHA,
+            "reason": "captured_verified_client",
         }
 
     def stop_ordinary(self, pid: int) -> dict:
@@ -419,36 +445,62 @@ class RunnerFlowTests(unittest.TestCase):
             patcher.start()
         try:
             return runner.run_trial(
-                repo_root, REVIEWED, manifest_path, observation_path, backend
+                repo_root,
+                REVIEWED,
+                manifest_path,
+                observation_path,
+                temp_root / "evidence",
+                backend,
             )
         finally:
             for patcher in reversed(patches):
                 patcher.stop()
 
-    def test_happy_path_runner_and_independent_verdict(self) -> None:
+    def test_happy_path_runner_and_automated_verdict(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             temp = Path(os.path.realpath(temporary))
             repo_root, manifest_path, observation_path, backend = self._setup(temp)
             temp_root = temp / "temp"
+            evidence_dir = temp_root / "evidence"
             patches = self._patches(temp_root)
             for patcher in patches:
                 patcher.start()
             try:
                 observation, errors = runner.run_trial(
-                    repo_root, REVIEWED, manifest_path, observation_path, backend
+                    repo_root,
+                    REVIEWED,
+                    manifest_path,
+                    observation_path,
+                    evidence_dir,
+                    backend,
                 )
             finally:
                 for patcher in reversed(patches):
                     patcher.stop()
             self.assertEqual(errors, [], observation.get("aborted"))
             verdict_errors, verdict = contract.evaluate(
-                observation, CONFIG, reviewed_sha=REVIEWED
+                observation,
+                CONFIG,
+                reviewed_sha=REVIEWED,
+                evidence_dir=evidence_dir,
+                temp_root=temp_root,
             )
             self.assertEqual(verdict_errors, [])
-            self.assertEqual(verdict["verdict"], "PASS")
+            self.assertEqual(verdict["verdict"], "SETUP_OK")
+            self.assertEqual(verdict["key_state"], "待人工目视，未判定 Key 状态")
             self.assertEqual(
                 [entry["name"] for entry in observation["scenarios"]],
                 list(contract.SCENARIO_NAMES),
+            )
+            self.assertEqual(
+                sorted(path.name for path in evidence_dir.iterdir()),
+                sorted(contract.EVIDENCE_FILE_NAMES),
+            )
+            self.assertEqual(
+                observation["evidence"]["files"], list(contract.EVIDENCE_FILE_NAMES)
+            )
+            self.assertEqual(
+                observation["evidence"]["directory"], str(evidence_dir)
             )
             events = backend.events
             names = [event[0] for event in events]
@@ -456,6 +508,18 @@ class RunnerFlowTests(unittest.TestCase):
             # the last stop; the lock brackets the locked_prefs launch.
             self.assertLess(names.index("egress_add"), names.index("start"))
             self.assertGreater(names.index("egress_remove"), len(names) - 1 - names[::-1].index("stop"))
+            # Each scenario captures exactly one PNG before its exact-PID stop.
+            captures = [event for event in events if event[0] == "capture"]
+            self.assertEqual(
+                [event[1] for event in captures],
+                list(contract.EVIDENCE_FILE_NAMES),
+            )
+            for index, event in enumerate(events):
+                if event[0] == "capture":
+                    next_stop = next(
+                        later for later in events[index + 1 :] if later[0] == "stop"
+                    )
+                    self.assertEqual(next_stop[2], True)
             starts = [index for index, event in enumerate(events) if event[0] == "start"]
             lock_index = names.index("lock")
             unlock_index = names.index("unlock")
@@ -479,27 +543,39 @@ class RunnerFlowTests(unittest.TestCase):
             self.assertTrue(observation["cleanup"]["egress_rule_removed"])
             self.assertTrue(observation["cleanup"]["credential_deleted_only_if_a"])
 
-    def test_unproven_witness_fails_but_still_cleans_up(self) -> None:
+    def test_unproven_capture_fails_but_still_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             temp = Path(os.path.realpath(temporary))
             repo_root, manifest_path, observation_path, backend = self._setup(temp)
             backend.fail_unproven = True
             temp_root = temp / "temp"
+            evidence_dir = temp_root / "evidence"
             patches = self._patches(temp_root)
             for patcher in patches:
                 patcher.start()
             try:
                 observation, errors = runner.run_trial(
-                    repo_root, REVIEWED, manifest_path, observation_path, backend
+                    repo_root,
+                    REVIEWED,
+                    manifest_path,
+                    observation_path,
+                    evidence_dir,
+                    backend,
                 )
             finally:
                 for patcher in reversed(patches):
                     patcher.stop()
+            self.assertTrue(any("unproven" in error for error in errors), errors)
             verdict_errors, verdict = contract.evaluate(
-                observation, CONFIG, reviewed_sha=REVIEWED
+                observation,
+                CONFIG,
+                reviewed_sha=REVIEWED,
+                evidence_dir=evidence_dir,
+                temp_root=temp_root,
             )
             self.assertEqual(verdict["verdict"], "FAIL")
             self.assertTrue(any("unproven" in error for error in verdict_errors))
+            self.assertEqual(list(evidence_dir.iterdir()), [])
             self.assertFalse(backend.seeded)
             self.assertIn("egress_remove", [event[0] for event in backend.events])
             self.assertTrue(observation["cleanup"]["egress_rule_removed"])
@@ -591,6 +667,60 @@ class RunnerFlowTests(unittest.TestCase):
                 errors,
             )
 
+    def test_nonempty_evidence_directory_refuses_before_any_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(os.path.realpath(temporary))
+            repo_root, manifest_path, observation_path, backend = self._setup(temp)
+            temp_root = temp / "temp"
+            evidence_dir = temp_root / "evidence"
+            evidence_dir.mkdir(parents=True)
+            (evidence_dir / "stale.png").write_bytes(b"stale")
+            patches = self._patches(temp_root)
+            for patcher in patches:
+                patcher.start()
+            try:
+                with self.assertRaises(runner.TrialRefused):
+                    runner.run_trial(
+                        repo_root,
+                        REVIEWED,
+                        manifest_path,
+                        observation_path,
+                        evidence_dir,
+                        backend,
+                    )
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(backend.events, [])
+            self.assertEqual(
+                sorted(path.name for path in evidence_dir.iterdir()), ["stale.png"]
+            )
+
+    def test_evidence_directory_outside_runner_temp_refuses_before_any_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(os.path.realpath(temporary))
+            repo_root, manifest_path, observation_path, backend = self._setup(temp)
+            temp_root = temp / "temp"
+            outside = temp / "outside-evidence"
+            patches = self._patches(temp_root)
+            for patcher in patches:
+                patcher.start()
+            try:
+                with self.assertRaises(runner.TrialRefused):
+                    runner.run_trial(
+                        repo_root,
+                        REVIEWED,
+                        manifest_path,
+                        observation_path,
+                        outside,
+                        backend,
+                    )
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(backend.events, [])
+            self.assertFalse(outside.exists())
+
     def test_precondition_failure_refuses_before_any_write(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             temp = Path(os.path.realpath(temporary))
@@ -603,7 +733,12 @@ class RunnerFlowTests(unittest.TestCase):
             try:
                 with self.assertRaises(runner.TrialRefused):
                     runner.run_trial(
-                        repo_root, REVIEWED, manifest_path, observation_path, backend
+                        repo_root,
+                        REVIEWED,
+                        manifest_path,
+                        observation_path,
+                        temp_root / "evidence",
+                        backend,
                     )
             finally:
                 for patcher in reversed(patches):
@@ -753,6 +888,109 @@ class BackendAdapterTests(unittest.TestCase):
                 backend.remove_egress_block("alloto-installed-key-startup-1-1", program)
 
 
+class EvidenceBackendTests(unittest.TestCase):
+    def _bitmap(self) -> dict:
+        return {
+            "captured": True,
+            "width": EVIDENCE_WIDTH,
+            "height": EVIDENCE_HEIGHT,
+            "scale": 1.0,
+            "bgra": bytes([10, 20, 30, 255]) * (EVIDENCE_WIDTH * EVIDENCE_HEIGHT),
+            "foreground": True,
+            "covered": False,
+            "client": {
+                "left": 20,
+                "top": 40,
+                "width": EVIDENCE_WIDTH,
+                "height": EVIDENCE_HEIGHT,
+            },
+            "visible_rect": {
+                "left": 20,
+                "top": 40,
+                "right": 20 + EVIDENCE_WIDTH,
+                "bottom": 40 + EVIDENCE_HEIGHT,
+            },
+        }
+
+    def test_capture_startup_evidence_retries_then_saves_one_verified_png(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = os.path.realpath(temporary)
+            destination = Path(temporary) / "remember_on.png"
+            backend = runner.InstalledKeyBackend()
+            results = [
+                {"captured": False, "reason": "window_occluded"},
+                {"captured": False, "reason": "window_not_foreground"},
+                self._bitmap(),
+            ]
+            sleeps: list[float] = []
+            with (
+                mock.patch.object(backend, "sleep", side_effect=sleeps.append),
+                mock.patch.object(
+                    backend, "capture_client_pixels", side_effect=results
+                ),
+            ):
+                record = backend.capture_startup_evidence(
+                    4001, 7001, contract.ORDINARY_WINDOW_TITLE, destination
+                )
+            self.assertEqual(sleeps, [3.0, 0.7, 0.7])
+            self.assertTrue(record["captured"])
+            self.assertEqual(record["attempts"], 3)
+            self.assertEqual(
+                record["attempt_results"],
+                ["window_occluded", "window_not_foreground", "captured"],
+            )
+            self.assertEqual(record["file"], "remember_on.png")
+            payload = destination.read_bytes()
+            self.assertEqual(record["bytes"], len(payload))
+            self.assertEqual(record["sha256"], hashlib.sha256(payload).hexdigest())
+            self.assertEqual(visual.png_dimensions(payload), (EVIDENCE_WIDTH, EVIDENCE_HEIGHT))
+            self.assertEqual(record["png_width"], EVIDENCE_WIDTH)
+            self.assertEqual(record["png_height"], EVIDENCE_HEIGHT)
+            self.assertEqual(sorted(path.name for path in Path(temporary).iterdir()), ["remember_on.png"])
+
+    def test_capture_startup_evidence_leaves_no_file_when_occluded(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "absent_entry.png"
+            backend = runner.InstalledKeyBackend()
+            with (
+                mock.patch.object(backend, "sleep"),
+                mock.patch.object(
+                    backend,
+                    "capture_client_pixels",
+                    return_value={"captured": False, "reason": "window_occluded"},
+                ),
+            ):
+                record = backend.capture_startup_evidence(
+                    4001, 7001, contract.ORDINARY_WINDOW_TITLE, destination
+                )
+            self.assertFalse(record["captured"])
+            self.assertEqual(record["reason"], "window_occluded")
+            self.assertEqual(record["attempts"], contract.CAPTURE_ATTEMPTS_MAX)
+            self.assertEqual(
+                record["attempt_results"],
+                ["window_occluded"] * contract.CAPTURE_ATTEMPTS_MAX,
+            )
+            self.assertEqual(list(Path(temporary).iterdir()), [])
+
+    def test_capture_startup_evidence_refuses_existing_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "explicit_off.png"
+            destination.write_bytes(b"existing")
+            backend = runner.InstalledKeyBackend()
+            with (
+                mock.patch.object(backend, "sleep"),
+                mock.patch.object(
+                    backend, "capture_client_pixels", return_value=self._bitmap()
+                ),
+            ):
+                record = backend.capture_startup_evidence(
+                    4001, 7001, contract.ORDINARY_WINDOW_TITLE, destination
+                )
+            self.assertFalse(record["captured"])
+            self.assertEqual(record["reason"], "evidence_write_failed:TrialRefused")
+            self.assertEqual(destination.read_bytes(), b"existing")
+
+
 class CaptureIntegrityTests(unittest.TestCase):
     def _capture(
         self, *, before=7001, after=7001, foreground=7001,
@@ -838,39 +1076,30 @@ class CaptureIntegrityTests(unittest.TestCase):
 
 
 class DiagnosticLineTests(unittest.TestCase):
-    def test_scenario_diagnostic_is_numeric_enum_only(self) -> None:
+    def test_scenario_diagnostic_is_capture_provenance_only(self) -> None:
         scenario = {
             "name": "remember_on",
             "expected": "loaded",
             "witness": {
-                "verdict": "unproven",
-                "reason": "helper_obstructed",
-                "stable": False,
+                "captured": False,
+                "reason": "window_occluded",
                 "attempts": 24,
-                "theme": "light",
-                "border_state": "loaded",
-                "value_pattern": "masked_key",
-                "helper_failed_checks": ["horizontal_run", "not_allowlisted"],
-                "metrics": {
-                    "helper_ink_pixels": 240,
-                    "helper_column_clusters": 10,
-                    "helper_max_cluster_width_logical": 48.0,
-                    "helper_max_horizontal_run_logical": 40.0,
-                    "helper_vertical_span_logical": 11.0,
-                    "helper_row_bands": 1,
-                    "helper_max_row_fraction": 0.25,
-                    "helper_coverage": 0.06,
-                },
+                "file": None,
+                "bytes": None,
+                "width": None,
+                "height": None,
             },
         }
         line = runner._scenario_diagnostic(scenario)
-        self.assertIn("candidate loaded", line)
-        self.assertIn("helper_failed horizontal_run ", line)
-        self.assertNotIn("not_allowlisted", line)
-        self.assertIn("helper_max_run 40.0", line)
-        self.assertIn("helper_max_cluster 48.0", line)
+        self.assertIn("expected_for_human masked loaded state", line)
+        self.assertIn("captured False", line)
+        self.assertIn("reason window_occluded", line)
+        self.assertIn("attempts 24", line)
+        self.assertNotIn("verdict", line.lower())
+        self.assertNotIn("border_state", line.lower())
+        self.assertNotIn("value_pattern", line.lower())
         self.assertNotIn("bgra", line.lower())
-        self.assertNotIn("png", line.lower())
+        self.assertNotIn("base64", line.lower())
 
 
 if __name__ == "__main__":
