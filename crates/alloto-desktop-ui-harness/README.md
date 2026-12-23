@@ -16,8 +16,7 @@ not enabled by the production package yet, and the slice must not touch shared
   GPUI's `test-support` feature.
 
 Nothing in the slice persists an API key, opens the OS keychain, talks to the
-network, writes a client configuration, launches a client, or captures a
-screenshot.
+network, writes a client configuration, or launches a client.
 
 ## Preview (development only)
 
@@ -37,6 +36,28 @@ ordinary `alloto-desktop` launch never uses this fixture: it shows the read-only
 install inventory and the ordinary Key lifecycle; configuration writes and undo
 follow the platform/build gate, while automatic sync and update checks remain
 disabled.
+
+## Pictures of every screen
+
+```sh
+cargo run --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml \
+  --features screens --example screens -- /tmp/alloto-screens
+```
+
+This renders every screen in both languages and both appearances to PNG files
+without opening a window.
+
+## Real macOS window
+
+```sh
+cargo run --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml \
+  --features native-window --example native_window
+```
+
+This opens the real window for about two seconds and posts native key events to
+itself: typing, Command-V, Command-comma, and Command-Q. The key store is
+synthetic. The headless tests replace the platform, so they cannot notice a
+missing menu bar or a clipboard shape that only real macOS produces.
 
 ## Headless tests
 

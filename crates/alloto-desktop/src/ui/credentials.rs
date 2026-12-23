@@ -117,6 +117,8 @@ pub enum KeyEntryStatus {
     Unavailable,
     /// The candidate was rejected before any store call.
     Invalid(KeyIssue),
+    /// An explicit paste found no text on the clipboard. The draft is unchanged.
+    NothingToPaste,
     /// The manual acceptance window rejected input outside its public fixture.
     ManualFixtureOnly,
     /// A save failed. The previous active and stored key are unchanged, and the
@@ -547,7 +549,21 @@ impl KeyEntry {
         }
     }
 
-    /// The only rendering of a non-empty draft or active secret.
+    /// How many characters the private draft holds. Only the input field uses
+    /// it, to draw one dot per typed character; no other view may show it.
+    pub fn draft_chars(&self) -> usize {
+        self.draft.value.chars().count()
+    }
+
+    /// Say that an explicit paste had nothing to paste. Nothing else changes:
+    /// the draft, any accepted Test, and a running read all stay as they are.
+    pub fn note_nothing_to_paste(&mut self) {
+        if self.accepts_edits() && self.in_flight.is_none() {
+            self.status = KeyEntryStatus::NothingToPaste;
+        }
+    }
+
+    /// The rendering of a non-empty draft or active secret outside the field.
     pub fn mask(&self) -> Option<&'static str> {
         (self.has_draft() || self.has_active()).then_some(KEY_MASK)
     }
@@ -677,9 +693,12 @@ impl KeyEntry {
 
     /// Replace the draft with one explicit plain-text paste.
     ///
-    /// A multi-line or control-bearing paste is rejected as a whole, never
-    /// partially appended. The rejected text is not retained anywhere.
+    /// White space and line ends around the key are dropped: copying a line
+    /// from a terminal or a file usually brings one along, and Save and Test
+    /// already ignore it. A paste with a line break inside is rejected as a
+    /// whole, never partially appended or retained.
     pub fn paste_text(&mut self, text: &str) -> Result<(), KeyEditError> {
+        let text = text.trim();
         if !self.can_accept_input() {
             return self.reject(KeyIssue::Empty);
         }
@@ -690,7 +709,7 @@ impl KeyEntry {
         if self.manual_fixture_only && text != MANUAL_WINDOW_FIXTURE_KEY {
             return self.reject_non_fixture();
         }
-        if text.trim().is_empty() {
+        if text.is_empty() {
             return self.reject(KeyIssue::Empty);
         }
         if text.chars().any(char::is_control) {
@@ -1994,6 +2013,15 @@ mod tests {
             Ok::<&u32, CredentialError>(&41)
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn paste_drops_the_white_space_around_a_copied_line() {
+        for copied in ["copied-key", "copied-key\n", " \tcopied-key\r\n"] {
+            let mut entry = KeyEntry::new(Arc::new(SyntheticCredentials::persistent(None)));
+            entry.paste_text(copied).expect("one copied line");
+            assert_eq!(entry.draft_chars(), "copied-key".len(), "{copied:?}");
+        }
     }
 
     #[test]

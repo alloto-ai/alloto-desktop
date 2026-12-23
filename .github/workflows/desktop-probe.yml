@@ -235,6 +235,12 @@ jobs:
       - name: Run tests
         run: cargo nextest run --locked --workspace --profile ci
 
+      - name: Read copied text from the real Windows clipboard
+        if: runner.os == 'Windows'
+        run: >-
+          cargo test --locked -p alloto-desktop --lib
+          native_windows_clipboard_text_is_read -- --ignored
+
       # alloto-updater deliberately declares its own (empty) workspace, so the
       # root `--workspace` run above does not include it. Run its locked tests,
       # including the loopback-only proxy/TLS integration test, on every image.
@@ -456,6 +462,18 @@ jobs:
         id: ui-harness
         if: inputs.macos_suites
         run: cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
+
+      # The harness above replaces the platform. This opens the real window and
+      # sends it real key events, because a missing menu bar or a clipboard
+      # shape that only real macOS produces is invisible to the harness.
+      - name: Type, paste and quit in the real macOS window
+        if: inputs.macos_suites
+        shell: bash
+        run: |
+          printf %s alloto-ci-clipboard-text | pbcopy
+          cargo run --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml \
+            --features native-window --example native_window -- \
+            --expect-paste alloto-ci-clipboard-text
 
       # Hosted-only native harness. It runs after the screenshot capture,
       # validation, upload and summary, so the system proxy/keychain/trust

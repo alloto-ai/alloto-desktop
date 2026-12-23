@@ -14,12 +14,46 @@ description = "Development-only GPUI headless harness for the Alloto D2 UI slice
 [dependencies]
 alloto-core = { path = "../alloto-core", features = ["test-endpoint"] }
 alloto-credentials = { path = "../alloto-credentials" }
+sys-locale = "0.3.2"
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", features = [
     "test-support",
 ] }
 
+# Offscreen pictures of every screen (`examples/screens.rs`).
+[dev-dependencies]
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", features = [
+    "font-kit",
+    "runtime_shaders",
+    "test-support",
+] }
+
+# The included UI source reads the native clipboard through these bindings.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSApplication",
+    "NSEvent",
+    "NSGraphicsContext",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSResponder",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSString"] }
+
+# Opt-in, so `cargo test` never builds the native platform.
+[[example]]
+name = "native_window"
+required-features = ["native-window"]
+
+[[example]]
+name = "screens"
+required-features = ["screens"]
+
 [features]
+native-window = []
+screens = []
 # Matches the source-level feature name used by the included UI module. The
 # loopback model endpoint is already enabled on alloto-core above.
 test-endpoint = []

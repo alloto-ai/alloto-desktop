@@ -17,8 +17,6 @@
 //! * The product UI does not explain that it is a preview. Development
 //!   scenarios show a single `演示数据` badge via [`Copy::demo_data_badge`].
 
-use std::env;
-
 use alloto_credentials::{CredentialError, KeyIssue};
 
 use super::contract::{ClientId, ConfigureMethod, ErrorCode, Issue, Scope, Target};
@@ -76,34 +74,32 @@ impl LanguageSetting {
     }
 }
 
-/// Resolve a POSIX locale tuple the same way the OS would for a desktop app.
+/// Pick the UI language from the languages the user prefers, best first.
 ///
-/// `LC_ALL` wins over `LC_MESSAGES`, which wins over `LANG`. Anything that
-/// starts with `zh` (for example `zh_CN.UTF-8` or `zh-Hans`) is Chinese;
-/// everything else, including unset values, falls back to English.
-pub fn detect_system_language_from_env(
-    lang: Option<&str>,
-    lc_all: Option<&str>,
-    lc_messages: Option<&str>,
-) -> Language {
-    let selected = lc_all
-        .filter(|value| !value.is_empty())
-        .or_else(|| lc_messages.filter(|value| !value.is_empty()))
-        .or_else(|| lang.filter(|value| !value.is_empty()));
-
-    match selected {
-        Some(value) if value.trim().to_ascii_lowercase().starts_with("zh") => Language::Chinese,
-        _ => Language::English,
-    }
+/// This is the rule the operating systems use for an application that ships
+/// Chinese and English: the first preferred language it has wins. A user who
+/// prefers neither gets English.
+pub fn language_from_preferences(preferred: impl IntoIterator<Item = impl AsRef<str>>) -> Language {
+    preferred
+        .into_iter()
+        .find_map(|tag| {
+            let tag = tag.as_ref().trim().to_ascii_lowercase();
+            match tag.split(['-', '_', '.']).next() {
+                Some("zh") => Some(Language::Chinese),
+                Some("en") => Some(Language::English),
+                _ => None,
+            }
+        })
+        .unwrap_or(Language::English)
 }
 
-/// Read the current process locale. Kept separate from the pure resolver so
-/// tests never depend on the host's locale.
+/// Read the language list of the operating system.
+///
+/// An application opened from Finder or the Start menu has no `LANG`, so the
+/// list comes from the system settings. Kept apart from the rule above so
+/// tests never depend on the host's settings.
 pub fn detect_system_language() -> Language {
-    let lang = env::var("LANG").ok();
-    let lc_all = env::var("LC_ALL").ok();
-    let lc_messages = env::var("LC_MESSAGES").ok();
-    detect_system_language_from_env(lang.as_deref(), lc_all.as_deref(), lc_messages.as_deref())
+    language_from_preferences(sys_locale::get_locales())
 }
 
 /// Declares every Alloto action label once: the enum, [`ButtonLabel::ALL`],
@@ -653,6 +649,12 @@ impl Copy {
                     .text("Key 太长。", "The key is too long.")
                     .to_owned(),
             },
+            KeyEntryStatus::NothingToPaste => self
+                .text(
+                    "剪贴板里没有文字。请先复制 API Key，再粘贴。",
+                    "There is no text on the clipboard. Copy your API key first, then paste it.",
+                )
+                .to_owned(),
             KeyEntryStatus::ManualFixtureOnly => self
                 .text(
                     "此手动测试窗口仅接受公开的测试 Key。",
