@@ -985,6 +985,7 @@ impl PinnedParent {
 
     /// Strict owner-controlled proof for the hosted root: the current token
     /// user must own it, with no privileged-owner exception.
+    #[cfg(any(feature = "test-endpoint", test))]
     pub(super) fn verify_owned(&self) -> Result<(), Issue> {
         verify_security(&self.dir, &self.path, SecurityProof::OwnerControlled)
     }

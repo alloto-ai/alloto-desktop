@@ -2049,7 +2049,13 @@ fn rename_retained(
             }
             verify_retention_eligible_in(parent, from, true)?;
         }
-        Retention::PrivateSource => parent.verify_private()?,
+        Retention::PrivateSource => {
+            parent.verify_private()?;
+            #[cfg(windows)]
+            {
+                target.verify_owned_config()?;
+            }
+        }
         Retention::PrivateDestination => target.verify_private()?,
     }
     // On Windows the rename handle is reopened relative to the pinned parent.
@@ -3104,7 +3110,11 @@ fn move_opaque_impl(
         #[cfg(windows)]
         let moved = {
             match retention {
-                Retention::LegacySibling | Retention::PrivateSource => parent.verify_private()?,
+                Retention::LegacySibling => parent.verify_private()?,
+                Retention::PrivateSource => {
+                    parent.verify_private()?;
+                    target.verify_owned_config()?;
+                }
                 Retention::PrivateDestination => {
                     parent.verify_owned_config()?;
                     target.verify_private()?;
@@ -4999,6 +5009,127 @@ mod tests {
         .unwrap();
         assert_eq!(read_optional(&target).unwrap().unwrap(), b"before");
         assert!(!displaced.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_source_restores_require_the_owned_live_folder() {
+        let dir = super::super::execute::test_tempdir();
+        let prepare_rollback = |name: &str, bytes: &[u8]| {
+            let rollback = dir.path().join(name);
+            ensure_private_dirs(&rollback).unwrap();
+            verify_private_directory(&rollback).unwrap();
+            let backup = rollback.join("forward-0");
+            let staged = stage_bytes(&backup, bytes, true).unwrap();
+            commit_staged(&staged, &backup).unwrap();
+            let chain = capture_directory_chain(&rollback).unwrap();
+            (backup, chain)
+        };
+
+        // An existing live folder owned by the current user with a read-only
+        // foreign ACE still accepts both private-source restores.
+        let live = dir.path().join("client");
+        drop(private_win32::create_retention_directory_fixture(
+            &live, false,
+        ));
+        let live_chain = capture_directory_chain(&live).unwrap();
+        let target = live.join("settings.json");
+        let (backup, rollback_chain) = prepare_rollback("state", b"before");
+        let backup_identity = object_identity(&backup).unwrap();
+        move_verified_between(
+            &backup,
+            &rollback_chain,
+            &target,
+            &live_chain,
+            backup_identity,
+            hash_bytes(b"before"),
+            Some(0o600),
+            Retention::PrivateSource,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"before");
+        assert!(!backup.exists());
+
+        let auth_target = live.join("auth.json");
+        let (auth_backup, auth_chain) = prepare_rollback("state-auth", b"official");
+        let expected = identity(&auth_backup).unwrap();
+        restore_opaque_between(
+            &auth_target,
+            &live_chain,
+            &auth_backup,
+            &auth_chain,
+            expected,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&auth_target).unwrap(), b"official");
+        assert!(!auth_backup.exists());
+
+        // A foreign writable ACE on the live folder refuses before either
+        // restore rename changes anything.
+        let writable = dir.path().join("writable-client");
+        drop(private_win32::create_retention_directory_fixture(
+            &writable, true,
+        ));
+        let writable_chain = capture_directory_chain(&writable).unwrap();
+        let refused_target = writable.join("settings.json");
+        let (refused_backup, refused_chain) = prepare_rollback("state-refused", b"before");
+        let refused_identity = object_identity(&refused_backup).unwrap();
+        let error = move_verified_between(
+            &refused_backup,
+            &refused_chain,
+            &refused_target,
+            &writable_chain,
+            refused_identity,
+            hash_bytes(b"before"),
+            Some(0o600),
+            Retention::PrivateSource,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(std::fs::read(&refused_backup).unwrap(), b"before");
+        assert!(!refused_target.exists());
+
+        let refused_auth = writable.join("auth.json");
+        let (refused_auth_backup, refused_auth_chain) =
+            prepare_rollback("state-auth-refused", b"official");
+        let expected = identity(&refused_auth_backup).unwrap();
+        let error = restore_opaque_between(
+            &refused_auth,
+            &writable_chain,
+            &refused_auth_backup,
+            &refused_auth_chain,
+            expected,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(std::fs::read(&refused_auth_backup).unwrap(), b"official");
+        assert!(!refused_auth.exists());
+
+        // The retained private backup source still requires its strict
+        // owner-only DACL even when the live folder is approved.
+        let nonprivate = dir.path().join("nonprivate-rollback");
+        drop(private_win32::create_retention_directory_fixture(
+            &nonprivate,
+            false,
+        ));
+        let nonprivate_chain = capture_directory_chain(&nonprivate).unwrap();
+        let nonprivate_backup = nonprivate.join("forward-0");
+        drop(private_win32::create_retention_fixture(
+            &nonprivate_backup,
+            false,
+        ));
+        let expected = identity(&nonprivate_backup).unwrap();
+        let error = restore_opaque_between(
+            &live.join("never.json"),
+            &live_chain,
+            &nonprivate_backup,
+            &nonprivate_chain,
+            expected,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert!(nonprivate_backup.exists());
+        assert!(!live.join("never.json").exists());
     }
 
     #[cfg(windows)]
