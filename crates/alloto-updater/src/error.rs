@@ -3,6 +3,8 @@
 //! Callers may render these to logs, but they must not be treated as
 //! user-facing localisation strings.
 
+use std::io;
+
 use thiserror::Error;
 
 use crate::{Arch, Os, OsVersion};
@@ -113,6 +115,88 @@ pub enum Error {
 
     #[error("invalid GitHub fallback repository: {reason}")]
     InvalidGitHubRepo { reason: &'static str },
+
+    #[error("Windows update binding envelope exceeds the {limit}-byte limit")]
+    WindowsBindingEnvelopeTooLarge { limit: usize },
+
+    #[error("Windows update binding envelope is not valid JSON: {0}")]
+    WindowsBindingEnvelopeJson(#[source] serde_json::Error),
+
+    #[error("Windows update binding envelope schema is not the expected schema")]
+    WindowsBindingEnvelopeSchema,
+
+    #[error("Windows update binding payload exceeds the {limit}-byte limit")]
+    WindowsBindingPayloadTooLarge { limit: usize },
+
+    #[error("Windows update binding payload is not valid base64: {0}")]
+    WindowsBindingPayloadBase64(#[source] base64::DecodeError),
+
+    #[error("Windows update binding signature is not valid base64: {0}")]
+    WindowsBindingSignatureBase64(#[source] base64::DecodeError),
+
+    #[error("Windows update binding signature must be 64 bytes, got {actual}")]
+    WindowsBindingSignatureLength { actual: usize },
+
+    #[error("Windows update binding signature verification failed")]
+    WindowsBindingSignatureInvalid,
+
+    #[error("Windows update binding payload is not valid JSON: {0}")]
+    WindowsBindingPayloadJson(#[source] serde_json::Error),
+
+    #[error("Windows update binding payload schema is not the expected schema")]
+    WindowsBindingPayloadSchema,
+
+    #[error("Windows update binding version {version} is not a stable SemVer release")]
+    WindowsBindingVersionUnstable { version: String },
+
+    #[error("Windows update binding target is not Windows")]
+    WindowsBindingUnsupportedTarget,
+
+    #[error("Windows update binding installer is not a Windows NSIS .exe")]
+    WindowsBindingUnsupportedInstaller,
+
+    #[error("Windows update binding installer size must be between 1 and {limit} bytes")]
+    WindowsBindingSize { limit: u64 },
+
+    #[error("Windows update binding installer SHA-256 must be 64 lowercase hexadecimal characters")]
+    WindowsBindingSha256,
+
+    #[error(
+        "Windows update binding expected installed EXE SHA-256 must be 64 lowercase hexadecimal characters"
+    )]
+    WindowsBindingInstalledExeSha256,
+
+    #[error("Windows update binding installer capability is not recognized")]
+    WindowsBindingInstallerCapability,
+
+    #[error("Windows update binding version {binding} does not match the selected release {plan}")]
+    WindowsBindingVersionMismatch { binding: String, plan: String },
+
+    #[error(
+        "Windows update binding architecture {binding} does not match the selected target {plan}"
+    )]
+    WindowsBindingArchMismatch { binding: Arch, plan: Arch },
+
+    #[error(
+        "Windows update binding path {binding:?} does not match the selected artifact {plan:?}"
+    )]
+    WindowsBindingPathMismatch { binding: String, plan: String },
+
+    #[error(
+        "Windows update binding installer size or SHA-256 does not match the verified installer bytes"
+    )]
+    WindowsBindingInstallerMismatch,
+
+    #[error(
+        "Windows update binding was verified with a different update key than the verified update"
+    )]
+    WindowsBindingKeyMismatch,
+
+    #[error("post-install executable bytes do not match the authenticated Windows update binding")]
+    WindowsBindingInstalledExeMismatch,
+
+    #[error("could not read the post-install executable for verification: {0}")]
+    WindowsInstalledExeRead(#[source] io::Error),
 
     #[error("downloaded artifact size mismatch: expected {expected}, got {actual}")]
     ArtifactSizeMismatch { expected: u64, actual: u64 },

@@ -120,16 +120,30 @@ Packaging and the release workflow are unchanged.
   closed and is never overwritten. Stale or conflicted manifests are rejected
   **before** any artifact request. On Unix the store resolves each path
   component without following symlinks, then locks, reads, replaces, and
-  flushes relative to one held directory handle per record operation. A bare
-  name uses the working directory at the start of the operation. Hosts without
-  this backend (including Windows) refuse persisted checks rather than claim
-  durable acceptance. The callback API remains available for callers with an
-  independently proven durable store.
+  flushes relative to one held directory handle per record operation. On
+  Windows it resolves from the local fixed volume's device root with
+  `OBJ_DONT_REPARSE`, refuses reparse points and non-local paths, pins local
+  NTFS with persistent ACLs, uses owner-only protected DACLs for
+  created/private storage, and implements the atomic
+  temp-write/flush/handle-relative rename, post-rename directory flush, and
+  parent-entry flush for new private directories. Unsupported directory-flush
+  statuses are errors, never success. Public Windows documentation does not
+  establish non-elevated directory-entry durability, so durable Windows-host
+  writes fail closed with `Unsupported` until a hosted native proof is
+  recorded. The persisted check flows preflight this write capability before
+  any catalog request, so an unsupported Windows host exits with
+  `Unsupported` before any fetch, staging, or handoff. A bare name uses the
+  working directory at the start of the operation. Other hosts without this
+  backend return an unsupported I/O error
+  rather than claim durable acceptance. The callback API remains available for
+  callers with an independently proven durable store.
 - A guarded handoff type, `VerifiedUpdate`, is the only input the install-trial
   seam accepts. It can only be built after exact size, SHA-256, and detached
-  Ed25519 verification with the trusted key.
+  Ed25519 verification with the trusted key, and retains the exact pinned key
+  identity that authenticated its bytes so later roles can reject unpinned or
+  mixed-key handoffs.
 - An install-trial seam (`InstallTrial`) stages those verified bytes into a
-  dedicated, owner-only Unix trial root. Each handle locks and operates on the
+  dedicated, owner-only trial root on Unix hosts. Each handle locks and operates on the
   same directory identity for its lifetime; resolving a relative path at open
   or create cannot retarget I/O after a working-directory change. A second
   handle fails with `TrialError::Locked` until the first drops. macOS
@@ -142,12 +156,71 @@ Packaging and the release workflow are unchanged.
   nonrecursive removal are descriptor-relative and do not follow links.
   A failed state write always returns an error, leaves memory unchanged, and
   requires reopening; interrupted cleanup may leave an orphan. Windows targets
-  can only be staged for an explicit handoff on a supported host. On Windows
-  hosts scoped disk operations are unsupported; verified bytes are available
-  in memory only. Nothing in this seam executes an installer, elevates privileges,
+  can only be staged for an explicit handoff: on Unix hosts the verified bytes
+  are written into the scoped root, but startup confirmation and rollback
+  remain unproven and fail with `PlatformTransactionsUnproven`. On Windows
+  hosts the same scoped state/staging seams use retained NT directory handles
+  opened from the local fixed volume's device root without following reparse
+  points, pin local NTFS, and use owner-only protected DACLs for created/private
+  storage, but durable writes fail closed with `Unsupported` until non-elevated
+  directory-entry durability has a hosted native proof. Nothing in this seam
+  executes an installer, elevates privileges,
   launches a process, writes to a real application bundle, or activates a
   release. Rolling back or discarding an install never clears the catalog
   acceptance record.
+- A Windows installed-EXE binding draft (`WindowsUpdateBinding`) verifies a
+  separately signed, domain-separated descriptor with the trusted update key
+  and binds the selected Windows plan, exact verified NSIS installer bytes,
+  target, version, architecture, one exact pinned key identity, and the
+  expected new target-version installed-EXE SHA-256 (never the current EXE).
+  The verified binding offers a post-install exact-byte or open-handle check
+  that refuses the old executable; proving the pre-install current path/version
+  is a separate helper-stage obligation. An optional `installerCapability`
+  field in the signed payload is the only authenticated way to declare a future
+  installer capability; absent or `manualOnlyNsis` keeps the current signed
+  NSIS installer manual-only, and unknown values are refused. A missing
+  descriptor or non-Windows target is explicitly unavailable; mismatches, mixed
+  keys, and wrong-domain/wrong-key signatures are refused. The V1 catalog
+  schema is unchanged and never accepts an unsigned `installedExeSha256` field.
+- A dormant, app-owned Windows NSIS install/restart lifecycle model
+  (`windows_lifecycle`) fixes the exact guarded sequence without executing
+  anything. The current signed NSIS installer stays manual-only: it may restore
+  a different destination from `HKCU\Software\Alloto\Alloto` and terminate
+  running processes by image name, and an executable scan alone cannot prove
+  safety. Automatic handoff is fail-closed before helper readiness or old-app
+  exit unless the signed binding declares the future
+  `pinnedTargetBusyRefusalNoNameKill` capability; there is no caller-supplied
+  override. The model pins the per-user install location
+  (`%LOCALAPPDATA%\Alloto`), the bound HKCU package install directory read from
+  the stock NSIS installer's 64-bit registry view for x64 and arm64 (other views
+  can only veto), installed executable, architecture, and version; requires the
+  accepted catalog generation, one pinned key, the bound installer, and the exact
+  old process identity; and pins a private handoff outside the install directory
+  with the differently named `alloto-update-helper.exe`. Missing, ambiguous, or
+  mismatched registry state gives manual official reinstall guidance that
+  preserves settings and the saved Key. The model cannot authorize app exit:
+  even matching READY fields are not receiver-verified evidence. Native private
+  inherited transport must bind readiness to the retained launched helper OS
+  handle, exact channel instance, and exact owned old-app process handle for
+  this transaction, with serialization held and no competing process. The
+  helper must then wait on that old-app handle before running the installer with
+  absolute `CreateProcessW` and fixed `/S /NS` (no shell, `runas`, or general
+  command interface). Verified installer and post-install executable handles
+  stay pinned against
+  replacement; installer exit code 0 and the signed NEW target-version digest
+  read from the exact same path are both required before starting the new
+  ordinary process. Disabled builds, 404, and tamper never prepare or launch
+  the lifecycle; unsupported installers and partial install or unknown
+  identity return clear manual official reinstall guidance with no automatic
+  rollback or unrelated mutation claim. `windows_lifecycle_availability`
+  reports the real build state and is explicitly unavailable here: production
+  trust is absent, Windows directory-entry durability is unproven, and the
+  helper is not packaged. The native Windows primitives (owned/verified process
+  handles, one-per-session mutex, pinned no-replace file handles, read-only
+  HKCU package install directory observation, absolute `CreateProcessW`)
+  cross-compile for Windows but are not wired to the application; native
+  private staging, helper launch/readiness transport, app wiring, and the
+  hosted native install/relaunch proof remain the next gap.
 - Update trust is available only from the crate's build-time production public
   key constant. This trial ships none, so `trusted_update_key` reports updates
   as unavailable. There is no runtime override from an environment variable,
@@ -418,7 +491,17 @@ Known limitations of this trial slice:
   locks. These APIs do not authenticate arbitrary edits by another writer to
   that private storage. Paths returned in staging outcomes are diagnostic, not
   handles to verified files. There is no automatic pruning or real application
-  activation, and no Windows disk backend or startup/rollback transaction.
+  activation, and no Windows startup/rollback transaction or live installer
+  helper handoff. Windows hosts implement handle-relative no-reparse I/O, NTFS
+  pinning, and owner-only DACLs, but durable Windows-host writes fail closed
+  with `Unsupported` until the hosted native directory-durability proof is
+  recorded, and Windows targets remain explicit handoff-only. The current
+  signed NSIS installer remains manual-only even in the dormant model because
+  it may restore a different HKCU destination and terminate processes by image
+  name; no automatic Windows install is offered. The dormant
+  `windows_lifecycle` model and cross-compiled native primitives are not wired
+  to the app and are explicitly unavailable; no helper binary, private native
+  staging, or live install/relaunch is claimed.
 - The durable state store expects one application writer per data directory. A
   crashed writer's lock is released by the operating system when its handle
   closes; the lock file itself may remain as an empty file. Cross-process
@@ -742,9 +825,44 @@ Coverage includes:
   drops. Checks cover absolute identity after a working-directory change,
   no-follow storage, and a directory-sync error after rename that leaves the
   previous payload intact. Windows targets are handoff-only on supported
-  hosts; unsupported hosts do not read or write state;
-- trust availability: this trial reports updates unavailable with no production
-  key, from a nullary build-time-only entry point.
+  hosts;
+- Windows installed-EXE binding: an inert signed descriptor accepts the exact
+  Windows plan/installer bytes/target/version/arch and expected new
+  target-version installed-EXE digest; missing descriptors and non-Windows
+  targets are unavailable; mixed verifier keys, wrong-domain/wrong-key
+  signatures, installer digest/size, version, architecture, path, tampered
+  payloads, malformed/unknown/duplicate/positional fields, non-EXE paths, and
+  unstable versions are refused; the post-install check accepts exact new
+  target bytes through bytes or an open handle and refuses the differentiated
+  old current bytes; a V1 artifact with an added `installedExeSha256` field is
+  rejected, proving the catalog schema is unchanged; the bound update still
+  stages as an explicit Windows handoff only on Unix hosts;
+- Windows host state/staging (Windows-only tests): durable state recording,
+  private root creation, and trial staging fail closed with `Unsupported`
+  before side effects until non-elevated directory-entry durability has a
+  hosted native proof; the persisted check and progress variants refuse an
+  unsupported Windows store before any catalog request, staging, or handoff;
+  symlinked-parent refusal remains; scoped path spelling and
+  unsupported-flush-status unit tests compile and run on Windows hosts;
+- dormant Windows NSIS lifecycle model (pure/mock tests on every host): the
+  build reports explicit unavailability; disabled, 404, and tampered entries
+  never prepare or launch; the current signed NSIS installer and an explicit
+  `manualOnlyNsis` binding stay manual-only, while only a signed
+  `pinnedTargetBusyRefusalNoNameKill` capability can prepare an automatic
+  lifecycle; pinned install location, bound HKCU package install directory,
+  executable, architecture, and version are required, and missing, ambiguous,
+  wrong-view, or mismatched registry state returns manual guidance preserving
+  settings/Key; the private handoff stays outside the install directory with a
+  differently named helper; even an exact READY payload cannot authorize app
+  exit without receiver-verified readiness; the helper requires pinned installer
+  and new-EXE handles, waits only on the exact bound old-app handle, runs `/S /NS`
+  only after that handle is signaled, requires exit code 0, and requires the
+  signed NEW EXE digest from the exact same path before starting the ordinary
+  process; partial install or unknown identity returns manual official
+  reinstall guidance preserving settings/Key with no automatic-rollback or
+  unrelated mutation claim; Windows-only native primitives compile under the
+  Windows target and are never exercised against real processes, installers, or
+  an account;
 - trust availability: this trial reports updates unavailable with no production
   key, from a nullary build-time-only entry point.
 

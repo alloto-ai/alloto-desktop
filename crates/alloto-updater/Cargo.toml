@@ -90,8 +90,24 @@ windows-registry = "0.6"
 # hosted-only Windows test. Cleanup must distinguish a missing certificate from
 # a failed store call, and credential-key presence must be checked without
 # reading registry values.
+#
+# The same already-pinned windows-sys also provides the NT handle-relative
+# storage used by the updater's scoped state/staging backend: no new crate or
+# version is added, only the feature list needed for no-reparse directory
+# handles, owner-only DACLs, and atomic handle-relative renames.
 windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
 ] }

@@ -15,6 +15,8 @@ use std::{
     },
 };
 
+#[cfg(unix)]
+use alloto_updater::CheckStatus;
 use alloto_updater::{
     AcceptanceError, Arch, Artifact, ArtifactProgress, ArtifactProgressObserver, CATALOG_URL,
     CatalogStateStore, CheckError, CheckOutcome, DownloadError, DownloadSource,
@@ -22,12 +24,9 @@ use alloto_updater::{
     MACOS_MINIMUM, MAX_ENVELOPE_BYTES, MAX_REDIRECTS, Os, OsVersion, Release, ReleaseSources,
     Sha256Digest, StateError, TRIAL_MAX_IN_MEMORY_BYTES, Target, TransportConfig, TransportFailure,
     UpdatePlan, UpdateTrust, check_and_download_update, check_and_download_update_persisted,
-    check_and_download_update_with_progress, fetch_verified_artifact_with_progress,
-    fetch_verified_catalog, select_update, verify_catalog,
-};
-#[cfg(unix)]
-use alloto_updater::{
-    CheckStatus, check_and_download_update_persisted_with_progress, check_update_persisted,
+    check_and_download_update_persisted_with_progress, check_and_download_update_with_progress,
+    check_update_persisted, fetch_verified_artifact_with_progress, fetch_verified_catalog,
+    select_update, verify_catalog,
 };
 use support::{
     ARTIFACT_BYTES, TempRoot, artifact_signed_with, envelope, other_signing_key, payload, release,
@@ -2106,20 +2105,85 @@ fn unproven_disk_storage_is_refused_before_any_update_request() {
     let root = TempRoot::new("unsupported-storage");
     let store = CatalogStateStore::new(root.join("state.json"));
     let transport = FakeTransport::default();
+    // Script the catalog and artifact replies so a regression that fetches the
+    // catalog before the unsupported write gate is reported as an unexpected
+    // request instead of panicking as an unscripted transport call.
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+
+    // Scoped reads still work on this host; only durable writes are gated.
+    assert_eq!(store.load().expect("missing state loads as None"), None);
+    store
+        .ensure_record_supported()
+        .expect_err("durable storage must report Unsupported before any request");
+
+    let target = Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM);
+    let sources = ReleaseSources::new(REPO_OWNER, REPO_NAME).unwrap();
+
+    // Check-only, persisted check, persisted download, and progress variants
+    // must all fail closed before the catalog is requested.
+    let error = check_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        target,
+        version("0.1.0"),
+        &store,
+    )
+    .expect_err("check-only must fail closed before fetching the catalog");
+    assert!(
+        matches!(error, CheckError::State(StateError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported),
+        "{error:?}"
+    );
+    assert!(
+        transport.urls().is_empty(),
+        "no catalog request may be made"
+    );
+
     let error = check_and_download_update_persisted(
         &transport,
         &TransportConfig::default(),
         &update_key(),
-        &ReleaseSources::new(REPO_OWNER, REPO_NAME).unwrap(),
-        Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM),
+        &sources,
+        target,
         version("0.1.0"),
         &store,
     )
-    .unwrap_err();
+    .expect_err("persisted download must fail closed before fetching the catalog");
     assert!(
-        matches!(error, CheckError::State(StateError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported)
+        matches!(error, CheckError::State(StateError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported),
+        "{error:?}"
     );
-    assert!(transport.urls().is_empty());
+    assert!(
+        transport.urls().is_empty(),
+        "no catalog request may be made"
+    );
+
+    let mut progress = ProgressLog::default();
+    let error = check_and_download_update_persisted_with_progress(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources,
+        target,
+        version("0.1.0"),
+        &store,
+        &mut progress,
+    )
+    .expect_err("persisted progress download must fail closed before fetching");
+    assert!(
+        matches!(error, CheckError::State(StateError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported),
+        "{error:?}"
+    );
+    assert!(
+        transport.urls().is_empty(),
+        "no catalog request may be made"
+    );
+    assert!(progress.events.is_empty(), "no progress may be observed");
+
     assert!(
         matches!(store.record(LastAcceptedCatalog::new(1, Sha256Digest::of(b"synthetic"))), Err(StateError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported)
     );
@@ -2130,5 +2194,8 @@ fn unproven_disk_storage_is_refused_before_any_update_request() {
     assert!(
         matches!(InstallTrial::open(&path), Err(TrialError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported)
     );
-    assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    assert!(
+        std::fs::read_dir(root.path()).unwrap().next().is_none(),
+        "no staging, state, or lock side effect may be created"
+    );
 }

@@ -20,10 +20,20 @@
 //! * a corrupt record fails closed. It is never treated as a first run and it is
 //!   never overwritten.
 //!
-//! On Unix the replacement and its directory entry are flushed. Storage runs
-//! relative to an open directory handle without following symlinks. Hosts
-//! without this backend (including Windows) return an unsupported I/O error;
-//! they must not treat the catalog as accepted or the state as missing.
+//! On Unix the replacement and its directory entry are flushed, and storage
+//! runs relative to an open directory handle without following symlinks. On
+//! Windows storage resolves through retained NT directory handles opened from
+//! the local fixed volume's device root without following reparse points, pins
+//! local NTFS with persistent ACLs, and verifies owner-only protected DACLs
+//! for created/private storage. Because public Windows documentation does not
+//! establish non-elevated directory-entry durability (including a new private
+//! parent entry), durable Windows-host writes fail closed with `Unsupported`
+//! until a hosted native proof is recorded; unsupported flush statuses are
+//! never coerced to success. [`CatalogStateStore::ensure_record_supported`]
+//! exposes that write gate so the persisted check flows refuse an unsupported
+//! host before any catalog request. Hosts without this backend return an
+//! unsupported I/O error; they must not treat the catalog as accepted or the
+//! state as missing.
 //!
 //! V1 has no expiry, "not after", or wall-clock freshness field. Staleness is
 //! decided only by the generation and identity above; this crate makes no
@@ -218,6 +228,20 @@ impl CatalogStateStore {
     /// The state file path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Fail closed before any network request when this host cannot durably
+    /// record an accepted catalog identity.
+    ///
+    /// Windows supports the scoped read path but gates durable writes closed
+    /// with [`io::ErrorKind::Unsupported`] until non-elevated directory-entry
+    /// durability has a hosted native proof. The persisted check flows call
+    /// this before fetching the catalog so an unsupported plan exits before
+    /// any fetch, staging, or handoff. It performs no write and creates no
+    /// file.
+    pub fn ensure_record_supported(&self) -> Result<(), StateError> {
+        let _ = self.absolute_path()?;
+        fsutil::ensure_durable_state_writes_supported().map_err(StateError::Io)
     }
 
     /// The advisory lock file that serializes writers.

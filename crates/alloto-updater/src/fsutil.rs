@@ -21,7 +21,13 @@ pub(crate) fn read_bounded(file: &File, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(not(windows))]
 pub(crate) use platform::ScopedDir;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::ScopedDir;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrivateRoot {
@@ -33,7 +39,44 @@ pub(crate) enum PrivateRoot {
 #[cfg(target_os = "macos")]
 mod macos;
 
-#[cfg(not(target_os = "macos"))]
+/// Whether durable updater writes are supported on this host.
+///
+/// Unix scoped storage supports them. Windows scoped storage implements the
+/// handle-relative write path but gates durable writes fail-closed until
+/// non-elevated directory-entry durability has a hosted native proof. Other
+/// hosts do not implement scoped storage at all.
+pub(crate) fn ensure_durable_state_writes_supported() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        windows::ensure_directory_durability_supported()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable updater storage is unavailable on this host",
+        ))
+    }
+}
+
+/// Whether this build can prove durable Windows directory-entry writes.
+/// Always `false` until the separate hosted native durability proof exists.
+pub(crate) const fn directory_durability_proven() -> bool {
+    #[cfg(windows)]
+    {
+        windows::directory_durability_proven()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 impl ScopedDir {
     pub(crate) fn open_private(_: &Path, _: PrivateRoot) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
@@ -138,6 +181,13 @@ mod platform {
             Ok(file)
         }
 
+        /// Open an existing regular file for the staged-payload durability
+        /// proof. Unix can flush a read-only descriptor, so this is the same
+        /// read-only open as [`Self::open_regular`].
+        pub(crate) fn open_regular_writable(&self, name: &OsStr) -> io::Result<File> {
+            self.open_regular(name, false)
+        }
+
         pub(crate) fn check_regular_or_missing(&self, name: &OsStr) -> io::Result<()> {
             match fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat)
@@ -237,7 +287,7 @@ mod platform {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod platform {
     use std::{ffi::OsStr, fs::File, io, path::Path};
 

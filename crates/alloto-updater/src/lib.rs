@@ -31,24 +31,52 @@
 //!   release, and a selected artifact missing from both trusted hosts, with
 //!   offline/transport failures kept as errors instead of folded into any of
 //!   those results;
-//! * a Unix durable, locked, atomically replaced record of the highest accepted
+//! * a durable, locked, atomically replaced record of the highest accepted
 //!   catalog generation and authenticated manifest identity, with exact-retry
-//!   idempotency and fail-closed corrupt-state handling; the record is
-//!   independent of the installed application version, so it survives an app
-//!   rollback;
-//! * a guarded [`VerifiedUpdate`] handoff and an install-trial seam that stages
-//!   verified bytes into a scoped root, retains the previous macOS version until
-//!   a verified startup, and models a startup failure/rollback. Windows
-//!   targets are handoff-only; Windows hosts refuse the scoped disk backend
-//!   and retain the in-memory verified handoff;
+//!   idempotency and fail-closed corrupt-state handling; Unix uses
+//!   descriptor-relative no-symlink I/O, and Windows pins local NTFS with
+//!   handle-relative no-reparse I/O and owner-only DACLs but fails closed
+//!   (`Unsupported`) for durable writes until non-elevated directory-entry
+//!   durability has a hosted native proof; the record is independent of the
+//!   installed application version, so it survives an app rollback;
+//! * a guarded [`VerifiedUpdate`] handoff that retains the exact pinned key
+//!   identity which authenticated its bytes, and an install-trial seam that
+//!   stages verified bytes into a scoped root on Unix hosts, retains the
+//!   previous macOS version until a verified startup, and models a startup
+//!   failure/rollback. Windows targets are handoff-only: startup confirmation
+//!   and rollback remain unproven, and Windows-host durable staging also fails
+//!   closed until the hosted native durability proof is recorded;
+//! * a draft authenticated Windows installed-EXE binding descriptor
+//!   ([`WindowsUpdateBinding`]) verified with the trusted key and a disjoint
+//!   signing context; it binds the exact verified NSIS installer bytes,
+//!   target, version, architecture, one pinned key identity, and the expected
+//!   new target-version installed-EXE SHA-256 (never the current EXE) without
+//!   changing the V1 catalog schema, and offers a post-install exact-byte or
+//!   open-handle check that refuses old bytes. Missing descriptors or
+//!   non-Windows targets are unavailable, never an unbound install path;
+//! * a dormant app-owned Windows NSIS install/restart lifecycle model
+//!   ([`windows_lifecycle_availability`]): pinned per-user install identity
+//!   including the bound HKCU package install directory, private handoff with
+//!   a differently named helper, exact launched-helper handle/identity and
+//!   private-channel readiness before clean app exit, owned old-app process
+//!   handle wait with serialization/competing checks, absolute non-elevating
+//!   current-user `CreateProcessW` `/S /NS`, pinned verified handles,
+//!   installer exit 0 plus same-path signed new-EXE digest before ordinary
+//!   relaunch, and manual official reinstall guidance for unsupported
+//!   installers and partial/unknown identity. The current signed NSIS
+//!   installer is manual-only: automatic handoff requires an authenticated
+//!   future installer capability. It is explicitly unavailable in this build
+//!   (no production trust, unproven Windows durability, no packaged helper)
+//!   and is not wired to the app;
 //! * build-time-only trust availability; this trial ships no production public
 //!   key, so updates report unavailable and there is no runtime override.
 //!
-//! It deliberately does not contain installer invocation, privilege elevation,
-//! automatic update checks, release activation, catalog generation, key
-//! generation, release packaging, or CI wiring. The install trial never runs an
-//! installer or activates a release. V1 has no expiry field and the client makes
-//! no expiry promise. See `README.md` and `WIRE_FORMAT.md` in this crate.
+//! It deliberately does not contain live installer invocation, privilege
+//! elevation, automatic update checks, release activation, catalog generation,
+//! key generation, release packaging, or CI wiring. The install trial never runs
+//! an installer or activates a release, and the dormant Windows lifecycle model
+//! is explicitly unavailable and unwired. V1 has no expiry field and the client
+//! makes no expiry promise. See `README.md` and `WIRE_FORMAT.md` in this crate.
 //!
 //! # Trust
 //!
@@ -88,6 +116,7 @@ mod fsutil;
 mod handoff;
 mod install_trial;
 mod key;
+pub(crate) use key::KeyIdentity;
 mod proxy;
 mod select;
 mod sources;
@@ -95,6 +124,8 @@ mod state;
 mod transport;
 mod trust;
 mod version;
+mod windows_binding;
+mod windows_lifecycle;
 mod wire;
 
 #[cfg(test)]
@@ -139,3 +170,26 @@ pub use trust::{
     PRODUCTION_UPDATE_PUBLIC_KEY, UnavailableReason, UpdateAvailability, trusted_update_key,
 };
 pub use version::{Arch, MACOS_MINIMUM, Os, OsVersion, Target, WINDOWS_MINIMUM};
+pub use windows_binding::{
+    MAX_BINDING_ENVELOPE_BYTES, MAX_BINDING_PAYLOAD_BYTES, VerifiedWindowsUpdate,
+    WINDOWS_BINDING_ENVELOPE_SCHEMA, WINDOWS_BINDING_SCHEMA, WINDOWS_BINDING_SIGNING_CONTEXT,
+    WINDOWS_INSTALLER_CAPABILITY_MANUAL_ONLY, WINDOWS_INSTALLER_CAPABILITY_PINNED_TARGET,
+    WindowsBindingOutcome, WindowsBindingUnavailable, WindowsInstallerCapability,
+    WindowsUpdateBinding, bind_windows_update, verify_windows_update_binding,
+};
+pub use windows_lifecycle::{
+    ManualReinstallGuidance, ManualReinstallReason, WINDOWS_INSTALL_DIRECTORY_NAME,
+    WINDOWS_INSTALLED_EXECUTABLE_NAME, WINDOWS_NSIS_SILENT_ARGS,
+    WINDOWS_PACKAGE_INSTALL_REGISTRY_KEY, WINDOWS_PRIVATE_HANDOFF_COMPONENTS,
+    WINDOWS_UPDATE_HELPER_NAME, WindowsAppAction, WindowsAppHandoff, WindowsAppHandoffState,
+    WindowsHandleIdentity, WindowsHandoffBinding, WindowsHandoffLayout, WindowsHelperArming,
+    WindowsHelperLifecycle, WindowsHelperPhase, WindowsHelperPlan, WindowsHelperReadyEvidence,
+    WindowsHelperStep, WindowsInstallFacts, WindowsInstallPin, WindowsInstalledExecutableEvidence,
+    WindowsInstallerEvidence, WindowsInstallerExit, WindowsLaunchedHelper, WindowsLifecycleEntry,
+    WindowsLifecycleEnvironment, WindowsLifecycleInputs, WindowsLifecycleNotStarted,
+    WindowsLifecycleOutcome, WindowsLifecycleRefusal, WindowsLifecycleRequest,
+    WindowsLifecycleStart, WindowsLifecycleTransaction, WindowsLifecycleUnavailable,
+    WindowsOldAppExitObservation, WindowsOldAppHandleEvidence, WindowsPackageInstallDirectory,
+    WindowsPrivateChannel, WindowsProcessIdentity, WindowsStartedProcessEvidence,
+    prepare_windows_lifecycle, windows_lifecycle_availability,
+};

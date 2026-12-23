@@ -1005,12 +1005,14 @@ where
 /// This is the check-only counterpart to
 /// [`check_and_download_update_persisted`]. It performs the same ordering:
 ///
-/// 1. load the last accepted `(generation, manifest identity)`;
-/// 2. fetch and verify the catalog;
-/// 3. select an update; an older generation or a same-generation conflict is
+/// 1. refuse a host whose durable write path is unavailable before any
+///    catalog request (`ensure_record_supported`);
+/// 2. load the last accepted `(generation, manifest identity)`;
+/// 3. fetch and verify the catalog;
+/// 4. select an update; an older generation or a same-generation conflict is
 ///    [`VerifyError::Replay`]/[`VerifyError::ReplayConflict`] here, before any
 ///    artifact request;
-/// 4. record the accepted identity; an exact same-generation retry is
+/// 5. record the accepted identity; an exact same-generation retry is
 ///    idempotent and re-writes the record so durability is re-established.
 ///
 /// [`CheckStatus::UpToDate`] means the verified catalog has no release newer
@@ -1046,6 +1048,12 @@ pub fn check_update_persisted<T: HttpTransport + ?Sized>(
 /// [`check_update_persisted`] that also returns the exact accepted catalog
 /// identity that was recorded for the verified catalog.
 ///
+/// Before any catalog request, the store's write support is checked with
+/// [`CatalogStateStore::ensure_record_supported`], so a host whose durable
+/// writes are unavailable (for example Windows before the native
+/// directory-entry durability proof) fails closed with `Unsupported` before
+/// any fetch, staging, or handoff.
+///
 /// The acceptance is derived from the same verified catalog that produced the
 /// selection and is written by the same durable record operation. It is never a
 /// later, unrelated store read: a concurrent writer may already have advanced
@@ -1060,6 +1068,11 @@ pub fn check_update_persisted_with_acceptance<T: HttpTransport + ?Sized>(
     installed_version: Version,
     store: &CatalogStateStore,
 ) -> Result<PersistedCheck, CheckError> {
+    // Refuse a host whose durable write path is unavailable before any
+    // catalog request, staging, or handoff. Windows scoped reads succeed, so
+    // without this preflight the catalog would be fetched before `record`
+    // reported `Unsupported`.
+    store.ensure_record_supported()?;
     let last_accepted = store.load()?.map(LastAcceptedCatalog::from);
     let trust = UpdateTrust::new(installed_version.clone(), last_accepted);
 

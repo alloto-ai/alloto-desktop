@@ -14,7 +14,8 @@ use std::{
 
 use alloto_updater::{
     Arch, Artifact, CATALOG_SCHEMA, CATALOG_SIGNING_CONTEXT, CatalogPayload, ENVELOPE_SCHEMA, Os,
-    OsVersion, Release, UpdateKey,
+    OsVersion, Release, UpdateKey, WINDOWS_BINDING_ENVELOPE_SCHEMA,
+    WINDOWS_BINDING_SIGNING_CONTEXT,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -119,6 +120,35 @@ pub fn sign_catalog(payload: &[u8], key: &SigningKey) -> [u8; 64] {
     message.extend_from_slice(CATALOG_SIGNING_CONTEXT);
     message.extend_from_slice(payload);
     key.sign(&message).to_bytes()
+}
+
+pub fn sign_windows_binding(payload: &[u8], key: &SigningKey) -> [u8; 64] {
+    let mut message = Vec::with_capacity(WINDOWS_BINDING_SIGNING_CONTEXT.len() + payload.len());
+    message.extend_from_slice(WINDOWS_BINDING_SIGNING_CONTEXT);
+    message.extend_from_slice(payload);
+    key.sign(&message).to_bytes()
+}
+
+pub fn binding_envelope(payload: &[u8]) -> Vec<u8> {
+    binding_envelope_signed_by(payload, &signing_key())
+}
+
+pub fn binding_envelope_signed_by(payload: &[u8], key: &SigningKey) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "schema": WINDOWS_BINDING_ENVELOPE_SCHEMA,
+        "payload": STANDARD.encode(payload),
+        "signature": STANDARD.encode(sign_windows_binding(payload, key)),
+    }))
+    .expect("serialize test binding envelope")
+}
+
+pub fn binding_envelope_with_signature(payload: &[u8], signature: &[u8; 64]) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "schema": WINDOWS_BINDING_ENVELOPE_SCHEMA,
+        "payload": STANDARD.encode(payload),
+        "signature": STANDARD.encode(signature),
+    }))
+    .expect("serialize test binding envelope")
 }
 
 pub fn envelope(payload: &CatalogPayload) -> Vec<u8> {

@@ -25,6 +25,12 @@ impl Sha256Digest {
         Self(output)
     }
 
+    /// Wrap one already-computed SHA-256 digest.
+    #[cfg(windows)]
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
