@@ -15,7 +15,7 @@ use super::contract::{
     Selection, StagedUpdate, Target, TargetOutcome, UpdateAvailability, UpdateBackend, UpdateCheck,
     UpdateProgress, ValidatedEndpoint,
 };
-use super::copy::{Copy, ErrorText, Language, LanguageSetting};
+use super::copy::{Copy, CopyPlatform, ErrorText, Language, LanguageSetting};
 use super::credentials::{
     CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
     KeyEditError, KeyEntry, KeyEntryStatus, KeyValidationJob, KeyValidationOutcome,
@@ -428,6 +428,9 @@ pub struct UiState {
 
 pub struct UiSession {
     pub state: UiState,
+    /// Compiled platform in production; tests may inject the other platform
+    /// to cover both native credential policies and copies.
+    platform: CopyPlatform,
     manual: Option<ManualEvidence>,
     key_entry: Option<KeyEntry>,
     validator: Option<std::sync::Arc<dyn super::contract::KeyValidator>>,
@@ -472,22 +475,47 @@ pub struct UiSession {
     core: Box<dyn CoreApi>,
 }
 
-/// Whether Settings must show the native-Windows manual-load note instead of a
+/// Whether Settings must show the native-Windows storage note instead of a
 /// disabled remember-key switch.
 ///
-/// A native Windows build persists the key in Credential Manager. If its
-/// preferences provider could not be bound (for example the LocalAppData
-/// known-folder lookup failed), `remember_key_available` is false even though
-/// the key is saved. Showing the generic disabled switch there would wrongly
-/// imply the key is not retained, so Settings explains the explicit Load step
-/// instead. A bound store shows the normal remember switch. macOS and builds
-/// without a credential store keep the existing remember-key behavior.
-fn native_windows_manual_load(
+/// A native Windows build persists the key in Credential Manager. When no
+/// loaded preference store can provide the remember switch (for example the
+/// LocalAppData known-folder lookup or the record read failed), a disabled
+/// switch would wrongly imply the key is not retained. Settings then shows the
+/// Windows storage heading and the exact storage copy, with the automatic-load
+/// exception appended because that unloaded state fails closed. A bound, loaded
+/// store shows the normal remember switch with the same copy.
+fn native_windows_storage_note(
     windows: bool,
-    preferences_available: bool,
+    remember_available: bool,
     availability: Option<CredentialAvailability>,
 ) -> bool {
-    windows && !preferences_available && availability == Some(CredentialAvailability::Persistent)
+    windows && !remember_available && availability == Some(CredentialAvailability::Persistent)
+}
+
+/// Whether the one automatic startup read may start.
+///
+/// Both platforms fail closed when the preference choice cannot be loaded: an
+/// unreadable, corrupt, or unbound preference store cannot prove that a saved
+/// opt-out is absent, so no startup credential read runs. A readable store
+/// that genuinely has no remember-key field keeps the Windows default on; an
+/// explicit Windows off still prevents the read. macOS keeps its strict
+/// Keychain policy: the read needs a loaded preference record with remember on.
+fn startup_key_load_allowed(
+    windows: bool,
+    availability: Option<CredentialAvailability>,
+    preferences_loaded: bool,
+    remember_key_recorded: bool,
+    remember_key: bool,
+) -> bool {
+    if availability != Some(CredentialAvailability::Persistent) || !preferences_loaded {
+        return false;
+    }
+    if windows {
+        !remember_key_recorded || remember_key
+    } else {
+        remember_key
+    }
 }
 
 impl UiSession {
@@ -527,6 +555,7 @@ impl UiSession {
         state.key_state = KeyState::Missing;
         Self {
             state,
+            platform: CopyPlatform::current(),
             manual: None,
             key_entry: None,
             validator,
@@ -643,8 +672,14 @@ impl UiSession {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_platform(mut self, platform: CopyPlatform) -> Self {
+        self.platform = platform;
+        self
+    }
+
     pub fn copy(&self) -> Copy {
-        Copy::new(self.state.language)
+        Copy::for_platform(self.state.language, self.platform)
     }
 
     /// What the current core can actually do. The view disables every action
@@ -1037,16 +1072,49 @@ impl UiSession {
         job
     }
 
+    /// Whether the one automatic startup read is permitted for this session.
+    fn automatic_key_load_allowed(&self) -> bool {
+        startup_key_load_allowed(
+            self.platform == CopyPlatform::Windows,
+            self.key_entry_availability(),
+            self.preferences_loaded,
+            self.remember_key_recorded,
+            self.state.settings.remember_key,
+        )
+    }
+
+    /// The Windows Credential Manager storage notice for this session. The
+    /// exact approved text is kept; the localized automatic-load exception is
+    /// appended only when that load is off or cannot be confirmed.
+    pub fn windows_key_storage_notice(&self) -> String {
+        self.copy()
+            .windows_key_storage_notice(self.automatic_key_load_allowed())
+    }
+
+    /// Storage notice for the explicit Key screen, including the Windows
+    /// automatic-load exception when it applies. Non-Windows platforms and
+    /// non-persistent stores keep the existing copy unchanged.
+    pub fn key_entry_storage_notice(&self, availability: CredentialAvailability) -> String {
+        let copy = self.copy();
+        if copy.is_windows() && availability == CredentialAvailability::Persistent {
+            self.windows_key_storage_notice()
+        } else {
+            copy.key_entry_storage_note(availability).to_owned()
+        }
+    }
+
     /// Start the one startup read of a saved key without allowing an operating
     /// system prompt.
     ///
-    /// This is allowed only when the loaded remember-key preference is on and
-    /// the platform persists keys. A missing or unreadable preference record,
-    /// an explicit off, and a build without a loaded preference store all
-    /// prevent the read. The caller runs it on the background executor; a
-    /// failure never retries by itself.
+    /// Both platforms require a loaded preference record: an unreadable,
+    /// corrupt, or unbound store cannot prove that an explicit opt-out is
+    /// absent and therefore fails closed with no credential read. macOS
+    /// additionally requires the loaded remember-key choice to be on. Windows
+    /// defaults remember on when a readable record genuinely has no choice yet
+    /// and honors an explicit off. The caller runs it on the background
+    /// executor; a failure never retries by itself.
     pub fn begin_startup_key_load(&mut self) -> Option<CredentialJob> {
-        if !self.remember_key_on() {
+        if !self.automatic_key_load_allowed() {
             return None;
         }
         let before = self.key_entry_revision();
@@ -1095,10 +1163,11 @@ impl UiSession {
     /// that belonged to an earlier Test, because the key-entry revision moved.
     pub fn apply_key_outcome(&mut self, outcome: CredentialOutcome) -> bool {
         let removed = matches!(&outcome, CredentialOutcome::Remove { .. });
+        let quiet_startup = self.platform == CopyPlatform::Windows;
         let applied = self
             .key_entry
             .as_mut()
-            .is_some_and(|entry| entry.apply(outcome));
+            .is_some_and(|entry| entry.apply_with_quiet_startup(outcome, quiet_startup));
         if applied {
             self.withdraw_validation_evidence();
             self.state.key_state = KeyState::Missing;
@@ -2521,13 +2590,15 @@ impl UiSession {
     }
 
     /// True when this native Windows build saves the key for the current
-    /// Windows account but could not bind its preference provider, so there is
-    /// no automatic remember choice. Settings then shows a manual Load note,
-    /// not a disabled switch whose wording would contradict the saved key.
-    pub fn native_windows_manual_load(&self) -> bool {
-        native_windows_manual_load(
-            cfg!(target_os = "windows"),
-            self.preferences_available(),
+    /// Windows account but has no loaded preference store to show the remember
+    /// switch. Settings then shows the Windows storage heading and approved
+    /// copy (plus the automatic-load exception, since this state fails closed)
+    /// instead of a disabled switch whose wording would contradict the saved
+    /// key.
+    pub fn native_windows_storage_note(&self) -> bool {
+        native_windows_storage_note(
+            self.platform == CopyPlatform::Windows,
+            self.remember_key_available(),
             self.key_entry_availability(),
         )
     }
@@ -2676,7 +2747,7 @@ impl UiSession {
                         .key_entry_availability()
                         .unwrap_or(CredentialAvailability::Unavailable);
                     lines.push(copy.key_entry_guidance().to_owned());
-                    lines.push(copy.key_entry_storage_note(availability).to_owned());
+                    lines.push(self.key_entry_storage_notice(availability));
                     lines.push(copy.key_entry_status_text(
                         self.key_entry_status().unwrap_or(&KeyEntryStatus::Idle),
                         self.key_entry_has_draft(),
@@ -2882,19 +2953,20 @@ impl UiSession {
                 } else {
                     copy.settings_key_missing().to_owned()
                 });
-                if self.native_windows_manual_load() {
+                if self.native_windows_storage_note() {
                     lines.push(copy.settings_native_windows_heading().to_owned());
-                    lines.push(copy.settings_native_windows_load_note().to_owned());
+                    lines.push(self.windows_key_storage_notice());
                 } else {
                     lines.push(copy.settings_remember_heading().to_owned());
-                    lines.push(
-                        if self.remember_key_available() {
-                            copy.settings_remember_note()
+                    lines.push(if self.remember_key_available() {
+                        if copy.is_windows() {
+                            self.windows_key_storage_notice()
                         } else {
-                            copy.settings_remember_unavailable()
+                            copy.settings_remember_note().to_owned()
                         }
-                        .to_owned(),
-                    );
+                    } else {
+                        copy.settings_remember_unavailable().to_owned()
+                    });
                 }
                 lines.push(copy.settings_sync_heading().to_owned());
                 lines.push(if self.sync_toggle_available() {
@@ -3002,36 +3074,94 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CredentialAvailability, native_windows_manual_load};
+    use super::{CredentialAvailability, native_windows_storage_note, startup_key_load_allowed};
 
     #[test]
-    fn native_windows_manual_load_only_replaces_the_disabled_switch_on_its_own_path() {
-        assert!(native_windows_manual_load(
+    fn native_windows_storage_note_only_replaces_the_disabled_switch_on_its_own_path() {
+        assert!(native_windows_storage_note(
             true,
             false,
             Some(CredentialAvailability::Persistent)
         ));
-        assert!(!native_windows_manual_load(
+        assert!(!native_windows_storage_note(
             true,
             true,
             Some(CredentialAvailability::Persistent)
         ));
-        assert!(!native_windows_manual_load(
+        assert!(!native_windows_storage_note(
             true,
             false,
             Some(CredentialAvailability::SessionOnly)
         ));
-        assert!(!native_windows_manual_load(
+        assert!(!native_windows_storage_note(
             true,
             false,
             Some(CredentialAvailability::Unavailable)
         ));
-        assert!(!native_windows_manual_load(true, false, None));
+        assert!(!native_windows_storage_note(true, false, None));
         // macOS and builds without a native store keep the existing row.
-        assert!(!native_windows_manual_load(
+        assert!(!native_windows_storage_note(
             false,
             false,
             Some(CredentialAvailability::Persistent)
         ));
+    }
+
+    #[test]
+    fn startup_load_policy_fails_closed_and_keeps_windows_default_on_for_readable_unset() {
+        let persistent = Some(CredentialAvailability::Persistent);
+        // macOS: only a loaded, explicit/default-on remember choice allows it.
+        assert!(startup_key_load_allowed(
+            false, persistent, true, true, true
+        ));
+        assert!(startup_key_load_allowed(
+            false, persistent, true, false, true
+        ));
+        assert!(!startup_key_load_allowed(
+            false, persistent, true, true, false
+        ));
+        assert!(!startup_key_load_allowed(
+            false, persistent, false, false, false
+        ));
+        // Windows: a readable record with no stored choice keeps the default
+        // on; an explicit on allows it and an explicit off prevents it.
+        assert!(startup_key_load_allowed(
+            true, persistent, true, false, true
+        ));
+        assert!(startup_key_load_allowed(
+            true, persistent, true, false, false
+        ));
+        assert!(startup_key_load_allowed(true, persistent, true, true, true));
+        assert!(!startup_key_load_allowed(
+            true, persistent, true, true, false
+        ));
+        // Unreadable, corrupt, or unbound preferences fail closed on both
+        // platforms even when the in-memory default looks enabled.
+        for windows in [false, true] {
+            for recorded in [false, true] {
+                assert!(!startup_key_load_allowed(
+                    windows, persistent, false, recorded, true
+                ));
+                assert!(!startup_key_load_allowed(
+                    windows, persistent, false, recorded, false
+                ));
+            }
+            // Neither platform attempts an automatic read without a persistent store.
+            assert!(!startup_key_load_allowed(
+                windows,
+                Some(CredentialAvailability::SessionOnly),
+                true,
+                false,
+                true
+            ));
+            assert!(!startup_key_load_allowed(
+                windows,
+                Some(CredentialAvailability::Unavailable),
+                true,
+                false,
+                true
+            ));
+            assert!(!startup_key_load_allowed(windows, None, true, false, true));
+        }
     }
 }

@@ -30,7 +30,7 @@ pub mod preferences;
 pub mod theme;
 
 #[allow(unused_imports)]
-pub use app::AllotoApp;
+pub use app::{AllotoApp, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 #[allow(unused_imports)]
 pub use contract::{
     ApiKey, AvailableUpdate, Backup, Capabilities, Catalog, ClientId, ClientStatus,
