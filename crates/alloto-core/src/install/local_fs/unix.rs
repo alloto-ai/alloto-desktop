@@ -123,9 +123,10 @@ impl Directory {
             return Ok(false);
         };
         match FileType::from_raw_mode(stat.st_mode) {
-            FileType::RegularFile => {
-                Ok(kind == ExecutableKind::WindowsSuffix || stat.st_mode & 0o111 != 0)
-            }
+            FileType::RegularFile => Ok(matches!(
+                kind,
+                ExecutableKind::WindowsSuffix | ExecutableKind::AnyFile
+            ) || stat.st_mode & 0o111 != 0),
             FileType::Symlink if kind == ExecutableKind::UnixMode => {
                 let Some(trusted) = trusted else {
                     return Ok(false);

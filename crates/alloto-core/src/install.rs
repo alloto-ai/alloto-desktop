@@ -2,13 +2,18 @@
 //!
 //! Supported evidence, by platform:
 //!
-//! * Windows: uninstall registry `DisplayName` values, `PATH` command shims,
-//!   VS Code family extension directories, and WSL2 registration status.
+//! * Windows: uninstall registry `DisplayName` values, command shims, VS Code family extension directories, and WSL2 registration status.
 //! * macOS: application bundles directly inside `/Applications` and
 //!   `~/Applications`, `PATH` command shims, and VS Code family extension
 //!   directories.
 //! * Linux: `PATH` command shims and VS Code family extension directories.
 //!   Native desktop bundles are not detected on Linux.
+//!
+//! Command shims are looked up in `PATH`, and in the folders where installers
+//! usually put them: an app opened from Finder or the Dock gets only the system
+//! `PATH`, without `~/.local/bin` or Homebrew. A file Claude Code or Codex
+//! creates on its first run also counts, which covers version managers with
+//! folders of their own.
 //!
 //! Every location is fixed by this module; nothing is accepted from the
 //! request. Locality is checked before looking up paths. Directory traversal
@@ -190,15 +195,27 @@ pub struct LocalHost {
     /// On Unix, evidence directories must lie under one of these roots before
     /// any lookup. A launcher link must stay within its own trusted root.
     pub trusted_roots: Vec<PathBuf>,
+    /// The home directory to look for [`FIRST_RUN_FILES`] in.
+    pub home: Option<PathBuf>,
 }
 
 impl LocalHost {
     /// Build the host from the process environment without probing any paths.
     pub fn from_environment(platform: Platform) -> Self {
-        let home = home_directory();
         let path_dirs = std::env::var_os("PATH")
             .map(|path| std::env::split_paths(&path).collect())
             .unwrap_or_default();
+        Self::for_user(platform, home_directory(), path_dirs)
+    }
+
+    /// Build the host for one home directory and `PATH`, without probing any
+    /// paths.
+    pub fn for_user(
+        platform: Platform,
+        home: Option<PathBuf>,
+        mut path_dirs: Vec<PathBuf>,
+    ) -> Self {
+        path_dirs.extend(usual_command_dirs(platform, home.as_deref()));
 
         let mut app_roots = Vec::new();
         if platform == Platform::MacOs {
@@ -221,10 +238,7 @@ impl LocalHost {
             }
         }
 
-        let mut trusted_roots = Vec::new();
-        if let Some(home) = home {
-            trusted_roots.push(home);
-        }
+        let mut trusted_roots: Vec<PathBuf> = home.iter().cloned().collect();
         #[cfg(not(windows))]
         for prefix in [
             "/usr",
@@ -243,6 +257,7 @@ impl LocalHost {
             path_dirs,
             extension_roots,
             trusted_roots,
+            home,
         }
     }
 
@@ -275,6 +290,27 @@ impl LocalHost {
                 self.executable_kind(),
                 self.trusted_root(path),
             )?);
+        }
+        let home = self
+            .home
+            .as_deref()
+            .map(|home| self.checked_directory(home));
+        if let Some(home) = home.transpose()?.flatten() {
+            for (folder, file, command) in FIRST_RUN_FILES {
+                let present = if folder.is_empty() {
+                    home.command(OsStr::new(file), ExecutableKind::AnyFile, None)?
+                } else {
+                    home.below(folder)?
+                        .map(|folder| {
+                            folder.command(OsStr::new(file), ExecutableKind::AnyFile, None)
+                        })
+                        .transpose()?
+                        .unwrap_or(false)
+                };
+                if present {
+                    executables.push((*command).to_owned());
+                }
+            }
         }
         Ok(executables)
     }
@@ -832,6 +868,42 @@ const COMMAND_NAMES: &[&str] = &[
     "claude", "codex", "opencode", "openclaw", "hermes", "kilo", "cline", "roo",
 ];
 
+/// Files a client creates the first time it runs: folder below the home
+/// directory, file name, and the command they stand for. Only their presence is
+/// checked; they are never opened.
+const FIRST_RUN_FILES: &[(&str, &str, &str)] = &[
+    ("", ".claude.json", "claude"),
+    (".codex", "auth.json", "codex"),
+    (".codex", "config.toml", "codex"),
+];
+
+/// Where client installers and package managers put commands, whether or not
+/// this process has the folder on its `PATH`.
+pub(crate) fn usual_command_dirs(platform: Platform, home: Option<&Path>) -> Vec<PathBuf> {
+    let in_home: &[&str] = match platform {
+        Platform::Windows => &[".local/bin"],
+        Platform::MacOs | Platform::Linux => &[
+            ".local/bin",
+            ".claude/local",
+            ".npm-global/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".local/share/pnpm",
+            "Library/pnpm",
+        ],
+    };
+    let shared: &[&str] = match platform {
+        Platform::Windows => &[],
+        Platform::MacOs | Platform::Linux => &["/opt/homebrew/bin", "/usr/local/bin"],
+    };
+    home.into_iter()
+        .flat_map(|home| in_home.iter().map(|folder| home.join(folder)))
+        .chain(shared.iter().map(PathBuf::from))
+        .collect()
+}
+
 /// Windows command shims keep their suffix; the matcher strips it.
 const COMMAND_SUFFIXES: &[&str] = &[".exe", ".cmd", ".bat", ".ps1"];
 
@@ -892,6 +964,8 @@ enum ExecutableKind {
     WindowsSuffix,
     /// In the local Linux-filesystem walker, never follow launcher links.
     LinuxName,
+    /// Not a command: any regular file, for [`FIRST_RUN_FILES`].
+    AnyFile,
 }
 
 fn commands_in_dir(
