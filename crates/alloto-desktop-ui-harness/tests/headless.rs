@@ -1855,6 +1855,59 @@ async fn ordinary_key_paste_is_explicit_single_line_and_never_snapshots_plaintex
 }
 
 #[gpui::test]
+async fn ordinary_key_paste_shortcut_requires_key_field_focus(cx: &mut TestAppContext) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "clipboard-secret-key".to_owned(),
+    ));
+    draw(&window, cx);
+
+    #[cfg(target_os = "macos")]
+    let paste = "cmd-v";
+    #[cfg(not(target_os = "macos"))]
+    let paste = "ctrl-v";
+
+    // Launch focus is on the root, not the Key field; the shortcut is not a
+    // global clipboard read.
+    keystrokes(cx, &window, paste);
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().key_entry_has_draft());
+            assert!(api.calls().is_empty());
+        })
+        .expect("window read");
+
+    // Another focused control does not receive the Key field's paste shortcut.
+    keystrokes(cx, &window, "tab");
+    keystrokes(cx, &window, paste);
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().key_entry_has_draft());
+            assert!(api.calls().is_empty());
+        })
+        .expect("window read");
+
+    // Only the focused Key field turns the same explicit shortcut into a draft.
+    keystrokes(cx, &window, "tab tab tab tab tab");
+    keystrokes(cx, &window, paste);
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.session().key_entry_has_draft());
+            assert!(api.calls().is_empty());
+        })
+        .expect("window read");
+}
+
+#[gpui::test]
 async fn ordinary_key_paste_does_not_trust_a_lossy_clipboard_projection(cx: &mut TestAppContext) {
     let api = Arc::new(SyntheticCredentials::persistent(None));
     let session = ordinary_key_session(api.clone());
