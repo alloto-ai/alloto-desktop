@@ -2395,7 +2395,11 @@ class TrialDriverTests(unittest.TestCase):
             )
             result = windows._run_ui_driver("Write-Output ignored", "observe", {"PID": "7"}, timeout=5)
         self.assertEqual(result, {"ok": True, "x": 1})
-        _, kwargs = run.call_args
+        args, kwargs = run.call_args
+        argv = args[0]
+        self.assertEqual(argv[-2:], ["-Command", windows._WINDOWS_UI_DRIVER_WRAPPER])
+        self.assertNotIn("-", argv)
+        self.assertNotIn("-File", argv)
         self.assertEqual(kwargs["input"], b"Write-Output ignored")
         self.assertEqual(kwargs["env"]["ALLOTO_UI_COMMAND"], "observe")
         self.assertEqual(kwargs["env"]["ALLOTO_UI_PID"], "7")
@@ -2411,6 +2415,15 @@ class TrialDriverTests(unittest.TestCase):
                 with self.assertRaisesRegex(windows.AcceptanceError, code):
                     windows._run_ui_driver(script, command, fields, timeout=5)
         with mock.patch.object(windows.subprocess, "run") as run:
+            with self.assertRaisesRegex(windows.AcceptanceError, "^driver_script_invalid$"):
+                windows._run_ui_driver(
+                    "A" * (windows.TRIAL_DRIVER_SCRIPT_LIMIT + 1),
+                    "observe",
+                    {},
+                    timeout=5,
+                )
+            run.assert_not_called()
+        with mock.patch.object(windows.subprocess, "run") as run:
             run.return_value = mock.Mock(
                 returncode=1,
                 stdout=_driver_line({"ok": False, "error": "window_occluded"}),
@@ -2419,13 +2432,314 @@ class TrialDriverTests(unittest.TestCase):
             with self.assertRaisesRegex(windows.AcceptanceError, "ui_driver_window_occluded"):
                 windows._run_ui_driver("script", "observe", {}, timeout=5)
         with mock.patch.object(windows.subprocess, "run") as run:
-            run.return_value = mock.Mock(returncode=0, stdout=b"garbage\n", stderr=b"driver stderr")
-            with mock.patch.object(windows, "safe_output_lines", return_value="| bounded") as safe:
+            secret = "synthetic-clipboard-key"
+            run.return_value = mock.Mock(
+                returncode=1,
+                stdout=("garbage\n" + secret).encode("ascii"),
+                stderr=("driver stderr " + secret).encode("ascii"),
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
                 with self.assertRaisesRegex(windows.AcceptanceError, "ui_driver_output_invalid"):
                     windows._run_ui_driver(
-                        "script", "clipboard-set", {"CLIPBOARD_TEXT": "synthetic-clipboard-key"}, timeout=5
+                        "script", "clipboard-set", {"CLIPBOARD_TEXT": secret}, timeout=5
                     )
-            safe.assert_called_once_with(b"driver stderr", b"synthetic-clipboard-key")
+            text = output.getvalue()
+            self.assertIn(
+                "[windows-ui-driver] command=clipboard-set stage=envelope exit=1 envelope=missing",
+                text,
+            )
+            self.assertNotIn(secret, text)
+            self.assertNotIn("driver stderr", text)
+            self.assertNotIn("garbage", text)
+
+    def test_ui_driver_wrapper_is_fixed_ascii_stdin_scriptblock_with_cap_and_status(self) -> None:
+        wrapper = windows._WINDOWS_UI_DRIVER_WRAPPER
+        self.assertTrue(wrapper.isascii())
+        self.assertLess(len(wrapper), 1024)
+        for needle in (
+            "[Console]::In.ReadToEnd()",
+            "[ScriptBlock]::Create($source)",
+            f"$source.Length -gt {windows.TRIAL_DRIVER_SCRIPT_LIMIT}",
+            "[^\\x00-\\x7F]",
+            "exit 1",
+            "& $block; exit $LASTEXITCODE",
+        ):
+            self.assertIn(needle, wrapper)
+        self.assertNotIn('"', wrapper)
+        self.assertNotIn("-File", wrapper)
+        for script in (
+            windows._TRANSPORT_SUCCESS_SENTINEL,
+            windows._TRANSPORT_CATCH_SENTINEL,
+        ):
+            self.assertTrue(script.isascii())
+            self.assertTrue(script.endswith("}"))
+            self.assertFalse(script.endswith("\n"))
+            self.assertIn("try {", script)
+            self.assertIn("} catch {", script)
+
+    def test_driver_failures_classify_without_logging_child_output_or_secret(self) -> None:
+        secret = "synthetic-clipboard-key"
+        cases = (
+            (
+                "missing",
+                mock.Mock(
+                    returncode=1,
+                    stdout=b"",
+                    stderr=("stderr " + secret).encode("ascii"),
+                ),
+                "ui_driver_output_invalid",
+                "command=observe stage=envelope exit=1 envelope=missing",
+            ),
+            (
+                "multiple",
+                mock.Mock(
+                    returncode=0,
+                    stdout=_driver_line({"ok": True}) + _driver_line({"ok": True}),
+                    stderr=b"",
+                ),
+                "ui_driver_output_invalid",
+                "command=observe stage=envelope exit=0 envelope=multiple",
+            ),
+            (
+                "invalid",
+                mock.Mock(
+                    returncode=0,
+                    stdout=b"ALLOTO_UI_RESULT=***\n",
+                    stderr=secret.encode("ascii"),
+                ),
+                "ui_driver_output_invalid",
+                "command=observe stage=envelope exit=0 envelope=invalid",
+            ),
+            (
+                "ok-false",
+                mock.Mock(
+                    returncode=1,
+                    stdout=_driver_line({"ok": False, "error": "window_occluded"}),
+                    stderr=("stderr " + secret).encode("ascii"),
+                ),
+                "ui_driver_window_occluded",
+                "command=observe stage=status exit=1 envelope=ok_false",
+            ),
+            (
+                "driver-failure",
+                mock.Mock(
+                    returncode=1,
+                    stdout=_driver_line({"ok": False, "error": "driver_failure"}),
+                    stderr=("stderr " + secret).encode("ascii"),
+                ),
+                "ui_driver_driver_failure",
+                "command=observe stage=status exit=1 envelope=ok_false",
+            ),
+            (
+                "ok-true-nonzero",
+                mock.Mock(
+                    returncode=2,
+                    stdout=_driver_line({"ok": True, "x": 1}),
+                    stderr=("stderr " + secret).encode("ascii"),
+                ),
+                "ui_driver_failed",
+                "command=observe stage=status exit=2 envelope=ok_true",
+            ),
+            (
+                "ok-false-zero",
+                mock.Mock(
+                    returncode=0,
+                    stdout=_driver_line({"ok": False, "error": "window_occluded"}),
+                    stderr=b"",
+                ),
+                "ui_driver_window_occluded",
+                "command=observe stage=status exit=0 envelope=ok_false",
+            ),
+        )
+        for label, completed, code, expected in cases:
+            with self.subTest(label=label):
+                with mock.patch.object(
+                    windows.subprocess, "run", return_value=completed
+                ) as run:
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        with self.assertRaisesRegex(
+                            windows.AcceptanceError, f"^{code}$"
+                        ):
+                            windows._run_ui_driver("script", "observe", {}, timeout=5)
+                text = output.getvalue()
+                self.assertIn(f"[windows-ui-driver] {expected}", text)
+                self.assertNotIn(secret, text)
+                self.assertNotIn("stderr ", text)
+                self.assertNotIn("ALLOTO_UI_RESULT=", text)
+                run.assert_called_once()
+        with mock.patch.object(
+            windows.subprocess, "run", side_effect=OSError("launch " + secret)
+        ):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                with self.assertRaisesRegex(
+                    windows.AcceptanceError, "^ui_driver_launch_failed$"
+                ):
+                    windows._run_ui_driver("script", "observe", {}, timeout=5)
+        self.assertIn(
+            "[windows-ui-driver] command=observe stage=launch exit=none envelope=unavailable",
+            output.getvalue(),
+        )
+        self.assertNotIn(secret, output.getvalue())
+        with mock.patch.object(
+            windows.subprocess,
+            "run",
+            side_effect=windows.subprocess.TimeoutExpired(["secret", secret], 5),
+        ):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                with self.assertRaisesRegex(
+                    windows.AcceptanceError, "^ui_driver_timeout$"
+                ):
+                    windows._run_ui_driver("script", "observe", {}, timeout=5)
+        self.assertIn(
+            "[windows-ui-driver] command=observe stage=timeout exit=none envelope=unavailable",
+            output.getvalue(),
+        )
+        self.assertNotIn(secret, output.getvalue())
+
+    def test_transport_preflight_proves_eof_sentinels_exit_zero_one_and_single_envelope(self) -> None:
+        success = mock.Mock(
+            returncode=0,
+            stdout=_driver_line({"ok": True, "sentinel": "success"}),
+            stderr=b"",
+        )
+        catch = mock.Mock(
+            returncode=1,
+            stdout=_driver_line({"ok": False, "error": "transport_sentinel"}),
+            stderr=b"",
+        )
+        with mock.patch.object(
+            windows.subprocess, "run", side_effect=[success, catch]
+        ) as run:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                windows._preflight_ui_driver_transport()
+        self.assertEqual(run.call_count, 2)
+        inputs = []
+        for call, command, script in (
+            (
+                run.call_args_list[0],
+                "transport-ok",
+                windows._TRANSPORT_SUCCESS_SENTINEL,
+            ),
+            (
+                run.call_args_list[1],
+                "transport-catch",
+                windows._TRANSPORT_CATCH_SENTINEL,
+            ),
+        ):
+            argv = call.args[0]
+            kwargs = call.kwargs
+            self.assertEqual(argv[-2:], ["-Command", windows._WINDOWS_UI_DRIVER_WRAPPER])
+            self.assertNotIn("-", argv)
+            self.assertNotIn("-File", argv)
+            self.assertEqual(kwargs["input"], script.encode("ascii"))
+            self.assertEqual(kwargs["env"]["ALLOTO_UI_COMMAND"], command)
+            self.assertNotIn("ALLOTO_UI_CLIPBOARD_TEXT", kwargs["env"])
+            inputs.append(kwargs["input"].decode("ascii"))
+        self.assertTrue(inputs[0].endswith("}"))
+        self.assertIn("exit 0", inputs[0])
+        self.assertTrue(inputs[1].endswith("}"))
+        self.assertIn("throw 'transport_sentinel'", inputs[1])
+        self.assertIn("exit 1", inputs[1])
+        self.assertEqual(
+            output.getvalue().strip(),
+            "[windows-ui-driver] transport_preflight=passed "
+            "success=exit:0,envelope:ok_true catch=exit:1,envelope:ok_false",
+        )
+
+    def test_transport_preflight_fails_closed_on_status_or_envelope_mismatch(self) -> None:
+        secret = "synthetic-clipboard-key"
+        good_success = mock.Mock(
+            returncode=0,
+            stdout=_driver_line({"ok": True, "sentinel": "success"}),
+            stderr=b"",
+        )
+        cases = (
+            (
+                "success-exit-one",
+                [
+                    mock.Mock(
+                        returncode=1,
+                        stdout=_driver_line({"ok": True, "sentinel": "success"}),
+                        stderr=secret.encode("ascii"),
+                    )
+                ],
+                "command=transport-ok stage=preflight exit=1 envelope=ok_true",
+            ),
+            (
+                "success-multiple",
+                [
+                    mock.Mock(
+                        returncode=0,
+                        stdout=_driver_line({"ok": True})
+                        + _driver_line({"ok": True}),
+                        stderr=b"",
+                    )
+                ],
+                "command=transport-ok stage=preflight exit=0 envelope=multiple",
+            ),
+            (
+                "catch-exit-zero",
+                [
+                    good_success,
+                    mock.Mock(
+                        returncode=0,
+                        stdout=_driver_line(
+                            {"ok": False, "error": "transport_sentinel"}
+                        ),
+                        stderr=b"",
+                    ),
+                ],
+                "command=transport-catch stage=preflight exit=0 envelope=ok_false",
+            ),
+            (
+                "catch-wrong-error",
+                [
+                    good_success,
+                    mock.Mock(
+                        returncode=1,
+                        stdout=_driver_line({"ok": False, "error": "other_error"}),
+                        stderr=b"",
+                    ),
+                ],
+                "command=transport-catch stage=preflight exit=1 envelope=ok_false",
+            ),
+        )
+        for label, results, expected in cases:
+            with self.subTest(label=label):
+                with mock.patch.object(
+                    windows.subprocess, "run", side_effect=results
+                ) as run:
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        with self.assertRaisesRegex(
+                            windows.AcceptanceError,
+                            "^ui_driver_transport_preflight_failed$",
+                        ):
+                            windows._preflight_ui_driver_transport()
+                text = output.getvalue()
+                self.assertIn(f"[windows-ui-driver] {expected}", text)
+                self.assertNotIn(secret, text)
+                self.assertNotIn("ALLOTO_UI_RESULT=", text)
+        with mock.patch.object(
+            windows.subprocess, "run", side_effect=OSError("launch " + secret)
+        ):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                with self.assertRaisesRegex(
+                    windows.AcceptanceError,
+                    "^ui_driver_transport_preflight_failed$",
+                ):
+                    windows._preflight_ui_driver_transport()
+        self.assertIn(
+            "[windows-ui-driver] command=transport-ok stage=launch exit=none envelope=unavailable",
+            output.getvalue(),
+        )
+        self.assertNotIn(secret, output.getvalue())
 
     def test_stdin_driver_script_requires_bounded_bomless_ascii_with_distinct_reasons(self) -> None:
         script = "Write-Output 1\n"
@@ -2895,6 +3209,69 @@ class WindowTrialOrchestrationTests(unittest.TestCase):
         ]
         self.assertTrue(enabled)
         self.assertTrue(all(fields["PID"] == str(driver.calls[1][1]["PID"]) for fields in enabled))
+
+    def test_real_driver_path_preflights_transport_then_stock_ocr_before_root_or_app(self) -> None:
+        base, runner_temp, profile = self._base()
+        binary = self._binary(base)
+        env = _trial_env(runner_temp, profile)
+        events: list[str] = []
+
+        def transport() -> None:
+            events.append("transport")
+
+        def driver(
+            script: str,
+            command: str,
+            fields: dict[str, object],
+            *,
+            timeout: int = 90,
+        ) -> dict[str, object]:
+            events.append(command)
+            self.assertEqual(script, "script")
+            self.assertEqual(fields, {})
+            raise windows.AcceptanceError("stop_after_preflight")
+
+        with (
+            mock.patch.object(windows, "_preflight_ui_driver_transport", transport),
+            mock.patch.object(windows, "_run_ui_driver", driver),
+        ):
+            with self.assertRaisesRegex(windows.AcceptanceError, "^stop_after_preflight$"):
+                windows.window_trial(
+                    runner_temp=runner_temp,
+                    alloto_binary=binary,
+                    driver_script="script",
+                    runner_env=env,
+                    driver=None,
+                )
+        self.assertEqual(events, ["transport", "preflight-ocr"])
+        self.assertFalse((runner_temp / windows.TRIAL_REVIEW_DIR).exists())
+        self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
+
+        with (
+            mock.patch.object(
+                windows,
+                "_preflight_ui_driver_transport",
+                mock.Mock(
+                    side_effect=windows.AcceptanceError(
+                        "ui_driver_transport_preflight_failed"
+                    )
+                ),
+            ),
+            mock.patch.object(windows, "_run_ui_driver") as run_driver,
+        ):
+            with self.assertRaisesRegex(
+                windows.AcceptanceError, "^ui_driver_transport_preflight_failed$"
+            ):
+                windows.window_trial(
+                    runner_temp=runner_temp,
+                    alloto_binary=binary,
+                    driver_script="script",
+                    runner_env=env,
+                    driver=None,
+                )
+        run_driver.assert_not_called()
+        self.assertFalse((runner_temp / windows.TRIAL_REVIEW_DIR).exists())
+        self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
 
     def test_missing_paste_fails_closed_with_cleanup_and_only_safe_partial_pngs(self) -> None:
         base, runner_temp, profile = self._base()

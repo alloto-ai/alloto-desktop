@@ -115,6 +115,36 @@ TRIAL_PROFILE_HOME_ENTRIES = (".claude", ".codex")
 TRIAL_PROFILE_LOCAL_ENTRIES = ("anthropicclaude", "alloto")
 TRIAL_PROFILE_ROAMING_PREFIX = "claude"
 _DRIVER_RESULT_PREFIX = "ALLOTO_UI_RESULT="
+# Fixed static -Command wrapper. The reviewed driver script still arrives only
+# on stdin; PowerShell 5.1 -Command - can drop EOF-ending multiline blocks, so
+# read the complete bounded ASCII source and execute it as one scriptblock.
+_WINDOWS_UI_DRIVER_WRAPPER = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$source = [Console]::In.ReadToEnd(); "
+    f"if ($source.Length -eq 0 -or $source.Length -gt {TRIAL_DRIVER_SCRIPT_LIMIT} -or "
+    "$source -match '[^\\x00-\\x7F]') { exit 1 }; "
+    "$block = [ScriptBlock]::Create($source); "
+    "& $block; exit $LASTEXITCODE"
+)
+_TRANSPORT_SENTINEL_ERROR = "transport_sentinel"
+_TRANSPORT_SUCCESS_SENTINEL = (
+    "$payload = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('{\"ok\":true,\"sentinel\":\"success\"}'));\n"
+    "try {\n"
+    "    [Console]::Out.WriteLine('ALLOTO_UI_RESULT=' + $payload)\n"
+    "    exit 0\n"
+    "} catch {\n"
+    "    exit 1\n"
+    "}"
+)
+_TRANSPORT_CATCH_SENTINEL = (
+    "$payload = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('{\"ok\":false,\"error\":\"transport_sentinel\"}'));\n"
+    "try {\n"
+    "    throw 'transport_sentinel'\n"
+    "} catch {\n"
+    "    [Console]::Out.WriteLine('ALLOTO_UI_RESULT=' + $payload)\n"
+    "    exit 1\n"
+    "}"
+)
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _DOWNLOADABLE_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
@@ -1812,18 +1842,55 @@ def _windows_driver_environment(fields: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
-def _run_ui_driver(
+def _ui_driver_envelope_classification(stdout: bytes | None) -> str:
+    """Classify the child result envelope without exposing any output bytes."""
+
+    if not stdout:
+        return "missing"
+    lines = [
+        line
+        for line in stdout.decode("utf-8", "replace").splitlines()
+        if line.startswith(_DRIVER_RESULT_PREFIX)
+    ]
+    if not lines:
+        return "missing"
+    if len(lines) > 1:
+        return "multiple"
+    result = parse_driver_result(stdout)
+    if result is None:
+        return "invalid"
+    return "ok_true" if result.get("ok") is True else "ok_false"
+
+
+def _emit_ui_driver_diagnostic(
+    command: str,
+    stage: str,
+    exit_code: int | None,
+    envelope: str,
+) -> None:
+    """Print only fixed child stage/exit/envelope classification, never output."""
+
+    exit_text = "none" if exit_code is None else str(int(exit_code))
+    print(
+        f"[windows-ui-driver] command={command} stage={stage} "
+        f"exit={exit_text} envelope={envelope}",
+        flush=True,
+    )
+
+
+def _run_ui_driver_process(
     driver_script: str,
     command: str,
     fields: Mapping[str, str],
     *,
     timeout: int = 90,
-) -> dict[str, Any]:
-    """Run one stock PowerShell OCR/clipboard/input driver command inline."""
+) -> subprocess.CompletedProcess[bytes]:
+    """Run the fixed static -Command wrapper with the script on stdin only."""
 
     _require(
         isinstance(driver_script, str)
         and bool(driver_script.strip())
+        and len(driver_script) <= TRIAL_DRIVER_SCRIPT_LIMIT
         and driver_script.isascii(),
         "driver_script_invalid",
     )
@@ -1842,40 +1909,97 @@ def _run_ui_driver(
         clean[name] = text
     env = _windows_driver_environment(clean)
     env["ALLOTO_UI_COMMAND"] = command
-    key_bytes = clean.get("CLIPBOARD_TEXT")
-    redaction = key_bytes.encode("utf-8") if key_bytes else None
+    return subprocess.run(
+        [
+            _windows_powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Sta",
+            "-Command",
+            _WINDOWS_UI_DRIVER_WRAPPER,
+        ],
+        input=driver_script.encode("ascii"),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _run_ui_driver(
+    driver_script: str,
+    command: str,
+    fields: Mapping[str, str],
+    *,
+    timeout: int = 90,
+) -> dict[str, Any]:
+    """Run one stock PowerShell OCR/clipboard/input driver command inline."""
+
     try:
-        completed = subprocess.run(
-            [
-                _windows_powershell(),
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Sta",
-                "-Command",
-                "-",
-            ],
-            input=driver_script.encode("ascii"),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            check=False,
+        completed = _run_ui_driver_process(
+            driver_script, command, fields, timeout=timeout
         )
     except subprocess.TimeoutExpired as error:
+        _emit_ui_driver_diagnostic(command, "timeout", None, "unavailable")
         raise AcceptanceError("ui_driver_timeout") from error
     except (OSError, subprocess.SubprocessError) as error:
+        _emit_ui_driver_diagnostic(command, "launch", None, "unavailable")
         raise AcceptanceError("ui_driver_launch_failed") from error
     result = parse_driver_result(completed.stdout)
+    envelope = _ui_driver_envelope_classification(completed.stdout)
     if result is None:
-        print(safe_output_lines(completed.stderr, redaction), flush=True)
+        _emit_ui_driver_diagnostic(command, "envelope", completed.returncode, envelope)
         raise AcceptanceError("ui_driver_output_invalid")
     if completed.returncode != 0 or result.get("ok") is not True:
-        error = str(result.get("error", "failed"))
-        if error == "driver_failure":
-            print(safe_output_lines(completed.stderr, redaction), flush=True)
+        _emit_ui_driver_diagnostic(command, "status", completed.returncode, envelope)
+        error = result.get("error", "failed")
+        if not isinstance(error, str) or re.fullmatch(r"[a-z0-9_]{1,80}", error) is None:
+            error = "failed"
         raise AcceptanceError(f"ui_driver_{error}")
     return result
+
+
+def _preflight_ui_driver_transport() -> None:
+    """Prove the stdin wrapper keeps exact exit 0/1 and one envelope at EOF."""
+
+    cases = (
+        ("transport-ok", _TRANSPORT_SUCCESS_SENTINEL, 0, "ok_true", None),
+        (
+            "transport-catch",
+            _TRANSPORT_CATCH_SENTINEL,
+            1,
+            "ok_false",
+            _TRANSPORT_SENTINEL_ERROR,
+        ),
+    )
+    for command, script, expected_exit, expected_envelope, expected_error in cases:
+        try:
+            completed = _run_ui_driver_process(script, command, {}, timeout=45)
+        except subprocess.TimeoutExpired as error:
+            _emit_ui_driver_diagnostic(command, "timeout", None, "unavailable")
+            raise AcceptanceError("ui_driver_transport_preflight_failed") from error
+        except (OSError, subprocess.SubprocessError) as error:
+            _emit_ui_driver_diagnostic(command, "launch", None, "unavailable")
+            raise AcceptanceError("ui_driver_transport_preflight_failed") from error
+        result = parse_driver_result(completed.stdout)
+        envelope = _ui_driver_envelope_classification(completed.stdout)
+        expected_ok = expected_exit == 0
+        if (
+            completed.returncode != expected_exit
+            or envelope != expected_envelope
+            or result is None
+            or result.get("ok") is not expected_ok
+            or (expected_error is not None and result.get("error") != expected_error)
+        ):
+            _emit_ui_driver_diagnostic(command, "preflight", completed.returncode, envelope)
+            raise AcceptanceError("ui_driver_transport_preflight_failed")
+    print(
+        "[windows-ui-driver] transport_preflight=passed "
+        "success=exit:0,envelope:ok_true catch=exit:1,envelope:ok_false",
+        flush=True,
+    )
 
 
 def _driver_int(result: Mapping[str, Any], name: str, *, minimum: int | None = None) -> int:
@@ -2270,6 +2394,10 @@ def window_trial(
     result: dict[str, Any] = {}
     proof: Path | None = None
     try:
+        # Data-free stdin/status/envelope transport sentinel before the real
+        # stock OCR preflight, any root, app launch, or input.
+        if driver is None:
+            _preflight_ui_driver_transport()
         # Explicit stock OCR preflight before creating a root or launching.
         call("preflight-ocr", {}, timeout=45)
         review_dir = prepare_trial_review_dir(runner_temp)
