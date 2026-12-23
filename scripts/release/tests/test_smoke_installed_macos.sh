@@ -293,7 +293,7 @@ grep -qx "CFFIXED_USER_HOME=$manual_root/home" "$manual_root/home/launch-env.txt
   fail "the manual lane did not confine CFFIXED_USER_HOME"
 grep -qx "RUNNER_TEMP=$local_temp" "$manual_root/home/launch-env.txt" ||
   fail "the manual lane did not pin RUNNER_TEMP to the canonical parent"
-grep -qx "PATH=$manual_root/stub-bin" "$manual_root/home/launch-env.txt" ||
+grep -qx "PATH=$manual_root/home/stub-bin" "$manual_root/home/launch-env.txt" ||
   fail "the manual lane did not restrict PATH to the discovery stubs"
 if grep -qE '^(ALLOTO_TEST_ENDPOINT_PORT|CLAUDE_CONFIG_DIR|CODEX_HOME|GITHUB_ACTIONS|RUNNER_ARCH)=' \
   "$manual_root/home/launch-env.txt"; then
@@ -309,7 +309,7 @@ grep -q 'model = "gpt-5"' "$manual_root/home/.codex/config.toml" ||
   fail "the seeded Codex TOML lost its unrelated model"
 grep -q '^\[model_providers.keep\]$' "$manual_root/home/.codex/config.toml" ||
   fail "the seeded Codex TOML lost its unrelated provider table"
-[ -x "$manual_root/stub-bin/claude" ] && [ -x "$manual_root/stub-bin/codex" ] ||
+[ -x "$manual_root/home/stub-bin/claude" ] && [ -x "$manual_root/home/stub-bin/codex" ] ||
   fail "the manual lane did not seed both discovery stubs"
 
 # 7. End-to-end fixture run with fake mount/copy/capture tools. No DMG, app,

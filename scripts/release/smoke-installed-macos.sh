@@ -1032,7 +1032,8 @@ print(len(requests) if isinstance(requests, list) else 0)
 
 # Synthetic HOME only: one private Claude Code settings file with unrelated
 # keys, a private Alloto state root, and a stub `claude` command so discovery
-# has install evidence without touching the runner's real home.
+# has install evidence without touching the runner's real home. The stub must be
+# inside HOME: the app ignores PATH folders outside HOME and the system prefixes.
 seed_claude_fixture() {
   local home=$1 stub_bin=$2 originals=$3 settings="$1/.claude/settings.json"
   mkdir -p "$home/.claude" "$stub_bin" || return 1
@@ -1443,7 +1444,7 @@ require_owned_private_layout() {
   canonical_root=$(canonical_dir "$root") || return 1
   for directory in "$root" "$root/home" "$root/home/.claude" "$root/tmp" \
     "$root/app-state" "$root/app-state/config" "$root/app-state/cache" \
-    "$root/app-state/data" "$root/app-state/state" "$root/stub-bin"; do
+    "$root/app-state/data" "$root/app-state/state" "$root/home/stub-bin"; do
     [ ! -L "$directory" ] ||
       { echo "FAIL: the owned layout must not contain a symlink: $directory" >&2; return 1; }
     case "$(canonical_dir "$directory")" in
@@ -1475,7 +1476,7 @@ run_window_setup() {
   local repo_root=$1 root=$2 installed_path=$3 installed_digest=$4
   local packaged_digest=$5 mounted_digest=$6 dmg=$7 dmg_bytes=$8 dmg_digest=$9
   local screenshot_path=${10} summary=${11} runner_temp=${12}
-  local home_root="$root/home" tmp_root="$root/tmp" stub_root="$root/stub-bin"
+  local home_root="$root/home" tmp_root="$root/tmp" stub_root="$root/home/stub-bin"
   local state_root="$root/app-state" settings="$root/home/.claude/settings.json"
   local originals="$root/original-settings.json" fixture_config="$root/loopback-fixture.json"
   local evidence="$root/loopback-evidence.json"
@@ -1672,7 +1673,7 @@ require_manual_window_marker() {
 # and auth file, and two executable discovery stubs. The original bytes are
 # copied next to the root for the exact-restore check; no real file is read.
 seed_local_fixture() {
-  local root=$1 home="$1/home" originals="$1/originals" stub="$1/stub-bin"
+  local root=$1 home="$1/home" originals="$1/originals" stub="$1/home/stub-bin"
   local app_support="$home/Library/Application Support"
   mkdir -p "$home/.claude" "$home/.codex" "$app_support" "$root/tmp" \
     "$root/app-state/config" "$root/app-state/cache" "$root/app-state/data" \
@@ -1932,7 +1933,7 @@ run_local_window_setup() {
   [ ! -L "$root" ] || fail "the synthetic root must not be a symlink"
   trap cleanup EXIT INT TERM HUP
   home="$root/home"
-  stub="$root/stub-bin"
+  stub="$root/home/stub-bin"
   originals="$root/originals"
   evidence="$root/loopback-evidence.json"
   out_log="$root/app.out.log"
