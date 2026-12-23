@@ -1028,11 +1028,8 @@ impl Copy {
     }
 
     /// Above the restart button in the sidebar.
-    pub fn update_ready(self, version: &str) -> String {
-        match self.language {
-            Language::Chinese => format!("新版本 {version} 已下载好"),
-            Language::English => format!("Version {version} is ready"),
-        }
+    pub fn update_ready(self) -> &'static str {
+        self.text("新版本已就绪", "A new version is ready")
     }
 
     /// The installed version never changes when a step fails.
@@ -1074,7 +1071,7 @@ impl Copy {
                 self.update_downloading(version, *progress)
             }
             UpdateState::Staged(version) => match self.language {
-                Language::Chinese => format!("新版本 {version} 已下载好，重启后生效。"),
+                Language::Chinese => format!("新版本 {version} 已就绪，重启后生效。"),
                 Language::English => {
                     format!("Version {version} is ready and applies after a restart.")
                 }

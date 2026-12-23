@@ -1040,7 +1040,7 @@ impl AllotoApp {
     fn update_card(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = &self.session.state.settings.update;
         let text = match state {
-            UpdateState::Staged(version) => look.copy.update_ready(version),
+            UpdateState::Staged(_) => look.copy.update_ready().to_owned(),
             UpdateState::Restarting | UpdateState::RestartRequested => self.session.update_text(),
             _ => return None,
         };
