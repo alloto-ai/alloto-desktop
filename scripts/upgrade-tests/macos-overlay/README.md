@@ -18,6 +18,11 @@ leg seeded byte-for-byte from the old-GUI baseline before any new-version launch
 there. The historical missing-state pair in the original matrix is kept as a
 separate mode.
 
+The preferences plan names the Settings labels and positions of builds from
+before the redesigned window. Update `preferences-plan.json` before running the
+persistence mode with a newer build; until then it stops at the first missing
+label and proves nothing.
+
 This is **not** a release, updater, or automatic-rollback harness. It does not
 install into `/Applications`, use real credentials or client configs, or target
 a production update source or gateway. Both sandbox profiles deny direct file

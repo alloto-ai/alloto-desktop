@@ -128,13 +128,18 @@ RETENTION_VALUES = {
     "target_scope": "native",
 }
 SEED_KEYS = tuple(RETENTION_VALUES)
-# The ordinary first screen at both the old (#72) and the reviewed new build.
-# Exact whole-entry OCR text only; Chinese and English labels are disjoint.
-CHINESE_TITLE = "连接你的 Alloto 账号"
-ENGLISH_TITLE = "Connect your Alloto account"
-CHINESE_MARKERS = (CHINESE_TITLE, "继续", "获取密钥", "连接", "客户端")
-ENGLISH_MARKERS = (
-    ENGLISH_TITLE, "Continue", "Get API key", "Connect", "Clients",
+# The ordinary first screen, today and in builds from before the redesign: an
+# upgrade trial shows both. Exact whole-entry OCR text only; Chinese and English
+# labels are disjoint.
+CHINESE_TITLE = "连接 Alloto"
+ENGLISH_TITLE = "Connect Alloto"
+CHINESE_TITLES = (CHINESE_TITLE, "连接你的 Alloto 账号")
+ENGLISH_TITLES = (ENGLISH_TITLE, "Connect your Alloto account")
+CHINESE_MARKERS = CHINESE_TITLES + (
+    "继续", "去新建", "粘贴", "获取密钥", "连接", "客户端",
+)
+ENGLISH_MARKERS = ENGLISH_TITLES + (
+    "Continue", "Create one", "Paste", "Get API key", "Connect", "Clients",
 )
 ROLES = {"bootstrap": "old-bootstrap", "apply": "new-apply", "fail": "restored-old"}
 OCR_HELPER = (
@@ -1174,26 +1179,12 @@ def ocr_language_witness(entries) -> dict:
         if isinstance(text, str) and text:
             observed.append(text)
             normalized.append(normalize_ocr_text(text))
-    localized = {
-        "title": normalize_ocr_text(CHINESE_TITLE),
-        "continue": normalize_ocr_text("继续"),
-        "get": normalize_ocr_text("获取密钥"),
-        "nav": normalize_ocr_text("连接"),
-        "clients": normalize_ocr_text("客户端"),
-    }
-    english_text = normalize_ocr_text(ENGLISH_TITLE)
-    chinese = [text for text in (CHINESE_TITLE,) if localized["title"] in normalized]
-    for marker in CHINESE_MARKERS[1:]:
-        if normalize_ocr_text(marker) in normalized:
-            chinese.append(marker)
-    english = [ENGLISH_TITLE] if english_text in normalized else []
-    for marker in ENGLISH_MARKERS[1:]:
-        if normalize_ocr_text(marker) in normalized:
-            english.append(marker)
+    chinese = [text for text in CHINESE_MARKERS if normalize_ocr_text(text) in normalized]
+    english = [text for text in ENGLISH_MARKERS if normalize_ocr_text(text) in normalized]
     if english:
         verdict = "contradicted"
         reason = f"English action text was visible: {english[0]!r}"
-    elif localized["title"] in normalized or len(chinese) >= 2:
+    elif any(title in chinese for title in CHINESE_TITLES) or len(chinese) >= 2:
         verdict = "proven"
         reason = None
     elif not observed:

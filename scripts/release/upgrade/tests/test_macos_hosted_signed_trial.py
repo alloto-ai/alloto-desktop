@@ -683,14 +683,13 @@ class RetentionSeedTests(unittest.TestCase):
                     MODULE.parse_retention_seed(payload)
 
     def test_ocr_classification_is_exact_and_reports_missing_as_unproven(self):
-        entries = [
-            {"text": MODULE.CHINESE_TITLE},
-            {"text": "继续"},
-            {"text": "获取密钥"},
-        ]
-        witness = MODULE.ocr_language_witness(entries)
-        self.assertEqual(witness["verdict"], "proven")
-        self.assertIn(MODULE.CHINESE_TITLE, witness["chinese"])
+        # The windows before and after the redesign.
+        for title, action in zip(MODULE.CHINESE_TITLES, ("去新建", "获取密钥"), strict=True):
+            with self.subTest(title=title):
+                witness = MODULE.ocr_language_witness(
+                    [{"text": title}, {"text": "继续"}, {"text": action}])
+                self.assertEqual(witness["verdict"], "proven")
+                self.assertEqual(witness["chinese"], [title, "继续", action])
         english = MODULE.ocr_language_witness([{"text": MODULE.ENGLISH_TITLE},
                                                {"text": "Continue"}])
         self.assertEqual(english["verdict"], "contradicted")

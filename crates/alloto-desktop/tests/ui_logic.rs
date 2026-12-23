@@ -2746,17 +2746,20 @@ fn a_write_covers_only_what_is_still_to_be_done() {
     session.configure().expect("the first client is written");
     assert_eq!(
         stats.borrow().last_configure_targets,
-        [claude_target.clone()]
+        std::slice::from_ref(&claude_target)
     );
     assert!(session.all_written());
     assert!(!session.can_write(), "there is nothing left to write");
 
     session.toggle_client(codex);
-    assert_eq!(session.pending_targets(), [codex_target.clone()]);
+    assert_eq!(
+        session.pending_targets(),
+        std::slice::from_ref(&codex_target)
+    );
     session.configure().expect("the second client is written");
     assert_eq!(
         stats.borrow().last_configure_targets,
-        [codex_target.clone()]
+        std::slice::from_ref(&codex_target)
     );
     assert!(session.all_written());
 

@@ -837,13 +837,11 @@ root = sorted(roots)[-1]
 with open(os.path.join(root, "loopback-fixture.json"), encoding="utf-8") as stream:
     config = json.load(stream)
 screens = {
-    0: ["Paste", "Test key", "Connect", "Clients"],
-    1: ["Test key", "Paste", "Connect", "Clients"],
-    2: ["Clients"],  # Test key success has no OCR-visible text.
-    3: ["Select all", "Configure selected", "Claude Code", "Clients"],
-    4: ["Configure selected", "Select all", "Claude Code", "Clients"],
-    5: ["Undo", "Undo all", "Configuration results"],
-    6: ["Undo", "Undo all", "Configuration results"],
+    0: ["Paste", "Connect Alloto", "Create one"],
+    1: ["Continue", "Connect Alloto", "Paste"],
+    2: ["Set up", "Clients", "Claude Code", "Not set up"],
+    3: ["Undo", "Undo all", "Clients", "Claude Code"],
+    4: ["Undo", "Undo all", "Clients", "Claude Code"],
 }
 if script.endswith("macos-ocr-text.swift"):
     if state == 2:
@@ -854,7 +852,7 @@ if script.endswith("macos-ocr-text.swift"):
     entries = [
         {"text": text, "confidence": 1.0, "x": 20, "y": 20 + index * 30,
          "width": 160, "height": 20}
-        for index, text in enumerate(screens[min(state, 6)])
+        for index, text in enumerate(screens[min(state, 4)])
     ]
     print(json.dumps(entries))
     sys.exit(0)
@@ -883,7 +881,7 @@ if state == 1:
     with urllib.request.urlopen(request, timeout=5) as response:
         if response.status != 200:
             sys.exit("the fixture request was not accepted")
-elif state == 4:
+elif state == 2:
     with open(originals, "rb") as stream:
         original = stream.read()
     payload = {
@@ -916,7 +914,7 @@ elif state == 4:
         with open(path, "wb") as stream:
             stream.write(original)
         os.chmod(path, 0o400)
-elif state == 5:
+elif state == 3:
     shutil.copyfile(originals, settings)
     os.chmod(settings, 0o600)
 with open(state_path, "w", encoding="utf-8") as stream:
@@ -1012,8 +1010,8 @@ with open(os.path.join(sorted(roots)[-1], "loopback-fixture.json"), encoding="ut
 [ -n "$fixture_key" ] || fail "the fixture did not publish a synthetic key"
 [ "$(cat "$work/pasteboard")" = "$fixture_key" ] ||
   fail "the fixture key was not placed on the pasteboard through the fake pbcopy"
-[ "$(cat "$work/window-state")" = "6" ] ||
-  fail "the fake window state machine did not receive exactly six clicks"
+[ "$(cat "$work/window-state")" = "4" ] ||
+  fail "the fake window state machine did not receive exactly four clicks"
 if grep -qF -- "$fixture_key" "$work/window-setup.log" "$work/window-setup.md"; then
   fail "the synthetic fixture key was printed"
 fi
