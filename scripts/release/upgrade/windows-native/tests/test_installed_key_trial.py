@@ -7,6 +7,7 @@ no Windows API, installer, credential, preference directory, or process runs.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -696,6 +698,42 @@ class BackendAdapterTests(unittest.TestCase):
         self.assertIn("foreign_rules_untouched", script)
         self.assertIn(runner.EGRESS_RULE_DESCRIPTION, script)
 
+    def test_firewall_provider_query_failure_never_verifies_absent(self) -> None:
+        backend = runner.InstalledKeyBackend()
+        program = r"C:\Users\trial\AppData\Local\Alloto\alloto-desktop.exe"
+        rule_name = "alloto-installed-key-startup-1-1"
+        failed = runner.subprocess.CompletedProcess(
+            args=[],
+            returncode=1,
+            stdout=json.dumps({
+                "rule_name": rule_name,
+                "program": program,
+                "owned_found": 0,
+                "removed": False,
+                "verified_absent": True,
+                "foreign_rules_untouched": 0,
+            }),
+            stderr="firewall provider query failed",
+        )
+        with (
+            mock.patch.object(runner.shutil, "which", return_value="pwsh"),
+            mock.patch.object(runner.subprocess, "run", return_value=failed) as run,
+        ):
+            with self.assertRaisesRegex(runner.TrialRefused, "firewall provider query failed"):
+                backend.remove_egress_block(rule_name, program)
+            run.return_value = runner.subprocess.CompletedProcess([], 0, failed.stdout, "")
+            self.assertTrue(backend.remove_egress_block(rule_name, program)["verified_absent"])
+        script = run.call_args.args[0][-1]
+        # Check the emitted provider command as well as the subprocess error boundary.
+        self.assertNotIn("SilentlyContinue", script)
+        self.assertIn("Get-NetFirewallRule -ErrorAction Stop | Where-Object", script)
+        self.assertIn("[string]::Equals([string]$_.DisplayName, $rule,", script)
+        self.assertIn("Get-NetFirewallApplicationFilter -ErrorAction Stop", script)
+        remove = script.index("$before | Remove-NetFirewallRule")
+        self.assertLess(script.index("$all = @(& $findNamedRules)"), remove)
+        self.assertGreater(script.index("$remaining = @(& $findNamedRules)"), remove)
+        self.assertIn("verified_absent = ($remaining.Count -eq 0)", script)
+
     def test_remove_egress_block_reports_foreign_same_name_rule_without_touching(self) -> None:
         backend = runner.InstalledKeyBackend()
         program = r"C:\Users\trial\AppData\Local\Alloto\alloto-desktop.exe"
@@ -715,34 +753,87 @@ class BackendAdapterTests(unittest.TestCase):
 
 
 class CaptureIntegrityTests(unittest.TestCase):
-    def test_capture_requires_exact_hwnd_foreground_and_no_covering_window(self) -> None:
-        self.assertIsNone(runner.capture_integrity_reason(7001, [7001] * 25, 7001))
-        self.assertEqual(
-            runner.capture_integrity_reason(7002, [7001] * 25, 7001),
-            "window_not_foreground",
-        )
-        self.assertEqual(
-            runner.capture_integrity_reason(7001, [7001, 7002], 7001),
-            "window_occluded",
-        )
-        self.assertEqual(runner.capture_integrity_reason(7001, [], 7001), "window_occluded")
+    def _capture(
+        self, *, before=7001, after=7001, foreground=7001,
+        overlay_rect=(27, 47, 30, 50), next_hwnd=7001,
+    ) -> tuple[dict, bool]:
+        hwnd, pid, title = 7001, 4001, contract.ORDINARY_WINDOW_TITLE
 
-    def test_capture_source_checks_foreground_and_cover_before_and_after_bitblt(self) -> None:
-        import inspect
+        def put(ref, **fields):
+            for name, value in fields.items():
+                setattr(ref._obj, name, value)
+            return 1
 
-        source = inspect.getsource(runner.InstalledKeyBackend.capture_client_pixels)
-        for required in (
-            "GetForegroundWindow",
-            "WindowFromPoint",
-            "GetAncestor",
-            "capture_integrity_reason",
-            '"foreground": True',
-            '"covered": False',
+        pixels = ctypes.create_string_buffer(100 * 100 * 4)
+        gdi32 = mock.Mock()
+        gdi32.BitBlt.return_value = True
+        gdi32.GdiFlush.return_value = True
+        gdi32.CreateDIBSection.side_effect = lambda *args: put(
+            args[3], value=ctypes.addressof(pixels)
+        )
+        user32 = mock.Mock()
+        user32.GetWindowThreadProcessId.side_effect = lambda _hwnd, out: put(out, value=pid)
+        user32.GetWindowTextLengthW.return_value = len(title)
+        user32.GetWindowTextW.side_effect = lambda _hwnd, buf, _size: setattr(buf, "value", title)
+        user32.IsWindow.return_value = True
+        user32.IsWindowVisible.return_value = True
+        user32.IsIconic.return_value = False
+        user32.GetClientRect.side_effect = lambda _hwnd, out: put(out, right=100, bottom=100)
+        user32.ClientToScreen.side_effect = lambda _hwnd, out: put(out, x=20, y=40)
+        user32.GetDpiForWindow.return_value = 96
+        user32.GetSystemMetrics.side_effect = {76: 0, 77: 0, 78: 1920, 79: 1080}.__getitem__
+        user32.GetForegroundWindow.return_value = foreground
+        # The old sample grid never hit this 3x3 overlay.
+        user32.WindowFromPoint.return_value = hwnd
+        user32.GetAncestor.return_value = hwnd
+        user32.GetTopWindow.side_effect = lambda _: after if gdi32.BitBlt.called else before
+        user32.GetWindow.return_value = next_hwnd
+
+        def get_window_rect(_hwnd, out):
+            if overlay_rect is None:
+                return 0
+            left, top, right, bottom = overlay_rect
+            return put(out, left=left, top=top, right=right, bottom=bottom)
+
+        user32.GetWindowRect.side_effect = get_window_rect
+        backend = runner.InstalledKeyBackend()
+        with (
+            mock.patch.object(runner, "os", SimpleNamespace(name="nt")),
+            mock.patch.object(ctypes, "WinDLL", side_effect=[user32, gdi32], create=True),
         ):
-            self.assertIn(required, source)
-        bitblt = source.index("gdi32.BitBlt(")
-        self.assertLess(source.index("surface_reason()"), bitblt)
-        self.assertGreater(source.rindex("surface_reason()"), bitblt)
+            captured = backend.capture_client_pixels(pid, hwnd, title)
+        return captured, gdi32.BitBlt.called
+
+    def test_small_topmost_overlay_blocks_capture_before_or_after_bitblt(self) -> None:
+        for before, after, blitted in [(7002, 7001, False), (7001, 7002, True)]:
+            with self.subTest(before=before, after=after):
+                record, called = self._capture(before=before, after=after)
+                self.assertEqual(record, {"captured": False, "reason": "window_occluded"})
+                self.assertEqual(called, blitted)
+
+    def test_window_touching_the_edge_does_not_cover_the_client(self) -> None:
+        record, _ = self._capture(before=7002, after=7002, overlay_rect=(5, 47, 20, 50))
+        self.assertTrue(record["captured"])
+        self.assertTrue(record["foreground"])
+        self.assertFalse(record["covered"])
+
+    def test_ambiguous_z_order_or_rectangle_rejects_capture(self) -> None:
+        for options in (
+            {"before": 0},
+            {"before": 7002, "next_hwnd": 7002, "overlay_rect": (1, 1, 2, 2)},
+            {"before": 7002, "overlay_rect": None},
+        ):
+            with self.subTest(options=options):
+                record, called = self._capture(**options)
+                self.assertFalse(record["captured"])
+                self.assertFalse(called)
+
+    def test_capture_requires_exact_foreground_hwnd(self) -> None:
+        for foreground in (None, 7002):
+            with self.subTest(foreground=foreground):
+                record, called = self._capture(foreground=foreground)
+                self.assertEqual(record, {"captured": False, "reason": "window_not_foreground"})
+                self.assertFalse(called)
 
 
 if __name__ == "__main__":

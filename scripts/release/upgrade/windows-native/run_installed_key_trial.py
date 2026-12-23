@@ -78,8 +78,20 @@ OPEN_EXISTING = 3
 FILE_ATTRIBUTE_NORMAL = 0x80
 FILE_SHARE_ALL = 0x1 | 0x2 | 0x4
 ERROR_SHARING_VIOLATION = 32
-GA_ROOT = 2
+GW_HWNDNEXT = 2
 EGRESS_RULE_DESCRIPTION = "alloto-installed-key-startup-owned"
+_EGRESS_RULE_SCRIPT_PREFIX = r'''
+$ErrorActionPreference = "Stop"
+$rule = $env:ALLOTO_EGRESS_RULE
+$program = $env:ALLOTO_EGRESS_PROGRAM
+if ([string]::IsNullOrWhiteSpace($rule) -or [string]::IsNullOrWhiteSpace($program)) { throw "missing rule input" }
+# A provider error must not look like a successful enumeration with no matching rules.
+$findNamedRules = {
+  Get-NetFirewallRule -ErrorAction Stop | Where-Object {
+    [string]::Equals([string]$_.DisplayName, $rule, [System.StringComparison]::OrdinalIgnoreCase)
+  }
+}
+'''
 
 
 class TrialRefused(RuntimeError):
@@ -110,17 +122,6 @@ def _unproven_witness(reason: str, pid: Any = None, hwnd: Any = None) -> dict[st
         "value_pattern": "unclassified",
         "metrics": {},
     }
-
-
-def capture_integrity_reason(
-    foreground_hwnd: int, covering_roots: list[int], hwnd: int
-) -> str | None:
-    """Reject a capture unless the exact HWND is foreground and uncovered."""
-    if foreground_hwnd != hwnd:
-        return "window_not_foreground"
-    if not covering_roots or any(root != hwnd for root in covering_roots):
-        return "window_occluded"
-    return None
 
 
 class InstalledKeyBackend(overlay_runner.WindowsOverlayBackend):
@@ -326,15 +327,11 @@ class InstalledKeyBackend(overlay_runner.WindowsOverlayBackend):
         raise TrialRefused(f"{label} produced no typed result")
 
     def add_egress_block(self, program: str, rule_name: str) -> dict[str, Any]:
-        script = r'''
-$ErrorActionPreference = "Stop"
-$rule = $env:ALLOTO_EGRESS_RULE
-$program = $env:ALLOTO_EGRESS_PROGRAM
-if ([string]::IsNullOrWhiteSpace($rule) -or [string]::IsNullOrWhiteSpace($program)) { throw "missing rule input" }
-$existing = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)
+        script = _EGRESS_RULE_SCRIPT_PREFIX + r'''
+$existing = @(& $findNamedRules)
 if ($existing.Count -ne 0) { throw "rule already exists" }
 New-NetFirewallRule -DisplayName $rule -Direction Outbound -Program $program -Action Block -Profile Any -Enabled True -Description "alloto-installed-key-startup-owned" -ErrorAction Stop | Out-Null
-$rules = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction Stop)
+$rules = @(& $findNamedRules)
 $filters = @($rules | Get-NetFirewallApplicationFilter -ErrorAction Stop)
 $result = [ordered]@{
   rule_name = [string]$rule
@@ -375,34 +372,29 @@ $result | ConvertTo-Json -Compress
         }
 
     def remove_egress_block(self, rule_name: str, program: str) -> dict[str, Any]:
-        script = r'''
-$ErrorActionPreference = "Stop"
-$rule = $env:ALLOTO_EGRESS_RULE
-$program = $env:ALLOTO_EGRESS_PROGRAM
-if ([string]::IsNullOrWhiteSpace($rule) -or [string]::IsNullOrWhiteSpace($program)) { throw "missing rule input" }
+        script = _EGRESS_RULE_SCRIPT_PREFIX + r'''
 $owned = {
   param($candidates)
   $matched = @()
   foreach ($candidate in $candidates) {
-    $filters = @($candidate | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue)
+    $filters = @($candidate | Get-NetFirewallApplicationFilter -ErrorAction Stop)
     $candidateProgram = if ($filters.Count -eq 1) { [string]$filters[0].Program } else { "" }
-    if ([string]$candidate.Direction -eq "Outbound" -and [string]$candidate.Action -eq "Block" -and [string]$candidate.Description -eq "alloto-installed-key-startup-owned" -and $candidateProgram -ne "" -and $candidateProgram.ToLowerInvariant() -eq $program.ToLowerInvariant()) {
+    if ([string]$candidate.Direction -eq "Outbound" -and [string]$candidate.Action -eq "Block" -and [string]$candidate.Description -ceq "alloto-installed-key-startup-owned" -and [string]::Equals($candidateProgram, $program, [System.StringComparison]::OrdinalIgnoreCase)) {
       $matched += $candidate
     }
   }
   return $matched
 }
-$all = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)
+$all = @(& $findNamedRules)
 $before = @(& $owned $all)
 if ($before.Count -ne 0) { $before | Remove-NetFirewallRule -ErrorAction Stop }
-$remaining = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)
-$after = @(& $owned $remaining)
+$remaining = @(& $findNamedRules)
 $result = [ordered]@{
   rule_name = [string]$rule
   program = [string]$program
   owned_found = $before.Count
-  removed = ($before.Count -gt 0 -and $after.Count -eq 0)
-  verified_absent = ($after.Count -eq 0)
+  removed = ($before.Count -gt 0 -and $remaining.Count -eq 0)
+  verified_absent = ($remaining.Count -eq 0)
   foreign_rules_untouched = ($all.Count - $before.Count)
 }
 $result | ConvertTo-Json -Compress
@@ -417,7 +409,7 @@ $result | ConvertTo-Json -Compress
             or os.path.normcase(str(parsed.get("program", "")))
             != os.path.normcase(program)
             or parsed.get("verified_absent") is not True
-            or parsed.get("foreign_rules_untouched", 0) != 0
+            or parsed.get("foreign_rules_untouched") != 0
         ):
             raise TrialRefused(f"egress block removal could not be verified: {parsed!r}")
         return {
@@ -491,11 +483,14 @@ $result | ConvertTo-Json -Compress
         user32.ReleaseDC.restype = ctypes.c_int
         user32.GetSystemMetrics.argtypes = [ctypes.c_int]
         user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.GetForegroundWindow.argtypes = []
         user32.GetForegroundWindow.restype = wintypes.HWND
-        user32.WindowFromPoint.argtypes = [POINT]
-        user32.WindowFromPoint.restype = wintypes.HWND
-        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetTopWindow.argtypes = [wintypes.HWND]
+        user32.GetTopWindow.restype = wintypes.HWND
+        user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetWindow.restype = wintypes.HWND
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
         if hasattr(user32, "GetDpiForWindow"):
             user32.GetDpiForWindow.argtypes = [wintypes.HWND]
             user32.GetDpiForWindow.restype = wintypes.UINT
@@ -524,6 +519,8 @@ $result | ConvertTo-Json -Compress
             wintypes.DWORD,
         ]
         gdi32.BitBlt.restype = wintypes.BOOL
+        gdi32.GdiFlush.argtypes = []
+        gdi32.GdiFlush.restype = wintypes.BOOL
         gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
         gdi32.DeleteObject.restype = wintypes.BOOL
         gdi32.DeleteDC.argtypes = [wintypes.HDC]
@@ -546,19 +543,20 @@ $result | ConvertTo-Json -Compress
             if buffer.value != title:
                 raise TrialRefused("window title mismatch")
 
+        def client_geometry() -> tuple[int, int, int, int]:
+            client = RECT()
+            if not user32.GetClientRect(hwnd, ctypes.byref(client)):
+                raise TrialRefused("GetClientRect failed")
+            origin = POINT(0, 0)
+            if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+                raise TrialRefused("ClientToScreen failed")
+            return origin.x, origin.y, client.right - client.left, client.bottom - client.top
+
         assert_live()
-        client = RECT()
-        if not user32.GetClientRect(hwnd, ctypes.byref(client)):
-            raise TrialRefused("GetClientRect failed")
-        client_width = int(client.right - client.left)
-        client_height = int(client.bottom - client.top)
+        geometry = client_geometry()
+        client_left, client_top, client_width, client_height = geometry
         if client_width <= 0 or client_height <= 0:
             raise TrialRefused("client rect is empty")
-        origin = POINT(0, 0)
-        if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
-            raise TrialRefused("ClientToScreen failed")
-        client_left = int(origin.x)
-        client_top = int(origin.y)
         if hasattr(user32, "GetDpiForWindow"):
             dpi = int(user32.GetDpiForWindow(hwnd))
         else:  # pre-1607 fallback; the hosted image is 100% and has the API
@@ -581,20 +579,38 @@ $result | ConvertTo-Json -Compress
         height = bottom - top
 
         def surface_reason() -> str | None:
-            foreground_hwnd = int(user32.GetForegroundWindow() or 0)
-            covering_roots: list[int] = []
-            for index_x in range(5):
-                sample_x = left + (width - 1) * index_x // 4
-                for index_y in range(5):
-                    sample_y = top + (height - 1) * index_y // 4
-                    hit = int(user32.WindowFromPoint(POINT(sample_x, sample_y)) or 0)
-                    root = int(user32.GetAncestor(hit, GA_ROOT) or 0) if hit else 0
-                    covering_roots.append(root)
-            return capture_integrity_reason(foreground_hwnd, covering_roots, hwnd)
-
-        reason = surface_reason()
-        if reason is not None:
-            return {"captured": False, "reason": reason}
+            assert_live()
+            if user32.GetForegroundWindow() != hwnd:
+                return "window_not_foreground"
+            if client_geometry() != geometry:
+                return "window_client_geometry_changed"
+            # Walk the top-level z-order; a missing target is not proof of clearance.
+            first = candidate = user32.GetTopWindow(None)
+            seen: set[int] = set()
+            bounds = RECT()
+            while candidate != hwnd:
+                if not candidate or candidate in seen or not user32.IsWindow(candidate):
+                    return "window_z_order_unproven"
+                seen.add(candidate)
+                if user32.IsWindowVisible(candidate) and not user32.IsIconic(candidate):
+                    if not user32.GetWindowRect(candidate, ctypes.byref(bounds)):
+                        return "window_bounds_unproven"
+                    if bounds.left > bounds.right or bounds.top > bounds.bottom:
+                        return "window_bounds_unproven"
+                    # Count any intersection, including invisible borders or layered windows.
+                    if (
+                        max(left, bounds.left) < min(right, bounds.right)
+                        and max(top, bounds.top) < min(bottom, bounds.bottom)
+                    ):
+                        return "window_occluded"
+                if not user32.IsWindow(candidate):
+                    return "window_z_order_unproven"
+                candidate = user32.GetWindow(candidate, GW_HWNDNEXT)
+            if user32.GetTopWindow(None) != first:
+                return "window_z_order_unproven"
+            if user32.GetForegroundWindow() != hwnd:
+                return "window_not_foreground"
+            return None
 
         screen_dc = user32.GetDC(None)
         if not screen_dc:
@@ -620,10 +636,19 @@ $result | ConvertTo-Json -Compress
             if not bitmap or bitmap == wintypes.HANDLE(-1).value or not bits.value:
                 raise TrialRefused("CreateDIBSection failed")
             old_object = gdi32.SelectObject(mem_dc, bitmap)
+            reason = surface_reason()
+            if reason is not None:
+                return {"captured": False, "reason": reason}
             if not gdi32.BitBlt(
                 mem_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY
             ):
                 raise TrialRefused("BitBlt failed")
+            # Complete any batched draw before checking the surface again or reading pixels.
+            if not gdi32.GdiFlush():
+                raise TrialRefused("GdiFlush failed")
+            reason = surface_reason()
+            if reason is not None:
+                return {"captured": False, "reason": reason}
             bgra = ctypes.string_at(bits, width * height * 4)
         finally:
             if old_object:
@@ -632,10 +657,6 @@ $result | ConvertTo-Json -Compress
                 gdi32.DeleteObject(bitmap)
             gdi32.DeleteDC(mem_dc)
             user32.ReleaseDC(None, screen_dc)
-        assert_live()
-        reason = surface_reason()
-        if reason is not None:
-            return {"captured": False, "reason": reason}
         return {
             "captured": True,
             "width": width,
