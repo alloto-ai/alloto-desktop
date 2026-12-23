@@ -3274,6 +3274,11 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
         !key.iter()
             .any(|line| line.contains("Alloto 会验证这份 Key"))
     );
+    assert!(
+        !key.iter()
+            .any(|line| line.contains("配置写入和撤销还没有接通")),
+        "setup writes are reachable in the regular launch; the Key guidance must not deny them"
+    );
     assert!(session.masked_key().is_none());
     assert!(session.configure().is_none());
     assert!(session.state.results.is_none());
@@ -3283,7 +3288,7 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert!(
         clients
             .iter()
-            .any(|line| line.contains("这个版本还没有接通配置写入"))
+            .any(|line| line.as_str() == session.copy().configure_unavailable_guidance())
     );
     assert!(
         clients
@@ -3296,7 +3301,7 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert!(
         results
             .iter()
-            .any(|line| line.contains("这个版本还没有接通配置写入"))
+            .any(|line| line.as_str() == session.copy().configure_unavailable_guidance())
     );
 
     session.set_screen(Screen::Settings);
@@ -4095,6 +4100,94 @@ fn key_entry_starts_without_store_access_and_never_snapshots_plaintext() {
         session.key_for_copy().is_none(),
         "a credential-store key must never be copyable from Steps"
     );
+}
+
+#[test]
+fn ordinary_key_continue_is_actionable_only_with_a_key_and_advances_after_verification() {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = key_entry_session(api.clone());
+    assert!(
+        !session.key_entry_can_continue(),
+        "an empty Key is not actionable"
+    );
+    assert!(!session.key_entry_current_verified());
+    assert!(!session.advance_from_verified_key());
+    assert_eq!(session.state.screen, Screen::Key);
+
+    session
+        .paste_key_text("continue-draft")
+        .expect("single-line draft");
+    assert!(session.key_entry_can_continue());
+    assert!(!session.key_entry_current_verified());
+
+    let job = session.begin_key_test().expect("Test starts");
+    assert!(
+        !session.key_entry_can_continue(),
+        "an in-flight test is not actionable"
+    );
+    assert!(
+        session.begin_key_test().is_none(),
+        "a duplicate click starts nothing"
+    );
+    assert!(session.apply_key_test(job.execute()));
+    assert!(session.key_entry_current_verified());
+    assert!(session.key_entry_can_continue());
+    assert_eq!(session.state.screen, Screen::Key);
+
+    assert!(session.advance_from_verified_key());
+    assert_eq!(session.state.screen, Screen::Clients);
+
+    // Returning to Connection keeps the verified current Key: Continue
+    // advances again without another probe.
+    session.set_screen(Screen::Key);
+    assert!(session.key_entry_current_verified());
+    assert!(session.advance_from_verified_key());
+    assert_eq!(session.state.screen, Screen::Clients);
+
+    // Editing the Key withdraws the verified state before another Continue.
+    session.set_screen(Screen::Key);
+    session
+        .paste_key_text("replacement-draft")
+        .expect("replacement draft");
+    assert!(!session.key_entry_current_verified());
+    assert!(!session.advance_from_verified_key());
+    assert_eq!(session.state.screen, Screen::Key);
+    assert!(session.key_entry_can_continue());
+    let snapshot = session.text_snapshot();
+    for plaintext in ["continue-draft", "replacement-draft"] {
+        assert!(!snapshot.iter().any(|line| line.contains(plaintext)));
+    }
+    assert!(api.calls().is_empty(), "validation never touches the store");
+}
+
+#[test]
+fn ordinary_key_continue_discards_a_late_result_after_an_edit_during_pending() {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = key_entry_session(api.clone());
+    session.paste_key_text("first-draft").expect("first draft");
+    let job = session.begin_key_test().expect("Test starts");
+
+    session
+        .paste_key_text("edited-during-pending")
+        .expect("edit while the test is pending");
+    assert!(!session.key_entry_is_validating());
+    assert!(!session.key_entry_current_verified());
+
+    assert!(
+        !session.apply_key_test(job.execute()),
+        "a late success for the replaced draft must be discarded"
+    );
+    assert!(!session.advance_from_verified_key());
+    assert_eq!(session.state.screen, Screen::Key);
+    assert_eq!(session.state.key_state, KeyState::Missing);
+    assert!(session.key_entry_has_draft());
+    assert!(session.key_entry_can_continue());
+    assert!(session.state.catalog.is_none());
+    let snapshot = session.text_snapshot();
+    for plaintext in ["first-draft", "edited-during-pending"] {
+        assert!(!snapshot.iter().any(|line| line.contains(plaintext)));
+    }
+    assert!(api.calls().is_empty(), "validation never touches the store");
 }
 
 #[test]

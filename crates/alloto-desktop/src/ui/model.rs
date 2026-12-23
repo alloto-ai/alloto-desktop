@@ -1014,6 +1014,33 @@ impl UiSession {
             .is_some_and(KeyEntry::can_start_test)
     }
 
+    /// Whether Continue may act on the ordinary Key screen: a non-empty,
+    /// actionable Key and no credential, validation, or sync request in flight.
+    pub fn key_entry_can_continue(&self) -> bool {
+        self.key_entry_can_test()
+    }
+
+    /// Whether the current Key already has a successful Test for its exact
+    /// revision, so Continue can advance without another model-list request.
+    pub fn key_entry_current_verified(&self) -> bool {
+        self.state.key_state == KeyState::Valid
+            && self
+                .key_entry
+                .as_ref()
+                .is_some_and(KeyEntry::current_is_validated)
+    }
+
+    /// Advance from Connection to Clients only for a verified current Key.
+    /// A stale, failed, or unverified Key stays on Connection.
+    pub fn advance_from_verified_key(&mut self) -> bool {
+        if self.state.screen != Screen::Key || !self.key_entry_current_verified() {
+            return false;
+        }
+        self.state.screen = Screen::Clients;
+        self.state.notice = None;
+        true
+    }
+
     pub fn key_entry_mask(&self) -> Option<&'static str> {
         self.key_entry.as_ref().and_then(KeyEntry::mask)
     }

@@ -118,9 +118,10 @@ pub fn configure_method(client: ClientId) -> ConfigureMethod {
 
 /// What the current [`CoreApi`] can actually do.
 ///
-/// The ordinary launch starts on a core whose credential and setup work is not
-/// wired yet. The view must disable those actions and explain why instead of
-/// painting a believable fake success. The preview core opts in explicitly.
+/// The ordinary launch reports the explicit Key lifecycle and, on a supported
+/// platform, the gated setup handoff. The view must disable any action the core
+/// does not advertise and explain why instead of painting a believable fake
+/// success. The preview core opts in explicitly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
     /// The preview may press Continue with its fixed demo token.
@@ -151,7 +152,7 @@ impl Capabilities {
         check_updates: true,
     };
 
-    /// The ordinary launch until the real setup core is plugged in.
+    /// A closed core with no credential, setup, sync, or update action.
     pub const UNWIRED: Self = Self {
         demo_token: false,
         configure: false,
@@ -161,9 +162,9 @@ impl Capabilities {
         check_updates: false,
     };
 
-    /// The ordinary launch today: the explicit Key lifecycle can run one
-    /// read-only model-list sync, while demo, writes, undo, update checks, and
-    /// automatic sync remain unavailable.
+    /// The ordinary launch when setup is unavailable: the explicit Key
+    /// lifecycle can run one read-only model-list sync, while demo, writes,
+    /// undo, update checks, and automatic sync remain unavailable.
     pub const ORDINARY: Self = Self {
         demo_token: false,
         configure: false,

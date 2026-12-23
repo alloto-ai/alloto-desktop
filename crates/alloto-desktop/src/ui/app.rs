@@ -398,6 +398,24 @@ impl AllotoApp {
     }
 
     fn start_key_test(&mut self, cx: &mut Context<Self>) {
+        self.start_key_test_job(cx, false);
+    }
+
+    /// Continue uses the same explicit Test when the current Key is not yet
+    /// verified. A verified Key advances immediately; a failed or stale result
+    /// stays on Connection.
+    fn start_key_continue(&mut self, cx: &mut Context<Self>) {
+        if self.session.state.screen != Screen::Key || !self.session.key_entry_can_continue() {
+            return;
+        }
+        if self.session.advance_from_verified_key() {
+            cx.notify();
+            return;
+        }
+        self.start_key_test_job(cx, true);
+    }
+
+    fn start_key_test_job(&mut self, cx: &mut Context<Self>, advance_on_success: bool) {
         let Some(job) = self.session.begin_key_test() else {
             return;
         };
@@ -405,7 +423,10 @@ impl AllotoApp {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.session.apply_key_test(outcome);
+                let accepted = this.session.apply_key_test(outcome);
+                if advance_on_success && accepted {
+                    let _ = this.session.advance_from_verified_key();
+                }
                 cx.notify();
             });
         })
@@ -1258,14 +1279,29 @@ impl AllotoApp {
                     ));
                 }
             }
-            // Model fetch is available through Test; configuration writes and
-            // undo are still deferred, so Continue remains visibly unavailable.
-            field = field.child(disabled_button(
-                "btn-continue-unavailable",
-                ButtonLabel::Continue.text(copy.language),
-                Some(assets::ICON_ARROW_RIGHT),
-                theme,
-            ));
+            // Continue runs the same explicit Test when the current Key is not
+            // verified yet; a verified current Key advances without another probe.
+            let can_continue = self.session.key_entry_can_continue();
+            if can_continue {
+                field = field.child(primary_button(
+                    "btn-continue-key".to_owned(),
+                    self.focus_for("btn-continue-key", cx),
+                    self.focus_probe("btn-continue-key"),
+                    ButtonLabel::Continue.text(copy.language),
+                    Some(assets::ICON_ARROW_RIGHT),
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_key_continue(cx);
+                    }),
+                ));
+            } else {
+                field = field.child(disabled_button(
+                    "btn-continue-key-disabled",
+                    ButtonLabel::Continue.text(copy.language),
+                    Some(assets::ICON_ARROW_RIGHT),
+                    theme,
+                ));
+            }
         } else if validating {
             field = field.child(loading_button(
                 ButtonLabel::Validating.text(copy.language),
