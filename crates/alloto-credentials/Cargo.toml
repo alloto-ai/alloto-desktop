@@ -15,10 +15,19 @@ description = "Alloto API key storage in macOS Keychain and a fixed current-user
 # library and tests do not need it, and skipping it on Windows/Linux keeps
 # `cargo clippy --all-targets` cross-platform.
 macos-test-helper = []
+# Nondefault fixture-only helper for the hosted Windows installed-key startup
+# trial. It is an example built from the harness checkout, never part of the
+# product package or default builds; it operates the real fixed product target
+# for one per-run synthetic key under the exact hosted lane guard.
+windows-installed-key-fixture = []
 
 [[example]]
 name = "keychain_probe"
 required-features = ["macos-test-helper"]
+
+[[example]]
+name = "windows_installed_key_fixture"
+required-features = ["windows-installed-key-fixture"]
 
 [dependencies]
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }

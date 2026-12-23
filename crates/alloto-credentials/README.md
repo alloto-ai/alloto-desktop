@@ -340,3 +340,18 @@ binaries on the matching host architecture and pass the helpers via
 `ALLOTO_CREDENTIAL_PROBE_BIN`, `ALLOTO_CREDENTIAL_PINNED_READER_BIN`, and
 `ALLOTO_CREDENTIAL_PINNED_WRITER_BIN`; the scripts then skip their builds. No
 key is printed: the helpers read only synthetic input and compare it.
+
+## Windows installed-key fixture helper (hosted trial only)
+
+The nondefault `windows-installed-key-fixture` feature builds the
+`windows_installed_key_fixture` example used only by the hosted
+`desktop-packaging-prototype` verification branch trial. Product builds never
+enable the feature and the example is never part of the installed package. It
+uses the real `CredentialStore::native()` fixed product target
+`ai.alloto.desktop/api-key` under an exact hosted-lane guard and an explicit
+`ALLOTO_INSTALLED_KEY_FIXTURE=1` opt-in, derives one synthetic key A from the
+run/attempt markers, and prints only typed outcomes: `preflight` requires the
+product target missing, `seed` requires missing before writing and verifies the
+read-back, `verify-a` matches only exactly A, and `delete-if-a` deletes only
+when the stored value is exactly A (any other value is left untouched). It
+never prints the key or stored bytes.
