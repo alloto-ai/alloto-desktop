@@ -2427,6 +2427,66 @@ class TrialDriverTests(unittest.TestCase):
                     )
             safe.assert_called_once_with(b"driver stderr", b"synthetic-clipboard-key")
 
+    def test_stdin_driver_script_requires_bounded_bomless_ascii_with_distinct_reasons(self) -> None:
+        script = "Write-Output 1\n"
+        self.assertEqual(
+            windows._read_driver_script(io.BytesIO(script.encode("ascii"))), script
+        )
+        exact = b"A" * windows.TRIAL_DRIVER_SCRIPT_LIMIT
+        self.assertEqual(
+            windows._read_driver_script(io.BytesIO(exact)),
+            "A" * windows.TRIAL_DRIVER_SCRIPT_LIMIT,
+        )
+        for raw, reason in (
+            (b"", "driver_script_empty"),
+            (b"A" * (windows.TRIAL_DRIVER_SCRIPT_LIMIT + 1), "driver_script_oversize"),
+            (b"\xef\xbb\xbf" + script.encode("ascii"), "driver_script_bom"),
+            (b"\xef\xbb\xbf", "driver_script_bom"),
+            ("non-ascii \u00e9".encode("utf-8"), "driver_script_non_ascii"),
+            (b"\xff", "driver_script_non_ascii"),
+        ):
+            with self.subTest(reason=reason, raw=raw[:16]):
+                with self.assertRaisesRegex(windows.AcceptanceError, f"^{reason}$"):
+                    windows._read_driver_script(io.BytesIO(raw))
+
+    def test_window_trial_cli_disambiguates_driver_script_failures_without_echo(self) -> None:
+        def run(argument: str, raw: bytes) -> tuple[int, str]:
+            stderr = io.StringIO()
+            stdin = SimpleNamespace(buffer=io.BytesIO(raw))
+            with (
+                mock.patch.object(sys, "stdin", stdin),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = windows.main(
+                    [
+                        "window-trial",
+                        "--runner-temp",
+                        "/nonexistent-runner-temp",
+                        "--alloto-binary",
+                        "/nonexistent/alloto-desktop.exe",
+                        "--driver-script",
+                        argument,
+                    ]
+                )
+            return code, stderr.getvalue()
+
+        self.assertEqual(
+            run("driver.ps1", b"Write-Output 1"),
+            (1, "::error::windows acceptance: driver_script_argument_invalid\n"),
+        )
+        for raw, reason in (
+            (b"", "driver_script_empty"),
+            (b"A" * (windows.TRIAL_DRIVER_SCRIPT_LIMIT + 1), "driver_script_oversize"),
+            (b"\xef\xbb\xbfWrite-Output 1", "driver_script_bom"),
+            (b"Write-Output \xc3\xa9", "driver_script_non_ascii"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    run("-", raw),
+                    (1, f"::error::windows acceptance: {reason}\n"),
+                )
+
 
 class _TrialScriptedCall:
     def __init__(self, responses: list[dict[str, object]]) -> None:
@@ -3217,6 +3277,32 @@ class WindowsUiTrialWorkflowTests(unittest.TestCase):
             self.job,
         )
         self.assertIn("Set-DisplayResolution -Width 1920 -Height 1080 -Force", self.job)
+
+    def test_trial_driver_pipeline_pins_bomless_utf8_and_preflights_stdin(self) -> None:
+        step = _workflow_step(
+            self.job,
+            "Drive the ordinary window through Paste, Continue, Configure selected, and Undo",
+        )
+        for needle in (
+            "$driverEncoding = [System.Text.UTF8Encoding]::new($false, $true)",
+            "[Console]::InputEncoding = $driverEncoding",
+            "$OutputEncoding = $driverEncoding",
+        ):
+            self.assertIn(needle, step)
+        sentinel = step.index("$probe = 'A' * $driver.Length")
+        pipe = step.index(
+            "$driver | python -B scripts/client-verification/windows_official_clients.py window-trial"
+        )
+        self.assertLess(step.index("[Console]::InputEncoding = $driverEncoding"), sentinel)
+        self.assertLess(step.index("$OutputEncoding = $driverEncoding"), sentinel)
+        self.assertLess(sentinel, pipe)
+        probe = step[sentinel:pipe]
+        self.assertIn("sys.stdin.buffer.read()", probe)
+        self.assertIn("data.startswith(b'A' * n)", probe)
+        self.assertIn("driver stdin encoding preflight failed", probe)
+        self.assertNotIn("ALLOTO_UI", probe)
+        self.assertNotIn("CLIPBOARD", probe)
+        self.assertNotIn("Set-Content", probe)
 
     def test_trial_upload_is_exactly_the_allowlist_and_protected_paths_are_guarded(self) -> None:
         upload = _workflow_step(self.job, "Upload only the exact allowlisted cropped trial PNGs")

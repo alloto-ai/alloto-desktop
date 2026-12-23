@@ -2777,6 +2777,21 @@ def run_client(
     return process.pid, stdout, stderr
 
 
+def _read_driver_script(stream: Any) -> str:
+    """Read the bounded stdin driver script and fail closed with exact reasons."""
+
+    raw = stream.read(TRIAL_DRIVER_SCRIPT_LIMIT + 1)
+    _require(isinstance(raw, (bytes, bytearray)), "driver_script_invalid")
+    data = bytes(raw)
+    _require(len(data) > 0, "driver_script_empty")
+    _require(len(data) <= TRIAL_DRIVER_SCRIPT_LIMIT, "driver_script_oversize")
+    _require(not data.startswith(b"\xef\xbb\xbf"), "driver_script_bom")
+    try:
+        return data.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise AcceptanceError("driver_script_non_ascii") from error
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2856,13 +2871,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(result))
             return 0
         if args.command == "window-trial":
-            _require(args.driver_script == "-", "driver_script_invalid")
-            raw = sys.stdin.buffer.read(TRIAL_DRIVER_SCRIPT_LIMIT + 1)
-            _require(0 < len(raw) <= TRIAL_DRIVER_SCRIPT_LIMIT, "driver_script_invalid")
-            try:
-                script = raw.decode("ascii")
-            except UnicodeDecodeError as error:
-                raise AcceptanceError("driver_script_invalid") from error
+            _require(args.driver_script == "-", "driver_script_argument_invalid")
+            script = _read_driver_script(sys.stdin.buffer)
             result = window_trial(
                 runner_temp=args.runner_temp,
                 alloto_binary=args.alloto_binary,

@@ -1655,6 +1655,13 @@ jobs:
               exit 1
           }
           '@
+          $driverEncoding = [System.Text.UTF8Encoding]::new($false, $true)
+          [Console]::InputEncoding = $driverEncoding
+          $OutputEncoding = $driverEncoding
+          $probe = 'A' * $driver.Length
+          $probe | python -B -c "import sys; n = int(sys.argv[1]); data = sys.stdin.buffer.read(); raise SystemExit(0 if data.startswith(b'A' * n) and data[n:] in (b'', b'\n', b'\r\n') else 1)" ($driver.Length)
+          if ($LASTEXITCODE -ne 0) { throw "driver stdin encoding preflight failed with exit code $LASTEXITCODE" }
+          Write-Output "driver stdin encoding preflight ok"
           $driver | python -B scripts/client-verification/windows_official_clients.py window-trial --runner-temp $env:RUNNER_TEMP --alloto-binary $binary --driver-script -
           if ($LASTEXITCODE -ne 0) {
             throw "Windows ordinary-window UI trial failed with exit code $LASTEXITCODE"
