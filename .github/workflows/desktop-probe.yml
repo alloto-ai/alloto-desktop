@@ -127,14 +127,9 @@ concurrency:
 jobs:
   probe:
     name: desktop checks${{ inputs.screenshot && ' + screenshot' || '' }} (${{ inputs.os }})
-    # The trial-only manual opt-in runs only the separate windows-ui-trial job;
-    # every normal manual dispatch and every reusable CI caller keeps this probe.
-    if: >-
-      !(github.event_name == 'workflow_dispatch' &&
-        github.repository == 'alloto-ai/alloto-desktop' &&
-        github.ref == 'refs/heads/desktop-round6/windows-ui-trial' &&
-        inputs.os == 'windows-2022' &&
-        inputs.windows_ui_trial == true)
+    # A manual trial opt-in never falls back to the full-screen probe, even
+    # when the separate trial job rejects the repository, ref or image.
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.windows_ui_trial == true) }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 30
     outputs:
@@ -1291,11 +1286,12 @@ jobs:
                   '        return null;',
                   '    }',
                   '',
-                  '    public static bool ClickAtCursor()',
+                  '    public static string ClickAtCursor(uint expectedSequence)',
                   '    {',
+                  '        if (expectedSequence != 0 && GetClipboardSequenceNumber() != expectedSequence) { return "clipboard_changed"; }',
                   '        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);',
                   '        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);',
-                  '        return true;',
+                  '        return null;',
                   '    }',
                   '',
                   '    public static IntPtr CreateClipboardOwner()',
@@ -1303,28 +1299,30 @@ jobs:
                   '        return CreateWindowEx(0, "STATIC", "AllotoTrialClipboardOwner", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);',
                   '    }',
                   '',
-                  '    public static bool SetClipboardText(string text)',
+                  '    public static uint SetClipboardText(string text)',
                   '    {',
-                  '        if (text == null) { return false; }',
+                  '        if (text == null) { return 0; }',
                   '        int bytes = (text.Length + 1) * 2;',
                   '        IntPtr memory = GlobalAlloc(0x0002, (UIntPtr)(uint)bytes);',
-                  '        if (memory == IntPtr.Zero) { return false; }',
+                  '        if (memory == IntPtr.Zero) { return 0; }',
                   '        IntPtr pointer = GlobalLock(memory);',
-                  '        if (pointer == IntPtr.Zero) { GlobalFree(memory); return false; }',
+                  '        if (pointer == IntPtr.Zero) { GlobalFree(memory); return 0; }',
                   '        char[] chars = text.ToCharArray();',
                   '        Marshal.Copy(chars, 0, pointer, chars.Length);',
                   '        Marshal.WriteInt16(pointer, chars.Length * 2, 0);',
                   '        GlobalUnlock(memory);',
                   '        IntPtr owner = CreateClipboardOwner();',
-                  '        if (owner == IntPtr.Zero) { GlobalFree(memory); return false; }',
+                  '        if (owner == IntPtr.Zero) { GlobalFree(memory); return 0; }',
                   '        try',
                   '        {',
-                  '            if (!OpenClipboard(owner)) { GlobalFree(memory); return false; }',
+                  '            if (!OpenClipboard(owner)) { GlobalFree(memory); return 0; }',
                   '            try',
                   '            {',
-                  '                if (!EmptyClipboard()) { GlobalFree(memory); return false; }',
-                  '                if (SetClipboardData(13, memory) == IntPtr.Zero) { GlobalFree(memory); return false; }',
-                  '                return true;',
+                  '                uint before = GetClipboardSequenceNumber();',
+                  '                if (before == 0 || !EmptyClipboard()) { GlobalFree(memory); return 0; }',
+                  '                if (SetClipboardData(13, memory) == IntPtr.Zero) { GlobalFree(memory); return 0; }',
+                  '                uint installed = GetClipboardSequenceNumber();',
+                  '                return installed != before ? installed : 0;',
                   '            }',
                   '            finally { CloseClipboard(); }',
                   '        }',
@@ -1569,8 +1567,17 @@ jobs:
               Fail-Alloto $last
           }
 
-          function Invoke-AllotoClick {
+          function Get-AllotoExpectedClipboardSequence {
+              $raw = [string][Environment]::GetEnvironmentVariable("ALLOTO_UI_EXPECTED_SEQUENCE")
+              $sequence = [uint32]0
+              if ($raw -notmatch '^[1-9][0-9]{0,9}$' -or -not [uint32]::TryParse($raw, [ref]$sequence)) { Fail-Alloto "driver_argument_invalid" }
+              return $sequence
+          }
+
+          function Invoke-AllotoClick([bool]$IsPaste) {
               $target = Get-AllotoTarget
+              $sequence = [uint32]0
+              if ($IsPaste) { $sequence = Get-AllotoExpectedClipboardSequence }
               $x = Get-AllotoIntArgument "ALLOTO_UI_X"
               $y = Get-AllotoIntArgument "ALLOTO_UI_Y"
               if ($x -lt 0 -or $y -lt 0 -or $x -ge $target.Width -or $y -ge $target.Height) { Fail-Alloto "click_point_outside_client" }
@@ -1582,8 +1589,11 @@ jobs:
               $null = Assert-AllotoTarget $target
               $hit = [AllotoNative]::PointHitProblem($target.Hwnd, [uint32]$target.Pid, $screenX, $screenY)
               if ($null -ne $hit -and ([string]$hit).Length -gt 0) { Fail-Alloto ([string]$hit) }
-              if (-not [AllotoNative]::ClickAtCursor()) { Fail-Alloto "click_failed" }
+              $problem = [AllotoNative]::ClickAtCursor($sequence)
+              if ($null -ne $problem -and ([string]$problem).Length -gt 0) { Fail-Alloto ([string]$problem) }
               Start-Sleep -Milliseconds 450
+              # Native input is queued: these checks do not lock the clipboard through the app read.
+              if ($IsPaste -and [AllotoNative]::GetClipboardSequenceNumber() -ne $sequence) { Fail-Alloto "clipboard_changed" }
               return @{ x = $x; y = $y }
           }
 
@@ -1605,7 +1615,7 @@ jobs:
               if ($command -eq "preflight-ocr") { $payload = Invoke-AllotoPreflight }
               elseif ($command -eq "wait-window") { $payload = Invoke-AllotoWaitWindow }
               elseif ($command -eq "observe") { $payload = Invoke-AllotoObserve }
-              elseif ($command -eq "click") { $payload = Invoke-AllotoClick }
+              elseif ($command -eq "click" -or $command -eq "click-paste") { $payload = Invoke-AllotoClick ($command -eq "click-paste") }
               elseif ($command -eq "capture") {
                   $target = Get-AllotoTarget
                   $png = Get-AllotoTextArgument "ALLOTO_UI_PNG"
@@ -1616,15 +1626,13 @@ jobs:
               }
               elseif ($command -eq "clipboard-set") {
                   $text = Get-AllotoTextArgument "ALLOTO_UI_CLIPBOARD_TEXT"
-                  if (-not [AllotoNative]::SetClipboardText($text)) { Fail-Alloto "clipboard_set_failed" }
-                  $sequence = [uint32][AllotoNative]::GetClipboardSequenceNumber()
-                  if ($sequence -eq 0) { Fail-Alloto "clipboard_sequence_unavailable" }
+                  $sequence = [AllotoNative]::SetClipboardText($text)
+                  if ($sequence -eq 0) { Fail-Alloto "clipboard_set_failed" }
                   $payload = @{ sequence = [int64]$sequence }
               }
               elseif ($command -eq "clipboard-clear") {
-                  $sequenceRaw = [string][Environment]::GetEnvironmentVariable("ALLOTO_UI_EXPECTED_SEQUENCE")
-                  if ($sequenceRaw -notmatch '^[1-9][0-9]{0,18}$') { Fail-Alloto "driver_argument_invalid" }
-                  $outcome = [string][AllotoNative]::ClearOwnedClipboard([uint32]$sequenceRaw)
+                  $sequence = Get-AllotoExpectedClipboardSequence
+                  $outcome = [string][AllotoNative]::ClearOwnedClipboard($sequence)
                   if ($outcome -ne "cleared" -and $outcome -ne "changed") { Fail-Alloto ("clipboard_clear_" + $outcome) }
                   $payload = @{ outcome = $outcome }
               }
@@ -1670,9 +1678,40 @@ jobs:
           $line = "- Protected real paths (``.claude``, ``.codex``, ``AppData\Roaming\Claude*``, ``AppData\Local\AnthropicClaude``, ``AppData\Local\Alloto``): absent before and after by metadata/reparse guard only (no file content read or hashed)."
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $line -Encoding utf8
 
+      - name: Verify current trial crops before upload
+        id: verify-crops
+        if: >-
+          always() && steps.guard.outcome == 'success' &&
+          steps.profile-after.outcome == 'success' && steps.window-trial.outputs.crop-manifest != ''
+        shell: powershell
+        env:
+          ALLOTO_TRIAL_CROP_MANIFEST: ${{ steps.window-trial.outputs.crop-manifest }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $names = @(python -B scripts/client-verification/windows_official_clients.py trial-verify-crops --runner-temp $env:RUNNER_TEMP)
+          if ($LASTEXITCODE -ne 0 -or $names.Count -eq 0) { throw "no validated trial crops" }
+          $receipt = ConvertFrom-Json -InputObject $env:ALLOTO_TRIAL_CROP_MANIFEST
+          Add-Type -AssemblyName System.Drawing
+          $directory = Join-Path $env:RUNNER_TEMP 'alloto-windows-ui-trial-png'
+          foreach ($name in $names) {
+            $stream = [System.IO.File]::OpenRead((Join-Path $directory $name))
+            try {
+              $digest = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($digest -cne $receipt.PSObject.Properties[$name].Value) { throw "trial crop changed before PNG decode" }
+              $stream.Position = 0
+              $png = [System.Drawing.Image]::FromStream($stream, $false, $true)
+              try {
+                if ($png.RawFormat.Guid -ne ([System.Drawing.Imaging.ImageFormat]::Png).Guid) { throw "validated trial crop is not a PNG" }
+              } finally { $png.Dispose() }
+            } finally { $stream.Dispose() }
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'validated-crops=true' -Encoding ascii
+
       - name: Upload only the exact allowlisted cropped trial PNGs
         id: upload
-        if: always()
+        if: >-
+          always() && steps.verify-crops.outcome == 'success' &&
+          steps.verify-crops.outputs.validated-crops == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: alloto-windows-ui-trial-png-${{ github.run_attempt }}
@@ -1685,7 +1724,7 @@ jobs:
             ${{ runner.temp }}/alloto-windows-ui-trial-png/06-after-select-codex.png
             ${{ runner.temp }}/alloto-windows-ui-trial-png/07-after-configure-selected.png
             ${{ runner.temp }}/alloto-windows-ui-trial-png/08-after-undo.png
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
       - name: Remove the uploaded trial PNG directory
@@ -1717,7 +1756,7 @@ jobs:
             $lines += "Only safe per-step cropped window PNGs named in the exact allowlist were uploaded; no logs, evidence, configuration, or desktop dump is uploaded. The distinct Windows paste implementation is assumed to be present in the reviewed commit; there is no test-only paste affordance."
             $lines += "Not claimed: reopen after save (窗口保存后重开未实测); production endpoint or traffic; real credentials; login; official client execution; headless harness proof; signing; packaging; release; publication; or any Windows runtime behavior outside this synthetic loopback root."
           } else {
-            $lines += "No successful Windows ordinary-window UI trial is claimed: guard, stock English OCR preflight, display preflight, build, the exact OCR-driven window flow, protected-path verification, or upload did not pass. Any safe cropped PNGs present in the exact allowlist directory are partial evidence only; the failed job status distinguishes them from a pass. Compilation or a window launch alone is never a trial result."
+            $lines += "No successful Windows ordinary-window UI trial is claimed: guard, stock English OCR preflight, display preflight, build, the exact OCR-driven window flow, protected-path verification, or upload did not pass. Only verified, uploaded crops are partial evidence; the failed job status distinguishes them from a pass. Compilation or a window launch alone is never a trial result."
           }
           $lines += "Window reopen after save was not tested: 窗口保存后重开未实测."
           $lines += "This job is manual, trial-branch-only, uses no secrets, requests only contents: read, and never changes or gates ci.yml."

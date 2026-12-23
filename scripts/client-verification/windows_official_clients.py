@@ -112,8 +112,8 @@ INERT_DISCOVERY_NAMES = ("claude.exe", "codex.exe")
 INERT_DISCOVERY_BYTES = b"Alloto inert discovery fixture; never executed.\n"
 TRIAL_CAPTURE_CANDIDATE = "capture-candidate.png"
 TRIAL_PROFILE_HOME_ENTRIES = (".claude", ".codex")
-TRIAL_PROFILE_LOCAL_ENTRIES = ("AnthropicClaude", "Alloto")
-TRIAL_PROFILE_ROAMING_PREFIX = "Claude"
+TRIAL_PROFILE_LOCAL_ENTRIES = ("anthropicclaude", "alloto")
+TRIAL_PROFILE_ROAMING_PREFIX = "claude"
 _DRIVER_RESULT_PREFIX = "ALLOTO_UI_RESULT="
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _DOWNLOADABLE_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -1465,6 +1465,15 @@ def _require_trial_real_directory(path: Path) -> bool:
     return True
 
 
+def _trial_entry_names(directory: Path, *literal_names: str) -> list[str]:
+    try:
+        with os.scandir(directory) as entries:
+            # Keep native lookup for the literal paths as well as casefolded matches.
+            return sorted(set(literal_names).union(entry.name for entry in entries))
+    except OSError as error:
+        raise AcceptanceError("trial_protected_path_unreadable") from error
+
+
 def require_trial_protected_paths_absent(profile: str | os.PathLike[str]) -> str:
     """Require protected real client config/credential paths to be absent.
 
@@ -1480,24 +1489,25 @@ def require_trial_protected_paths_absent(profile: str | os.PathLike[str]) -> str
         stat.S_ISDIR(info.st_mode) and not _trial_link_or_reparse(info),
         "trial_profile_not_real_directory",
     )
-    for name in TRIAL_PROFILE_HOME_ENTRIES:
-        _require_trial_absent_entry(home / name)
-    app_data = home / "AppData"
-    if _require_trial_real_directory(app_data):
-        roaming = app_data / "Roaming"
-        if _require_trial_real_directory(roaming):
-            try:
-                with os.scandir(roaming) as entries:
-                    roaming_names = [entry.name for entry in entries]
-            except OSError as error:
-                raise AcceptanceError("trial_protected_path_unreadable") from error
-            for name in sorted(roaming_names):
-                if name.startswith(TRIAL_PROFILE_ROAMING_PREFIX):
-                    _require_trial_absent_entry(roaming / name)
-        local = app_data / "Local"
-        if _require_trial_real_directory(local):
-            for name in TRIAL_PROFILE_LOCAL_ENTRIES:
-                _require_trial_absent_entry(local / name)
+    for name in _trial_entry_names(home, *TRIAL_PROFILE_HOME_ENTRIES, "AppData"):
+        folded = name.casefold()
+        if folded in TRIAL_PROFILE_HOME_ENTRIES:
+            _require_trial_absent_entry(home / name)
+        app_data = home / name
+        if folded != "appdata" or not _require_trial_real_directory(app_data):
+            continue
+        for folder in _trial_entry_names(app_data, "Roaming", "Local"):
+            folded_folder = folder.casefold()
+            parent = app_data / folder
+            if folded_folder not in ("roaming", "local") or not _require_trial_real_directory(parent):
+                continue
+            literals = TRIAL_PROFILE_LOCAL_ENTRIES if folded_folder == "local" else ()
+            for entry in _trial_entry_names(parent, *literals):
+                folded_entry = entry.casefold()
+                if (folded_folder == "roaming" and folded_entry.startswith(TRIAL_PROFILE_ROAMING_PREFIX)) or (
+                    folded_folder == "local" and folded_entry in TRIAL_PROFILE_LOCAL_ENTRIES
+                ):
+                    _require_trial_absent_entry(parent / entry)
     return "absent"
 
 
@@ -1519,35 +1529,63 @@ def prepare_trial_review_dir(runner_temp: str | os.PathLike[str]) -> Path:
     return resolved
 
 
-def _png_dimensions(path: Path) -> tuple[int, int] | None:
-    try:
-        with open(path, "rb") as source:
-            header = source.read(24)
-    except OSError:
-        return None
-    if len(header) != 24 or header[:8] != _PNG_SIGNATURE or header[12:16] != b"IHDR":
-        return None
-    width = int.from_bytes(header[16:20], "big")
-    height = int.from_bytes(header[20:24], "big")
-    if 0 < width <= 65535 and 0 < height <= 65535:
-        return width, height
-    return None
+def _trial_png_identity(path: Path) -> tuple[tuple[int, int], str]:
+    info = _trial_lstat(path)
+    _require(
+        info is not None and stat.S_ISREG(info.st_mode) and not _trial_link_or_reparse(info)
+        and info.st_nlink == 1 and 45 <= info.st_size <= 16 * 1024 * 1024,
+        "trial_png_invalid",
+    )
+    data = path.read_bytes()
+    _require(
+        len(data) == info.st_size and data.startswith(_PNG_SIGNATURE + b"\x00\x00\x00\x0dIHDR")
+        and data.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"),
+        "trial_png_invalid",
+    )
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    _require(0 < width <= 65535 and 0 < height <= 65535, "trial_png_invalid")
+    return (width, height), hashlib.sha256(data).hexdigest()
 
 
-def validate_trial_pngs(review_dir: str | os.PathLike[str], *, require_all: bool) -> list[str]:
+def validate_trial_pngs(
+    review_dir: str | os.PathLike[str], *, require_all: bool,
+    provenance: Mapping[str, str] | None = None,
+) -> list[str]:
     """Prove the exact review directory holds only complete allowlisted PNGs."""
 
     review = Path(review_dir)
     _require(review.is_dir() and not _is_reparse(review), "trial_review_dir_invalid")
-    names: list[str] = []
-    for entry in sorted(review.iterdir(), key=lambda item: item.name):
-        _require(entry.name in TRIAL_PNG_ALLOWLIST, "trial_png_unexpected")
-        _require(not _is_reparse(entry) and entry.is_file(), "trial_png_invalid")
-        _require(_png_dimensions(entry) is not None, "trial_png_invalid")
-        names.append(entry.name)
+    names = sorted(entry.name for entry in review.iterdir())
+    _require(set(names) <= set(TRIAL_PNG_ALLOWLIST), "trial_png_unexpected")
     if require_all:
         _require(set(names) == set(TRIAL_PNG_ALLOWLIST), "trial_png_missing")
+    if provenance is not None:
+        _require(set(names) == set(provenance), "trial_png_provenance_invalid")
+    for name in names:
+        _, digest = _trial_png_identity(review / name)
+        if provenance is not None:
+            _require(digest == provenance[name], "trial_png_provenance_invalid")
     return names
+
+
+def verify_trial_crops(runner_temp: str | os.PathLike[str], manifest: str) -> list[str]:
+    """Recheck the current step's receipt against the exact upload directory."""
+    _require(0 < len(manifest) <= 1024, "trial_png_provenance_invalid")
+    try:
+        receipt = json.loads(manifest)
+    except ValueError as error:
+        raise AcceptanceError("trial_png_provenance_invalid") from error
+    _require(
+        isinstance(receipt, dict) and bool(receipt) and all(
+            name in TRIAL_PNG_ALLOWLIST and isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+            for name, digest in receipt.items()
+        ),
+        "trial_png_provenance_invalid",
+    )
+    review = _absolute_path(runner_temp, "runner_temp").resolve(strict=True) / TRIAL_REVIEW_DIR
+    return validate_trial_pngs(review, require_all=False, provenance=receipt)
 
 
 def write_inert_discovery(proof: Path) -> tuple[Path, dict[Path, bytes]]:
@@ -1859,7 +1897,7 @@ def _capture_trial_png(
     *,
     proof: Path,
     candidate: Path,
-) -> None:
+) -> str:
     """Capture to a non-upload candidate, then promote only a proven exact crop."""
 
     _require(name in TRIAL_PNG_ALLOWLIST, "trial_png_not_allowlisted")
@@ -1891,12 +1929,12 @@ def _capture_trial_png(
         _require(_driver_int(result, field) == int(expected), "ui_window_geometry_changed")
     _require(candidate.is_file() and not _is_reparse(candidate), "trial_png_missing")
     expected_dimensions = (int(target["WIDTH"]), int(target["HEIGHT"]))
-    _require(_png_dimensions(candidate) == expected_dimensions, "trial_png_invalid")
+    dimensions, digest = _trial_png_identity(candidate)
+    _require(dimensions == expected_dimensions, "trial_png_invalid")
     _require(not os.path.lexists(destination), "trial_png_exists")
     try:
         os.rename(candidate, destination)
-        _require(destination.is_file() and not _is_reparse(destination), "trial_png_invalid")
-        _require(_png_dimensions(destination) == expected_dimensions, "trial_png_invalid")
+        _require(_trial_png_identity(destination) == (dimensions, digest), "trial_png_invalid")
         validate_trial_pngs(review_dir, require_all=False)
     except BaseException:
         try:
@@ -1905,6 +1943,7 @@ def _capture_trial_png(
         except OSError:
             pass
         raise
+    return digest
 
 
 def _observe_trial_tokens(
@@ -1947,6 +1986,7 @@ def _click_trial_control(
     scratch_ocr: Path,
     scale: int,
     tolerance: float,
+    clipboard_sequence: int | None = None,
 ) -> dict[str, Any]:
     """Observe, re-observe the exact unique control, then click its centre."""
 
@@ -1965,14 +2005,13 @@ def _click_trial_control(
         0 <= x < int(target["WIDTH"]) and 0 <= y < int(target["HEIGHT"]),
         "ui_target_outside_client",
     )
-    result = call(
-        "click",
-        {
-            **{key: str(value) for key, value in target.items()},
-            "X": str(x),
-            "Y": str(y),
-        },
-    )
+    fields = {**{key: str(value) for key, value in target.items()}, "X": str(x), "Y": str(y)}
+    if label == TRIAL_CONTROL_PASTE:
+        _require(clipboard_sequence is not None and 0 < clipboard_sequence <= 0xFFFFFFFF, "clipboard_sequence_invalid")
+        fields["EXPECTED_SEQUENCE"] = str(clipboard_sequence)
+        result = call("click-paste", fields)
+    else:
+        result = call("click", fields)
     _require(isinstance(result, Mapping), "ui_driver_output_invalid")
     _require(result.get("ok") is True, "ui_driver_output_invalid")
     return {"label": label, "x": x, "y": y}
@@ -2223,6 +2262,8 @@ def window_trial(
     process: subprocess.Popen[Any] | None = None
     server_stopped = False
     clipboard_sequence: int | None = None
+    clipboard_cleared = False
+    crop_provenance: dict[str, str] = {}
     key: str | None = None
     failure: BaseException | None = None
     cleanup_errors: list[BaseException] = []
@@ -2294,11 +2335,13 @@ def window_trial(
         }
         _require(process.poll() is None, "window_process_exited")
         clipboard_result = call("clipboard-set", {"CLIPBOARD_TEXT": key}, timeout=45)
-        clipboard_sequence = _driver_int(clipboard_result, "sequence", minimum=1)
+        sequence = _driver_int(clipboard_result, "sequence", minimum=1)
+        _require(sequence <= 0xFFFFFFFF, "clipboard_sequence_invalid")
+        clipboard_sequence = sequence
 
         def capture(name: str) -> None:
             assert review_dir is not None and proof is not None
-            _capture_trial_png(
+            crop_provenance[name] = _capture_trial_png(
                 call,
                 target,
                 review_dir,
@@ -2316,6 +2359,7 @@ def window_trial(
                 scratch_ocr=scratch_ocr,
                 scale=ocr_scale,
                 tolerance=float(target_tolerance),
+                clipboard_sequence=clipboard_sequence if label == TRIAL_CONTROL_PASTE else None,
             )
 
         def wait_label(label: str) -> None:
@@ -2382,12 +2426,12 @@ def window_trial(
         final_rows = read_ledger(proof / "evidence.json")
         models_count = assert_models_only_ledger(final_rows)
         assert review_dir is not None
-        names = validate_trial_pngs(review_dir, require_all=True)
+        names = validate_trial_pngs(review_dir, require_all=True, provenance=crop_provenance)
         require_trial_protected_paths_absent(real_profile)
         summary = [
             "- The exact PID/HWND ordinary window was observed unobstructed and foreground; "
             "stock OCR matched each control uniquely before input and crop.",
-            "- `Paste` was clicked with only the synthetic fixture key on the clipboard; "
+            "- The synthetic clipboard sequence matched immediately before and after the `Paste` click; "
             "`Continue` sent authenticated `GET /v1/models` with the expected fixture model "
             f"({models_count} recorded, no prompt POST).",
             "- Default selection was cleared and both native rows (`Claude Code`, `Codex`) "
@@ -2427,6 +2471,8 @@ def window_trial(
                     cleared.get("outcome") in ("cleared", "changed"),
                     "ui_driver_output_invalid",
                 )
+                _require(cleared.get("outcome") == "cleared", "clipboard_changed")
+                clipboard_cleared = True
             except BaseException as error:
                 if failure is None and not cleanup_errors:
                     cleanup_errors.append(error)
@@ -2448,12 +2494,6 @@ def window_trial(
                 _emit_trial_app_diagnostics(proof, key)
             except BaseException:
                 pass
-        if review_dir is not None:
-            try:
-                validate_trial_pngs(review_dir, require_all=False)
-            except BaseException as error:
-                if failure is None and not cleanup_errors:
-                    cleanup_errors.append(error)
         if root is not None:
             try:
                 _remove_private_tree(root.root)
@@ -2465,6 +2505,19 @@ def window_trial(
                         f"::error::trial root cleanup failed: {error}",
                         file=sys.stderr,
                     )
+        if review_dir is not None:
+            try:
+                names = validate_trial_pngs(review_dir, require_all=False, provenance=crop_provenance)
+                output = _env_lookup(runner_env, "GITHUB_OUTPUT")
+                if names and output and clipboard_cleared and not cleanup_errors:
+                    # No receipt if the current invocation failed final validation or could not clear its own clipboard.
+                    with open(output, "a", encoding="utf-8") as step_output:
+                        step_output.write("crop-manifest=" + json.dumps(crop_provenance, separators=(",", ":")) + "\n")
+            except BaseException as error:
+                if failure is None and not cleanup_errors:
+                    cleanup_errors.append(error)
+                else:
+                    print("::error::trial crop verification did not complete successfully", file=sys.stderr)
     if failure is not None:
         raise failure
     if cleanup_errors:
@@ -2734,6 +2787,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     trial_profile = sub.add_parser("trial-profile-guard")
     trial_profile.add_argument("--profile", required=True)
 
+    trial_crops = sub.add_parser("trial-verify-crops")
+    trial_crops.add_argument("--runner-temp", required=True)
+
     registry = sub.add_parser("registry-check")
     registry.add_argument("--client", required=True, choices=sorted(CLIENTS))
     registry.add_argument("--version", required=True)
@@ -2766,6 +2822,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "trial-profile-guard":
             print(require_trial_protected_paths_absent(args.profile))
+            return 0
+        if args.command == "trial-verify-crops":
+            manifest = _env_lookup(os.environ, "ALLOTO_TRIAL_CROP_MANIFEST") or ""
+            print("\n".join(verify_trial_crops(args.runner_temp, manifest)))
             return 0
         if args.command == "registry-check":
             verify_registry_metadata(args.client, args.version, args.tarball)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import http.client
 import io
 import json
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zlib
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -1901,17 +1903,13 @@ def _trial_env(root: Path, profile: Path, **overrides: str) -> dict[str, str]:
     return env
 
 
-def _png_fixture(width: int = 1080, height: int = 700) -> bytes:
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + b"\x00\x00\x00\x0d"
-        + b"IHDR"
-        + width.to_bytes(4, "big")
-        + height.to_bytes(4, "big")
-        + b"\x08\x02\x00\x00\x00"
-        + b"\x00\x00\x00\x00"
-        + b"\x00\x00\x00\x00IEND\xaeB`\x82"
-    )
+def _png_fixture(width: int = 1080, height: int = 700, *, pixel: bytes = b"\x00\x00\x00") -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+    rows = (b"\x00" + pixel * width) * height
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
 def _ocr_token(
@@ -2050,6 +2048,20 @@ class TrialFixtureTests(unittest.TestCase):
 
 
 class TrialProfileGuardTests(unittest.TestCase):
+    def test_windows_entry_names_are_case_insensitive_without_reading_content(self) -> None:
+        for relative in (".CLAUDE", ".CoDeX", "appdata/rOaMiNg/cLaUdE Teams", "AppData/Roaming/claude", "APPDATA/LOCAL/aLlOtO", "AppData/lOcAl/ANTHROPICCLAUDE"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory).resolve()
+                entry = home / relative
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_bytes(b"inert fixture")
+                with (
+                    mock.patch("builtins.open", side_effect=AssertionError("opened content")),
+                    mock.patch("io.open", side_effect=AssertionError("opened content")),
+                    self.assertRaisesRegex(windows.AcceptanceError, "trial_protected_path_present"),
+                ):
+                    windows.require_trial_protected_paths_absent(home)
+
     def test_requires_protected_paths_absent_by_metadata_only(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve() / "profile"
@@ -2156,6 +2168,35 @@ class TrialProfileGuardTests(unittest.TestCase):
 
 
 class TrialPngTests(unittest.TestCase):
+    def test_crop_verification_requires_current_matching_provenance_and_no_extras(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runner_temp = Path(directory).resolve()
+            review = windows.prepare_trial_review_dir(runner_temp)
+            path = review / "01-start.png"
+            data = _png_fixture()
+            path.write_bytes(data)
+            manifest = json.dumps({path.name: hashlib.sha256(data).hexdigest()})
+
+            def verify(raw: str) -> tuple[int, str]:
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()), mock.patch.dict(os.environ, {"ALLOTO_TRIAL_CROP_MANIFEST": raw}):
+                    code = windows.main(["trial-verify-crops", "--runner-temp", directory])
+                return code, stdout.getvalue()
+
+            self.assertEqual(verify(manifest), (0, "01-start.png\n"))
+            self.assertEqual(verify("{}"), (1, ""))
+            self.assertEqual(verify("{"), (1, ""))
+            (review / "capture-candidate.png").write_bytes(data)
+            self.assertEqual(verify(manifest), (1, ""))
+            (review / "capture-candidate.png").unlink()
+            path.write_bytes(_png_fixture(pixel=b"\xff\x00\x00"))
+            self.assertEqual(verify(manifest), (1, ""))
+            path.write_bytes(data[:-12])
+            self.assertEqual(verify(json.dumps({path.name: hashlib.sha256(data[:-12]).hexdigest()})), (1, ""))
+            path.unlink()
+            path.mkdir()
+            self.assertEqual(verify(manifest), (1, ""))
+
     def test_review_dir_accepts_only_complete_allowlisted_pngs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             runner_temp = Path(directory).resolve()
@@ -2688,13 +2729,15 @@ class _FakeTrialDriver:
                 raise AssertionError(f"capture must target the non-upload candidate: {path}")
             path.write_bytes(self._capture_bytes())
             return {"ok": True, "left": 100, "top": 80, "width": 1080, "height": 700}
-        if command == "click":
+        if command in ("click", "click-paste"):
             point = (int(str(fields["X"])), int(str(fields["Y"])))
             label = self._centers().get(point)
             if label is None:
                 raise AssertionError(f"unexpected click at {point}")
             self.clicks.append(label)
             if label == windows.TRIAL_CONTROL_PASTE:
+                if command != "click-paste" or fields.get("EXPECTED_SEQUENCE") != str(self.clipboard_sequence):
+                    raise AssertionError("Paste did not receive the installed clipboard sequence")
                 if self.clipboard_text != self.server.api_key:
                     raise AssertionError("clipboard does not hold the synthetic fixture key")
                 self.pasted = True
@@ -2796,7 +2839,8 @@ class WindowTrialOrchestrationTests(unittest.TestCase):
     def test_missing_paste_fails_closed_with_cleanup_and_only_safe_partial_pngs(self) -> None:
         base, runner_temp, profile = self._base()
         binary = self._binary(base)
-        env = _trial_env(runner_temp, profile)
+        output = base / "step-output"
+        env = _trial_env(runner_temp, profile, GITHUB_OUTPUT=str(output))
         server = _TrialLoopback()
 
         class _MissingPasteDriver(_FakeTrialDriver):
@@ -2826,6 +2870,25 @@ class WindowTrialOrchestrationTests(unittest.TestCase):
         self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
         review = runner_temp / windows.TRIAL_REVIEW_DIR
         self.assertEqual(sorted(path.name for path in review.iterdir()), ["01-start.png"])
+        name, manifest = output.read_text(encoding="utf-8").strip().split("=", 1)
+        self.assertEqual(name, "crop-manifest")
+        self.assertEqual(json.loads(manifest), {"01-start.png": hashlib.sha256(_png_fixture()).hexdigest()})
+
+        class _ReplacedCropDriver(_MissingPasteDriver):
+            def _current_tokens(self) -> list[dict[str, object]]:
+                (review / "01-start.png").write_bytes(_png_fixture(pixel=b"\xff\x00\x00"))
+                return super()._current_tokens()
+
+        output.unlink()
+        server = _TrialLoopback()
+        with mock.patch.object(windows.loopback, "LoopbackServer", lambda: server):
+            with self.assertRaisesRegex(windows.AcceptanceError, "control_not_visible"):
+                windows.window_trial(
+                    runner_temp=runner_temp, alloto_binary=binary, driver_script=None,
+                    runner_env=env, driver=_ReplacedCropDriver(runner_temp, profile, server),
+                    settle_seconds=0.0, wait_seconds=0.5, poll_seconds=0.01,
+                )
+        self.assertFalse(output.exists(), "a failed final provenance check must withhold the receipt")
 
     def test_protected_profile_path_appearance_fails_closed_and_still_cleans_up(self) -> None:
         base, runner_temp, profile = self._base()
@@ -2882,37 +2945,40 @@ class WindowTrialOrchestrationTests(unittest.TestCase):
         self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
         self.assertEqual(driver.clipboard_cleared, 1)
 
-    def test_clipboard_cleanup_skips_external_changed_content(self) -> None:
+    def test_clipboard_sequence_change_rejects_trial_and_never_clears_replacement(self) -> None:
         base, runner_temp, profile = self._base()
         binary = self._binary(base)
-        env = _trial_env(runner_temp, profile)
-        server = _TrialLoopback()
+        output = base / "step-output"
+        env = _trial_env(runner_temp, profile, GITHUB_OUTPUT=str(output))
 
         class _ExternalClipboardDriver(_FakeTrialDriver):
             def __call__(self, command: str, fields: dict[str, object]) -> dict[str, object]:
-                if command == "clipboard-clear":
-                    self.calls.append((command, dict(fields)))
+                if command == self.replace_at:
                     self.clipboard_sequence += 1
-                    return {"ok": True, "outcome": "changed"}
+                if command == "click-paste" and fields.get("EXPECTED_SEQUENCE") != str(self.clipboard_sequence):
+                    raise windows.AcceptanceError("clipboard_changed")
                 return super().__call__(command, fields)
 
-        driver = _ExternalClipboardDriver(runner_temp, profile, server)
-        with mock.patch.object(windows.loopback, "LoopbackServer", lambda: server):
-            result = windows.window_trial(
-                runner_temp=runner_temp,
-                alloto_binary=binary,
-                driver_script=None,
-                runner_env=env,
-                driver=driver,
-                settle_seconds=0.0,
-                wait_seconds=2.0,
-                poll_seconds=0.01,
-            )
-        self.assertEqual(driver.clipboard_cleared, 0)
-        clear_calls = [fields for command, fields in driver.calls if command == "clipboard-clear"]
-        self.assertEqual(clear_calls, [{"EXPECTED_SEQUENCE": "1"}])
-        self.assertEqual(result["protected_profile_paths"], "absent_before_and_after")
-        self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
+        for replace_at in ("click-paste", "clipboard-clear"):
+            with self.subTest(replace_at=replace_at):
+                server = _TrialLoopback()
+                driver = _ExternalClipboardDriver(runner_temp, profile, server)
+                driver.replace_at = replace_at
+                with (
+                    mock.patch.object(windows.loopback, "LoopbackServer", lambda: server),
+                    self.assertRaisesRegex(windows.AcceptanceError, "clipboard_changed"),
+                ):
+                    windows.window_trial(
+                        runner_temp=runner_temp, alloto_binary=binary, driver_script=None,
+                        runner_env=env, driver=driver, settle_seconds=0.0,
+                        wait_seconds=2.0, poll_seconds=0.01,
+                    )
+                self.assertEqual(driver.pasted, replace_at == "clipboard-clear")
+                self.assertEqual(driver.clipboard_cleared, 0)
+                clear_calls = [fields for command, fields in driver.calls if command == "clipboard-clear"]
+                self.assertEqual(clear_calls, [{"EXPECTED_SEQUENCE": "1"}])
+                self.assertFalse(output.exists())
+                self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
 
     def test_prompt_post_in_the_settled_ledger_is_refused(self) -> None:
         base, runner_temp, profile = self._base()
@@ -2992,12 +3058,7 @@ class WindowsUiTrialWorkflowTests(unittest.TestCase):
         self.assertIn("inputs.screenshot && runner.os == 'Windows'", self.probe)
         self.assertNotIn("\n  windows-ui-trial:\n", self.probe)
         self.assertIn(
-            "    if: >-\n"
-            "      !(github.event_name == 'workflow_dispatch' &&\n"
-            "        github.repository == 'alloto-ai/alloto-desktop' &&\n"
-            "        github.ref == 'refs/heads/desktop-round6/windows-ui-trial' &&\n"
-            "        inputs.os == 'windows-2022' &&\n"
-            "        inputs.windows_ui_trial == true)\n",
+            "    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.windows_ui_trial == true) }}\n",
             self.probe,
         )
         self.assertIn("  windows_ui_trial:\n", self.text)
@@ -3159,8 +3220,10 @@ class WindowsUiTrialWorkflowTests(unittest.TestCase):
 
     def test_trial_upload_is_exactly_the_allowlist_and_protected_paths_are_guarded(self) -> None:
         upload = _workflow_step(self.job, "Upload only the exact allowlisted cropped trial PNGs")
-        self.assertIn("if: always()", upload)
-        self.assertIn("if-no-files-found: ignore", upload)
+        self.assertIn("always() &&", upload)
+        self.assertIn("steps.verify-crops.outcome == 'success' &&", upload)
+        self.assertIn("steps.verify-crops.outputs.validated-crops == 'true'", upload)
+        self.assertIn("if-no-files-found: error", upload)
         self.assertIn("alloto-windows-ui-trial-png-${{ github.run_attempt }}", upload)
         listed = [
             line.strip()
@@ -3175,6 +3238,11 @@ class WindowsUiTrialWorkflowTests(unittest.TestCase):
         for forbidden in ("*", "alloto-installed-smoke", "proof", "evidence", ".log", "loopback", "ALLOTO_UI"):
             self.assertNotIn(forbidden, upload)
         self.assertNotIn("capture-candidate", upload)
+        verify = _workflow_step(self.job, "Verify current trial crops before upload")
+        self.assertIn("steps.window-trial.outputs.crop-manifest != ''", verify)
+        self.assertIn("steps.profile-after.outcome == 'success'", verify)
+        self.assertIn("trial-verify-crops --runner-temp $env:RUNNER_TEMP", verify)
+        self.assertLess(verify.index("[System.Drawing.Image]::FromStream"), verify.index("validated-crops=true"))
         before = _workflow_step(
             self.job, "Require protected real client config paths absent before the trial"
         )
@@ -3192,6 +3260,18 @@ class WindowsUiTrialWorkflowTests(unittest.TestCase):
         self.assertIn("窗口保存后重开未实测", self.job)
         self.assertIn("partial evidence", self.job)
         self.assertNotIn("窗口保存后重开未实测", before)
+
+    def test_native_clipboard_binds_sequence_before_unlock_and_checks_at_input(self) -> None:
+        start = self.job.index("public static uint SetClipboardText")
+        end = self.job.index("public static string ClearOwnedClipboard", start)
+        install = self.job[start:end]
+        self.assertRegex(install, r"(?s)OpenClipboard\(owner\).*SetClipboardData\(13, memory\).*GetClipboardSequenceNumber\(\).*CloseClipboard\(\)")
+        start = self.job.index('elseif ($command -eq "clipboard-set")')
+        end = self.job.index('elseif ($command -eq "clipboard-clear")', start)
+        self.assertNotIn("GetClipboardSequenceNumber", self.job[start:end])
+        self.assertRegex(self.job, r"(?s)public static string ClickAtCursor\(uint expectedSequence\).*?GetClipboardSequenceNumber\(\) != expectedSequence.*?mouse_event\(0x0002")
+        self.assertRegex(self.job, r'(?s)ClickAtCursor\(\$sequence\).*?Start-Sleep -Milliseconds 450.*?GetClipboardSequenceNumber\(\) -ne \$sequence')
+        self.assertRegex(self.job, r'(?s)public static string ClearOwnedClipboard.*?OpenClipboard\(owner\).*?GetClipboardSequenceNumber\(\) != expectedSequence.*?EmptyClipboard\(\).*?CloseClipboard\(\)')
 
 
 if __name__ == "__main__":
