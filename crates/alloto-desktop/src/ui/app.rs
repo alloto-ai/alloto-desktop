@@ -652,7 +652,11 @@ impl AllotoApp {
 
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if modifiers.secondary(cx) && key.eq_ignore_ascii_case("v") {
+        #[cfg(target_os = "windows")]
+        let paste_shortcut = windows_key_paste_shortcut(key, modifiers);
+        #[cfg(not(target_os = "windows"))]
+        let paste_shortcut = modifiers.secondary(cx) && key.eq_ignore_ascii_case("v");
+        if paste_shortcut {
             self.paste_key_from_clipboard(cx);
             return;
         }
@@ -4095,6 +4099,18 @@ fn apply_key_clipboard_bytes(session: &mut UiSession, bytes: Option<Zeroizing<Ve
     }
 }
 
+/// Match only Windows Ctrl+V: Ctrl is held and no other modifier is present.
+/// Windows AltGr arrives as Ctrl+Alt and must never trigger a secret paste.
+#[cfg(any(test, target_os = "windows"))]
+fn windows_key_paste_shortcut(key: &str, modifiers: gpui::Modifiers) -> bool {
+    key.eq_ignore_ascii_case("v")
+        && modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+        && !modifiers.function
+}
+
 #[cfg(any(test, target_os = "windows"))]
 const WINDOWS_KEY_CLIPBOARD_MAX_UNITS: usize = alloto_credentials::MAX_SECRET_BYTES + 1;
 #[cfg(any(test, target_os = "windows"))]
@@ -4117,15 +4133,19 @@ fn decode_windows_key_clipboard(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let bounded = &bytes[..units * 2];
     let (pairs, _) = bounded.as_chunks::<2>();
     let terminator = pairs.iter().position(|unit| unit[0] == 0 && unit[1] == 0)?;
-    let mut utf8 = Zeroizing::new(Vec::with_capacity(terminator));
+    // One BMP UTF-16 unit encodes to at most 3 UTF-8 bytes (a surrogate pair
+    // uses 2 units for 4 bytes). Allocate once before decoding so plaintext is
+    // never left in a freed growth allocation.
+    let mut utf8 = Zeroizing::new(Vec::with_capacity(terminator * 3));
     for decoded in char::decode_utf16(
         pairs[..terminator]
             .iter()
             .map(|pair| u16::from_le_bytes(*pair)),
     ) {
         let character = decoded.ok()?;
-        let mut buffer = [0u8; 4];
-        utf8.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+        let mut scratch = Zeroizing::new([0u8; 4]);
+        let encoded = character.encode_utf8(&mut scratch[..]);
+        utf8.extend_from_slice(encoded.as_bytes());
     }
     Some(utf8)
 }
@@ -4136,8 +4156,10 @@ fn read_windows_key_clipboard() -> Option<Zeroizing<Vec<u8>>> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, OpenClipboard,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     struct ClipboardGuard;
     impl Drop for ClipboardGuard {
@@ -4188,11 +4210,35 @@ fn read_windows_key_clipboard() -> Option<Zeroizing<Vec<u8>>> {
         return None;
     }
     let _locked = GlobalLockGuard(handle);
-    // SAFETY: GlobalLock succeeded and `bounded_bytes <= allocation`. The
-    // clipboard remains open and the global remains locked until after this
-    // read-only borrow ends; the handle is unlocked and closed by the guards.
-    let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), bounded_bytes) };
-    decode_windows_key_clipboard(bytes)
+
+    // Copy bytes with ReadProcessMemory instead of making a Rust slice over
+    // clipboard-owned capacity: GlobalSize may include padding the producer
+    // did not initialize. The current-process pseudo handle has
+    // PROCESS_ALL_ACCESS and must not be closed. Only this locked clipboard
+    // HGLOBAL address is read; there is no other-process path or fallback.
+    let mut bytes = Zeroizing::new(vec![0u8; bounded_bytes]);
+    let mut copied = 0usize;
+    // SAFETY: GetCurrentProcess returns the current-process pseudo handle.
+    // `pointer` is the GlobalLock address of this clipboard HGLOBAL and
+    // `bounded_bytes <= GlobalSize(handle)`. `bytes` is a distinct,
+    // initialized, writable buffer of exactly bounded_bytes, and `copied` is
+    // a valid out-pointer. The clipboard stays open and the global locked
+    // until after the copy and decode.
+    let copied_all = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            pointer.cast_const(),
+            bytes.as_mut_ptr().cast(),
+            bounded_bytes,
+            &mut copied,
+        )
+    };
+    if copied_all == 0 || copied != bounded_bytes {
+        // `bytes` is zeroized on drop, before the global is unlocked and the
+        // clipboard is closed.
+        return None;
+    }
+    decode_windows_key_clipboard(&bytes)
 }
 
 #[cfg(all(not(test), target_os = "macos"))]
@@ -4414,6 +4460,70 @@ mod tests {
             std::str::from_utf8(&decoded).expect("decoded UTF-8"),
             "sk-密钥-🔑"
         );
+    }
+
+    #[test]
+    fn windows_clipboard_allocates_fixed_utf8_capacity_before_decode() {
+        let text = "密".repeat(1000);
+        let bytes = windows_clipboard_bytes(&text, true);
+        let decoded = decode_windows_key_clipboard(&bytes).expect("non-ASCII UTF-16 clipboard");
+        assert_eq!(std::str::from_utf8(&decoded).expect("decoded UTF-8"), text);
+        assert_eq!(
+            decoded.capacity(),
+            text.encode_utf16().count() * 3,
+            "UTF-8 output must be preallocated once instead of reallocating plaintext"
+        );
+    }
+
+    #[test]
+    fn windows_key_paste_shortcut_is_exact_control_v() {
+        let control = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(windows_key_paste_shortcut("v", control));
+        assert!(windows_key_paste_shortcut("V", control));
+        for modifiers in [
+            gpui::Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                control: true,
+                platform: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                control: true,
+                function: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            gpui::Modifiers::default(),
+        ] {
+            assert!(
+                !windows_key_paste_shortcut("v", modifiers),
+                "accepted {modifiers:?}"
+            );
+        }
+        assert!(!windows_key_paste_shortcut("c", control));
     }
 
     #[test]
