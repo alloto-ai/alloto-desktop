@@ -9,32 +9,181 @@
 //! cargo run --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml \
 //!   --features screens --example screens -- /tmp/alloto-screens
 //! ```
+//!
+//! A second argument renders only the pictures whose name contains it.
 
 #[path = "../../alloto-desktop/src/ui/mod.rs"]
 mod ui;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{AppContext as _, HeadlessAppContext, WindowAppearance, px, size};
-use ui::{AllotoApp, LanguageSetting, Scenario, Screen, assets::UiAssets, mock::preview_session};
+use ui::contract::{ApiKey, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Report};
+use ui::contract::{Selection, Target};
+use ui::copy::Language;
+use ui::credentials::SyntheticCredentials;
+use ui::mock::{FakeCore, fake_catalog, preview_session};
+use ui::model::UiSession;
+use ui::preferences::SyntheticPreferences;
+use ui::{AllotoApp, Capabilities, ErrorCode, LanguageSetting, Scenario, Screen};
+use ui::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, assets::UiAssets};
+
+/// The fixed fixture behind the ordinary key lifecycle, so the pictures show
+/// the controls people use rather than the preview's demo token.
+struct PictureCore {
+    inner: FakeCore,
+    accepts: bool,
+}
+
+struct PictureValidator {
+    accepts: bool,
+}
+
+impl KeyValidator for PictureValidator {
+    fn validate(&self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
+        if !self.accepts {
+            return Err(Issue::new(ErrorCode::InvalidKey));
+        }
+        Ok(KeyValidation {
+            catalog: fake_catalog(),
+            shared_catalog: None,
+            endpoint: None,
+        })
+    }
+}
+
+impl CoreApi for PictureCore {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        PictureValidator {
+            accepts: self.accepts,
+        }
+        .validate(key)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        self.inner.setup_supported(target)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        Some(Arc::new(PictureValidator {
+            accepts: self.accepts,
+        }))
+    }
+}
+
+/// What to do to a fresh session before taking its picture.
+#[derive(Clone, Copy)]
+enum Shot {
+    /// The key field, with nothing typed, a key typed, or that key refused.
+    Gate,
+    Typed,
+    Refused,
+    /// A page of a connected session.
+    Page(Screen),
+    /// The client list after a write.
+    Written,
+    PartlyWritten,
+    /// The client list with the clients that are not offered.
+    Others,
+}
+
+/// A session as the app starts with it.
+fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
+    let scenario = match shot {
+        Shot::PartlyWritten => Scenario::PartialFailure,
+        _ => Scenario::Full,
+    };
+    if matches!(shot, Shot::Page(Screen::Steps)) {
+        return preview_session(scenario, Screen::Steps, language);
+    }
+    let mut session = UiSession::new(
+        Box::new(PictureCore {
+            inner: FakeCore::new(scenario),
+            accepts: !matches!(shot, Shot::Refused),
+        }),
+        Language::Chinese,
+    )
+    .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+    .with_preferences(Arc::new(SyntheticPreferences::default()));
+    session.set_language_setting(language);
+    session
+}
+
+/// Take the steps a person would take to get to the picture.
+fn prepare(session: &mut UiSession, shot: Shot) {
+    if matches!(shot, Shot::Gate | Shot::Page(Screen::Steps)) {
+        return;
+    }
+    session
+        .paste_key_text("sk-alloto-picture-only-not-a-real-key")
+        .expect("the picture key is well formed");
+    if matches!(shot, Shot::Typed) {
+        return;
+    }
+    let job = session.begin_key_continue().expect("the check starts");
+    session.apply_key_test(job.execute());
+    if let Some(save) = session.take_key_continue_save_job() {
+        session.apply_key_outcome(gpui::block_on(save.execute()));
+    }
+    match shot {
+        Shot::Page(screen) => session.set_screen(screen),
+        Shot::Written | Shot::PartlyWritten => {
+            session.set_screen(Screen::Clients);
+            let _ = session.configure();
+        }
+        Shot::Others => {
+            session.set_screen(Screen::Clients);
+            session.toggle_others();
+        }
+        _ => {}
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut arguments = std::env::args_os().skip(1);
     let out = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("usage: screens OUTPUT_DIRECTORY")?,
+        arguments
+            .next()
+            .ok_or("usage: screens OUTPUT_DIRECTORY [NAME]")?,
     );
+    let only = arguments
+        .next()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     std::fs::create_dir_all(&out)?;
 
     let shots = [
-        ("key", Screen::Key, Scenario::Full),
-        ("key-invalid", Screen::Key, Scenario::InvalidKey),
-        ("clients", Screen::Clients, Scenario::Full),
-        ("results", Screen::Results, Scenario::PartialFailure),
-        ("steps", Screen::Steps, Scenario::Full),
-        ("settings", Screen::Settings, Scenario::Full),
+        ("gate", Shot::Gate),
+        ("gate-typed", Shot::Typed),
+        ("gate-refused", Shot::Refused),
+        ("clients", Shot::Page(Screen::Clients)),
+        ("clients-written", Shot::Written),
+        ("clients-partly", Shot::PartlyWritten),
+        ("clients-others", Shot::Others),
+        ("steps", Shot::Page(Screen::Steps)),
+        ("connection", Shot::Page(Screen::Key)),
+        ("settings", Shot::Page(Screen::Settings)),
     ];
+    let ordinary = (1080.0, 700.0, "");
+    let smallest = (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, "-small");
     for (language, language_name) in [
         (LanguageSetting::Chinese, "zh"),
         (LanguageSetting::English, "en"),
@@ -43,28 +192,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (WindowAppearance::Dark, "dark"),
             (WindowAppearance::Light, "light"),
         ] {
-            for (name, screen, scenario) in shots {
-                let mut cx = HeadlessAppContext::with_platform(
-                    gpui_platform::current_platform(true).text_system(),
-                    Arc::new(UiAssets),
-                    gpui_platform::current_headless_renderer,
-                );
-                cx.update(|cx| {
-                    ui::assets::install_fonts(cx);
-                    cx.set_window_appearance(Some(appearance));
-                });
-                let window = cx.open_window(size(px(1080.0), px(700.0)), |_, cx| {
-                    cx.new(|_| AllotoApp::new(preview_session(scenario, screen, language)))
-                })?;
-                cx.run_until_parked();
-                // Entry transitions finish before the picture is taken.
-                cx.advance_clock(std::time::Duration::from_secs(1));
-                cx.update_window(window.into(), |_, window, _| window.refresh())?;
-                cx.run_until_parked();
-                let image = cx.capture_screenshot(window.into())?;
-                let path = out.join(format!("{name}-{language_name}-{appearance_name}.png"));
-                image.save(&path)?;
-                println!("{}", path.display());
+            for (width, height, size_name) in [ordinary, smallest] {
+                for (name, shot) in shots {
+                    let name = format!("{name}-{language_name}-{appearance_name}{size_name}");
+                    if !name.contains(&only) {
+                        continue;
+                    }
+                    let mut cx = HeadlessAppContext::with_platform(
+                        gpui_platform::current_platform(true).text_system(),
+                        Arc::new(UiAssets),
+                        gpui_platform::current_headless_renderer,
+                    );
+                    cx.update(ui::assets::install_fonts);
+                    let window = cx.open_window(size(px(width), px(height)), |_, cx| {
+                        cx.new(|_| {
+                            AllotoApp::new(new_session(shot, language)).with_appearance(appearance)
+                        })
+                    })?;
+                    cx.run_until_parked();
+                    cx.update(|cx| {
+                        window.update(cx, |app, _, cx| {
+                            prepare(app.session_mut(), shot);
+                            cx.notify();
+                        })
+                    })?;
+                    // Transitions finish before the picture is taken.
+                    for _ in 0..3 {
+                        cx.run_until_parked();
+                        cx.advance_clock(Duration::from_secs(1));
+                        cx.update_window(window.into(), |_, window, _| window.refresh())?;
+                    }
+                    cx.run_until_parked();
+                    let path = out.join(format!("{name}.png"));
+                    cx.capture_screenshot(window.into())?.save(&path)?;
+                    println!("{}", path.display());
+                }
             }
         }
     }

@@ -116,6 +116,38 @@ pub fn status() -> Report {
     Report::with_results("status", rows)
 }
 
+/// What a client's own configuration file says right now, for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientFile {
+    /// The file a write changes, relative to the user's home folder.
+    pub path: String,
+    /// Whether the client already uses Alloto's address, whoever wrote it.
+    pub points_at_alloto: bool,
+}
+
+/// Read one supported target's configuration file. Nothing is written and no
+/// credential file is opened.
+pub fn client_file(target: &Target) -> Option<ClientFile> {
+    support_parts(&target.client, &target.scope).ok()?;
+    hosted_root_guard().ok()?;
+    client_file_in(&TargetContext::resolve(target).ok()?)
+}
+
+fn client_file_in(context: &TargetContext) -> Option<ClientFile> {
+    let path = adapters::config_path(context)?;
+    let (home, separator) = match context.platform {
+        Platform::Windows => ("%USERPROFILE%", '\\'),
+        Platform::MacOs | Platform::Linux => ("~", '/'),
+    };
+    Some(ClientFile {
+        path: path.strip_prefix(&context.home).map_or_else(
+            |_| path.display().to_string(),
+            |inside| format!("{home}{separator}{}", inside.display()),
+        ),
+        points_at_alloto: adapters::detect_configured(context),
+    })
+}
+
 fn status_row(context: &TargetContext, store: &Store) -> Row {
     let mode = adapters::mode(&context.client);
     let record = match store.load_record(&context.key()) {
@@ -3439,6 +3471,47 @@ mod tests {
             write_private_fixture(&home.join(".codex/config.toml"), b"model = \"old\"\n");
         }
         test_context(client, &home, &temp.join("state"), Platform::MacOs)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_client_file_names_the_real_path_and_the_current_address() {
+        let temp = test_tempdir();
+        for (client, path, configured) in [
+            (
+                "claude-code",
+                ".claude/settings.json",
+                r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.alloto.ai"},"other":1}"#,
+            ),
+            (
+                "codex",
+                ".codex/config.toml",
+                "openai_base_url = \"https://api.alloto.ai/v1\"\n",
+            ),
+        ] {
+            let mut context = synthetic_context(temp.path(), client);
+            let file = client_file_in(&context).unwrap();
+            assert_eq!(file.path, format!("~/{path}"));
+            assert!(!file.points_at_alloto);
+
+            write_private_fixture(&context.home.join(path), configured.as_bytes());
+            assert!(client_file_in(&context).unwrap().points_at_alloto);
+
+            // An override outside the home folder keeps its full path.
+            let elsewhere = temp.path().join("elsewhere");
+            let id = if client == "codex" {
+                "codex"
+            } else {
+                "claude-code"
+            };
+            context.dirs.insert(id, elsewhere.clone());
+            assert!(
+                client_file_in(&context)
+                    .unwrap()
+                    .path
+                    .starts_with(&elsewhere.display().to_string())
+            );
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

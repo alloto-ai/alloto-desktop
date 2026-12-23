@@ -38,8 +38,8 @@
 #
 # The `window-setup` mode additionally reuses the reviewed hosted OCR helper and
 # the Tart-proven `macos-input.swift` click helper, starts the private #74
-# loopback fixture, and proves the ordinary window's Test key / Configure
-# selected / Undo flow from the synthetic settings bytes, the private backups,
+# loopback fixture, and proves the ordinary window's Continue / Set up / Undo
+# flow from the synthetic settings bytes, the private backups,
 # and the fixture's request record. Screenshots and OCR only locate controls
 # there; they never carry the result.
 #
@@ -49,8 +49,8 @@
 # fixed literal loopback port, seeds one owned synthetic root under the system
 # temporary directory, and launches the ordinary window with
 # `--manual-synthetic-home R`. The person copies the printed public fixture
-# key and clicks Paste -> Test key -> Clients -> select Claude Code and Codex ->
-# Configure selected -> Undo (wait for the UI result) -> close the window
+# key and clicks Paste -> Continue -> select Claude Code and Codex -> Set up 2
+# -> Undo all (wait for the UI result) -> close the window
 # normally. The script never touches the clipboard or closes the window on
 # success; it waits for the authenticated Models request and the parsed managed
 # fields, then rechecks the restored bytes and modes after the normal exit. It
@@ -132,8 +132,7 @@ Modes:
             Launch an installed alloto-desktop/test-endpoint build with a
             private #74 loopback fixture as the only reachable endpoint, then
             drive the ordinary window with the Tart-proven `macos-input.swift`
-            click helper: Paste -> Test key -> Clients -> Select all ->
-            Configure selected -> Undo. Window ownership, frontmost state, and
+            click helper: Paste -> Continue -> Set up -> Undo. Window ownership, frontmost state, and
             bounds are re-proven around every click; there is no occlusion
             guard. It proves the fixture received the Models request for the
             synthetic key, that Claude Code was configured under a synthetic
@@ -149,9 +148,9 @@ Modes:
             --manual-synthetic-home. It never touches the clipboard: it prints
             only the public fixture key for you to copy. The window refuses
             other pasted keys without retaining them and only uses the pinned
-            fixture key. You click Paste -> Test key ->
-            Clients -> tick Claude Code and Codex -> Configure selected ->
-            wait for the check -> Undo (wait for the UI Undo result) -> close
+            fixture key. You click Paste -> Continue ->
+            tick Claude Code and Codex -> Set up 2 -> wait for the check ->
+            Undo all (wait for the UI Undo result) -> close
             the window normally. The script waits for the authenticated Models
             request, parses the managed files (Codex TOML with tomllib) with
             unrelated values preserved and mode 600, then after the normal
@@ -1033,7 +1032,8 @@ print(len(requests) if isinstance(requests, list) else 0)
 
 # Synthetic HOME only: one private Claude Code settings file with unrelated
 # keys, a private Alloto state root, and a stub `claude` command so discovery
-# has install evidence without touching the runner's real home.
+# has install evidence without touching the runner's real home. The stub must be
+# inside HOME: the app ignores PATH folders outside HOME and the system prefixes.
 seed_claude_fixture() {
   local home=$1 stub_bin=$2 originals=$3 settings="$1/.claude/settings.json"
   mkdir -p "$home/.claude" "$stub_bin" || return 1
@@ -1050,7 +1050,7 @@ seed_claude_fixture() {
 # click helper. Screenshots and Vision OCR only locate a control's centre; the
 # exact PID/window/bounds are re-proven as frontmost immediately before and
 # after each posted click (no occlusion guard), and the pass evidence is the
-# fixture's request record (which gates Test key) plus the settings-file bytes
+# fixture's request record (which gates Continue) plus the settings-file bytes
 # and modes. The tool paths are explicit arguments, never inherited env.
 window_actions() {
   local stage=$1 repo_root=$2 pid=$3 window_id=$4 bx=$5 by=$6 bw=$7 bh=$8
@@ -1075,10 +1075,8 @@ import time
  input_helper, ocr_helper) = sys.argv[1:21]
 WAIT_SECONDS = 90
 PASTE = ["Paste", "粘贴"]
-TEST_KEY = ["Test key", "测试 Key"]
-CLIENTS = ["Clients", "客户端"]
-SELECT_ALL = ["Select all", "全选"]
-CONFIGURE = ["Configure selected", "配置选中的客户端"]
+CONTINUE = ["Continue", "继续"]
+SET_UP = ["Set up", "写入配置"]
 UNDO = ["Undo", "撤销"]
 
 
@@ -1242,10 +1240,10 @@ if stage == "configure":
     click(page, paste, "paste")
     time.sleep(1.0)
     page = capture("after-paste")
-    test = find(page, TEST_KEY)
-    if test is None:
-        raise SystemExit(f"the Test key control is not visible; observed {observed(page)}")
-    click(page, test, "test-key")
+    proceed = find(page, CONTINUE)
+    if proceed is None:
+        raise SystemExit(f"the Continue control is not visible; observed {observed(page)}")
+    click(page, proceed, "continue")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if fixture_recorded_models():
@@ -1254,22 +1252,13 @@ if stage == "configure":
     else:
         raise SystemExit(
             "the private fixture did not record the authenticated Models request; "
-            "the Test key result is not claimed")
-    page = wait_for(lambda current: find(current, CLIENTS) is not None, "the Clients navigation")
-    click(page, find(page, CLIENTS), "clients")
-    page = wait_for(lambda current: find(current, SELECT_ALL) is not None
-                    and find(current, CONFIGURE) is not None,
-                    "the client selection controls")
-    page = wait_for(lambda current: find(current, ["Claude Code"]) is not None,
-                    "the installed Claude Code client row")
-    select_all = find(page, SELECT_ALL)
-    click(page, select_all, "select-all")
-    time.sleep(0.5)
-    page = capture("selection")
-    configure = find(page, CONFIGURE)
-    if configure is None:
-        raise SystemExit(f"Configure selected is not visible; observed {observed(page)}")
-    click(page, configure, "configure-selected")
+            "the Continue result is not claimed")
+    # A verified key opens the client list by itself, with every client this
+    # build can write already selected.
+    page = wait_for(lambda current: find(current, ["Claude Code"]) is not None
+                    and find(current, SET_UP) is not None,
+                    "the client list with the installed Claude Code row")
+    click(page, find(page, SET_UP), "set-up")
     deadline = time.time() + WAIT_SECONDS
     while time.time() < deadline:
         current = settings_bytes()
@@ -1277,7 +1266,7 @@ if stage == "configure":
             break
         time.sleep(1.0)
     else:
-        raise SystemExit("Configure selected did not change the synthetic Claude Code settings")
+        raise SystemExit("Set up did not change the synthetic Claude Code settings")
     if origin.encode("utf-8") not in current:
         raise SystemExit("the configured settings do not contain the loopback origin")
     page = capture("configured")
@@ -1330,7 +1319,7 @@ with open(originals, "rb") as stream:
 with open(settings, "rb") as stream:
     configured = stream.read()
 if configured == original:
-    sys.exit("Configure selected left the original settings bytes unchanged")
+    sys.exit("Set up left the original settings bytes unchanged")
 try:
     document = json.loads(configured)
 except ValueError as error:
@@ -1455,7 +1444,7 @@ require_owned_private_layout() {
   canonical_root=$(canonical_dir "$root") || return 1
   for directory in "$root" "$root/home" "$root/home/.claude" "$root/tmp" \
     "$root/app-state" "$root/app-state/config" "$root/app-state/cache" \
-    "$root/app-state/data" "$root/app-state/state" "$root/stub-bin"; do
+    "$root/app-state/data" "$root/app-state/state" "$root/home/stub-bin"; do
     [ ! -L "$directory" ] ||
       { echo "FAIL: the owned layout must not contain a symlink: $directory" >&2; return 1; }
     case "$(canonical_dir "$directory")" in
@@ -1487,7 +1476,7 @@ run_window_setup() {
   local repo_root=$1 root=$2 installed_path=$3 installed_digest=$4
   local packaged_digest=$5 mounted_digest=$6 dmg=$7 dmg_bytes=$8 dmg_digest=$9
   local screenshot_path=${10} summary=${11} runner_temp=${12}
-  local home_root="$root/home" tmp_root="$root/tmp" stub_root="$root/stub-bin"
+  local home_root="$root/home" tmp_root="$root/tmp" stub_root="$root/home/stub-bin"
   local state_root="$root/app-state" settings="$root/home/.claude/settings.json"
   local originals="$root/original-settings.json" fixture_config="$root/loopback-fixture.json"
   local evidence="$root/loopback-evidence.json"
@@ -1639,7 +1628,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
       echo "- installed executable sha256: \`$installed_digest\`; matched before launch"
       echo "- synthetic layout: one owned private direct child of \`RUNNER_TEMP\` with \`HOME=CFFIXED_USER_HOME=<R>/home\`, \`TMPDIR=<R>/tmp/\`, and \`XDG_{CONFIG,CACHE,DATA,STATE}_HOME=<R>/app-state/*\`; no inherited environment, \`CLAUDE_CONFIG_DIR\`/\`CODEX_HOME\` override, symlinked boundary, or ACL; the controlled \`claude\` discovery shim is the only \`PATH\` entry"
       echo "- foreground main window: \`$fg_before\`; bounds \`$bounds\`; every click was posted through the Tart-proven \`macos-input.swift\` at the global OCR centre, and this exact PID/window/bounds was re-proven frontmost immediately before and after each click (no occlusion guard; a covered window simply fails the file or fixture evidence); every capture used \`-o\` (no shadow) with the image scale checked against those bounds; the same window and executable digest were re-proven after the sequence"
-      echo "- interactions: Paste -> Test key -> Clients -> Select all -> Configure selected -> Undo; screenshots and OCR located controls only, and the authenticated fixture request had to be recorded before Test key was accepted"
+      echo "- interactions: Paste -> Continue -> Set up -> Undo; screenshots and OCR located controls only, and the authenticated fixture request had to be recorded before Continue was accepted"
       echo "- loopback fixture: $fixture_line authenticated \`GET /v1/models\` request(s) with the fixed synthetic key and model \`$model\`; the key value was not recorded or printed"
       echo "- Claude Code configuration (synthetic HOME): file mode 600; \`env.ANTHROPIC_BASE_URL\` exactly the loopback origin, \`env.ANTHROPIC_AUTH_TOKEN\` exactly the synthetic key (not printed), \`env.ALLOTO_MANAGED=1\`, and unrelated env/permission entries preserved"
       echo "- Alloto backups: private, contained, non-symlink directories mode 700; the native Claude Code mutation's \`files/0.baseline\` and \`rollback/0.rollback\` are both sealed mode 400 and hold the exact original settings bytes"
@@ -1684,7 +1673,7 @@ require_manual_window_marker() {
 # and auth file, and two executable discovery stubs. The original bytes are
 # copied next to the root for the exact-restore check; no real file is read.
 seed_local_fixture() {
-  local root=$1 home="$1/home" originals="$1/originals" stub="$1/stub-bin"
+  local root=$1 home="$1/home" originals="$1/originals" stub="$1/home/stub-bin"
   local app_support="$home/Library/Application Support"
   mkdir -p "$home/.claude" "$home/.codex" "$app_support" "$root/tmp" \
     "$root/app-state/config" "$root/app-state/cache" "$root/app-state/data" \
@@ -1898,10 +1887,10 @@ def wait(label, check, seconds):
 
 if not alive():
     raise SystemExit("FAIL: the window closed before any phase ran")
-wait("authenticated Models request from the exact fixture key (Paste, then Test key)",
+wait("authenticated Models request from the exact fixture key (Paste, then Continue)",
      lambda: models_requests() >= 1, MODEL_TIMEOUT)
 print("PHASE ok: the fixture recorded an authenticated GET /v1/models for the synthetic key", flush=True)
-wait("configure (Clients, tick Claude Code and Codex, Configure selected)",
+wait("configure (tick Claude Code and Codex, then Set up 2)",
      lambda: claude_configured() and codex_configured(), CONFIGURE_TIMEOUT)
 print("PHASE ok: both managed files parsed (TOML via tomllib), unrelated values preserved, mode 600", flush=True)
 PY
@@ -1944,7 +1933,7 @@ run_local_window_setup() {
   [ ! -L "$root" ] || fail "the synthetic root must not be a symlink"
   trap cleanup EXIT INT TERM HUP
   home="$root/home"
-  stub="$root/stub-bin"
+  stub="$root/home/stub-bin"
   originals="$root/originals"
   evidence="$root/loopback-evidence.json"
   out_log="$root/app.out.log"
@@ -1998,15 +1987,15 @@ run_local_window_setup() {
 
 The ordinary window is open. In this order, using the visible buttons:
   1. Copy the public fixture key printed above, then click Paste
-  2. Continue         (let it validate; success opens Clients, failure stays on Connection and shows the reason)
-  3. Tick Claude Code and Codex
-  4. Configure selected (wait for both per-client checks to finish)
-  5. Undo             (wait for the UI Undo result)
+  2. Continue         (success opens Clients; a refused key stays here and shows the reason)
+  3. Make sure Claude Code and Codex are both ticked
+  4. Set up 2         (wait until both rows say Written)
+  5. Undo all         (wait until both rows say Not set up)
   6. Close the window normally (Command-Q or close the last window)
 
 This script waits for the authenticated Models request and the parsed managed
 settings while you configure. It never closes the window for you. After you
-click Undo and the window exits normally, it rechecks the original bytes and
+click Undo all and the window exits normally, it rechecks the original bytes and
 modes and the auth file. Synthetic root: $root
 EOF
 
@@ -2014,7 +2003,7 @@ EOF
     fail "the manual window phases did not complete; synthetic root retained at $root"
   cat <<'EOF'
 
-Configure is verified. Click Undo now, wait for the UI to show the Undo result,
+Both files are verified. Click Undo all now, wait for the UI to show the result,
 then close the window normally (Command-Q, or close the last window).
 EOF
 

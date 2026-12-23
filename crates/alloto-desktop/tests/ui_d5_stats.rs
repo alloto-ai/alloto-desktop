@@ -1,13 +1,13 @@
-//! D5 acceptance evidence: the results screen may only show one mutually
-//! exclusive count per client + scope, and the subtitle, rows and plain-text
-//! snapshot must agree with the report the user actually received.
+//! D5 acceptance evidence: a report has one mutually exclusive status per
+//! client + scope, and the client list says the same as the report the user
+//! actually received.
 //!
 //! This module is deliberately separate from `ui_logic.rs` so the D5 proof can
 //! land while D2 still owns that file. It uses only the public UI session and
 //! fake adapter; it never touches a real client, clipboard, keychain or service.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 #[path = "../src/ui/mod.rs"]
@@ -16,7 +16,7 @@ mod ui;
 use ui::contract::{ClientId, OutcomeStatus, Report, Target, TargetOutcome};
 use ui::copy::Language;
 use ui::mock::{FakeCore, FakeStats, Scenario};
-use ui::model::{Screen, UiSession};
+use ui::model::{RowState, Screen, UiSession};
 
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
@@ -93,7 +93,7 @@ fn outcome_for(target: Target, status: OutcomeStatus) -> TargetOutcome {
 /// Assert the shared statistics, the rendered row set and the text snapshot are
 /// one view of the same report. Each status owns exactly one row and each
 /// client + scope appears once.
-fn assert_rows_and_summary_agree(session: &UiSession) -> Report {
+fn assert_rows_and_report_agree(session: &UiSession) -> Report {
     let report = session
         .state
         .results
@@ -138,62 +138,34 @@ fn assert_rows_and_summary_agree(session: &UiSession) -> Report {
         "the summary total is the rendered row count"
     );
 
-    let summary = copy.results_summary(&stats);
-    for fragment in [
-        format!("共 {} 项目标", stats.total()),
-        format!("完成 {} 项", stats.configured),
-        format!("失败 {} 项", stats.failed),
-        format!("需手动 {} 项", stats.manual),
-        format!("待确认 {} 项", stats.awaiting),
-    ] {
-        assert!(
-            summary.contains(&fragment),
-            "summary must expose {fragment}: {summary}"
-        );
-    }
-    if stats.undone > 0 {
-        assert!(
-            summary.contains(&format!("已撤销 {} 项", stats.undone)),
-            "summary must expose undone rows: {summary}"
-        );
-    }
-    if stats.skipped > 0 {
-        assert!(
-            summary.contains(&format!("已跳过 {} 项", stats.skipped)),
-            "summary must expose skipped rows: {summary}"
-        );
-    }
-
+    // The list shows one row for each supported client and place, and that row
+    // says what the report says.
     let snapshot = session.text_snapshot();
-    assert!(
-        snapshot.iter().any(|line| line == &summary),
-        "the text snapshot must contain the exact subtitle: {summary}"
-    );
-
-    let mut expected_rows: BTreeMap<String, usize> = BTreeMap::new();
     for outcome in &report.outcomes {
+        if !session.is_setup_supported(&outcome.target) {
+            continue;
+        }
+        let expected = match outcome.status {
+            OutcomeStatus::Configured => RowState::Written,
+            OutcomeStatus::NeedsRestart => RowState::NeedsRestart,
+            OutcomeStatus::AwaitingConfirmation => RowState::NeedsConfirmation,
+            OutcomeStatus::Failed => RowState::Failed,
+            OutcomeStatus::ManualSteps | OutcomeStatus::Undone | OutcomeStatus::Skipped => {
+                RowState::NotWritten
+            }
+        };
+        assert_eq!(session.row_state(&outcome.target), expected);
         let row = format!(
             "{} — {}",
-            copy.client_name(outcome.target.client),
-            copy.result_status(outcome.status)
+            copy.backup_target_label(&outcome.target),
+            copy.row_state(expected)
         );
-        *expected_rows.entry(row).or_default() += 1;
+        assert_eq!(
+            snapshot.iter().filter(|line| **line == row).count(),
+            1,
+            "{row} must appear once: {snapshot:?}"
+        );
     }
-    let mut rendered_rows: BTreeMap<String, usize> = BTreeMap::new();
-    for line in &snapshot {
-        if expected_rows.contains_key(line) {
-            *rendered_rows.entry(line.clone()).or_default() += 1;
-        }
-    }
-    assert_eq!(
-        rendered_rows, expected_rows,
-        "every report row must appear in the snapshot with its own status"
-    );
-    assert_eq!(
-        rendered_rows.values().sum::<usize>(),
-        report.outcomes.len(),
-        "the snapshot row count must equal the summary total"
-    );
 
     report
 }
@@ -240,23 +212,10 @@ fn empty_selection_never_fabricates_a_zero_result_report() {
             .any(|line| line == session.copy().no_selection_guidance()),
         "the client screen must say what to select: {clients:?}"
     );
-
-    session.set_screen(Screen::Results);
-    let results = session.text_snapshot();
-    assert!(
-        results
-            .iter()
-            .any(|line| line == session.copy().results_empty_title()),
-        "the results screen keeps its empty state: {results:?}"
-    );
-    assert!(
-        !results.iter().any(|line| line.contains("项目标")),
-        "no summary may be invented for a request that never ran: {results:?}"
-    );
 }
 
 #[test]
-fn default_supported_targets_match_rows_summary_and_snapshot() {
+fn default_supported_targets_match_rows_and_snapshot() {
     let (mut session, _) = session_with_key(Scenario::Full);
     let report = session.configure().expect("full report").clone();
     let stats = report.stats();
@@ -272,7 +231,7 @@ fn default_supported_targets_match_rows_summary_and_snapshot() {
     );
     assert_eq!(stats.needs_restart, 0);
 
-    let checked = assert_rows_and_summary_agree(&session);
+    let checked = assert_rows_and_report_agree(&session);
     assert_eq!(checked.outcomes.len(), 2);
     assert_eq!(
         checked
@@ -308,11 +267,11 @@ fn mixed_failure_keeps_each_failed_row_exclusive() {
         ),
         (2, 1, 1, 0, 0)
     );
-    assert_rows_and_summary_agree(&session);
+    assert_rows_and_report_agree(&session);
 }
 
 #[test]
-fn retry_replaces_only_the_retried_row_and_the_summary_follows() {
+fn retry_replaces_only_the_retried_row() {
     let (mut session, _) = session_with_key(Scenario::Full);
     session.configure().expect("full report");
     let codex = Target::native(ClientId::from_static("codex"));
@@ -329,7 +288,7 @@ fn retry_replaces_only_the_retried_row_and_the_summary_follows() {
     }
     let failed_stats = session.state.results.as_ref().expect("results").stats();
     assert_eq!((failed_stats.total(), failed_stats.failed), (2, 1));
-    assert_rows_and_summary_agree(&session);
+    assert_rows_and_report_agree(&session);
 
     session.retry_target(codex.clone());
     let report = session.state.results.as_ref().expect("results");
@@ -338,11 +297,11 @@ fn retry_replaces_only_the_retried_row_and_the_summary_follows() {
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
     );
-    assert_rows_and_summary_agree(&session);
+    assert_rows_and_report_agree(&session);
 }
 
 #[test]
-fn undo_moves_only_the_selected_row_and_the_summary_follows() {
+fn undo_moves_only_the_selected_row() {
     let (mut session, _) = session_with_key(Scenario::Full);
     session.configure().expect("full report");
     let codex = Target::native(ClientId::from_static("codex"));
@@ -363,11 +322,11 @@ fn undo_moves_only_the_selected_row_and_the_summary_follows() {
     assert_eq!(after.total(), before.total());
     assert_eq!(after.configured + 1, before.configured);
     assert_eq!(after.undone, 1);
-    assert_rows_and_summary_agree(&session);
+    assert_rows_and_report_agree(&session);
 }
 
 #[test]
-fn every_status_has_one_owner_in_the_rows_summary_and_snapshot() {
+fn every_status_has_one_owner_in_the_rows_and_snapshot() {
     let (mut session, _) = session_with_key(Scenario::Full);
     let claude = ClientId::from_static("claude-code");
     let report = Report {
@@ -398,16 +357,13 @@ fn every_status_has_one_owner_in_the_rows_summary_and_snapshot() {
         ..Report::default()
     };
     session.state.results = Some(report);
-    session.set_screen(Screen::Results);
+    session.set_screen(Screen::Clients);
 
-    let checked = assert_rows_and_summary_agree(&session);
+    let checked = assert_rows_and_report_agree(&session);
     let stats = checked.stats();
     assert_eq!(stats.total(), 7);
     assert_eq!(stats.configured, 2, "configured includes need-restart");
     assert_eq!(stats.needs_restart, 1);
     assert_eq!(stats.skipped, 1);
     assert_eq!(stats.undone, 1);
-    let summary = session.copy().results_summary(&stats);
-    assert!(summary.contains("已撤销 1 项"), "{summary}");
-    assert!(summary.contains("已跳过 1 项"), "{summary}");
 }

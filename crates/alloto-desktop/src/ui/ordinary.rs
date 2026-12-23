@@ -788,6 +788,7 @@ pub fn status_report_from(detection: Detection) -> Report {
             method,
             scopes,
             configured: false,
+            config_path: None,
         });
     }
     Report {
@@ -802,6 +803,20 @@ pub fn status_report_from(detection: Detection) -> Report {
         } else {
             InstallDetection::Partial
         },
+    }
+}
+
+/// Say which file each installed client uses and whether it already points at
+/// Alloto, so a reopened app does not call a written client "not set up".
+fn read_client_files(report: &mut Report) {
+    for status in report.clients.iter_mut().filter(|status| status.installed) {
+        let Ok(target) = setup_target(&Target::native(status.client)) else {
+            continue;
+        };
+        if let Some(file) = setup_api::client_file(&target) {
+            status.configured = file.points_at_alloto;
+            status.config_path = Some(file.path);
+        }
     }
 }
 
@@ -842,6 +857,10 @@ impl CoreApi for OrdinaryCore {
             base = with_backup_inventory(base, setup_api::backup_inventory());
         }
         self.apply_setup_methods(&mut base);
+        // A supplied detection must stay free of host reads here too.
+        if self.detection.is_none() && self.setup_active() {
+            read_client_files(&mut base);
+        }
         base
     }
 
@@ -1520,7 +1539,7 @@ mod tests {
                 .settings
                 .notice
                 .as_deref()
-                .is_some_and(|notice| notice.contains("载入或保存 Key"))
+                .is_some_and(|notice| notice.contains("填好 API Key"))
         );
     }
 

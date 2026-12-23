@@ -27,8 +27,8 @@ mod text;
 mod types;
 
 pub use execute::{
-    backup_inventory, configure, fetch_models, mutations_supported, restore_selected, status,
-    supported, undo,
+    ClientFile, backup_inventory, client_file, configure, fetch_models, mutations_supported,
+    restore_selected, status, supported, undo,
 };
 #[cfg(feature = "test-endpoint")]
 pub use execute::{configure_hosted, undo_hosted};

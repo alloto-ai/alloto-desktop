@@ -293,7 +293,7 @@ grep -qx "CFFIXED_USER_HOME=$manual_root/home" "$manual_root/home/launch-env.txt
   fail "the manual lane did not confine CFFIXED_USER_HOME"
 grep -qx "RUNNER_TEMP=$local_temp" "$manual_root/home/launch-env.txt" ||
   fail "the manual lane did not pin RUNNER_TEMP to the canonical parent"
-grep -qx "PATH=$manual_root/stub-bin" "$manual_root/home/launch-env.txt" ||
+grep -qx "PATH=$manual_root/home/stub-bin" "$manual_root/home/launch-env.txt" ||
   fail "the manual lane did not restrict PATH to the discovery stubs"
 if grep -qE '^(ALLOTO_TEST_ENDPOINT_PORT|CLAUDE_CONFIG_DIR|CODEX_HOME|GITHUB_ACTIONS|RUNNER_ARCH)=' \
   "$manual_root/home/launch-env.txt"; then
@@ -309,7 +309,7 @@ grep -q 'model = "gpt-5"' "$manual_root/home/.codex/config.toml" ||
   fail "the seeded Codex TOML lost its unrelated model"
 grep -q '^\[model_providers.keep\]$' "$manual_root/home/.codex/config.toml" ||
   fail "the seeded Codex TOML lost its unrelated provider table"
-[ -x "$manual_root/stub-bin/claude" ] && [ -x "$manual_root/stub-bin/codex" ] ||
+[ -x "$manual_root/home/stub-bin/claude" ] && [ -x "$manual_root/home/stub-bin/codex" ] ||
   fail "the manual lane did not seed both discovery stubs"
 
 # 7. End-to-end fixture run with fake mount/copy/capture tools. No DMG, app,
@@ -837,13 +837,11 @@ root = sorted(roots)[-1]
 with open(os.path.join(root, "loopback-fixture.json"), encoding="utf-8") as stream:
     config = json.load(stream)
 screens = {
-    0: ["Paste", "Test key", "Connect", "Clients"],
-    1: ["Test key", "Paste", "Connect", "Clients"],
-    2: ["Clients"],  # Test key success has no OCR-visible text.
-    3: ["Select all", "Configure selected", "Claude Code", "Clients"],
-    4: ["Configure selected", "Select all", "Claude Code", "Clients"],
-    5: ["Undo", "Undo all", "Configuration results"],
-    6: ["Undo", "Undo all", "Configuration results"],
+    0: ["Paste", "Connect Alloto", "Create one"],
+    1: ["Continue", "Connect Alloto", "Paste"],
+    2: ["Set up", "Clients", "Claude Code", "Not set up"],
+    3: ["Undo", "Undo all", "Clients", "Claude Code"],
+    4: ["Undo", "Undo all", "Clients", "Claude Code"],
 }
 if script.endswith("macos-ocr-text.swift"):
     if state == 2:
@@ -854,7 +852,7 @@ if script.endswith("macos-ocr-text.swift"):
     entries = [
         {"text": text, "confidence": 1.0, "x": 20, "y": 20 + index * 30,
          "width": 160, "height": 20}
-        for index, text in enumerate(screens[min(state, 6)])
+        for index, text in enumerate(screens[min(state, 4)])
     ]
     print(json.dumps(entries))
     sys.exit(0)
@@ -883,7 +881,7 @@ if state == 1:
     with urllib.request.urlopen(request, timeout=5) as response:
         if response.status != 200:
             sys.exit("the fixture request was not accepted")
-elif state == 4:
+elif state == 2:
     with open(originals, "rb") as stream:
         original = stream.read()
     payload = {
@@ -916,7 +914,7 @@ elif state == 4:
         with open(path, "wb") as stream:
             stream.write(original)
         os.chmod(path, 0o400)
-elif state == 5:
+elif state == 3:
     shutil.copyfile(originals, settings)
     os.chmod(settings, 0o600)
 with open(state_path, "w", encoding="utf-8") as stream:
@@ -1012,8 +1010,8 @@ with open(os.path.join(sorted(roots)[-1], "loopback-fixture.json"), encoding="ut
 [ -n "$fixture_key" ] || fail "the fixture did not publish a synthetic key"
 [ "$(cat "$work/pasteboard")" = "$fixture_key" ] ||
   fail "the fixture key was not placed on the pasteboard through the fake pbcopy"
-[ "$(cat "$work/window-state")" = "6" ] ||
-  fail "the fake window state machine did not receive exactly six clicks"
+[ "$(cat "$work/window-state")" = "4" ] ||
+  fail "the fake window state machine did not receive exactly four clicks"
 if grep -qF -- "$fixture_key" "$work/window-setup.log" "$work/window-setup.md"; then
   fail "the synthetic fixture key was printed"
 fi

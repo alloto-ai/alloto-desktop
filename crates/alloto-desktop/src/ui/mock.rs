@@ -171,6 +171,11 @@ pub fn fake_status(scenario: Scenario) -> Report {
             method: expected_method(client),
             scopes,
             configured: false,
+            config_path: match client.as_str() {
+                "claude-code" => Some("~/.claude/settings.json".to_owned()),
+                "codex" => Some("~/.codex/config.toml".to_owned()),
+                _ => None,
+            },
         });
     }
 
@@ -247,6 +252,10 @@ impl CoreApi for FakeCore {
         self.stats.borrow_mut().status_calls += 1;
         let mut status = self.status.clone();
         status.issue = self.status_issue.clone();
+        let written = &self.stats.borrow().recorded_targets;
+        for client in &mut status.clients {
+            client.configured |= written.contains(&Target::native(client.client));
+        }
         status
     }
 
@@ -504,9 +513,6 @@ pub fn preview_session(scenario: Scenario, screen: Screen, setting: LanguageSett
     if screen != Screen::Key {
         let validated = session.use_demo_token().is_ok();
         if validated {
-            if matches!(screen, Screen::Results | Screen::Steps) {
-                let _ = session.configure();
-            }
             if screen == Screen::Steps {
                 session.open_steps(ClientId::from_static("cursor"));
             } else {

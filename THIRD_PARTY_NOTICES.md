@@ -40,19 +40,19 @@ GPUI is used as an unmodified Git dependency and is licensed under
 Apache-2.0 by Zed Industries. Its license and bundled-asset notices are
 provided by the upstream crate.
 
-## Source Serif 4
+## Geist and Geist Mono
 
-The desktop UI bundles the Source Serif 4 variable font for display headings:
+The desktop UI bundles four static fonts of the Geist family, the typeface of
+the Alloto website:
 
-- File: `crates/alloto-desktop/assets/fonts/SourceSerif4-Variable.ttf`
-- Upstream: <https://github.com/adobe-fonts/source-serif>
-- Obtained from the Google Fonts repository:
-  <https://github.com/google/fonts/tree/main/ofl/sourceserif4>
+- Files: `Geist-Regular.ttf`, `Geist-Medium.ttf`, `Geist-SemiBold.ttf`, and
+  `GeistMono-Regular.ttf` under `crates/alloto-desktop/assets/fonts/`
+- Upstream: <https://github.com/vercel/geist-font>
 - License: SIL Open Font License 1.1. The full license text ships with the
   font at `crates/alloto-desktop/assets/fonts/OFL.txt`.
 
-Copyright 2014 The Source Serif 4 Project Authors
-(<https://github.com/adobe-fonts/source-serif>).
+Copyright 2026 The Geist Project Authors
+(<https://github.com/vercel/geist-font>).
 
 ## Client logos (trademarks)
 

@@ -108,7 +108,7 @@ fn print_help() {
     println!(
         "Alloto Desktop D2 UI trial (fake data only)\n\
          \n\
-         Usage: ui_preview [--screen key|clients|results|steps|settings]\n\
+         Usage: ui_preview [--screen key|clients|steps|settings]\n\
          \x20                 [--lang system|en|zh]\n\
          \x20                 [--scenario full|empty|offline|invalid-key|no-models|partial-failure|request-failed|action-request-failed]\n\
          \x20                 [--appearance system|light|dark]\n\
@@ -139,18 +139,15 @@ fn main() {
             cx.set_window_appearance(appearance);
             if !ui::assets::install_fonts(cx) {
                 eprintln!(
-                    "UI_FONT_FALLBACK family={} asset={}",
-                    ui::assets::SERIF_FAMILY,
-                    ui::assets::FONT_PATH
+                    "UI_FONT_FALLBACK families={},{}",
+                    ui::assets::SANS_FAMILY,
+                    ui::assets::MONO_FAMILY
                 );
             }
             let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
             cx.open_window(
                 WindowOptions {
-                    titlebar: Some(gpui::TitlebarOptions {
-                        title: Some(title.clone().into()),
-                        ..Default::default()
-                    }),
+                    titlebar: Some(ui::titlebar(title.clone())),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },

@@ -542,7 +542,10 @@ pub struct ClientStatus {
     pub installed: bool,
     pub method: ConfigureMethod,
     pub scopes: Vec<Scope>,
+    /// Whether the native configuration file already uses Alloto's address.
     pub configured: bool,
+    /// The native file a write changes, when this build can write the client.
+    pub config_path: Option<String>,
 }
 
 impl ClientStatus {

@@ -128,7 +128,7 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         job = text.split("  window-setup:\n", 1)[1]
         before = job.index("Hash the runner real client configuration before the launch")
-        smoke = job.index("Drive the installed ordinary window through Test key, Configure, and Undo")
+        smoke = job.index("Drive the installed ordinary window through Continue, Set up, and Undo")
         after = job.index("Compare the runner real client configuration after the launch")
         self.assertLess(before, smoke)
         self.assertLess(smoke, after)
@@ -172,7 +172,7 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("after the", text)
         self.assertIn("macos-ocr-text.swift", text)
         self.assertIn("macos-window-bounds.swift", text)
-        for label in ("Paste", "Test key", "Clients", "Select all", "Configure selected", "Undo"):
+        for label in ("Paste", "Continue", "Set up", "Undo"):
             self.assertIn(label, text)
         self.assertIn("assert_configured_settings", text)
         self.assertIn("assert_restored_settings", text)
@@ -305,7 +305,7 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
         self.assertIn("the window exited abnormally", lane)
         self.assertIn("not executed or failed", lane)
         self.assertIn('import tomllib', text)
-        for label in ("Paste", "Test key", "Clients", "Configure selected", "Undo"):
+        for label in ("Paste", "Continue", "Clients", "Set up 2", "Undo all"):
             self.assertIn(label, lane)
         self.assertIn('"RUNNER_TEMP=$parent"', lane)
         self.assertNotIn("ALLOTO_TEST_ENDPOINT_PORT", lane)

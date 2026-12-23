@@ -8,6 +8,10 @@
 //! It exits with 0 only when Command-Q ended the application after every other
 //! check passed. It never prints the clipboard.
 //!
+//! The window comes to the front, so somebody using this Mac at the same time
+//! can type into it or take the focus away. A check that fails then exits with 2
+//! and says so: it proves nothing either way.
+//!
 //! ```sh
 //! cargo run --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml \
 //!   --features native-window --example native_window
@@ -35,7 +39,7 @@ fn main() {
 mod macos {
     use std::process::exit;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
     use alloto_core::install::Detection;
@@ -51,6 +55,28 @@ mod macos {
 
     /// Set right before Command-Q, so an early exit is not taken for success.
     static READY_TO_QUIT: AtomicBool = AtomicBool::new(false);
+    /// Key presses and clicks on the real keyboard and mouse before the window
+    /// opened. The events posted below are not hardware events and do not count.
+    static HARDWARE_INPUT: AtomicU32 = AtomicU32::new(0);
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceCounterForEventType(state: i32, event_type: u32) -> u32;
+    }
+
+    /// How often the real keyboard or mouse was pressed since login. Only the
+    /// count is read, never which key.
+    fn hardware_input() -> u32 {
+        const HID_SYSTEM_STATE: i32 = 1;
+        const LEFT_MOUSE_DOWN: u32 = 1;
+        const KEY_DOWN: u32 = 10;
+        const FLAGS_CHANGED: u32 = 12;
+        [LEFT_MOUSE_DOWN, KEY_DOWN, FLAGS_CHANGED]
+            .into_iter()
+            // SAFETY: a plain C call that takes two integers by value.
+            .map(|kind| unsafe { CGEventSourceCounterForEventType(HID_SYSTEM_STATE, kind) })
+            .fold(0, u32::wrapping_add)
+    }
 
     pub fn run() {
         let mut arguments = std::env::args().skip(1);
@@ -59,6 +85,7 @@ mod macos {
             (Some("--expect-paste"), Some(text)) => Some(text.chars().count()),
             _ => fail("usage: native_window [--expect-paste TEXT]"),
         };
+        HARDWARE_INPUT.store(hardware_input(), Ordering::SeqCst);
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(20));
             fail("timed out: Command-Q did not end the application");
@@ -109,41 +136,42 @@ mod macos {
         for (character, key_code) in [("s", 1), ("k", 40), ("1", 18)] {
             post(character, key_code, NSEventModifierFlags::empty());
         }
+        until(cx, |cx| draft_chars(window, cx) >= 3).await;
         pause(cx).await;
         let typed = draft_chars(window, cx);
         if typed != 3 {
-            fail(&format!("typed 3 characters, the field has {typed}"));
+            fail_check(&format!("typed 3 characters, the field has {typed}"));
         }
 
         post("v", 9, NSEventModifierFlags::Command);
+        until(cx, |cx| {
+            key_entry(window, cx) != (Some(KeyEntryStatus::Idle), 3)
+        })
+        .await;
         pause(cx).await;
-        let (status, pasted) = window
-            .update(cx, |app, _, _| {
-                let session = app.session();
-                (
-                    session.key_entry_status().cloned(),
-                    session.key_entry_draft_chars(),
-                )
-            })
-            .unwrap_or_else(|_| fail("the window closed"));
+        let (status, pasted) = key_entry(window, cx);
         match expected_paste {
-            Some(expected) if pasted != expected => fail(&format!(
+            Some(expected) if pasted != expected => fail_check(&format!(
                 "Command-V: expected {expected} characters, the field has {pasted} ({status:?})"
             )),
             // Whatever the clipboard holds, Command-V must have an effect.
             None if pasted == 3 && status == Some(KeyEntryStatus::Idle) => {
-                fail("Command-V did nothing")
+                fail_check("Command-V did nothing")
             }
             _ => {}
         }
 
         post(",", 43, NSEventModifierFlags::Command);
-        pause(cx).await;
-        let screen = window
-            .update(cx, |app, _, _| app.session().state.screen)
-            .unwrap_or_else(|_| fail("the window closed"));
-        if screen != Screen::Settings {
-            fail("Command-comma did not open Settings");
+        let settings = |cx: &mut AsyncApp| {
+            window
+                .update(cx, |app, _, _| {
+                    app.session().state.screen == Screen::Settings
+                })
+                .unwrap_or_else(|_| fail("the window closed"))
+        };
+        until(cx, settings).await;
+        if !settings(cx) {
+            fail_check("Command-comma did not open Settings");
         }
 
         READY_TO_QUIT.store(true, Ordering::SeqCst);
@@ -154,6 +182,34 @@ mod macos {
         cx.background_executor()
             .timer(Duration::from_millis(400))
             .await;
+    }
+
+    /// Wait until the condition holds, or give up after about three seconds and
+    /// let the check that follows report it.
+    async fn until(cx: &mut AsyncApp, holds: impl Fn(&mut AsyncApp) -> bool) {
+        for _ in 0..60 {
+            if holds(cx) {
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+        }
+    }
+
+    fn key_entry(
+        window: WindowHandle<AllotoApp>,
+        cx: &mut AsyncApp,
+    ) -> (Option<KeyEntryStatus>, usize) {
+        window
+            .update(cx, |app, _, _| {
+                let session = app.session();
+                (
+                    session.key_entry_status().cloned(),
+                    session.key_entry_draft_chars(),
+                )
+            })
+            .unwrap_or_else(|_| fail("the window closed"))
     }
 
     fn draft_chars(window: WindowHandle<AllotoApp>, cx: &mut AsyncApp) -> usize {
@@ -190,6 +246,23 @@ mod macos {
             .unwrap_or_else(|| fail("no native key event"));
             app.postEvent_atStart(&event, false);
         }
+    }
+
+    /// Fail, unless somebody was using the Mac: then the check proves nothing.
+    fn fail_check(message: &str) -> ! {
+        let pressed = hardware_input().wrapping_sub(HARDWARE_INPUT.load(Ordering::SeqCst));
+        let active = NSApplication::sharedApplication(
+            MainThreadMarker::new().expect("the driver runs on the main thread"),
+        )
+        .isActive();
+        if pressed == 0 && active {
+            fail(message);
+        }
+        eprintln!(
+            "native_window: inconclusive: {message}; {pressed} real key presses or clicks \
+             during the run, window in front: {active}"
+        );
+        exit(2);
     }
 
     fn fail(message: &str) -> ! {

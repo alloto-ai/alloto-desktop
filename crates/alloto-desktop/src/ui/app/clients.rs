@@ -1,0 +1,516 @@
+//! The client list. A write reports its result in the same rows.
+
+use super::widgets::*;
+use super::*;
+
+impl AllotoApp {
+    pub(super) fn clients_page(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let copy = look.copy;
+        let session = &self.session;
+        let mut page = page_column().child(self.clients_header(look, cx));
+
+        if let Some((tone, text)) = session.clients_guidance() {
+            page = page.child(notice_bar(tone, text, "clients-guidance", look));
+        }
+        if let Some(text) = session.key_continue_unsaved_notice() {
+            page = page.child(notice_bar(
+                Tone::Warn,
+                text,
+                "key-continue-unsaved-warning",
+                look,
+            ));
+        }
+        let request_issue = session
+            .state
+            .results
+            .as_ref()
+            .and_then(|r| r.issue.as_ref());
+        if let Some(issue) = request_issue {
+            let text = session.error_text(issue).combined();
+            page = page.child(notice_bar(Tone::Bad, text, "write-issue", look));
+        }
+        if let Some(text) = &session.state.notice {
+            page = page.child(notice_bar(
+                session.notice_tone(),
+                text.clone(),
+                "clients-notice",
+                look,
+            ));
+        } else if session.all_written() {
+            page = page.child(notice_bar(
+                Tone::Good,
+                copy.all_written(),
+                "clients-written",
+                look,
+            ));
+        }
+
+        page.children(self.writable_card(look, cx))
+            .children(self.other_clients_card(look, cx))
+            .children(
+                session
+                    .clients_notes()
+                    .into_iter()
+                    .map(|note| hint(note, look.theme)),
+            )
+            .into_any_element()
+    }
+
+    fn clients_header(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let session = &self.session;
+        let action = if session.all_written() && session.capabilities().undo {
+            self.button(
+                Button::outline("btn-undo-all", look.label(ButtonLabel::UndoAll))
+                    .icon(assets::ICON_UNDO)
+                    .large(),
+                look,
+                cx,
+                |this, _, cx| {
+                    this.session.undo_all();
+                    cx.notify();
+                },
+            )
+        } else {
+            let pending = session.pending_targets();
+            let again = !pending.is_empty()
+                && pending
+                    .iter()
+                    .all(|target| session.row_state(target) == RowState::Written);
+            self.button(
+                Button::primary(
+                    "btn-configure",
+                    look.copy.write_button(pending.len(), again),
+                )
+                .enabled(session.can_write() && self.writing.is_empty()),
+                look,
+                cx,
+                |this, window, cx| {
+                    this.start_write(this.session.pending_targets(), window, cx);
+                },
+            )
+        };
+        page_header(look.copy.screen_title(Screen::Clients))
+            .child(self.icon_button(
+                "btn-refresh-clients",
+                ButtonLabel::Rescan,
+                self.turning_refresh_icon(look),
+                look,
+                cx,
+                |this, _, cx| {
+                    this.session.rescan();
+                    this.refreshes += 1;
+                    cx.notify();
+                },
+            ))
+            .child(div().flex_1())
+            .child(action)
+            .into_any_element()
+    }
+
+    /// The refresh arrow turns once for every scan, which is the only sign of
+    /// one that finds nothing new.
+    fn turning_refresh_icon(&self, look: Look) -> AnyElement {
+        let arrow = icon(assets::ICON_REFRESH, 16., color(look.theme.muted));
+        if self.refreshes == 0 {
+            return arrow.into_any_element();
+        }
+        arrow
+            .with_animation(
+                ElementId::Name(format!("refresh-{}", self.refreshes).into()),
+                Animation::new(Duration::from_millis(motion::TURN_MS))
+                    .with_easing(motion::ease_out),
+                |arrow, delta| {
+                    arrow.with_transformation(Transformation::rotate(gpui::percentage(
+                        delta.min(1.0),
+                    )))
+                },
+            )
+            .into_any_element()
+    }
+
+    /// Clients this build writes, one row for each place they are installed.
+    fn writable_card(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rows: Vec<(ClientStatus, Target)> = self
+            .session
+            .writable_clients()
+            .into_iter()
+            .flat_map(|status| {
+                status.scopes.iter().map(|scope| {
+                    let target = Target {
+                        client: status.client,
+                        scope: scope.clone(),
+                    };
+                    (status.clone(), target)
+                })
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(
+            card(look.theme)
+                .rounded(px(10.))
+                .children(
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(index, (status, target))| {
+                            self.writable_row(index, &status, target, look, cx)
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn writable_row(
+        &self,
+        index: usize,
+        status: &ClientStatus,
+        target: Target,
+        look: Look,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Look { copy, theme } = look;
+        let session = &self.session;
+        let key = target_key(&target);
+        let selectable = session.is_setup_supported(&target);
+        let detail = session.row_detail(status, &target).or_else(|| {
+            (!selectable).then(|| (Tone::Quiet, copy.unsupported_heading().to_owned()))
+        });
+
+        let identity = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .child(if selectable {
+                checkbox(
+                    session.is_scope_selected(&target),
+                    &format!("client-{key}-check"),
+                    theme,
+                )
+            } else {
+                div().size(px(18.)).flex_none().into_any_element()
+            })
+            .child(logo(target.client, theme))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(WEIGHT_MEDIUM)
+                            .child(copy.backup_target_label(&target)),
+                    )
+                    .children(detail.map(|(tone, text)| {
+                        let quiet = tone == Tone::Quiet;
+                        enter(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(color(look.tone(tone)))
+                                .when(quiet && target.scope.is_native(), |this| {
+                                    this.font(mono()).truncate()
+                                })
+                                .child(text.clone()),
+                            text,
+                            motion::SWAP_MS,
+                            0.,
+                        )
+                    })),
+            );
+
+        let row_id = format!("client-row-{key}");
+        let left = if selectable {
+            let target = target.clone();
+            self.tap(row_id, cx)
+                .surface(
+                    theme,
+                    6.,
+                    None,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.session.toggle_scope(target.clone());
+                        cx.notify();
+                    }),
+                )
+                .flex_1()
+                .min_w(px(0.))
+                .py(px(4.))
+                .child(identity)
+                .into_any_element()
+        } else {
+            div()
+                .debug_selector(move || row_id)
+                .flex_1()
+                .min_w(px(0.))
+                .py(px(4.))
+                .child(identity)
+                .into_any_element()
+        };
+
+        row(theme, index == 0, 68.)
+            .child(left)
+            .when(selectable, |this| {
+                this.child(self.row_state_chip(index, &target, &key, look))
+                    .children(self.row_action(target, &key, look, cx))
+            })
+            .into_any_element()
+    }
+
+    fn row_state_chip(&self, index: usize, target: &Target, key: &str, look: Look) -> AnyElement {
+        let copy = look.copy;
+        let wait = (index as u64).min(6) * motion::ROW_STAGGER_MS;
+        if self.writing.contains(target) {
+            return chip(
+                copy.writing(),
+                None,
+                format!("{key}-writing"),
+                Some(spinner(14., color(look.theme.muted))),
+                0,
+                look,
+            );
+        }
+        let state = self.session.row_state(target);
+        let tone = match state {
+            RowState::NotWritten => Tone::Quiet,
+            RowState::Written => Tone::Good,
+            RowState::NeedsRestart | RowState::NeedsConfirmation => Tone::Warn,
+            RowState::Failed => Tone::Bad,
+        };
+        chip(
+            copy.row_state(state),
+            Some(tone),
+            format!("{key}-{state:?}"),
+            None,
+            wait,
+            look,
+        )
+    }
+
+    fn row_action(
+        &self,
+        target: Target,
+        key: &str,
+        look: Look,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.writing.contains(&target) {
+            return None;
+        }
+        if self.session.row_state(&target) == RowState::Failed {
+            return Some(
+                self.button(
+                    Button::outline(format!("btn-retry-{key}"), look.label(ButtonLabel::Retry))
+                        .enabled(self.writing.is_empty()),
+                    look,
+                    cx,
+                    move |this, window, cx| this.start_write(vec![target.clone()], window, cx),
+                ),
+            );
+        }
+        self.session.can_undo(&target).then(|| {
+            self.button(
+                Button::outline(format!("btn-undo-{key}"), look.label(ButtonLabel::Undo)),
+                look,
+                cx,
+                move |this, _, cx| {
+                    this.session.undo_target(target.clone());
+                    cx.notify();
+                },
+            )
+        })
+    }
+
+    /// Clients the user fills in by hand, then the ones that are not offered.
+    fn other_clients_card(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Look { copy, theme } = look;
+        let manual: Vec<ClientId> = self
+            .session
+            .manual_clients()
+            .into_iter()
+            .map(|status| status.client)
+            .collect();
+        let others = self.session.others_count();
+        if manual.is_empty() && others == 0 {
+            return None;
+        }
+        let mut list = card(theme).rounded(px(10.));
+        for (index, client) in manual.iter().copied().enumerate() {
+            let name = client.as_str();
+            list = list.child(
+                row(theme, index == 0, 60.)
+                    .debug_selector(move || format!("client-row-{name}"))
+                    .child(logo(client, theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_weight(WEIGHT_MEDIUM)
+                            .child(copy.client_name(client)),
+                    )
+                    .child(hint(copy.by_hand(), theme).flex_none())
+                    .child(self.button(
+                        Button::outline(
+                            format!("btn-view-steps-{name}"),
+                            look.label(ButtonLabel::ShowSteps),
+                        ),
+                        look,
+                        cx,
+                        move |this, _, cx| {
+                            this.session.open_steps(client);
+                            cx.notify();
+                        },
+                    )),
+            );
+        }
+        if others > 0 {
+            list = list.child(self.other_clients(manual.is_empty(), look, cx));
+        }
+        Some(list.into_any_element())
+    }
+
+    fn other_clients(&self, first: bool, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let Look { copy, theme } = look;
+        let session = &self.session;
+        let open = session.state.show_others;
+        let summary = copy.others_summary(
+            session.unsupported_clients().len(),
+            session.uninstalled_count(),
+        );
+        let names = session
+            .unsupported_clients()
+            .into_iter()
+            .chain(session.uninstalled_clients())
+            .map(|status| {
+                let id = status.client.as_str();
+                div()
+                    .debug_selector(move || format!("other-client-{id}"))
+                    .child(chip(
+                        copy.client_name(status.client),
+                        Some(Tone::Quiet),
+                        format!("other-{id}"),
+                        None,
+                        0,
+                        look,
+                    ))
+            });
+        let content = div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .pl(px(40.))
+            .pr(px(18.))
+            .pb(px(16.))
+            .children(names)
+            .child(measure(self.others_height.clone()));
+        let natural = self.others_height.clone();
+
+        div()
+            .when(!first, |this| {
+                this.border_t_1().border_color(color(theme.line))
+            })
+            .child(
+                self.tap("btn-other-clients", cx)
+                    .surface(
+                        theme,
+                        0.,
+                        Some(theme.active_bg),
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.session.toggle_others();
+                            cx.notify();
+                        }),
+                    )
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .h(px(44.))
+                    .px(px(18.))
+                    .text_size(px(13.))
+                    .text_color(color(theme.muted))
+                    .child(
+                        icon(assets::ICON_CHEVRON_DOWN, 14., color(theme.muted)).with_spring(
+                            "others-chevron",
+                            spring(open),
+                            |chevron, on| {
+                                // The icon points down; closed, it points right.
+                                chevron.with_transformation(Transformation::rotate(gpui::radians(
+                                    (on.0 - 1.0) * std::f32::consts::FRAC_PI_2,
+                                )))
+                            },
+                        ),
+                    )
+                    .child(div().relative().child(summary)),
+            )
+            .child(div().flex().flex_col().overflow_hidden().with_spring(
+                "others-list",
+                spring(open),
+                move |list, on| {
+                    let on = on.0.clamp(0.0, 1.0);
+                    if on <= 0.0 {
+                        return list;
+                    }
+                    // At rest the list takes its own height, so a wider
+                    // window can still rewrap it.
+                    list.when(on < 1.0, |list| list.h(natural.get() * on))
+                        .opacity(on)
+                        .child(content)
+                },
+            ))
+            .into_any_element()
+    }
+
+    /// Show the rows as being written, let that frame reach the screen, and
+    /// then run the synchronous write.
+    pub(super) fn start_write(
+        &mut self,
+        targets: Vec<Target>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() || !self.writing.is_empty() {
+            return;
+        }
+        self.writing = targets;
+        cx.notify();
+        cx.on_next_frame(window, |_, window, cx| {
+            cx.on_next_frame(window, |this, _, cx| {
+                let targets = std::mem::take(&mut this.writing);
+                match targets.as_slice() {
+                    [target] if this.session.row_state(target) == RowState::Failed => {
+                        this.session.retry_target(target.clone());
+                    }
+                    _ => {
+                        let _ = this.session.configure();
+                    }
+                }
+                cx.notify();
+            });
+            cx.notify();
+        });
+    }
+}
+
+/// The name of a target inside element ids.
+fn target_key(target: &Target) -> String {
+    match &target.scope {
+        Scope::Native => target.client.as_str().to_owned(),
+        Scope::Wsl { distro } => format!("{}-{}", target.client.as_str(), sanitize(distro)),
+    }
+}
+
+/// An invisible child that records how tall its parent is.
+fn measure(height: Rc<Cell<Pixels>>) -> AnyElement {
+    canvas(
+        move |bounds, _, _| height.set(bounds.size.height),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
+}

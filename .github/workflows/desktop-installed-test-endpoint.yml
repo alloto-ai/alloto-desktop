@@ -17,9 +17,9 @@
 #     loopback port, denies every other outbound/inbound connect and all IPv6
 #     outbound, and denies reading or writing the runner's real client and
 #     Alloto roots. With the approved PID-bound input helper it then drives the
-#     ordinary window: Paste -> Test key -> Clients -> Select all -> Configure
-#     selected -> Undo. It proves the fixture received the authenticated Models
-#     request before Test key is accepted, that Claude Code was configured under
+#     ordinary window: Paste -> Continue -> Set up -> Undo. It proves the
+#     fixture received the authenticated Models request before Continue is
+#     accepted, that Claude Code was configured under
 #     a synthetic HOME with a private file and private, contained, non-symlink
 #     backups holding the exact original bytes, and that Undo restored the exact
 #     original bytes and mode. Screenshots and OCR only locate controls; they
@@ -168,7 +168,7 @@ jobs:
           fi
           echo "ok    default release binary has no ALLOTO_TEST_ENDPOINT_PORT"
 
-      - name: Run the literal-loopback Test Key seam tests
+      - name: Run the literal-loopback key check seam tests
         shell: bash
         run: |
           set -euo pipefail
@@ -389,7 +389,7 @@ jobs:
             { echo "FAIL: the test-endpoint package lacks the seam variable" >&2; exit 1; }
           echo "ok    packaged test-endpoint app contains ALLOTO_TEST_ENDPOINT_PORT"
 
-      - name: Drive the installed ordinary window through Test key, Configure, and Undo
+      - name: Drive the installed ordinary window through Continue, Set up, and Undo
         id: smoke
         shell: bash
         env:

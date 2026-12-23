@@ -1,53 +1,11 @@
 //! The desktop palette.
 //!
-//! Light and dark values come from the approved design table. There is no
+//! The values are the ones alloto.ai uses for its console, in both
+//! appearances, so the app and the website look like one product. There is no
 //! in-app appearance switch: [`Theme::from_appearance`] follows the operating
 //! system window appearance.
-//!
-//! `ACCENT_INK_PRESSED` is a pressed-only dark ink. On the dark pressed accent
-//! (`#C9674A`), the normal accent ink (`#1F1E1D`) measures 4.377:1; `#171615`
-//! measures 4.75:1. Both pairs are covered by the tests below.
 
 use gpui::{FontWeight, Rgba, WindowAppearance, rgb};
-
-pub const LIGHT_APP_BG: u32 = 0xFAF9F5;
-pub const LIGHT_SIDEBAR_BG: u32 = 0xF2F0E8;
-pub const LIGHT_CARD: u32 = 0xFFFFFF;
-pub const LIGHT_LINE: u32 = 0xE6E3D8;
-pub const LIGHT_INPUT_LINE: u32 = 0xD9D5C6;
-pub const LIGHT_TEXT: u32 = 0x2B2A25;
-pub const LIGHT_MUTED: u32 = 0x6B675A;
-pub const LIGHT_ACTIVE_BG: u32 = 0xE9E6DA;
-pub const LIGHT_SELECTED_ROW: u32 = 0xF6F3EA;
-pub const LIGHT_ACCENT: u32 = 0xB3563A;
-pub const LIGHT_ACCENT_INK: u32 = 0xFFFFFF;
-pub const LIGHT_ACCENT_HOVER: u32 = 0xA04A30;
-pub const LIGHT_ACCENT_PRESSED: u32 = 0x8C3F27;
-pub const LIGHT_SUCCESS: u32 = 0x3F7A4E;
-pub const LIGHT_WARN: u32 = 0x8F6410;
-pub const LIGHT_DANGER: u32 = 0xB3412E;
-pub const LIGHT_DISABLED_BG: u32 = 0xE6E3D8;
-pub const LIGHT_DISABLED_TEXT: u32 = 0x8F8B7C;
-
-pub const DARK_APP_BG: u32 = 0x262624;
-pub const DARK_SIDEBAR_BG: u32 = 0x1F1E1D;
-pub const DARK_CARD: u32 = 0x30302E;
-pub const DARK_LINE: u32 = 0x403F3B;
-pub const DARK_INPUT_LINE: u32 = 0x4A4945;
-pub const DARK_TEXT: u32 = 0xF3F2EC;
-pub const DARK_MUTED: u32 = 0xB4B1A4;
-pub const DARK_ACTIVE_BG: u32 = 0x33322F;
-pub const DARK_SELECTED_ROW: u32 = 0x2C2B29;
-pub const DARK_ACCENT: u32 = 0xD97757;
-pub const DARK_ACCENT_INK: u32 = 0x1F1E1D;
-pub const DARK_ACCENT_HOVER: u32 = 0xE48866;
-pub const DARK_ACCENT_PRESSED: u32 = 0xC9674A;
-pub const DARK_ACCENT_INK_PRESSED: u32 = 0x171615;
-pub const DARK_SUCCESS: u32 = 0x8FC59B;
-pub const DARK_WARN: u32 = 0xE3B65C;
-pub const DARK_DANGER: u32 = 0xF09A86;
-pub const DARK_DISABLED_BG: u32 = 0x403F3B;
-pub const DARK_DISABLED_TEXT: u32 = 0x8A877C;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
@@ -55,30 +13,41 @@ pub struct Theme {
     pub app_bg: u32,
     pub sidebar_bg: u32,
     pub card: u32,
+    /// Hairlines around cards and between rows.
     pub line: u32,
+    /// Stronger borders: inputs, checkboxes and outlined buttons.
     pub input_line: u32,
     pub text: u32,
+    /// Labels of outlined buttons and other secondary text.
+    pub soft: u32,
     pub muted: u32,
+    /// Hovered rows and the selected navigation row.
     pub active_bg: u32,
-    pub selected_row: u32,
+    /// Neutral pills, switch tracks and unavailable buttons.
+    pub track: u32,
+    /// The raised part of a segmented control.
+    pub thumb: u32,
     pub accent: u32,
     pub accent_ink: u32,
     pub accent_hover: u32,
     pub accent_pressed: u32,
-    pub accent_ink_pressed: u32,
-    /// Accent-colored text on cards. The dark accent itself is 4.24:1 on the
-    /// dark card, so links use the hover value (`#E48866`, 5.05:1) instead.
+    /// Accent-colored text on the page or on a card.
     pub accent_text: u32,
     pub success: u32,
+    pub success_bg: u32,
     pub warn: u32,
+    pub warn_bg: u32,
     pub danger: u32,
-    pub disabled_bg: u32,
-    pub disabled_text: u32,
+    pub danger_bg: u32,
+    pub claude: u32,
+    pub brand_ring: u32,
+    pub brand_sail: u32,
+    pub brand_sail_small: u32,
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::light()
+        Self::dark()
     }
 }
 
@@ -86,52 +55,64 @@ impl Theme {
     pub const fn light() -> Self {
         Self {
             dark: false,
-            app_bg: LIGHT_APP_BG,
-            sidebar_bg: LIGHT_SIDEBAR_BG,
-            card: LIGHT_CARD,
-            line: LIGHT_LINE,
-            input_line: LIGHT_INPUT_LINE,
-            text: LIGHT_TEXT,
-            muted: LIGHT_MUTED,
-            active_bg: LIGHT_ACTIVE_BG,
-            selected_row: LIGHT_SELECTED_ROW,
-            accent: LIGHT_ACCENT,
-            accent_ink: LIGHT_ACCENT_INK,
-            accent_hover: LIGHT_ACCENT_HOVER,
-            accent_pressed: LIGHT_ACCENT_PRESSED,
-            accent_ink_pressed: LIGHT_ACCENT_INK,
-            accent_text: LIGHT_ACCENT,
-            success: LIGHT_SUCCESS,
-            warn: LIGHT_WARN,
-            danger: LIGHT_DANGER,
-            disabled_bg: LIGHT_DISABLED_BG,
-            disabled_text: LIGHT_DISABLED_TEXT,
+            app_bg: 0xFFFFFF,
+            sidebar_bg: 0xF7F7F8,
+            card: 0xFFFFFF,
+            line: 0xE6E8EB,
+            input_line: 0xD4D7DC,
+            text: 0x0A0B0D,
+            soft: 0x33383F,
+            muted: 0x5C636E,
+            active_bg: 0xEBECEF,
+            track: 0xE6E8EB,
+            thumb: 0xFFFFFF,
+            accent: 0xC2410C,
+            accent_ink: 0xFFFFFF,
+            accent_hover: 0x9A3412,
+            accent_pressed: 0x7C2D12,
+            accent_text: 0x9A3412,
+            success: 0x166534,
+            success_bg: 0xDCFCE7,
+            warn: 0x9A3412,
+            warn_bg: 0xFFEDD5,
+            danger: 0xB91C1C,
+            danger_bg: 0xFEE2E2,
+            claude: 0xC15F3C,
+            brand_ring: 0xD4D7DC,
+            brand_sail: 0xFF7A4D,
+            brand_sail_small: 0x0A0B0D,
         }
     }
 
     pub const fn dark() -> Self {
         Self {
             dark: true,
-            app_bg: DARK_APP_BG,
-            sidebar_bg: DARK_SIDEBAR_BG,
-            card: DARK_CARD,
-            line: DARK_LINE,
-            input_line: DARK_INPUT_LINE,
-            text: DARK_TEXT,
-            muted: DARK_MUTED,
-            active_bg: DARK_ACTIVE_BG,
-            selected_row: DARK_SELECTED_ROW,
-            accent: DARK_ACCENT,
-            accent_ink: DARK_ACCENT_INK,
-            accent_hover: DARK_ACCENT_HOVER,
-            accent_pressed: DARK_ACCENT_PRESSED,
-            accent_ink_pressed: DARK_ACCENT_INK_PRESSED,
-            accent_text: DARK_ACCENT_HOVER,
-            success: DARK_SUCCESS,
-            warn: DARK_WARN,
-            danger: DARK_DANGER,
-            disabled_bg: DARK_DISABLED_BG,
-            disabled_text: DARK_DISABLED_TEXT,
+            app_bg: 0x0A0B0D,
+            sidebar_bg: 0x0A0B0D,
+            card: 0x111317,
+            line: 0x1C1F24,
+            input_line: 0x2A2E35,
+            text: 0xE8EAED,
+            soft: 0xC9CED6,
+            muted: 0x9AA1AB,
+            active_bg: 0x17191E,
+            track: 0x23262C,
+            thumb: 0x23262C,
+            accent: 0xFF7A4D,
+            accent_ink: 0x1A0D07,
+            accent_hover: 0xFF9B7A,
+            accent_pressed: 0xE8663A,
+            accent_text: 0xFF9B7A,
+            success: 0x4ADE80,
+            success_bg: 0x10291B,
+            warn: 0xFFB08E,
+            warn_bg: 0x2A1D16,
+            danger: 0xFF8A8A,
+            danger_bg: 0x2C1517,
+            claude: 0xD97757,
+            brand_ring: 0x2A2E35,
+            brand_sail: 0xFF7A4D,
+            brand_sail_small: 0xE8EAED,
         }
     }
 
@@ -142,27 +123,10 @@ impl Theme {
         }
     }
 
-    /// Foreground/background pair for the primary button. Pressed uses its own
-    /// dark ink so the darkest pressed accent still clears 4.5:1.
-    pub fn primary_button_colors(self, state: ButtonState) -> (u32, u32) {
-        match state {
-            ButtonState::Default => (self.accent_ink, self.accent),
-            ButtonState::Hover => (self.accent_ink, self.accent_hover),
-            ButtonState::Pressed => (self.accent_ink_pressed, self.accent_pressed),
-        }
-    }
-
     /// The translucent halo behind a focused input.
     pub fn focus_halo(self) -> Rgba {
-        color(self.accent).opacity(0.14)
+        color(self.accent).opacity(if self.dark { 0.28 } else { 0.18 })
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ButtonState {
-    Default,
-    Hover,
-    Pressed,
 }
 
 pub fn color(value: u32) -> Rgba {
@@ -172,7 +136,6 @@ pub fn color(value: u32) -> Rgba {
 pub const WEIGHT_REGULAR: FontWeight = FontWeight(400.0);
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight(500.0);
 pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight(600.0);
-pub const WEIGHT_BOLD: FontWeight = FontWeight(700.0);
 
 #[cfg(test)]
 mod tests {
@@ -200,126 +163,86 @@ mod tests {
         (lighter + 0.05) / (darker + 0.05)
     }
 
-    fn assert_contrast(label: &str, fg: u32, bg: u32) {
+    fn assert_contrast(theme: Theme, label: &str, fg: u32, bg: u32) {
         let ratio = contrast(fg, bg);
         assert!(
             ratio >= 4.5,
-            "{label}: #{fg:06X} on #{bg:06X} is {ratio:.3}:1, expected >= 4.5:1"
+            "{} {label}: #{fg:06X} on #{bg:06X} is {ratio:.3}:1, expected >= 4.5:1",
+            if theme.dark { "dark" } else { "light" }
         );
     }
 
     #[test]
-    fn light_palette_matches_the_approved_table() {
-        let theme = Theme::light();
-        assert_eq!(theme.app_bg, 0xFAF9F5);
-        assert_eq!(theme.sidebar_bg, 0xF2F0E8);
-        assert_eq!(theme.card, 0xFFFFFF);
-        assert_eq!(theme.line, 0xE6E3D8);
-        assert_eq!(theme.input_line, 0xD9D5C6);
-        assert_eq!(theme.text, 0x2B2A25);
-        assert_eq!(theme.muted, 0x6B675A);
-        assert_eq!(theme.active_bg, 0xE9E6DA);
-        assert_eq!(theme.selected_row, 0xF6F3EA);
-        assert_eq!(theme.accent, 0xB3563A);
-        assert_eq!(theme.accent_ink, 0xFFFFFF);
-        assert_eq!(theme.accent_hover, 0xA04A30);
-        assert_eq!(theme.accent_pressed, 0x8C3F27);
-        assert_eq!(theme.success, 0x3F7A4E);
-        assert_eq!(theme.warn, 0x8F6410);
-        assert_eq!(theme.danger, 0xB3412E);
+    fn the_palette_is_the_one_the_website_uses() {
+        let dark = Theme::dark();
+        assert_eq!(
+            [
+                dark.app_bg,
+                dark.card,
+                dark.line,
+                dark.input_line,
+                dark.text,
+                dark.muted,
+                dark.accent,
+                dark.accent_ink,
+                dark.accent_hover
+            ],
+            [
+                0x0A0B0D, 0x111317, 0x1C1F24, 0x2A2E35, 0xE8EAED, 0x9AA1AB, 0xFF7A4D, 0x1A0D07,
+                0xFF9B7A
+            ]
+        );
+        let light = Theme::light();
+        assert_eq!(
+            [
+                light.app_bg,
+                light.line,
+                light.input_line,
+                light.text,
+                light.muted,
+                light.accent,
+                light.accent_ink,
+                light.accent_hover
+            ],
+            [
+                0xFFFFFF, 0xE6E8EB, 0xD4D7DC, 0x0A0B0D, 0x5C636E, 0xC2410C, 0xFFFFFF, 0x9A3412
+            ]
+        );
     }
 
     #[test]
-    fn dark_palette_matches_the_approved_table() {
-        let theme = Theme::dark();
-        assert_eq!(theme.app_bg, 0x262624);
-        assert_eq!(theme.sidebar_bg, 0x1F1E1D);
-        assert_eq!(theme.card, 0x30302E);
-        assert_eq!(theme.line, 0x403F3B);
-        assert_eq!(theme.input_line, 0x4A4945);
-        assert_eq!(theme.text, 0xF3F2EC);
-        assert_eq!(theme.muted, 0xB4B1A4);
-        assert_eq!(theme.active_bg, 0x33322F);
-        assert_eq!(theme.selected_row, 0x2C2B29);
-        assert_eq!(theme.accent, 0xD97757);
-        assert_eq!(theme.accent_ink, 0x1F1E1D);
-        assert_eq!(theme.accent_hover, 0xE48866);
-        assert_eq!(theme.accent_pressed, 0xC9674A);
-        assert_eq!(theme.accent_ink_pressed, 0x171615);
-        assert_eq!(theme.success, 0x8FC59B);
-        assert_eq!(theme.warn, 0xE3B65C);
-        assert_eq!(theme.danger, 0xF09A86);
-    }
-
-    #[test]
-    fn body_and_muted_text_clear_contrast_in_both_themes() {
+    fn text_clears_contrast_on_every_surface_it_is_painted_on() {
         for theme in [Theme::light(), Theme::dark()] {
-            let label = if theme.dark { "dark" } else { "light" };
             for bg in [
                 theme.app_bg,
                 theme.sidebar_bg,
                 theme.card,
-                theme.selected_row,
                 theme.active_bg,
+                theme.track,
+                theme.thumb,
             ] {
-                assert_contrast(&format!("{label} body"), theme.text, bg);
-                assert_contrast(&format!("{label} muted"), theme.muted, bg);
+                assert_contrast(theme, "body", theme.text, bg);
+                assert_contrast(theme, "soft", theme.soft, bg);
+                assert_contrast(theme, "muted", theme.muted, bg);
+            }
+            for bg in [theme.app_bg, theme.card] {
+                assert_contrast(theme, "accent text", theme.accent_text, bg);
+                assert_contrast(theme, "success", theme.success, bg);
+                assert_contrast(theme, "warning", theme.warn, bg);
+                assert_contrast(theme, "error", theme.danger, bg);
             }
         }
     }
 
     #[test]
-    fn status_text_clears_contrast_in_both_themes() {
+    fn pills_and_primary_buttons_clear_contrast() {
         for theme in [Theme::light(), Theme::dark()] {
-            let label = if theme.dark { "dark" } else { "light" };
-            for bg in [theme.app_bg, theme.card, theme.selected_row] {
-                assert_contrast(&format!("{label} success"), theme.success, bg);
-                assert_contrast(&format!("{label} warning"), theme.warn, bg);
-                assert_contrast(&format!("{label} error"), theme.danger, bg);
+            assert_contrast(theme, "success pill", theme.success, theme.success_bg);
+            assert_contrast(theme, "warning pill", theme.warn, theme.warn_bg);
+            assert_contrast(theme, "error pill", theme.danger, theme.danger_bg);
+            for bg in [theme.accent, theme.accent_hover, theme.accent_pressed] {
+                assert_contrast(theme, "primary button", theme.accent_ink, bg);
             }
-        }
-    }
-
-    #[test]
-    fn accent_ink_clears_contrast_on_every_primary_button_state() {
-        for theme in [Theme::light(), Theme::dark()] {
-            let label = if theme.dark { "dark" } else { "light" };
-            for state in [
-                ButtonState::Default,
-                ButtonState::Hover,
-                ButtonState::Pressed,
-            ] {
-                let (ink, bg) = theme.primary_button_colors(state);
-                assert_contrast(&format!("{label} primary {state:?} ink"), ink, bg);
-            }
-        }
-    }
-
-    #[test]
-    fn dark_pressed_ink_is_darker_than_default_ink() {
-        let theme = Theme::dark();
-        assert_eq!(theme.accent_ink, 0x1F1E1D);
-        assert_eq!(theme.accent_ink_pressed, 0x171615);
-        assert!(
-            contrast(theme.accent_ink_pressed, theme.accent_pressed)
-                > contrast(theme.accent_ink, theme.accent_pressed)
-        );
-    }
-
-    #[test]
-    fn accent_links_clear_contrast_on_cards() {
-        for theme in [Theme::light(), Theme::dark()] {
-            let label = if theme.dark { "dark" } else { "light" };
-            assert_contrast(
-                &format!("{label} accent link on card"),
-                theme.accent_text,
-                theme.card,
-            );
-            assert_contrast(
-                &format!("{label} accent link on app bg"),
-                theme.accent_text,
-                theme.app_bg,
-            );
         }
     }
 }
