@@ -29,9 +29,7 @@
 //! The validated root is passed to the Core instead of being discarded. Every
 //! client, store, and recovery path on the acceptance route comes from that
 //! root's synthetic home and Core state, so a Windows acceptance process never
-//! falls back to a Known Folder or the real profile. Windows setup writes remain
-//! gated by the separately validated storage backend; until it is implemented
-//! the proof fails closed and no ordinary Windows write is enabled.
+//! falls back to a Known Folder or the real profile.
 //!
 //! `--key-stdin` reads a non-interactive pipe or file only. A terminal is
 //! rejected before the first byte is read or any request is made, so a typed
@@ -316,19 +314,10 @@ impl Read for DirectStdin {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            // A Windows acceptance process reads the same non-interactive pipe.
-            // The production Windows route never reaches this reader because the
-            // platform authority answers first; without the explicit test
-            // feature it stays unsupported.
-            #[cfg(feature = "test-endpoint")]
-            {
-                io::stdin().read(buffer)
-            }
-            #[cfg(not(feature = "test-endpoint"))]
-            {
-                let _ = buffer;
-                Err(io::ErrorKind::Unsupported.into())
-            }
+            // Windows production and acceptance builds read the same
+            // non-interactive pipe; `require_noninteractive` already refused a
+            // terminal before this reader.
+            io::stdin().read(buffer)
         }
     }
 }

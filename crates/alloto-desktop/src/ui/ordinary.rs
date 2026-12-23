@@ -1726,7 +1726,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_undo_all_routes_the_true_all_selection() {
         // Even with visible rows present, `all_recorded_changes` must reach the
@@ -1755,7 +1754,6 @@ mod tests {
         assert!(report.issue.is_none());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_undo_one_routes_validated_targets() {
         let routes = Arc::new(RecordingRoutes::new(
@@ -1770,7 +1768,6 @@ mod tests {
         assert!(report.outcomes.is_empty());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_undo_rejects_an_unsupported_target_without_routing() {
         let routes = Arc::new(RecordingRoutes::new(
@@ -1793,7 +1790,6 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_exact_restore_routes_the_selected_generation() {
         let claude_code = setup::ClientId::parse("claude-code").expect("registered");
@@ -1826,7 +1822,6 @@ mod tests {
         assert!(!outcome.can_undo);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_exact_restore_rejects_wsl_without_native_fallback() {
         // A synthetic WSL-style backup reference: the exact target is carried
@@ -2141,7 +2136,6 @@ mod tests {
         assert!(routes.calls().is_empty(), "the route must not be reached");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_scoped_undo_failure_surfaces_its_issue_once() {
         let claude_code = setup::ClientId::parse("claude-code").expect("registered");
@@ -2179,7 +2173,6 @@ mod tests {
         assert!(report.outcomes[0].backup.is_none());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_undo_all_keeps_scoped_failures_in_their_rows() {
         let claude_code = setup::ClientId::parse("claude-code").expect("registered");
@@ -2482,7 +2475,6 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn valid_hosted_launch_uses_synthetic_rows_and_opens_only_guarded_writes() {
         use crate::ui::credentials::CredentialAvailability;

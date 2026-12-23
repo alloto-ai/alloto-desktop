@@ -30,12 +30,14 @@ fn writes_disabled(command: &str) -> Report {
 }
 
 /// Whether native setup mutation is supported on this host. The executor's
-/// no-follow staging and advisory locks are implemented and tested on macOS and
-/// Linux only; every other platform stays read-only so it cannot create a lock
-/// or attempt an unsupported staging step. Front ends use this same authority
-/// for their visible options and routes.
+/// no-follow staging and advisory locks are implemented and tested on macOS,
+/// Linux and Windows. Front ends use this same authority for their visible
+/// options and routes, so the production window and setup CLI opt in together.
 fn mutations_supported_on(platform: Platform) -> bool {
-    matches!(platform, Platform::MacOs | Platform::Linux)
+    matches!(
+        platform,
+        Platform::MacOs | Platform::Linux | Platform::Windows
+    )
 }
 
 pub fn mutations_supported() -> bool {
@@ -2090,12 +2092,12 @@ mod tests {
     }
 
     #[test]
-    fn platform_gate_keeps_unsupported_hosts_read_only() {
-        // Behavior, not a constant: macOS and Linux may mutate; Windows is
-        // refused before target resolution, lock creation, or staging.
+    fn platform_gate_enables_native_writes_on_every_supported_host() {
+        // Behavior, not a constant: macOS, Linux and Windows may mutate; the
+        // shared authority opens the production window and setup CLI together.
         assert!(super::mutations_supported_on(Platform::MacOs));
         assert!(super::mutations_supported_on(Platform::Linux));
-        assert!(!super::mutations_supported_on(Platform::Windows));
+        assert!(super::mutations_supported_on(Platform::Windows));
     }
 
     #[test]
@@ -2193,23 +2195,6 @@ mod tests {
         // or writes a client configuration or the real home directory.
         let key = ApiKey::parse("synthetic-test-input").unwrap();
         let catalog = catalog(&key);
-
-        if !super::mutations_supported() {
-            // On an unsupported host the platform gate answers first, with no
-            // lock, target, or staging work. This branch runs on Windows CI.
-            for report in [
-                configure(&key, &catalog, &[]),
-                undo(Selection::Targets(Vec::new())),
-            ] {
-                assert!(report.results.is_empty());
-                assert_eq!(report.exit_code(), 1);
-                assert_eq!(
-                    report.error.expect("platform gate").code,
-                    ErrorCode::UnsupportedReplace
-                );
-            }
-            return;
-        }
 
         // `configure` reaches the executor instead of the disabled report, and
         // the empty selection is rejected before any target resolution.
@@ -3308,15 +3293,23 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_public_exact_restore_fails_closed() {
+    fn windows_public_exact_restore_refuses_unresolvable_targets_before_locking() {
         const CHILD: &str = "ALLOTO_TEST_WINDOWS_EXACT_RESTORE_CHILD";
         const CHECKED: &str = "checked native and WSL exact restore";
         const INVALID_OVERRIDE: &str = "relative-codex-dir";
         if std::env::var_os(CHILD).is_some() {
             assert_eq!(std::env::var("CODEX_HOME").as_deref(), Ok(INVALID_OVERRIDE));
-            for target in [
-                Target::native("claude-code").unwrap(),
-                Target::wsl("claude-code", "Ubuntu").unwrap(),
+            for (target, expected_scope, expected_code) in [
+                (
+                    Target::native("claude-code").unwrap(),
+                    "native",
+                    ErrorCode::UnsafePath,
+                ),
+                (
+                    Target::wsl("claude-code", "Ubuntu").unwrap(),
+                    "wsl:Ubuntu",
+                    ErrorCode::UnsupportedReplace,
+                ),
             ] {
                 let report = crate::setup::restore_selected(&[BackupRef {
                     mutation_id: "synthetic-generation".to_owned(),
@@ -3324,11 +3317,15 @@ mod tests {
                 }]);
                 assert_eq!(report.command, "undo");
                 assert_eq!(report.exit_code(), 1);
-                assert!(
-                    report.results.is_empty(),
-                    "no target or fallback: {report:?}"
+                assert!(report.error.is_none(), "row errors: {report:?}");
+                assert_eq!(report.results.len(), 1, "no target or fallback: {report:?}");
+                let row = &report.results[0];
+                assert_eq!(row.scope, expected_scope);
+                assert_eq!(row.state, RowState::Error);
+                assert_eq!(
+                    row.error.as_ref().map(|issue| issue.code),
+                    Some(expected_code)
                 );
-                assert_eq!(report.error.unwrap().code, ErrorCode::UnsupportedReplace);
             }
             println!("{CHECKED}");
             return;
@@ -3345,13 +3342,13 @@ mod tests {
         write_private_fixture(&config, config_bytes);
         write_private_fixture(&journal, journal_bytes);
 
-        // Windows Known Folders do not use these env overrides. If the gate
-        // regresses, the relative client override stops resolution before any
+        // Windows Known Folders do not use these env overrides. The relative
+        // client override and the WSL scope both stop resolution before any
         // lock or profile file access. Set it only in the isolated child.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "setup::execute::tests::windows_public_exact_restore_fails_closed",
+                "setup::execute::tests::windows_public_exact_restore_refuses_unresolvable_targets_before_locking",
                 "--nocapture",
             ])
             .env(CHILD, "1")
