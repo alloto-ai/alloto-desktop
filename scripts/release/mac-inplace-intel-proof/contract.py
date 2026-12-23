@@ -269,18 +269,27 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
         "fn prepare_startup_recovery(",
         "fn verify_recovered_bundles(",
         "fn fixture_swapped_rendezvous(",
-        "fn fixture_supervise_helper(",
+        "fn fixture_supervisor_main(",
+        "ALLOTO_INPLACE_OLD_EXIT",
         "fn certify_terminal_record(",
         "fn reflush_exact_record(",
         "fn mark_second_frame(",
         "if !self.second_frame.get()",
         MARKER_STARTUP_FRAME,
         MARKER_STARTUP_COMMITTED,
-        "alloto-fixture-helper-reap/v1",
+        "alloto-fixture-helper-reap/v2",
         "HELPER_SIGKILL_DEADLINE",
         "RENDEZVOUS_ENV",
     ):
         need("updater/inplace.rs", updater_inplace, token)
+    need_pattern(
+        "updater/inplace.rs shared pre-exchange old-exit gate",
+        updater_inplace,
+        r'(?s)if\s+!wait_parent_exit\(\s*kq_file\.as_raw_fd\(\),\s*arm\.old_pid,\s*'
+        r'Instant::now\(\) \+ EXIT_TIMEOUT,?\s*\)\s*\{\s*return Ok\(mark_recovery\('
+        r'&mut record, &txn_root, "parent-exit"\)\);\s*\}\s*drop\(kq_file\);'
+        r'.*?layout\.pair\.exchange\(false, &layout\.lock_path\)',
+    )
     trial_record = re.search(r"struct TrialRecord\s*\{([^}]+)\}", updater_inplace)
     for key in TRIAL_RECORD_KEYS:
         need_pattern(

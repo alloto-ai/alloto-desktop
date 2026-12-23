@@ -111,6 +111,8 @@ const RENDEZVOUS_COMMAND: &str = "command";
 #[cfg(feature = "inplace-update-test")]
 const RENDEZVOUS_REAP: &str = "reap.json";
 #[cfg(feature = "inplace-update-test")]
+const SUPERVISOR_FD: RawFd = 5;
+#[cfg(feature = "inplace-update-test")]
 const HELPER_SIGKILL_DEADLINE: Duration = Duration::from_secs(10);
 const ARM_LINE_LIMIT: usize = 8192;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -358,7 +360,7 @@ pub(crate) fn begin_activation(
     let lock_file = open_current_lock(&lock_path)?;
     lock_exclusive(&lock_file)?;
     verify_inherited_lock(lock_file.as_raw_fd(), &lock_path)?;
-    if recovery_required_at_held(&state_root, &lock_file, &lock_path) {
+    if recovery_required_at_held(&state_root, &lock_file, &lock_path, request.verifier) {
         return Err(ActivationError::RecoveryRequired);
     }
 
@@ -499,20 +501,46 @@ pub(crate) fn begin_activation(
         helper_stamp.0.token(),
         main_image_address(),
     );
-    let spawn = spawn_exact(
-        &helper_path,
-        &[
-            helper_path.as_os_str().to_owned(),
-            txn_root.as_os_str().to_owned(),
-        ],
-        &helper_environment(),
-        &[
-            (child_control.as_raw_fd(), CONTROL_FD),
-            (lock_file.as_raw_fd(), LOCK_FD),
-        ],
-    );
+    let arguments = [
+        helper_path.as_os_str().to_owned(),
+        txn_root.as_os_str().to_owned(),
+    ];
+    let descriptors = [
+        (child_control.as_raw_fd(), CONTROL_FD),
+        (lock_file.as_raw_fd(), LOCK_FD),
+    ];
+    #[cfg(feature = "inplace-update-test")]
+    let mut supervisor_ready = None;
+    let spawn = (|| {
+        #[cfg(feature = "inplace-update-test")]
+        if fixture_rendezvous_directory(&state_root)?.is_some() {
+            let (ready, sender) = socket_pair()?;
+            let pid = spawn_exact(
+                &helper_path,
+                &[
+                    arguments[0].clone(),
+                    arguments[1].clone(),
+                    "--fixture-supervisor".into(),
+                ],
+                &helper_environment(),
+                &[
+                    descriptors[0],
+                    descriptors[1],
+                    (sender.as_raw_fd(), SUPERVISOR_FD),
+                ],
+            )?;
+            supervisor_ready = Some(ready);
+            return Ok(pid);
+        }
+        spawn_exact(
+            &helper_path,
+            &arguments,
+            &helper_environment(),
+            &descriptors,
+        )
+    })();
     drop(child_control);
-    let helper_pid = match spawn {
+    let spawned_pid = match spawn {
         Ok(pid) => pid,
         Err(error) => {
             remove_private_tree(&candidate_root);
@@ -520,8 +548,21 @@ pub(crate) fn begin_activation(
             return Err(error);
         }
     };
-    let mut helper_child = ChildProcess::new(helper_pid);
+    let mut child = ChildProcess::new(spawned_pid);
     let handoff = (|| {
+        #[cfg(feature = "inplace-update-test")]
+        let helper_pid = if let Some(ready) = supervisor_ready {
+            read_line_timeout(&ready, Instant::now() + ARM_TIMEOUT, 32)?
+                .and_then(|pid| pid.parse::<u32>().ok())
+                .filter(|pid| {
+                    process_bsd_info(*pid).is_some_and(|info| info.pbi_ppid == spawned_pid)
+                })
+                .ok_or(ActivationError::UnsafePath)?
+        } else {
+            spawned_pid
+        };
+        #[cfg(not(feature = "inplace-update-test"))]
+        let helper_pid = spawned_pid;
         write_all(&control, arm.as_bytes())?;
         let reply = read_line_timeout(&control, Instant::now() + ARM_TIMEOUT, 256)?
             .ok_or(ActivationError::UnsafePath)?;
@@ -534,7 +575,7 @@ pub(crate) fn begin_activation(
         let helper = open_bounded_regular(&helper_path, MAX_HELPER_BYTES)?;
         pair.check(false)?;
         verify_inherited_lock(lock_file.as_raw_fd(), &lock_path)?;
-        if helper_child.poll_reap() != ChildWait::Pending
+        if child.poll_reap() != ChildWait::Pending
             || ExecutableStamp::of(&helper)? != helper_stamp
             || ExecutableStamp::of(&helper_file)? != helper_stamp
             || !process_image_matches(helper_pid, header, helper_stamp.0)
@@ -543,25 +584,14 @@ pub(crate) fn begin_activation(
             return Err(ActivationError::UnsafePath);
         }
         write_all(&control, format!("GO {txn}\n").as_bytes())?;
-        Ok::<_, ActivationError>((sec, usec))
+        Ok::<_, ActivationError>(())
     })();
-    let helper_identity = match handoff {
-        Ok(identity) => identity,
-        Err(_) => {
-            // No GO: the helper may not exchange. Don't signal from the GUI process.
-            drop(control);
-            mark_recovery(&mut record, &txn_root, "helper-handoff");
-            return Err(ActivationError::RecoveryRequired);
-        }
-    };
-    #[cfg(feature = "inplace-update-test")]
-    if std::env::var_os(RENDEZVOUS_ENV).is_some()
-        && fixture_supervise_helper(&state_root, &txn, helper_pid, helper_identity).is_err()
-    {
+    if handoff.is_err() {
+        // No GO: the helper may not exchange. Don't signal from the GUI process.
+        drop(control);
+        mark_recovery(&mut record, &txn_root, "helper-handoff");
         return Err(ActivationError::RecoveryRequired);
     }
-    #[cfg(not(feature = "inplace-update-test"))]
-    let _ = helper_identity;
 
     Ok(ActivationGuard {
         _control: control.into_raw_fd(),
@@ -918,6 +948,16 @@ impl PinnedSwap {
 /// compile-time trust context as the app before any write or swap.
 pub fn helper_main() -> i32 {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(feature = "inplace-update-test")]
+    if arguments.len() == 2 && arguments[1] == "--fixture-supervisor" {
+        return match fixture_supervisor_main(Path::new(&arguments[0])) {
+            Ok(()) => 0,
+            Err(error) => {
+                mark(&format!("ALLOTO_INPLACE_ERROR reason={error}"));
+                2
+            }
+        };
+    }
     if arguments.len() != 1 {
         mark("ALLOTO_INPLACE_ERROR reason=arguments");
         return 2;
@@ -1020,9 +1060,21 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         return Err(ActivationError::UnsafePath);
     }
 
+    #[cfg(feature = "inplace-update-test")]
+    let rendezvous = fixture_rendezvous_directory(&state_root)?;
     let installed_executable = installed_app.join(APP_EXECUTABLE);
     let old_live = || {
-        (unsafe { libc::getppid() } as u32) == arm.old_pid
+        let parent_pid = unsafe { libc::getppid() } as u32;
+        #[cfg(feature = "inplace-update-test")]
+        let parent_matches = if rendezvous.is_some() {
+            process_bsd_info(parent_pid).is_some_and(|info| info.pbi_ppid == arm.old_pid)
+                && process_executable_matches(parent_pid, &txn_root.join(HELPER_FILE))
+        } else {
+            parent_pid == arm.old_pid
+        };
+        #[cfg(not(feature = "inplace-update-test"))]
+        let parent_matches = parent_pid == arm.old_pid;
+        parent_matches
             && process_identity(arm.old_pid) == Some(arm.old_start)
             && process_executable_matches(arm.old_pid, &installed_executable)
             && process_image_matches(arm.old_pid, arm.old_header, pair.old.stamp.0)
@@ -1089,20 +1141,21 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         return Ok(mark_recovery(&mut record, &txn_root, "helper-handoff"));
     }
 
-    #[cfg(feature = "inplace-update-test")]
-    let supervisor_parent = std::env::var_os(RENDEZVOUS_ENV).is_some();
-    #[cfg(not(feature = "inplace-update-test"))]
-    let supervisor_parent = false;
-    if !supervisor_parent
-        && !wait_parent_exit(
-            kq_file.as_raw_fd(),
-            arm.old_pid,
-            Instant::now() + EXIT_TIMEOUT,
-        )
-    {
+    if !wait_parent_exit(
+        kq_file.as_raw_fd(),
+        arm.old_pid,
+        Instant::now() + EXIT_TIMEOUT,
+    ) {
         return Ok(mark_recovery(&mut record, &txn_root, "parent-exit"));
     }
     drop(kq_file);
+    #[cfg(feature = "inplace-update-test")]
+    if rendezvous.is_some() {
+        mark(&format!(
+            "ALLOTO_INPLACE_OLD_EXIT txn={txn} pid={} start_sec={} start_usec={}",
+            arm.old_pid, arm.old_start.0, arm.old_start.1
+        ));
+    }
 
     if read_record(&txn_root).ok().as_ref() != Some(&record) {
         return Ok(mark_recovery(&mut record, &txn_root, "record"));
@@ -1150,7 +1203,9 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         return Ok(mark_recovery(&mut record, &txn_root, "record"));
     }
     #[cfg(feature = "inplace-update-test")]
-    if let Err(reason) = fixture_swapped_rendezvous(&state_root, &txn_root, &record) {
+    if let Some(directory) = rendezvous.as_deref()
+        && let Err(reason) = fixture_swapped_rendezvous(directory, &record)
+    {
         return Ok(mark_recovery(&mut record, &txn_root, reason));
     }
 
@@ -1263,111 +1318,95 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
     }
 }
 
-/// Fixture-only bounded rendezvous after the verified exchange and durable
-/// `swapped` record, before any child is spawned. It is compiled only with the
-/// nondefault `inplace-update-test` feature and only active when the private
-/// `ALLOTO_UPDATE_TEST_RENDEZVOUS` directory variable is present. The helper
-/// writes a private `swapped` readiness marker and polls for a `SIGKILL`
-/// command from the harness; on that command it SIGKILLs itself, leaving the
-/// durable `swapped` record and both bundles in place for the startup
-/// recovery case. Any invalid path, command, or timeout fails closed with a
-/// recovery record and never swaps back or removes a bundle.
 #[cfg(feature = "inplace-update-test")]
-fn fixture_swapped_rendezvous(
-    state_root: &Path,
-    txn_root: &Path,
-    record: &TrialRecord,
-) -> Result<(), &'static str> {
+fn fixture_rendezvous_directory(state_root: &Path) -> Result<Option<PathBuf>, ActivationError> {
     let Some(value) = std::env::var_os(RENDEZVOUS_ENV) else {
-        return Ok(());
+        return Ok(None);
     };
-    let path = PathBuf::from(value);
-    if !path.is_absolute() {
-        return Err("rendezvous");
-    }
-    let case_root = state_root.parent().ok_or("rendezvous")?;
-    let expected_activation = state_root.join(ACTIVATION_DIR);
-    let directory = private_directory(&path).map_err(|_| "rendezvous")?;
-    if directory != path
-        || directory == case_root
-        || !directory.starts_with(case_root)
-        || txn_root.parent() != Some(expected_activation.as_path())
+    let (case_root, case, _) =
+        super::hosted::fixture_case_context().ok_or(ActivationError::UnsafePath)?;
+    let directory = private_directory(Path::new(&value))?;
+    if case != super::hosted::FixtureCase::StartupRecovery
+        || state_root != case_root.join("updater")
+        || directory != case_root.join("rendezvous")
     {
-        return Err("rendezvous");
+        return Err(ActivationError::UnsafePath);
     }
-    if record.phase != "swapped" || record.failure.is_some() || record.child_pid.is_some() {
-        return Err("rendezvous");
-    }
-    let ready_path = directory.join(RENDEZVOUS_SWAPPED);
-    let temporary_ready = directory.join(".swapped.tmp");
-    let mut ready = OpenOptions::new()
+    Ok(Some(directory))
+}
+
+#[cfg(feature = "inplace-update-test")]
+fn fixture_publish(
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(Instant, Vnode), ActivationError> {
+    let temporary = directory.join(format!(".{name}.tmp"));
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&temporary_ready)
-        .map_err(|_| "rendezvous")?;
-    ready
-        .write_all(format!("{}\n", record.txn).as_bytes())
-        .map_err(|_| "rendezvous")?;
-    sync_file(&ready).map_err(|_| "rendezvous")?;
-    drop(ready);
-    fs::rename(&temporary_ready, &ready_path).map_err(|_| "rendezvous")?;
-    sync_directory(&directory).map_err(|_| "rendezvous")?;
-
-    let command_path = directory.join(RENDEZVOUS_COMMAND);
-    let deadline = Instant::now() + RENDEZVOUS_TIMEOUT;
-    loop {
-        match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(&command_path)
-        {
-            Ok(mut command) => {
-                let metadata = command.metadata().map_err(|_| "rendezvous-command")?;
-                if !metadata.file_type().is_file() || metadata.len() > 32 {
-                    return Err("rendezvous-command");
-                }
-                let mut bytes = Vec::new();
-                command
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| "rendezvous-command")?;
-                if bytes == b"SIGKILL\n" || bytes == b"SIGKILL" {
-                    // SAFETY: getpid and SIGKILL have no preconditions; the
-                    // fixture command explicitly asks this helper to kill
-                    // itself without touching either bundle or the record.
-                    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
-                    return Err("rendezvous-command");
-                }
-                return Err("rendezvous-command");
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err("rendezvous-command"),
-        }
-        if Instant::now() >= deadline {
-            return Err("rendezvous-timeout");
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    sync_file(&file)?;
+    let vnode = Vnode::of(&file)?;
+    drop(file);
+    let source =
+        CString::new(temporary.as_os_str().as_bytes()).map_err(|_| ActivationError::UnsafePath)?;
+    let destination = CString::new(directory.join(name).as_os_str().as_bytes())
+        .map_err(|_| ActivationError::UnsafePath)?;
+    // Count time within rename as well, so publication cannot extend the deadline.
+    let publishing = Instant::now();
+    if unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) } != 0 {
+        return Err(io::Error::last_os_error().into());
     }
+    Ok((publishing, vnode))
 }
 
 #[cfg(feature = "inplace-update-test")]
-fn read_rendezvous_command(path: &Path) -> Option<(Vec<u8>, u64, u64)> {
-    let mut command = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let metadata = command.metadata().ok()?;
-    if !metadata.file_type().is_file() || metadata.len() > 32 {
-        return None;
+fn fixture_message(path: &Path, expected: &[u8]) -> Result<bool, ActivationError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file()
+        || metadata.uid() != effective_uid()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+        || read_bounded(path, expected.len() as u64)? != expected
+    {
+        return Err(ActivationError::UnsafePath);
     }
-    let mut bytes = Vec::new();
-    command.read_to_end(&mut bytes).ok()?;
-    if bytes != b"SIGKILL\n" && bytes != b"SIGKILL" {
-        return None;
+    Ok(true)
+}
+
+/// After the real exchange, stop before spawning any replacement. Only the
+/// supervisor's private command releases this rendezvous, by self-SIGKILL.
+#[cfg(feature = "inplace-update-test")]
+fn fixture_swapped_rendezvous(directory: &Path, record: &TrialRecord) -> Result<(), &'static str> {
+    if record.phase != "swapped" || record.failure.is_some() || record.child_pid.is_some() {
+        return Err("rendezvous");
     }
-    Some((bytes, metadata.dev(), metadata.ino()))
+    fixture_publish(
+        directory,
+        RENDEZVOUS_SWAPPED,
+        format!("{}\n", record.txn).as_bytes(),
+    )
+    .map_err(|_| "rendezvous")?;
+    sync_directory(directory).map_err(|_| "rendezvous")?;
+    let command_path = directory.join(RENDEZVOUS_COMMAND);
+    let deadline = Instant::now() + RENDEZVOUS_TIMEOUT;
+    while Instant::now() < deadline {
+        if fixture_message(&command_path, b"SIGKILL\n").map_err(|_| "rendezvous-command")? {
+            // SAFETY: the fixture command addresses only this helper itself.
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            return Err("rendezvous-command");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err("rendezvous-timeout")
 }
 
 #[cfg(feature = "inplace-update-test")]
@@ -1387,110 +1426,118 @@ struct FixtureReapEvidence {
     signaled: bool,
     termsig: Option<i32>,
     waitpid_error: Option<i32>,
-    command_seen: bool,
-    command_dev: Option<u64>,
-    command_ino: Option<u64>,
-    command_sha256: Option<String>,
-    command_to_reap_ms: Option<u64>,
+    command_published_before_reap: bool,
+    command_dev: u64,
+    command_ino: u64,
+    command_sha256: String,
+    command_to_reap_ms: u64,
     deadline_ms: u64,
     within_deadline: bool,
 }
 
-/// Narrow fixture-only direct-parent supervisor for the startup-recovery case.
-/// The original old app stays alive as the helper's existing direct parent,
-/// keeps the exact helper spawn/flags/fds/session/pins, waits with one bounded
-/// monotonic waitpid loop for the exact child, and writes the real wait status
-/// plus its own command-to-reap deadline into the private rendezvous directory.
-/// It never signals the helper and never treats disappearance as wait status.
+/// The app starts this second invocation of its pinned helper copy solely to
+/// own waitpid. It transfers the original fds, then closes them before GO.
 #[cfg(feature = "inplace-update-test")]
-fn fixture_supervise_helper(
-    state_root: &Path,
-    txn: &str,
-    helper_pid: u32,
-    helper_identity: (u64, u64),
-) -> Result<(), &'static str> {
-    let value = std::env::var_os(RENDEZVOUS_ENV).ok_or("rendezvous")?;
-    let path = PathBuf::from(value);
-    if !path.is_absolute() {
-        return Err("rendezvous");
+fn fixture_supervisor_main(txn_root: &Path) -> Result<(), ActivationError> {
+    let state_root = trusted_state_root()?;
+    let directory =
+        fixture_rendezvous_directory(&state_root)?.ok_or(ActivationError::UnsafePath)?;
+    let activation = private_directory(&state_root.join(ACTIVATION_DIR))?;
+    let txn_root = private_directory(txn_root)?;
+    let txn = txn_root
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or(ActivationError::UnsafePath)?;
+    if txn_root.parent() != Some(&activation)
+        || !valid_txn_name(txn)
+        || !fd_is_socket(CONTROL_FD)
+        || !fd_is_socket(SUPERVISOR_FD)
+    {
+        return Err(ActivationError::UnsafePath);
     }
-    let case_root = state_root.parent().ok_or("rendezvous")?;
-    let directory = private_directory(&path).map_err(|_| "rendezvous")?;
-    if directory != path || directory == case_root || !directory.starts_with(case_root) {
-        return Err("rendezvous");
+    for fd in [CONTROL_FD, LOCK_FD, SUPERVISOR_FD] {
+        set_cloexec(fd)?;
     }
-    let parent_identity = process_identity(std::process::id()).ok_or("rendezvous")?;
-    let command_path = directory.join(RENDEZVOUS_COMMAND);
-    let reap_path = directory.join(RENDEZVOUS_REAP);
-    let temporary_reap = directory.join(".reap.tmp");
-    let overall_deadline = Instant::now() + RENDEZVOUS_TIMEOUT + Duration::from_secs(15);
-    let mut command_seen: Option<(Instant, Vec<u8>, u64, u64)> = None;
-    let mut kill_deadline: Option<Instant> = None;
-    let mut reaped = false;
-    let mut reaped_at: Option<Instant> = None;
-    let mut status: libc::c_int = 0;
-    let mut wait_error: Option<i32> = None;
+    let control = unsafe { File::from_raw_fd(CONTROL_FD) };
+    let ready = unsafe { File::from_raw_fd(SUPERVISOR_FD) };
+    verify_inherited_lock(LOCK_FD, &activation.join(CURRENT_LOCK))?;
+    let lock = unsafe { File::from_raw_fd(LOCK_FD) };
+    let record = read_record(&txn_root)?;
+    validate_prepared_record(&record, txn)?;
+    if (unsafe { libc::getppid() } as u32) != record.old_pid
+        || process_identity(record.old_pid) != Some((record.old_start_sec, record.old_start_usec))
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    let helper = txn_root.join(HELPER_FILE);
+    verify_helper_running(
+        &txn_root,
+        Path::new(&record.installed_app),
+        parse_architecture(&record.architecture)?,
+        &record.helper_sha256,
+    )?;
+    // Do not inherit an auto-reap disposition from the launcher.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error().into());
+    }
+    let helper_pid = spawn_exact(
+        &helper,
+        &[
+            helper.as_os_str().to_owned(),
+            txn_root.as_os_str().to_owned(),
+        ],
+        &helper_environment(),
+        &[
+            (control.as_raw_fd(), CONTROL_FD),
+            (lock.as_raw_fd(), LOCK_FD),
+        ],
+    )?;
+    drop(control);
+    drop(lock);
+    let helper_identity = process_identity(helper_pid).ok_or(ActivationError::UnsafePath)?;
+    let parent_identity =
+        process_identity(std::process::id()).ok_or(ActivationError::UnsafePath)?;
+    write_all(&ready, format!("{helper_pid}\n").as_bytes())?;
+    drop(ready);
+
+    let request = directory.join("kill-request");
+    let expected = format!(
+        "{txn} {helper_pid} {} {}\n",
+        helper_identity.0, helper_identity.1
+    );
+    let request_deadline = Instant::now() + ARM_TIMEOUT + EXIT_TIMEOUT + RENDEZVOUS_TIMEOUT;
     loop {
-        if command_seen.is_none() {
-            if let Some((bytes, dev, ino)) = read_rendezvous_command(&command_path) {
-                let observed = Instant::now();
-                command_seen = Some((observed, bytes, dev, ino));
-                kill_deadline = Some(observed + HELPER_SIGKILL_DEADLINE);
-            }
+        if Instant::now() >= request_deadline || fixture_waitpid(helper_pid)?.is_some() {
+            return Err(ActivationError::UnsafePath);
         }
-        let mut raw_status = 0;
-        // SAFETY: waitpid is called only for this direct child PID.
-        let result =
-            unsafe { libc::waitpid(helper_pid as libc::pid_t, &mut raw_status, libc::WNOHANG) };
-        if result == helper_pid as libc::pid_t {
-            reaped = true;
-            reaped_at = Some(Instant::now());
-            status = raw_status;
-            break;
-        }
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                wait_error = error.raw_os_error();
-                break;
-            }
-        }
-        let now = Instant::now();
-        if kill_deadline.is_some_and(|deadline| now >= deadline) || now >= overall_deadline {
+        if fixture_message(&request, expected.as_bytes())? {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    if reaped && command_seen.is_none() {
-        if let Some((bytes, dev, ino)) = read_rendezvous_command(&command_path) {
-            let observed = Instant::now();
-            command_seen = Some((observed, bytes, dev, ino));
-        }
+    if process_identity(helper_pid) != Some(helper_identity)
+        || fixture_waitpid(helper_pid)?.is_some()
+    {
+        return Err(ActivationError::UnsafePath);
     }
-    let exit_code = (reaped && libc::WIFEXITED(status)).then(|| libc::WEXITSTATUS(status));
-    let termsig = (reaped && libc::WIFSIGNALED(status)).then(|| libc::WTERMSIG(status));
-    let signaled = termsig.is_some();
-    let exited = exit_code.is_some();
-    let command_to_reap_ms = match (command_seen.as_ref(), reaped_at) {
-        (Some((seen, _, _, _)), Some(reap_time)) => {
-            let elapsed = if reap_time >= *seen {
-                reap_time.duration_since(*seen)
-            } else {
-                Duration::ZERO
-            };
-            Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+    let command = b"SIGKILL\n";
+    let (published, vnode) = fixture_publish(&directory, RENDEZVOUS_COMMAND, command)?;
+    let (status, elapsed) = loop {
+        let status = fixture_waitpid(helper_pid)?;
+        let elapsed = published.elapsed();
+        if elapsed >= HELPER_SIGKILL_DEADLINE {
+            return Err(ActivationError::UnsafePath);
         }
-        _ => None,
+        if let Some(status) = status {
+            break (status, elapsed);
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
-    let deadline_ms = u64::try_from(HELPER_SIGKILL_DEADLINE.as_millis()).unwrap_or(u64::MAX);
-    let within_deadline = reaped
-        && command_seen.is_some()
-        && command_to_reap_ms.is_some_and(|elapsed| elapsed <= deadline_ms);
-    let command_sha256 = command_seen
-        .as_ref()
-        .map(|(_, bytes, _, _)| Sha256Digest::of(bytes).to_hex());
+    if !libc::WIFSIGNALED(status) || libc::WTERMSIG(status) != libc::SIGKILL || elapsed.is_zero() {
+        return Err(ActivationError::UnsafePath);
+    }
     let evidence = FixtureReapEvidence {
-        schema: "alloto-fixture-helper-reap/v1",
+        schema: "alloto-fixture-helper-reap/v2",
         txn: txn.to_owned(),
         parent_pid: std::process::id(),
         parent_start_sec: parent_identity.0,
@@ -1498,38 +1545,39 @@ fn fixture_supervise_helper(
         helper_pid,
         helper_start_sec: helper_identity.0,
         helper_start_usec: helper_identity.1,
-        reaped,
-        exited,
-        exit_code,
-        signaled,
-        termsig,
-        waitpid_error: wait_error,
-        command_seen: command_seen.is_some(),
-        command_dev: command_seen.as_ref().map(|(_, _, dev, _)| *dev),
-        command_ino: command_seen.as_ref().map(|(_, _, _, ino)| *ino),
-        command_sha256,
-        command_to_reap_ms,
-        deadline_ms,
-        within_deadline,
+        reaped: true,
+        exited: libc::WIFEXITED(status),
+        exit_code: None,
+        signaled: libc::WIFSIGNALED(status),
+        termsig: Some(libc::WTERMSIG(status)),
+        waitpid_error: None,
+        command_published_before_reap: true,
+        command_dev: vnode.0,
+        command_ino: vnode.1,
+        command_sha256: Sha256Digest::of(command).to_hex(),
+        command_to_reap_ms: elapsed.as_nanos().div_ceil(1_000_000) as u64,
+        deadline_ms: HELPER_SIGKILL_DEADLINE.as_millis() as u64,
+        within_deadline: true,
     };
-    let bytes = serde_json::to_vec(&evidence).map_err(|_| "reap-evidence")?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&temporary_reap)
-        .map_err(|_| "reap-evidence")?;
-    file.write_all(&bytes).map_err(|_| "reap-evidence")?;
-    sync_file(&file).map_err(|_| "reap-evidence")?;
-    drop(file);
-    fs::rename(&temporary_reap, &reap_path).map_err(|_| "reap-evidence")?;
-    sync_directory(&directory).map_err(|_| "reap-evidence")?;
-    if reaped {
-        Ok(())
-    } else {
-        Err("helper-reap-timeout")
+    let bytes = serde_json::to_vec(&evidence).map_err(|_| ActivationError::UnsafePath)?;
+    fixture_publish(&directory, RENDEZVOUS_REAP, &bytes)?;
+    sync_directory(&directory)
+}
+
+#[cfg(feature = "inplace-update-test")]
+fn fixture_waitpid(pid: u32) -> Result<Option<libc::c_int>, ActivationError> {
+    let mut status = 0;
+    let result = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    if result == pid as libc::pid_t {
+        return Ok(Some(status));
     }
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
+    Ok(None)
 }
 
 impl HelperLayout {
@@ -2088,7 +2136,9 @@ fn prepare_startup_recovery_at(
     if verify_inherited_lock(lock_file.as_raw_fd(), &lock_path).is_err() {
         return (None, true);
     }
-    let Ok(Some(candidate)) = scan_recovery_records(&activation, installed_app, &lock_file) else {
+    let Ok(Some(candidate)) =
+        scan_recovery_records(&activation, installed_app, &lock_file, verifier)
+    else {
         return (None, true);
     };
     match verify_recovery_candidate(
@@ -2108,6 +2158,7 @@ fn scan_recovery_records(
     activation: &Path,
     installed_app: &Path,
     lock_file: &File,
+    verifier: &dyn PlatformVerifier,
 ) -> Result<Option<RecoveryCandidate>, ActivationError> {
     let entries = fs::read_dir(activation).map_err(ActivationError::Io)?;
     let mut eligible: Option<RecoveryCandidate> = None;
@@ -2149,7 +2200,14 @@ fn scan_recovery_records(
                 // it now under the held independent install lock before relying
                 // on it; a mismatch or flush failure keeps both bundles and the
                 // evidence and leaves the ordinary window usable.
-                certify_terminal_record(activation, installed_app, &path, &record, lock_file)?;
+                certify_terminal_record(
+                    activation,
+                    installed_app,
+                    &path,
+                    &record,
+                    lock_file,
+                    verifier,
+                )?;
             }
             "swapping" | "swapped" | "spawned" => {
                 validate_eligible_record(&record)?;
@@ -2219,8 +2277,12 @@ fn verify_terminal_slots(
 /// Checked re-flush of the exact visible terminal record and its parent
 /// directory, followed by a re-read of the same vnode and record. This
 /// certifies durability now, not that the original writer's fsync succeeded.
-fn reflush_exact_record(txn_root: &Path, expected: &TrialRecord) -> Result<(), ActivationError> {
-    let state_path = txn_root.join(STATE_FILE);
+fn reflush_exact_record(
+    txn_root: &Path,
+    name: &str,
+    expected: &TrialRecord,
+) -> Result<(), ActivationError> {
+    let state_path = txn_root.join(name);
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -2292,6 +2354,7 @@ fn certify_terminal_record(
     txn_root: &Path,
     record: &TrialRecord,
     lock_file: &File,
+    verifier: &dyn PlatformVerifier,
 ) -> Result<(), ActivationError> {
     let txn = &record.txn;
     if txn_root != activation.join(txn) || txn_root.parent() != Some(activation) {
@@ -2308,40 +2371,47 @@ fn certify_terminal_record(
     if private_directory(txn_root)? != txn_root {
         return Err(ActivationError::UnsafePath);
     }
-    if record.version != env!("CARGO_PKG_VERSION") {
-        return Err(ActivationError::UnsafePath);
-    }
-    let architecture = parse_architecture(&record.architecture)?;
-    let offered = OfferedRelease {
-        version: record.version.clone(),
-        architecture,
-        platform: Platform::Macos,
-    };
-    validate_offer_facts(&offered)?;
-    let installed_app = canonical_app(installed_app)?;
-    if absolute_text(&installed_app)? != record.installed_app {
+    if absolute_text(installed_app)? != record.installed_app {
         return Err(ActivationError::UnsafePath);
     }
     let installed_parent = installed_app.parent().ok_or(ActivationError::UnsafePath)?;
     let candidate_root = installed_parent.join(format!(".alloto-inplace-{txn}"));
     let candidate_app = PathBuf::from(&record.candidate_app);
-    let candidate_app = canonical_app(&candidate_app)?;
-    if absolute_text(&candidate_app)? != record.candidate_app
-        || candidate_app != candidate_root.join(APP_BUNDLE_NAME)
-        || candidate_root.parent() != Some(installed_parent)
-        || installed_app.parent() != Some(installed_parent)
-        || installed_app == candidate_app
-    {
+    if candidate_app != candidate_root.join(APP_BUNDLE_NAME) || installed_app == candidate_app {
         return Err(ActivationError::UnsafePath);
     }
     verify_copied_helper_file(txn_root, &record.helper_sha256)?;
-    verify_terminal_slots(&installed_app, &candidate_root, &candidate_app, record)?;
-    reflush_exact_record(txn_root, record)?;
-    verify_terminal_slots(&installed_app, &candidate_root, &candidate_app, record)?;
+    match fs::symlink_metadata(txn_root.join(TERMINAL_CERTIFICATE)) {
+        Ok(_) => {
+            // The certificate was only published after checking the exact
+            // terminal and its slots. Later swaps may change those slots.
+            reflush_exact_record(txn_root, TERMINAL_CERTIFICATE, record)?;
+            reflush_exact_record(txn_root, STATE_FILE, record)?;
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    verify_terminal_slots(installed_app, &candidate_root, &candidate_app, record)?;
+    // The offered version belongs to the pinned *new* bundle, not the
+    // running binary (which is the old version after a rollback).
+    let offered_app = if record.phase == "committed" {
+        installed_app
+    } else {
+        &candidate_app
+    };
+    let metadata = verifier
+        .read_metadata(&offered_app.join("Contents/Info.plist"))
+        .map_err(|error| ActivationError::Preflight(PreflightError::Signature(error)))?;
+    if metadata.short_version != record.version {
+        return Err(ActivationError::UnsafePath);
+    }
+    reflush_exact_record(txn_root, STATE_FILE, record)?;
+    verify_terminal_slots(installed_app, &candidate_root, &candidate_app, record)?;
     if read_record(txn_root)? != *record {
         return Err(ActivationError::UnsafePath);
     }
-    Ok(())
+    persist_named_record(txn_root, TERMINAL_CERTIFICATE, record)
 }
 
 fn validate_record_shape(record: &TrialRecord, txn: &str) -> Result<(), ActivationError> {
@@ -2587,6 +2657,29 @@ impl StartupRecovery {
             identity.0,
             identity.1
         );
+        #[cfg(feature = "inplace-update-test")]
+        if std::env::var_os(RENDEZVOUS_ENV).is_some() {
+            let directory = fixture_rendezvous_directory(&trusted_state_root()?)?
+                .ok_or(ActivationError::UnsafePath)?;
+            let ack = directory.join("frame-ack");
+            let expected = format!(
+                "{} {} {} {}\n",
+                self.record.txn,
+                std::process::id(),
+                identity.0,
+                identity.1
+            );
+            let deadline = Instant::now() + RENDEZVOUS_TIMEOUT;
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(ActivationError::UnsafePath);
+                }
+                if fixture_message(&ack, expected.as_bytes())? {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         self.second_frame.set(true);
         Ok(())
     }
@@ -2883,6 +2976,11 @@ fn validate_prepared_record(record: &TrialRecord, txn: &str) -> Result<(), Activ
 }
 
 fn process_identity(pid: u32) -> Option<(u64, u64)> {
+    let info = process_bsd_info(pid)?;
+    Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+fn process_bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     if pid == 0 {
         return None;
     }
@@ -2898,8 +2996,7 @@ fn process_identity(pid: u32) -> Option<(u64, u64)> {
             size,
         )
     };
-    (written == size && info.pbi_pid == pid && info.pbi_uid == effective_uid())
-        .then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+    (written == size && info.pbi_pid == pid && info.pbi_uid == effective_uid()).then_some(info)
 }
 
 fn main_image_address() -> u64 {
@@ -4281,11 +4378,21 @@ fn read_record(txn_root: &Path) -> Result<TrialRecord, ActivationError> {
 }
 
 fn persist_record(txn_root: &Path, record: &TrialRecord) -> Result<(), ActivationError> {
+    persist_named_record(txn_root, STATE_FILE, record)
+}
+
+const TERMINAL_CERTIFICATE: &str = "terminal-certified.json";
+
+fn persist_named_record(
+    txn_root: &Path,
+    name: &str,
+    record: &TrialRecord,
+) -> Result<(), ActivationError> {
     let bytes = serde_json::to_vec(record).map_err(|_| ActivationError::UnsafePath)?;
     if bytes.len() > 16 * 1024 {
         return Err(ActivationError::UnsafePath);
     }
-    let temporary = txn_root.join(format!(".state-{}.tmp", std::process::id()));
+    let temporary = txn_root.join(format!(".{name}-{}.tmp", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -4296,7 +4403,7 @@ fn persist_record(txn_root: &Path, record: &TrialRecord) -> Result<(), Activatio
     file.write_all(&bytes).map_err(ActivationError::Io)?;
     sync_full(&file)?;
     drop(file);
-    fs::rename(&temporary, txn_root.join(STATE_FILE)).map_err(ActivationError::Io)?;
+    fs::rename(&temporary, txn_root.join(name)).map_err(ActivationError::Io)?;
     sync_directory(txn_root)
 }
 
@@ -4504,20 +4611,23 @@ fn certify_terminal_records(
     terminals: &[(String, PathBuf, TrialRecord)],
     lock_file: &File,
     lock_path: &Path,
+    verifier: &dyn PlatformVerifier,
 ) -> bool {
     if verify_inherited_lock(lock_file.as_raw_fd(), lock_path).is_err() {
         return true;
     }
     for (txn, txn_root, record) in terminals {
-        let Ok(installed_app) = canonical_app(Path::new(&record.installed_app)) else {
-            return true;
-        };
-        if absolute_text(&installed_app).ok().as_deref() != Some(record.installed_app.as_str()) {
-            return true;
-        }
+        let installed_app = Path::new(&record.installed_app);
         if validate_record_shape(record, txn).is_err()
-            || certify_terminal_record(activation, &installed_app, txn_root, record, lock_file)
-                .is_err()
+            || certify_terminal_record(
+                activation,
+                installed_app,
+                txn_root,
+                record,
+                lock_file,
+                verifier,
+            )
+            .is_err()
         {
             return true;
         }
@@ -4525,12 +4635,17 @@ fn certify_terminal_records(
     false
 }
 
-fn recovery_required_at_held(state_root: &Path, lock_file: &File, lock_path: &Path) -> bool {
+fn recovery_required_at_held(
+    state_root: &Path,
+    lock_file: &File,
+    lock_path: &Path,
+    verifier: &dyn PlatformVerifier,
+) -> bool {
     let activation = state_root.join(ACTIVATION_DIR);
     match scan_terminal_records(&activation) {
         Ok(None) => false,
         Ok(Some(terminals)) => {
-            certify_terminal_records(&activation, &terminals, lock_file, lock_path)
+            certify_terminal_records(&activation, &terminals, lock_file, lock_path, verifier)
         }
         Err(()) => true,
     }
@@ -4542,6 +4657,10 @@ fn recovery_required_at_held(state_root: &Path, lock_file: &File, lock_path: &Pa
 /// install lock verifies the exact txn/bundle identity, re-flushes the exact
 /// record and its parent directory with checked flushes, and revalidates it.
 pub(crate) fn recovery_required_at(state_root: &Path) -> bool {
+    recovery_required_with(state_root, verifier_for_build().as_ref())
+}
+
+fn recovery_required_with(state_root: &Path, verifier: &dyn PlatformVerifier) -> bool {
     let activation = state_root.join(ACTIVATION_DIR);
     match scan_terminal_records(&activation) {
         Ok(None) => return false,
@@ -4555,13 +4674,7 @@ pub(crate) fn recovery_required_at(state_root: &Path) -> bool {
     if lock_exclusive(&lock_file).is_err() {
         return true;
     }
-    match scan_terminal_records(&activation) {
-        Ok(None) => false,
-        Ok(Some(terminals)) => {
-            certify_terminal_records(&activation, &terminals, &lock_file, &lock_path)
-        }
-        Err(()) => true,
-    }
+    recovery_required_at_held(state_root, &lock_file, &lock_path, verifier)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -5216,7 +5329,7 @@ mod tests {
             );
             assert_eq!(record_at(&fixture), before);
             assert!(
-                !recovery_required_at(&fixture.state_root),
+                !recovery_required_with(&fixture.state_root, &FakeVerifier),
                 "{phase} terminal must certify under the independent lock"
             );
             assert_eq!(record_at(&fixture), before);
@@ -5232,7 +5345,7 @@ mod tests {
         assert!(recovery.is_none());
         assert_eq!(record_at(&mismatched), before);
         assert!(
-            recovery_required_at(&mismatched.state_root),
+            recovery_required_with(&mismatched.state_root, &FakeVerifier),
             "a terminal whose pinned bundle identity does not match must stay tentative"
         );
         assert!(mismatched.installed_app.is_dir());
@@ -5254,7 +5367,7 @@ mod tests {
         let (recovery, _) = prepare(&corrupt);
         assert!(recovery.is_none());
         assert_eq!(record_at(&corrupt), before);
-        assert!(recovery_required_at(&corrupt.state_root));
+        assert!(recovery_required_with(&corrupt.state_root, &FakeVerifier));
         assert!(corrupt.installed_app.is_dir());
         assert!(corrupt.candidate_app.is_dir());
 
@@ -5264,7 +5377,10 @@ mod tests {
         let (recovery, _) = prepare(&missing_bundle);
         assert!(recovery.is_none());
         assert_eq!(record_at(&missing_bundle), before);
-        assert!(recovery_required_at(&missing_bundle.state_root));
+        assert!(recovery_required_with(
+            &missing_bundle.state_root,
+            &FakeVerifier
+        ));
         assert!(missing_bundle.installed_app.is_dir());
         assert!(missing_bundle.txn_root.join(STATE_FILE).is_file());
     }
@@ -5278,15 +5394,81 @@ mod tests {
         assert!(state_seen);
         assert!(recovery.is_none());
         assert_eq!(record_at(&fixture), before);
-        assert!(recovery_required_at(&fixture.state_root));
+        assert!(recovery_required_with(&fixture.state_root, &FakeVerifier));
         assert_eq!(record_at(&fixture), before);
         assert!(fixture.installed_app.is_dir());
         assert!(fixture.candidate_app.is_dir());
         drop(held);
-        assert!(!recovery_required_at(&fixture.state_root));
+        assert!(!recovery_required_with(&fixture.state_root, &FakeVerifier));
         let (recovery, _) = prepare(&fixture);
         assert!(recovery.is_none());
         assert_eq!(record_at(&fixture), before);
+    }
+
+    #[test]
+    fn certified_history_does_not_block_rollback_retry_or_startup_recovery() {
+        let a = recovery_fixture(true, "committed");
+        let b = recovery_fixture(false, "rolled-back");
+        assert!(!recovery_required_with(&a.state_root, &FakeVerifier));
+        // Put B's candidate and terminal journal next to A while keeping A's
+        // original slot identities as historical evidence.
+        let txn = "4242-100";
+        let root = a.activation.join(txn);
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(b.txn_root.join(HELPER_FILE), root.join(HELPER_FILE)).unwrap();
+        let candidate_root = a
+            .installed_app
+            .with_file_name(format!(".alloto-inplace-{txn}"));
+        fs::rename(b.candidate_app.parent().unwrap(), &candidate_root).unwrap();
+        let candidate = candidate_root.join(APP_BUNDLE_NAME);
+        let archived = a.installed_app.with_file_name("previous.app");
+        fs::rename(&a.installed_app, &archived).unwrap();
+        fs::rename(&b.installed_app, &a.installed_app).unwrap();
+        let mut record = b.record.clone();
+        record.txn = txn.to_owned();
+        record.installed_app = absolute_text(&a.installed_app).unwrap();
+        record.candidate_app = absolute_text(&candidate).unwrap();
+        record.version = "99.1.0".to_owned();
+        write_bundle(&candidate, &record.version, Architecture::X86_64);
+        record.bundle_token = PinnedSwap::open(&a.installed_app, &candidate_root)
+            .unwrap()
+            .token()
+            .unwrap();
+        record.failure = Some("window-timeout".to_owned());
+        persist_record(&root, &record).unwrap();
+        assert!(
+            !recovery_required_with(&a.state_root, &FakeVerifier),
+            "a proven A must not veto B's rollback retry"
+        );
+        assert_eq!(record_at(&a), a.record);
+        assert_eq!(read_record(&root).unwrap(), record);
+        let lock = hold_fixture_lock(&a);
+        assert!(
+            scan_recovery_records(&a.activation, &a.installed_app, &lock, &FakeVerifier)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!recovery_required_at_held(
+            &a.state_root,
+            &lock,
+            &a.activation.join(CURRENT_LOCK),
+            &FakeVerifier
+        ));
+
+        // Certification is bound to the exact record, not just its txn name.
+        let mut changed = a.record.clone();
+        changed.payload_size += 1;
+        persist_record(&a.txn_root, &changed).unwrap();
+        assert!(
+            scan_recovery_records(&a.activation, &a.installed_app, &lock, &FakeVerifier).is_err()
+        );
+        assert!(recovery_required_at_held(
+            &a.state_root,
+            &lock,
+            &a.activation.join(CURRENT_LOCK),
+            &FakeVerifier
+        ));
     }
 
     #[test]
@@ -5302,6 +5484,7 @@ mod tests {
                 &fixture.txn_root,
                 &wrong,
                 &lock,
+                &FakeVerifier,
             )
             .is_err()
         );

@@ -57,14 +57,14 @@ Cases:
 * ``startup-recovery``: the helper pauses at the bounded fixture-only
   rendezvous after the verified swap and durable ``swapped`` record before
   child spawn; the observer externally corroborates both pinned slots, the
-  exact owned helper, and its exact surviving original direct parent, commands
-  that helper to SIGKILL itself, and requires that direct parent's bounded
-  monotonic ``waitpid`` evidence with ``WIFSIGNALED`` and
+  exact old process exit, the owned helper and its separate direct parent.
+  The observer authorizes that supervisor to publish the self-SIGKILL command
+  and requires its bounded monotonic ``waitpid`` evidence with ``WIFSIGNALED`` and
   ``WTERMSIG=SIGKILL`` inside the evidence's own deadline (never disappearance
   or 137). It then launches the installed new app with zero arguments on the
   standard path (no handoff, no auto-trigger). Success requires the verified
   image, the exact PID-owned window, the exact new process/txn bound
-  second-frame event before commit initiation, the post-flush success receipt
+  second-frame acknowledgment before commit, the post-flush success receipt
   after checked persistence, and the same transaction's startup-written
   durable committed record with both pinned bundles and the journal intact.
 """
@@ -151,7 +151,7 @@ NO_READY_TIMEOUT = 180.0
 STARTUP_RECOVERY_TIMEOUT = 150.0
 HELPER_SIGKILL_TIMEOUT = 10.0
 HELPER_SIGKILL_DEADLINE_MS = 10000
-REAP_EVIDENCE_SCHEMA = "alloto-fixture-helper-reap/v1"
+REAP_EVIDENCE_SCHEMA = "alloto-fixture-helper-reap/v2"
 REAP_EVIDENCE_MAX_BYTES = 4096
 REAP_EVIDENCE_KEYS = frozenset(
     {
@@ -169,7 +169,7 @@ REAP_EVIDENCE_KEYS = frozenset(
         "signaled",
         "termsig",
         "waitpid_error",
-        "command_seen",
+        "command_published_before_reap",
         "command_dev",
         "command_ino",
         "command_sha256",
@@ -804,7 +804,7 @@ def launch_environment(
     if case not in CASE_VALUES:
         fail(f"unknown case for launch environment: {case!r}")
     if rendezvous is not None and case != STARTUP_RECOVERY_CASE:
-        fail("only the startup-recovery trigger may carry a rendezvous directory")
+        fail("only the startup-recovery case may carry a rendezvous directory")
     context = verified_runner_context()
     temp = runner_temp()
     env = common_app_environment(case_root)
@@ -1126,6 +1126,7 @@ class StartupRecoveryOrder:
         self.identity = (int(identity[0]), int(identity[1]), int(identity[2]))
         self.baseline = dict(baseline)
         self.frame: dict | None = None
+        self.frame_gate: float | None = None
         self.terminal: dict | None = None
         self.receipt: dict | None = None
         self.window: dict | None = None
@@ -1153,6 +1154,13 @@ class StartupRecoveryOrder:
             fail("early commit: durable committed terminal observed before the second-frame event")
         self.frame = {"elapsed": elapsed}
 
+    def acknowledge_frame(self, elapsed: float, record: object) -> None:
+        if self.frame is None or self.frame_gate is not None or elapsed < self.frame["elapsed"]:
+            fail("missing, repeated or nonmonotonic second-frame acknowledgment")
+        if record != self.baseline:
+            fail("early commit or changed swapped record before the second-frame gate")
+        self.frame_gate = elapsed
+
     def observe_terminal(self, elapsed: float, record: object) -> None:
         if not isinstance(record, dict) or record != self.expected_terminal():
             fail("durable committed terminal does not match the exact transaction/process")
@@ -1161,12 +1169,10 @@ class StartupRecoveryOrder:
             if self.terminal["record"] != record:
                 fail("durable committed terminal changed")
             return
-        if self.frame is None:
-            fail("early commit: durable committed terminal observed before the second-frame event")
+        if self.frame_gate is None or elapsed < self.frame_gate:
+            fail("early commit: durable committed terminal observed before the second-frame gate")
         if self.receipt is not None:
             fail("durable committed terminal observed after the post-flush success receipt")
-        if elapsed < self.frame["elapsed"]:
-            fail("durable committed terminal observation is not monotonic after the second-frame event")
         self.terminal = {"elapsed": elapsed, "record": dict(record)}
 
     def observe_receipt(self, elapsed: float) -> None:
@@ -1187,7 +1193,7 @@ class StartupRecoveryOrder:
             self.window = {"elapsed": elapsed}
 
     def summary(self) -> dict:
-        if self.frame is None:
+        if self.frame is None or self.frame_gate is None:
             fail("missing the exact new-process/txn second-frame event")
         if self.terminal is None:
             fail("missing the durable committed terminal record")
@@ -1197,6 +1203,7 @@ class StartupRecoveryOrder:
             fail("missing the ordinary window evidence")
         if not (
             self.frame["elapsed"]
+            <= self.frame_gate
             <= self.terminal["elapsed"]
             <= self.receipt["elapsed"]
         ):
@@ -1207,6 +1214,7 @@ class StartupRecoveryOrder:
             "second_frame_before_commit": True,
             "receipt_after_checked_persistence": True,
             "frame_elapsed": round(self.frame["elapsed"], 3),
+            "frame_gate_elapsed": round(self.frame_gate, 3),
             "terminal_elapsed": round(self.terminal["elapsed"], 3),
             "receipt_elapsed": round(self.receipt["elapsed"], 3),
             "window_elapsed": round(self.window["elapsed"], 3),
@@ -1231,6 +1239,8 @@ def validate_startup_trace(
             fail("startup trace event elapsed is not numeric")
         if kind == "frame":
             order.observe_frame(elapsed)
+        elif kind == "frame-ack":
+            order.acknowledge_frame(elapsed, event.get("record"))
         elif kind == "terminal":
             order.observe_terminal(elapsed, event.get("record"))
         elif kind == "receipt":
@@ -1282,10 +1292,10 @@ def validate_helper_reap_evidence(
         exact_int(evidence["helper_start_usec"], "helper_start_usec"),
     )
     if parent != tuple(parent_key):
-        fail("helper reap evidence parent identity is not the exact original direct parent")
+        fail("helper reap evidence parent identity is not the exact direct supervisor")
     if helper != tuple(helper_key):
         fail("helper reap evidence helper identity is not the exact owned helper")
-    for name in ("reaped", "exited", "signaled", "command_seen", "within_deadline"):
+    for name in ("reaped", "exited", "signaled", "command_published_before_reap", "within_deadline"):
         if type(evidence[name]) is not bool:
             fail(f"helper reap evidence {name} is not a boolean")
     if evidence["reaped"] is not True:
@@ -1299,20 +1309,20 @@ def validate_helper_reap_evidence(
         fail("helper wait status WTERMSIG is not SIGKILL")
     if evidence["waitpid_error"] is not None:
         fail("helper reap evidence reports a waitpid error")
-    if evidence["command_seen"] is not True:
-        fail("helper reap evidence never observed the fixture SIGKILL command")
+    if evidence["command_published_before_reap"] is not True:
+        fail("the supervisor did not publish the fixture SIGKILL command before reap")
     command_dev = exact_int(evidence["command_dev"], "command_dev")
     command_ino = exact_int(evidence["command_ino"], "command_ino")
     if command_dev != int(command_identity["dev"]) or command_ino != int(command_identity["ino"]):
-        fail("helper reap evidence command vnode is not the exact observer command file")
+        fail("helper reap evidence command vnode is not the exact published command file")
     command_sha = evidence["command_sha256"]
     if not isinstance(command_sha, str) or command_sha != command_identity["sha256"]:
-        fail("helper reap evidence command digest is not the exact observer command")
+        fail("helper reap evidence command digest is not the exact published command")
     deadline_ms = exact_int(evidence["deadline_ms"], "deadline_ms")
     if deadline_ms != HELPER_SIGKILL_DEADLINE_MS:
         fail("helper reap evidence deadline is not the bounded SIGKILL deadline")
     elapsed_ms = exact_int(evidence["command_to_reap_ms"], "command_to_reap_ms")
-    if elapsed_ms < 0 or elapsed_ms > deadline_ms:
+    if not 0 < elapsed_ms <= deadline_ms:
         fail("helper reap evidence command-to-reap elapsed is outside its own deadline")
     if evidence["within_deadline"] is not True:
         fail("helper reap evidence reports the SIGKILL wait status outside its own deadline")
@@ -1327,6 +1337,7 @@ def validate_helper_reap_evidence(
         "signaled": True,
         "termsig": termsig,
         "waitpid_error": None,
+        "command_published_before_reap": True,
         "command_dev": command_dev,
         "command_ino": command_ino,
         "command_sha256": command_sha,
@@ -1547,8 +1558,34 @@ def validate_record_token_evidence(record: dict, old_sha: str, new_sha: str) -> 
         fail("product activation record bundle_token new digest does not match the offered new build")
 
 
+def corroborate_old_exit(
+    lines: list[str],
+    txn: str,
+    old_key: tuple[int, int, int],
+    exit_code: int | None,
+    old_alive: bool,
+) -> dict:
+    prefix = "ALLOTO_INPLACE_OLD_EXIT"
+    expected = f"{prefix} txn={txn} pid={old_key[0]} start_sec={old_key[1]} start_usec={old_key[2]}"
+    if exit_code != 0 or old_alive or [line for line in lines if line.startswith(prefix)] != [expected]:
+        fail("rendezvous lacks the exact old app's successful exit and helper NOTE_EXIT evidence")
+    return {"identity": identity_record(old_key), "exit_code": exit_code, "helper_note_exit": True}
+
+
+def publish_fixture_message(directory: Path, name: str, message: bytes) -> None:
+    temporary = directory / f".{name}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(message)
+        stream.flush()
+        os.fsync(stream.fileno())
+    path = directory / name
+    if path.exists() or path.is_symlink():
+        fail(f"fixture message {name} was already published")
+    os.rename(temporary, path)
+
+
 def corroborate_rendezvous_slots(
-    case_root: Path,
     installed_app: Path,
     record: dict,
     digest_cache: dict,
@@ -1603,8 +1640,15 @@ def corroborate_rendezvous_slots(
     bsd = lookup_alive(helper_key)
     if bsd is None or bsd["uid"] != os.geteuid():
         fail("rendezvous helper is not the exact live owned helper")
-    if bsd["ppid"] != original_key[0]:
-        fail("rendezvous helper direct parent is not the exact original old process")
+    parent_bsd = process_bsd_info(bsd["ppid"], strict=True)
+    if (
+        parent_bsd is None
+        or parent_bsd["status"] == SZOMB
+        or parent_bsd["uid"] != os.geteuid()
+        or parent_bsd["pid"] in (original_key[0], helper_pid)
+    ):
+        fail("rendezvous helper has no separate live owned direct supervisor")
+    parent_key = identity_key(parent_bsd)
     helper_path = Path(record["_txn_dir"]) / HELPER_NAME
     if helper_path.is_symlink() or not helper_path.is_file():
         fail("rendezvous transaction root does not hold the copied helper")
@@ -1612,40 +1656,28 @@ def corroborate_rendezvous_slots(
     helper_digest = sha256_file(helper_path)
     if helper_digest != record["helper_sha256"]:
         fail("rendezvous copied helper digest does not match the durable record")
-    if proc_pidpath(helper_pid) != str(helper_path):
-        fail("rendezvous helper proc_pidpath is not the exact copied helper")
-    mappings = lsof_txt_mappings(helper_pid)
-    matching = {
-        (mapping["dev"], mapping["ino"], mapping["path"])
-        for mapping in mappings
-        if mapping["path"] == str(helper_path)
-        and mapping["dev"] == helper_metadata.st_dev
-        and mapping["ino"] == helper_metadata.st_ino
-    }
-    if matching != {(helper_metadata.st_dev, helper_metadata.st_ino, str(helper_path))}:
-        fail("rendezvous helper executable vnode mapping is not exactly the copied helper")
+    for key in (helper_key, parent_key):
+        if proc_pidpath(key[0]) != str(helper_path):
+            fail("rendezvous helper or supervisor path is not the exact copied helper")
+        mappings = lsof_txt_mappings(key[0])
+        pinned_mapping = any(
+            (mapping["dev"], mapping["ino"], mapping["path"])
+            == (helper_metadata.st_dev, helper_metadata.st_ino, str(helper_path))
+            for mapping in mappings
+        )
+        if not pinned_mapping or lookup_alive(key) is None:
+            fail("rendezvous helper or supervisor executable mapping is not the exact live copy")
     other_alive = [
         record
         for record in alive_records
-        if record_key(record) not in (helper_key, original_key)
+        if record_key(record) not in (helper_key, parent_key)
+        and lookup_alive(record_key(record)) is not None
     ]
     if other_alive:
         fail(f"rendezvous found unexpected live fixture processes: {[record['pid'] for record in other_alive]}")
-    parent_record = next(
-        (record for record in alive_records if record_key(record) == original_key),
-        None,
-    )
-    if parent_record is None:
-        fail("rendezvous exact original direct parent is not live")
-    parent_image = parent_record.get("image")
-    if (
-        parent_image is None
-        or parent_image["version"] != old_version
-        or parent_image["sha256"] != old_sha
-        or (parent_image["dev"], parent_image["ino"])
-        != (token["old"]["executable"]["dev"], token["old"]["executable"]["ino"])
-    ):
-        fail("rendezvous direct parent is not bound to the exact old executable vnode")
+    current_helper = lookup_alive(helper_key)
+    if current_helper is None or current_helper["ppid"] != parent_key[0] or lookup_alive(parent_key) is None:
+        fail("rendezvous helper or supervisor changed during vnode checks")
     return {
         "txn": txn,
         "helper": {
@@ -1659,8 +1691,11 @@ def corroborate_rendezvous_slots(
             "direct_parent_pid": bsd["ppid"],
         },
         "direct_parent": {
-            "identity": identity_record(original_key),
-            "image": parent_image,
+            "identity": identity_record(parent_key),
+            "path": str(helper_path),
+            "dev": helper_metadata.st_dev,
+            "ino": helper_metadata.st_ino,
+            "sha256": helper_digest,
         },
         "installed_bundle": installed_slot,
         "candidate_bundle": candidate_slot,
@@ -2127,8 +2162,8 @@ def run_case(args: argparse.Namespace) -> int:
     helper_exit: dict | None = None
     normal_app: tuple[int, int, int] | None = None
     rendezvous_evidence: dict | None = None
-    rendezvous_command_elapsed: float | None = None
-    command_identity: dict | None = None
+    kill_requested_elapsed: float | None = None
+    supervisor_key: tuple[int, int, int] | None = None
     helper_killed: dict | None = None
     helper_gone_elapsed: float | None = None
     supervisor_gone_elapsed: float | None = None
@@ -2695,8 +2730,14 @@ def run_case(args: argparse.Namespace) -> int:
                                         "child_pid": record["child_pid"],
                                     }
                                 )
+                            old_exit = corroborate_old_exit(
+                                read_complete_lines(trigger_log),
+                                recorded_txn,
+                                original_key,
+                                launch_process.poll(),
+                                lookup_alive(original_key) is not None,
+                            )
                             rendezvous_evidence = corroborate_rendezvous_slots(
-                                case_root,
                                 installed_app,
                                 record,
                                 digest_cache,
@@ -2708,33 +2749,23 @@ def run_case(args: argparse.Namespace) -> int:
                                 original_key,
                                 alive_records,
                             )
+                            rendezvous_evidence["old_exit"] = old_exit
+                            parent = rendezvous_evidence["direct_parent"]["identity"]
+                            supervisor_key = (parent["pid"], parent["start_sec"], parent["start_usec"])
+                            observed_keys.update((helper_key, supervisor_key))
                             rendezvous_evidence["observed_elapsed"] = round(elapsed, 3)
                             pre_startup_record = {
                                 key: value for key, value in record.items() if not key.startswith("_")
                             }
                             verdict["rendezvous"] = rendezvous_evidence
                             verdict["timings"]["rendezvous_observed"] = round(elapsed, 3)
-                            command_path = rendezvous_dir / "command"
-                            temporary_command = rendezvous_dir / ".command.tmp"
-                            descriptor = os.open(
-                                temporary_command, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                            publish_fixture_message(
+                                rendezvous_dir, "kill-request",
+                                f"{recorded_txn} {helper_key[0]} {helper_key[1]} {helper_key[2]}\n".encode(),
                             )
-                            with os.fdopen(descriptor, "wb") as stream:
-                                stream.write(b"SIGKILL\n")
-                                stream.flush()
-                                os.fsync(stream.fileno())
-                            os.rename(temporary_command, command_path)
-                            command_metadata = command_path.lstat()
-                            if not stat.S_ISREG(command_metadata.st_mode):
-                                fail("the rendezvous SIGKILL command is not a regular file")
-                            command_identity = {
-                                "dev": command_metadata.st_dev,
-                                "ino": command_metadata.st_ino,
-                                "sha256": hashlib.sha256(b"SIGKILL\n").hexdigest(),
-                            }
-                            rendezvous_command_elapsed = time.monotonic() - t0
-                            verdict["timings"]["rendezvous_sigkill_command"] = round(
-                                rendezvous_command_elapsed, 3
+                            kill_requested_elapsed = time.monotonic() - t0
+                            verdict["timings"]["rendezvous_sigkill_requested"] = round(
+                                kill_requested_elapsed, 3
                             )
                             startup_stage = "helper-kill"
                     elif startup_stage == "helper-kill":
@@ -2742,7 +2773,8 @@ def run_case(args: argparse.Namespace) -> int:
                             recorded_helper is not None
                             and pre_startup_record is not None
                             and original_key is not None
-                            and command_identity is not None
+                            and supervisor_key is not None
+                            and kill_requested_elapsed is not None
                         )
                         if len(state_records) != 1 or state_records[0]["phase"] != "swapped":
                             fail("the durable swapped record changed before the helper was killed")
@@ -2763,12 +2795,26 @@ def run_case(args: argparse.Namespace) -> int:
                                     parsed_evidence = json.loads(raw_evidence.decode("utf-8"))
                                 except (UnicodeDecodeError, json.JSONDecodeError) as error:
                                     fail(f"cannot parse direct-parent reap evidence: {error}")
+                                command_path = rendezvous_dir / "command"
+                                command_metadata = command_path.lstat()
+                                if (
+                                    not stat.S_ISREG(command_metadata.st_mode)
+                                    or command_metadata.st_uid != os.geteuid()
+                                    or command_metadata.st_mode & 0o077
+                                    or command_metadata.st_size != len(b"SIGKILL\n")
+                                    or command_path.read_bytes() != b"SIGKILL\n"
+                                ):
+                                    fail("the supervisor did not publish the exact private SIGKILL command")
                                 validated = validate_helper_reap_evidence(
                                     parsed_evidence,
                                     txn=pre_startup_record["txn"],
                                     helper_key=recorded_helper,
-                                    parent_key=original_key,
-                                    command_identity=command_identity,
+                                    parent_key=supervisor_key,
+                                    command_identity={
+                                        "dev": command_metadata.st_dev,
+                                        "ino": command_metadata.st_ino,
+                                        "sha256": hashlib.sha256(b"SIGKILL\n").hexdigest(),
+                                    },
                                 )
                                 if lookup_alive(recorded_helper) is not None:
                                     fail("direct-parent reap evidence appeared while the exact helper is still live")
@@ -2784,9 +2830,7 @@ def run_case(args: argparse.Namespace) -> int:
                             else:
                                 if lookup_alive(recorded_helper) is not None:
                                     if (
-                                        rendezvous_command_elapsed is not None
-                                        and elapsed - rendezvous_command_elapsed
-                                        > HELPER_SIGKILL_TIMEOUT
+                                        elapsed - kill_requested_elapsed > HELPER_SIGKILL_TIMEOUT
                                     ):
                                         fail("the exact helper did not exit by SIGKILL within the bounded command window")
                                 else:
@@ -2795,7 +2839,7 @@ def run_case(args: argparse.Namespace) -> int:
                                     elif elapsed - helper_gone_elapsed > HELPER_GONE_EVIDENCE_TIMEOUT:
                                         fail("the exact helper disappeared without direct-parent waitpid evidence")
                         if helper_killed is not None:
-                            if lookup_alive(original_key) is not None:
+                            if lookup_alive(supervisor_key) is not None:
                                 if supervisor_gone_elapsed is None:
                                     supervisor_gone_elapsed = elapsed
                                 elif elapsed - supervisor_gone_elapsed > SUPERVISOR_EXIT_TIMEOUT:
@@ -2812,7 +2856,9 @@ def run_case(args: argparse.Namespace) -> int:
                                 if bundle is None or bundle_token_from_state(bundle) != token["new"]:
                                     fail("the pinned new bundle is not installed at the ordinary path after helper SIGKILL")
                                 pre_startup_snapshot = server.snapshot()
-                                env2 = launch_environment(case_root, port, case)
+                                env2 = launch_environment(
+                                    case_root, port, case, rendezvous=rendezvous_dir
+                                )
                                 startup_pid, startup_process, startup_log = launch_installed(
                                     installed_app, case_root, env2, "startup-recovery", require_case_vars=True
                                 )
@@ -2857,6 +2903,13 @@ def run_case(args: argparse.Namespace) -> int:
                                 "the ordinary startup recovery app exited before its terminal state"
                             )
                             break
+                        assert startup_order is not None
+                        # Consume the raw state sample before newer buffered log events.
+                        if len(state_records) == 1 and state_records[0]["phase"] == "committed":
+                            startup_order.observe_terminal(
+                                state_observed,
+                                {key: value for key, value in state_records[0].items() if not key.startswith("_")},
+                            )
                         startup_lines = read_complete_lines(startup_log)
                         startup_markers = parse_markers(startup_lines)
                         if not startup_markers_clean(startup_markers):
@@ -2864,7 +2917,6 @@ def run_case(args: argparse.Namespace) -> int:
                                 "the ordinary startup recovery launch emitted fixture trigger or auto-trigger markers"
                             )
                             break
-                        assert startup_order is not None
                         startup_events = parse_startup_events(
                             startup_lines,
                             pre_startup_record["txn"],
@@ -2874,7 +2926,7 @@ def run_case(args: argparse.Namespace) -> int:
                             fail("the startup recovery event log lost previously observed events")
                         new_events = startup_events[startup_events_seen:]
                         fresh_state_records: list[dict] | None = None
-                        if any(event["kind"] == "receipt" for event in new_events):
+                        if new_events:
                             fresh_state_records = activation_records(
                                 case_root,
                                 installed_app,
@@ -2883,36 +2935,31 @@ def run_case(args: argparse.Namespace) -> int:
                                 new_archive_size,
                                 original_key,
                             )
+                        fresh_record = None
+                        if fresh_state_records is not None and len(fresh_state_records) == 1:
+                            fresh_record = {
+                                key: value for key, value in fresh_state_records[0].items()
+                                if not key.startswith("_")
+                            }
                         for event in new_events:
                             now_elapsed = time.monotonic() - t0
                             if event["kind"] == "frame":
                                 startup_order.observe_frame(now_elapsed)
+                                if any(item["kind"] == "receipt" for item in new_events):
+                                    fail("success receipt appeared before the second-frame gate")
+                                startup_order.acknowledge_frame(now_elapsed, fresh_record)
+                                publish_fixture_message(
+                                    rendezvous_dir, "frame-ack",
+                                    f"{pre_startup_record['txn']} {startup_key[0]} {startup_key[1]} {startup_key[2]}\n".encode(),
+                                )
                             elif event["kind"] == "receipt":
-                                if (
-                                    fresh_state_records is None
-                                    or len(fresh_state_records) != 1
-                                    or fresh_state_records[0]["phase"] != "committed"
-                                ):
+                                if fresh_record is None or fresh_record["phase"] != "committed":
                                     fail(
                                         "early receipt: success receipt observed before checked durable persistence"
                                     )
-                                fresh_record = {
-                                    key: value
-                                    for key, value in fresh_state_records[0].items()
-                                    if not key.startswith("_")
-                                }
                                 startup_order.observe_terminal(now_elapsed, fresh_record)
                                 startup_order.observe_receipt(now_elapsed)
                         startup_events_seen = len(startup_events)
-                        if len(state_records) == 1 and state_records[0]["phase"] == "committed":
-                            committed_record = {
-                                key: value
-                                for key, value in state_records[0].items()
-                                if not key.startswith("_")
-                            }
-                            startup_order.observe_terminal(
-                                time.monotonic() - t0, committed_record
-                            )
                         snapshot = server.snapshot()
                         if (
                             snapshot["requests"] != pre_startup_snapshot["requests"]

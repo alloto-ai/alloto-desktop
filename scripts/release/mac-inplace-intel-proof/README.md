@@ -265,7 +265,7 @@ during failure cleanup cannot contribute evidence to a passing verdict.
   bundles and the evidence in place, records `recovery-required`, and never
   claims durable success.
 * An ordinary new startup (no helper handoff descriptors) opens the existing
-  per-install OFD lock independently, without creating or mutating anything.
+  per-install OFD lock independently, without creating or replacing the lock.
   Only under that exclusive lock and with a unique eligible transaction
   (`swapping` only when the observed slots positively match the recorded
   swapped pinned identities, `swapped`, or `spawned` with no failure/rollback
@@ -287,16 +287,18 @@ during failure cleanup cannot contribute evidence to a passing verdict.
   start_usec=...`. It never exchanges, guesses or signals PIDs, promotes stale
   state, or removes either bundle or the journal. Journal/flush failures never
   block the ordinary window and never emit the success receipt.
-* A visible terminal `committed` or `rolled-back` record is tentative to every
-  production reader: the writer's rename can expose the record before the
-  parent directory flush succeeded, and no second journal marker can attest
-  its own fsync. Before relying on a terminal record, an affected reader
+* A visible terminal `committed` or `rolled-back` record without a matching
+  certification is tentative: the writer's rename can expose the record before
+  the parent directory flush succeeded. Before relying on a terminal record, a reader
   (`prepare_startup_recovery`/`scan_recovery_records`, `recovery_required_at`,
   and activation's recovery gate) acquires the existing independent
   nonblocking per-install OFD lock, verifies the exact transaction/path and
   pinned bundle token orientation for that phase, performs a checked re-flush
   of the exact state record file and its parent directory, and revalidates the
-  same vnode/record and bundle identity. Busy lock, flush failure, or any
+  same vnode/record and bundle identity. Only then does it persist an exact
+  `terminal-certified.json` copy. Later readers re-flush and compare both
+  records under lock without demanding that a historical transaction still
+  own the installed slot. Busy lock, flush failure, or any
   identity mismatch leaves both bundles and all evidence intact and keeps the
   ordinary window usable (startup returns no recovery action and the session
   treats the state as recovery-pending); it never removes or exchanges a
@@ -422,35 +424,38 @@ Complete success requires all of:
   bundle token and the candidate slot is the exact old bundle token; the
   helper PID/start equals the record identity, is owned by the current user,
   maps the copied `txn/alloto-update-helper` vnode with the recorded digest,
-  and is the only live fixture process,
-* in this fixture-only case the original old app remains alive as the helper's
-  existing direct parent and narrow supervisor (still spawning the exact copied
-  helper with the exact product helper arguments, fds, session, and pinned
-  identity) while the helper skips only the parent-exit wait; it performs one
-  bounded monotonic `waitpid` loop for that exact child and writes private
-  `reap.json` direct-parent evidence containing the real wait status and its
-  own command-to-reap deadline,
-* the observer writes the private `SIGKILL` command; the helper must be reaped
-  by that exact direct parent with `WIFSIGNALED` and `WTERMSIG == SIGKILL`
+* the old app starts the fixture-only supervisor from its pinned helper copy.
+  The supervisor spawns the exact product helper with the original arguments,
+  control and lock descriptors, then closes its copies before `GO`. The
+  helper waits on the exact old app with the same production exit gate before
+  exchanging. The observer requires the old app's clean exit and matching
+  `NOTE_EXIT` mark; only the verified helper and its separate direct parent
+  can remain live at the rendezvous,
+* after verifying the slots and processes, the observer requests the command.
+  The supervisor publishes the private `SIGKILL` command and times its own
+  direct `waitpid` from publication. `reap.json` must prove the exact helper's
+  `WIFSIGNALED` and `WTERMSIG == SIGKILL`
   within the evidence's own bounded deadline before the supervisor exits,
   leaving the durable `swapped` record and both pinned bundles unchanged.
   Helper disappearance, a non-parent event, or a plain exit code such as 137
   is never accepted as wait status; the observer also corroborates the exact
-  old direct-parent identity, the helper's `ppid`, and the exact command file
+  supervisor identity, the helper's `ppid`, and the exact command file
   vnode/digest bound in the evidence,
 * the observer then launches the installed new app with zero arguments on the
-  standard path: no handoff descriptors and no rendezvous variable. The launch
+  standard path with no handoff descriptors. The fixture rendezvous directory
+  is used only for the second-frame acknowledgment in this launch. The launch
   must not auto-trigger any trial/check/download (no new HTTP request and no
   fixture trigger/refusal/readiness/error mark in its log),
 * success requires the verified installed image bound to the hashed new
   executable, the exact launched PID's owned window, the exact new
-  process/txn bound once-only second-frame event before commit initiation, the
+  process/txn bound once-only second-frame event, its acknowledgment while the
+  exact `swapped` record still holds before commit initiation, the
   durable committed terminal record, and the post-flush success receipt after
   checked persistence, all in monotonic event order: phase `committed`,
   failure `null`, unchanged helper/old identities, architecture and
   `bundle_token`, and `child_pid/start` equal to the exact launched startup
   PID/start. A visible unconfirmed terminal (missing or early receipt) or an
-  early commit (terminal observed before the second-frame event) fails even
+  early commit (terminal observed before the second-frame gate) fails even
   with an eventual window or late receipt. Both pinned bundles and the
   transaction journal (state record and copied helper) must remain; the helper
   stays dead. The state holds stable for 1 s.

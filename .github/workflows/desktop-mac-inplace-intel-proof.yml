@@ -51,14 +51,14 @@
 #   * `startup-recovery`: the helper pauses at the bounded fixture-only
 #     rendezvous after the verified real swap and durable `swapped` record,
 #     before child spawn; the observer externally corroborates both pinned
-#     slots, the exact owned helper, and its exact surviving original direct
-#     parent, commands that helper to SIGKILL itself, and requires that direct
-#     parent's bounded monotonic waitpid evidence with WIFSIGNALED and
+#     slots, the exact old app's exit, the owned helper, and its separate
+#     direct supervisor. The supervisor publishes the self-SIGKILL command
+#     and provides bounded monotonic waitpid evidence with WIFSIGNALED and
 #     WTERMSIG=SIGKILL within the evidence's own deadline (never disappearance
 #     or 137), then launches the installed new app with zero arguments on the
 #     standard path (no handoff, no auto-trigger). Success requires the
 #     verified image, the exact PID-owned window, the exact new process/txn
-#     bound second-frame event before commit initiation, the post-flush success
+#     bound second-frame acknowledgment before commit, the post-flush success
 #     receipt after checked persistence, and the same transaction's
 #     startup-written durable committed record with both pinned bundles and the
 #     journal intact.

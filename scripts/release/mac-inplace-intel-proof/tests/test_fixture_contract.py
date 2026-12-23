@@ -259,7 +259,7 @@ def startup_marker_lines(txn: str, identity: tuple[int, int, int]) -> tuple[str,
 
 def valid_reap_evidence(txn: str, helper_key: tuple[int, int, int], parent_key: tuple[int, int, int]) -> dict:
     return {
-        "schema": "alloto-fixture-helper-reap/v1",
+        "schema": "alloto-fixture-helper-reap/v2",
         "txn": txn,
         "parent_pid": parent_key[0],
         "parent_start_sec": parent_key[1],
@@ -273,7 +273,7 @@ def valid_reap_evidence(txn: str, helper_key: tuple[int, int, int], parent_key: 
         "signaled": True,
         "termsig": 9,
         "waitpid_error": None,
-        "command_seen": True,
+        "command_published_before_reap": True,
         "command_dev": 55,
         "command_ino": 66,
         "command_sha256": hashlib.sha256(b"SIGKILL\n").hexdigest(),
@@ -296,6 +296,7 @@ class StartupOrderingTests(unittest.TestCase):
         self.assertEqual([event["kind"] for event in events], ["frame", "receipt"])
         trace = [
             {"kind": "frame", "elapsed": 1.0},
+            {"kind": "frame-ack", "elapsed": 1.05, "record": self.baseline},
             {"kind": "window", "elapsed": 1.1},
             {"kind": "terminal", "elapsed": 1.2, "record": self.committed},
             {"kind": "receipt", "elapsed": 1.3},
@@ -309,6 +310,7 @@ class StartupOrderingTests(unittest.TestCase):
     def test_rejects_visible_unconfirmed_terminal_even_with_window(self) -> None:
         trace = [
             {"kind": "frame", "elapsed": 1.0},
+            {"kind": "frame-ack", "elapsed": 1.05, "record": self.baseline},
             {"kind": "window", "elapsed": 1.1},
             {"kind": "terminal", "elapsed": 1.2, "record": self.committed},
         ]
@@ -329,9 +331,39 @@ class StartupOrderingTests(unittest.TestCase):
                 trace, txn=self.txn, identity=self.identity, baseline=self.baseline
             )
 
+    def test_buffered_frame_does_not_authorize_a_pre_ack_commit(self) -> None:
+        trace = [
+            {"kind": "frame", "elapsed": 1.0},
+            {"kind": "terminal", "elapsed": 1.1, "record": self.committed},
+            {"kind": "receipt", "elapsed": 1.2},
+            {"kind": "window", "elapsed": 1.3},
+        ]
+        with self.assertRaisesRegex(observe.ObserveError, "early commit.*frame gate"):
+            observe.validate_startup_trace(
+                trace, txn=self.txn, identity=self.identity, baseline=self.baseline
+            )
+
+        # Even after processing an acknowledgment, the earlier raw sample
+        # cannot be timestamped again as a post-gate terminal.
+        trace.insert(1, {"kind": "frame-ack", "elapsed": 1.15, "record": self.baseline})
+        with self.assertRaisesRegex(observe.ObserveError, "early commit.*frame gate"):
+            observe.validate_startup_trace(
+                trace, txn=self.txn, identity=self.identity, baseline=self.baseline
+            )
+
+    def test_frame_ack_requires_fresh_exact_swapped_state(self) -> None:
+        for record in (self.committed, {**self.baseline, "old_pid": 2}, None):
+            with self.assertRaisesRegex(observe.ObserveError, "changed swapped record"):
+                observe.validate_startup_trace(
+                    [{"kind": "frame", "elapsed": 1.0},
+                     {"kind": "frame-ack", "elapsed": 1.1, "record": record}],
+                    txn=self.txn, identity=self.identity, baseline=self.baseline,
+                )
+
     def test_rejects_receipt_before_checked_persistence_even_with_late_terminal(self) -> None:
         trace = [
             {"kind": "frame", "elapsed": 1.0},
+            {"kind": "frame-ack", "elapsed": 1.05, "record": self.baseline},
             {"kind": "receipt", "elapsed": 1.1},
             {"kind": "terminal", "elapsed": 1.2, "record": self.committed},
             {"kind": "window", "elapsed": 1.3},
@@ -355,6 +387,7 @@ class StartupOrderingTests(unittest.TestCase):
             )
         nonmonotonic = [
             {"kind": "frame", "elapsed": 2.0},
+            {"kind": "frame-ack", "elapsed": 2.1, "record": self.baseline},
             {"kind": "terminal", "elapsed": 1.0, "record": self.committed},
             {"kind": "receipt", "elapsed": 3.0},
             {"kind": "window", "elapsed": 3.1},
@@ -389,11 +422,24 @@ class StartupOrderingTests(unittest.TestCase):
             self.assertFalse(observe.startup_markers_clean(observe.parse_markers([forbidden])))
 
 
+class OldExitEvidenceTests(unittest.TestCase):
+    def test_swap_rendezvous_requires_exact_old_exit_event_and_reaped_launch(self) -> None:
+        txn, old = "123-456", (7001, 100, 5)
+        event = "ALLOTO_INPLACE_OLD_EXIT txn=123-456 pid=7001 start_sec=100 start_usec=5"
+        self.assertTrue(observe.corroborate_old_exit([event], txn, old, 0, False)["helper_note_exit"])
+        for lines, code, alive in (
+            ([], 0, False), ([event, event], 0, False), ([event], None, True),
+            ([event], 0, True), ([event], -9, False), ([event.replace("usec=5", "usec=6")], 0, False),
+        ):
+            with self.assertRaisesRegex(observe.ObserveError, "exact old app's successful exit"):
+                observe.corroborate_old_exit(lines, txn, old, code, alive)
+
+
 class HelperReapEvidenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.txn = "123-456"
         self.helper_key = (7002, 200, 6)
-        self.parent_key = (7001, 100, 5)
+        self.parent_key = (7003, 150, 6)
         self.command_identity = {
             "dev": 55,
             "ino": 66,
@@ -440,15 +486,16 @@ class HelperReapEvidenceTests(unittest.TestCase):
     def test_rejects_missing_or_overdeadline_command_and_wrong_identities(self) -> None:
         base = valid_reap_evidence(self.txn, self.helper_key, self.parent_key)
         mutations = [
-            {"command_seen": False},
+            {"command_published_before_reap": False},
             {"command_dev": 56},
             {"command_ino": 67},
             {"command_sha256": "0" * 64},
             {"deadline_ms": 20000},
             {"command_to_reap_ms": 10001},
             {"command_to_reap_ms": -1},
+            {"command_to_reap_ms": 0},
             {"within_deadline": False},
-            {"parent_pid": 7003},
+            {"parent_pid": 7001},
             {"parent_start_sec": 101},
             {"helper_pid": 7003},
             {"helper_start_usec": 7},
