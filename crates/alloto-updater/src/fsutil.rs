@@ -21,7 +21,13 @@ pub(crate) fn read_bounded(file: &File, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(not(windows))]
 pub(crate) use platform::ScopedDir;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::ScopedDir;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrivateRoot {
@@ -33,7 +39,7 @@ pub(crate) enum PrivateRoot {
 #[cfg(target_os = "macos")]
 mod macos;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl ScopedDir {
     pub(crate) fn open_private(_: &Path, _: PrivateRoot) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
@@ -138,6 +144,13 @@ mod platform {
             Ok(file)
         }
 
+        /// Open an existing regular file for the staged-payload durability
+        /// proof. Unix can flush a read-only descriptor, so this is the same
+        /// read-only open as [`Self::open_regular`].
+        pub(crate) fn open_regular_writable(&self, name: &OsStr) -> io::Result<File> {
+            self.open_regular(name, false)
+        }
+
         pub(crate) fn check_regular_or_missing(&self, name: &OsStr) -> io::Result<()> {
             match fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat)
@@ -237,7 +250,7 @@ mod platform {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod platform {
     use std::{ffi::OsStr, fs::File, io, path::Path};
 

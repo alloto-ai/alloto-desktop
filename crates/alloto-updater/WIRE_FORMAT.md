@@ -331,13 +331,15 @@ The state file is independent of the installed application version, so rolling
 the application back does not erase it and cannot re-accept a stale manifest. It
 is written under an exclusive advisory lock and replaced atomically. On Unix
 the record uses descriptor-relative I/O with no symlink traversal, and flushes
-the file and directory entry. Corrupt state fails closed. The callback-based
-`check_and_download_update` remains available for callers that already own a
-durable store.
-
-Windows hosts refuse this disk backend rather than claim scoped or durable
-persistence. The persisted check returns a state error before requesting the
-catalog there.
+the file and directory entry. On Windows it uses retained NT directory handles
+opened from the local fixed volume's device root with `OBJ_DONT_REPARSE`: UNC,
+redirected, stream, and reparse-point components are refused; a temporary file
+in the same directory is written, flushed, renamed relative to the retained
+directory handle, and the directory is flushed. Private roots and created
+directories/temporary files carry an owner-only protected DACL, and existing
+private roots must prove that DACL through the opened handle. Corrupt state
+fails closed. The callback-based `check_and_download_update` remains available
+for callers that already own a durable store.
 
 V1 defines **no expiry, "not after", or wall-clock freshness field**. Staleness
 is decided only by the generation and authenticated payload identity; the client
@@ -355,11 +357,13 @@ version and its payload until a verified startup, re-verifies the staged bytes
 before promotion, and can clear a failed startup so the same update is retried.
 Stage and promotion require a strictly newer version; a restored non-newer
 pending version can still be cleared. I/O is relative to held directory
-handles without following links. A failed state flush is never treated as
-success based on readable files, and cleanup needs a confirmed clear before
-deletion. Windows targets are explicit handoffs only on supported hosts;
-Windows hosts retain the in-memory verified handoff but do not write trial
-state. The seam never executes an installer or activates a release.
+handles without following links (Unix) or without following reparse points
+(Windows). A failed state flush is never treated as success based on readable
+files, and cleanup needs a confirmed clear before deletion. Windows targets are
+explicit handoffs only: staging writes the verified bytes into the scoped root
+on Unix and Windows hosts, but startup confirmation and rollback remain
+unproven and fail with `PlatformTransactionsUnproven`. The seam never executes
+an installer or activates a release.
 
 ## 5. Rejection matrix
 
@@ -435,17 +439,95 @@ read-only flow returns `CheckError` (`Download`, `Verify`, or `Persist`).
   are inert and must never sign a real release or be shipped as production
   configuration.
 
-## 7. Not implemented here
+## 7. Windows installed-EXE binding descriptor (draft)
+
+V1 signs the exact installer bytes for a target, version, and architecture. It
+has no installed-executable field: old clients reject unknown fields, and an
+unsigned field would let anyone choose which installed executable an installer
+may replace. This draft therefore adds a separate, narrowly scoped descriptor
+verified with the same trusted `UpdateKey` and Ed25519 primitives. The V1
+catalog schema and every other platform are unchanged.
+
+Envelope (object-only, unknown/duplicate fields rejected, at most 16384 bytes):
+
+```json
+{
+  "schema": "alloto-desktop-windows-update-binding-envelope/v1",
+  "payload": "<standard base64 of the exact payload bytes>",
+  "signature": "<standard base64 of 64-byte Ed25519 signature>"
+}
+```
+
+Signed bytes:
+
+```text
+"alloto-desktop-windows-update-binding/v1" || 0x00 || <exact payload bytes>
+```
+
+This context is disjoint from the catalog context and from raw artifact
+signatures, so a signature from one role cannot be replayed as another.
+
+Payload (object-only, unknown/duplicate fields rejected, at most 4096 bytes):
+
+```json
+{
+  "schema": "alloto-desktop-windows-update-binding/v1",
+  "version": "0.4.0",
+  "os": "windows",
+  "arch": "x86_64",
+  "path": "v0.4.0/windows/x86_64/Alloto-windows-x86_64.exe",
+  "size": 12345678,
+  "sha256": "<64 lowercase hex of the exact installer bytes>",
+  "installedExeSha256": "<64 lowercase hex of the expected installed EXE>"
+}
+```
+
+Rules:
+
+- `version` is a stable SemVer; `os` must be `windows`; `arch` is `x86_64` or
+  `aarch64`;
+- `path` obeys the V1 artifact path rules (under `v<version>/`, ASCII, safe
+  components, unique spelling) and its final component must end in `.exe`;
+- `size` is 1 to 4 GiB; `sha256` and `installedExeSha256` are 64 lowercase hex;
+- the payload signature is verified over the exact decoded bytes before parsing,
+  with the binding context above.
+
+Binding an update succeeds only when the selected `UpdatePlan` is a Windows
+target and its version, architecture, path, size, and installer SHA-256 equal
+the descriptor, the exact `VerifiedUpdate` bytes also match the installer size
+and SHA-256, and the caller-supplied SHA-256 of the installed executable equals
+`installedExeSha256`. A missing descriptor or a non-Windows target is
+`WindowsBindingUnavailable` (`DescriptorMissing` / `UnsupportedTarget`), never
+an unbound install path; an invalid, untrusted, or mismatched descriptor is an
+error. The verified binding is a value only: it stages nothing and launches
+nothing.
+
+Handoff to the later app-owned helper stage (not implemented in this slice):
+
+- the helper re-proves the installed EXE digest before running the installer;
+- the app hands process handles, never a shell command string; no shell, no
+  elevation, no UAC prompt, and no `cmd`/PowerShell wrapper;
+- NSIS runs with `/S /NS` against the exact verified installer bytes;
+- relaunch is verified on the exact same installed path after the helper
+  reports success;
+- any ambiguity (digest, path, helper result, or relaunch) falls back to the
+  manual download/install path and never claims automatic success.
+
+Descriptor signing, distribution, and publication are not part of this slice;
+missing production trust remains `trusted_update_key` unavailable.
+
+## 8. Not implemented here
 
 This slice deliberately leaves these unclaimed:
 
 - streaming a verified body to disk and retry scheduling; the trial transport
   keeps at most the selected plan's size cap plus one byte in memory and rejects
   artifacts above its 128 MiB budget before requesting them;
-- installer invocation, silent install, privilege elevation, app relaunch, and
-  any automatic update check. The install-trial seam stages verified bytes only;
-  Windows startup verification and transactional rollback remain unproven, and
-  nothing executes an installer;
+- installer invocation, silent install, privilege elevation, app relaunch, the
+  app-owned Windows helper stage, and any automatic update check. The
+  install-trial seam stages verified bytes only; Windows startup verification
+  and transactional rollback remain unproven, and nothing executes an installer;
+- Windows binding descriptor generation, signing, distribution, or publication;
 - app/UI integration, settings, progress rendering, user prompts, and release
   activation; the crate exposes bounded artifact progress observations, but it
   does not render them;

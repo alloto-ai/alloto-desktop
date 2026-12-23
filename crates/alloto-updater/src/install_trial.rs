@@ -17,9 +17,10 @@
 //! 3. macOS: [`InstallTrial::rollback_failed_startup`] clears the pending
 //!    install and leaves the active version exactly as it was, so the same
 //!    verified update can be retried.
-//! 4. For Windows targets on a supported storage host, staging returns an
-//!    [`ExplicitHandoff`] only. Startup confirmation and rollback
-//!    are not proven for that target, so both operations fail with
+//! 4. For Windows targets on a supported storage host (Unix or Windows),
+//!    staging writes the verified bytes and returns an [`ExplicitHandoff`]
+//!    only. Startup confirmation and rollback are not proven for that target,
+//!    so both operations fail with
 //!    [`TrialError::PlatformTransactionsUnproven`] instead of claiming support.
 //!
 //! # Serialization
@@ -40,10 +41,14 @@
 //! # Scoping
 //!
 //! Unix scoped I/O uses the locked directory descriptor and resolves one
-//! component at a time without following links. Where scoped storage is not
-//! implemented (including Windows hosts), disk operations are unavailable;
-//! [`VerifiedUpdate`] still provides the inert, verified bytes in memory.
-//! A failed startup keeps the failed payload so the update can be retried.
+//! component at a time without following links. Windows scoped I/O opens
+//! retained NT directory handles from the local fixed volume's device root
+//! without following reparse points, creates owner-only protected DACLs, and
+//! performs atomic temp-write/flush/handle-relative rename plus directory
+//! flush. Other hosts where scoped storage is not implemented return
+//! `Unsupported`; [`VerifiedUpdate`] still provides the inert, verified bytes
+//! in memory. A failed startup keeps the failed payload so the update can be
+//! retried.
 //!
 //! The trial never touches the catalog acceptance record. Rolling back or
 //! dropping an install therefore cannot clear the durable manifest identity, and
@@ -656,7 +661,7 @@ fn verify_payload_file(
         reason: "payload size does not fit this platform",
     })?;
     let file = directory
-        .open_regular(path.file_name().expect("validated payload name"), false)
+        .open_regular_writable(path.file_name().expect("validated payload name"))
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 TrialError::PayloadMismatch {
@@ -719,7 +724,11 @@ fn acquire_lock(directory: &ScopedDir, root: &Path) -> Result<fs::File, TrialErr
         Err(fs::TryLockError::WouldBlock) => Err(TrialError::Locked { path: path.clone() }),
         Err(fs::TryLockError::Error(error)) => Err(TrialError::Io(error)),
     };
-    // Directory identity stays locked even if the sidecar is replaced.
+    // On Unix the directory descriptor itself is locked so replacing the
+    // sidecar cannot release the root. Windows cannot byte-range lock a
+    // directory handle; the retained sidecar lock and the no-reparse root
+    // identity check in `ensure_usable` carry the same guarantee there.
+    #[cfg(unix)]
     lock(directory.file())?;
     let sidecar = directory
         .open_regular(OsStr::new(LOCK_FILE), true)

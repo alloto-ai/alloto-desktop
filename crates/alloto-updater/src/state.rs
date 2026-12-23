@@ -20,10 +20,13 @@
 //! * a corrupt record fails closed. It is never treated as a first run and it is
 //!   never overwritten.
 //!
-//! On Unix the replacement and its directory entry are flushed. Storage runs
-//! relative to an open directory handle without following symlinks. Hosts
-//! without this backend (including Windows) return an unsupported I/O error;
-//! they must not treat the catalog as accepted or the state as missing.
+//! On Unix the replacement and its directory entry are flushed, and storage
+//! runs relative to an open directory handle without following symlinks. On
+//! Windows the same sequence runs relative to retained NT directory handles
+//! opened from the local fixed volume's device root without following reparse
+//! points, with owner-only protected DACLs for created/private storage. Hosts
+//! without this backend return an unsupported I/O error; they must not treat
+//! the catalog as accepted or the state as missing.
 //!
 //! V1 has no expiry, "not after", or wall-clock freshness field. Staleness is
 //! decided only by the generation and identity above; this crate makes no

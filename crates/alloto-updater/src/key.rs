@@ -8,7 +8,9 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
 
-use crate::{Error, catalog::CATALOG_SIGNING_CONTEXT};
+use crate::{
+    Error, catalog::CATALOG_SIGNING_CONTEXT, windows_binding::WINDOWS_BINDING_SIGNING_CONTEXT,
+};
 
 /// A trusted Ed25519 public key used for both the catalog envelope and
 /// detached artifact signatures.
@@ -51,6 +53,23 @@ impl UpdateKey {
         message.extend_from_slice(payload);
         self.verify(&message, signature)
             .map_err(|_| Error::SignatureInvalid)
+    }
+
+    /// Verify the signature of a Windows installed-EXE binding descriptor.
+    ///
+    /// The signed message is [`WINDOWS_BINDING_SIGNING_CONTEXT`] followed by
+    /// the exact payload bytes. The distinct context keeps catalog, artifact,
+    /// and binding signatures disjoint.
+    pub(crate) fn verify_windows_binding(
+        &self,
+        payload: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), Error> {
+        let mut message = Vec::with_capacity(WINDOWS_BINDING_SIGNING_CONTEXT.len() + payload.len());
+        message.extend_from_slice(WINDOWS_BINDING_SIGNING_CONTEXT);
+        message.extend_from_slice(payload);
+        self.verify(&message, signature)
+            .map_err(|_| Error::WindowsBindingSignatureInvalid)
     }
 
     /// Verify a detached artifact signature over the exact artifact bytes.

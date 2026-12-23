@@ -120,16 +120,20 @@ Packaging and the release workflow are unchanged.
   closed and is never overwritten. Stale or conflicted manifests are rejected
   **before** any artifact request. On Unix the store resolves each path
   component without following symlinks, then locks, reads, replaces, and
-  flushes relative to one held directory handle per record operation. A bare
-  name uses the working directory at the start of the operation. Hosts without
-  this backend (including Windows) refuse persisted checks rather than claim
+  flushes relative to one held directory handle per record operation. On
+  Windows it resolves from the local fixed volume's device root with
+  `OBJ_DONT_REPARSE`, refuses reparse points and non-local paths, uses
+  owner-only protected DACLs for created/private storage, and performs the
+  atomic temp-write/flush/handle-relative rename/directory-flush sequence. A
+  bare name uses the working directory at the start of the operation. Other
+  hosts without this backend return an unsupported I/O error rather than claim
   durable acceptance. The callback API remains available for callers with an
   independently proven durable store.
 - A guarded handoff type, `VerifiedUpdate`, is the only input the install-trial
   seam accepts. It can only be built after exact size, SHA-256, and detached
   Ed25519 verification with the trusted key.
 - An install-trial seam (`InstallTrial`) stages those verified bytes into a
-  dedicated, owner-only Unix trial root. Each handle locks and operates on the
+  dedicated, owner-only trial root on Unix and Windows hosts. Each handle locks and operates on the
   same directory identity for its lifetime; resolving a relative path at open
   or create cannot retarget I/O after a working-directory change. A second
   handle fails with `TrialError::Locked` until the first drops. macOS
@@ -142,12 +146,24 @@ Packaging and the release workflow are unchanged.
   nonrecursive removal are descriptor-relative and do not follow links.
   A failed state write always returns an error, leaves memory unchanged, and
   requires reopening; interrupted cleanup may leave an orphan. Windows targets
-  can only be staged for an explicit handoff on a supported host. On Windows
-  hosts scoped disk operations are unsupported; verified bytes are available
-  in memory only. Nothing in this seam executes an installer, elevates privileges,
+  can only be staged for an explicit handoff: on both Unix and Windows hosts
+  the verified bytes are written into the scoped root, but startup confirmation
+  and rollback remain unproven and fail with `PlatformTransactionsUnproven`.
+  On Windows hosts the same scoped state/staging seams use retained NT
+  directory handles opened from the local fixed volume's device root without
+  following reparse points, owner-only protected DACLs for created/private
+  storage, and atomic handle-relative temp-write/flush/rename plus directory
+  flush. Nothing in this seam executes an installer, elevates privileges,
   launches a process, writes to a real application bundle, or activates a
   release. Rolling back or discarding an install never clears the catalog
   acceptance record.
+- A Windows installed-EXE binding draft (`WindowsUpdateBinding`) verifies a
+  separately signed, domain-separated descriptor with the trusted update key
+  and binds the selected Windows plan, exact verified NSIS installer bytes,
+  target, version, architecture, and expected installed-EXE SHA-256. A missing
+  descriptor or non-Windows target is explicitly unavailable; mismatches and
+  wrong-domain/wrong-key signatures are refused. The V1 catalog schema is
+  unchanged and never accepts an unsigned `installedExeSha256` field.
 - Update trust is available only from the crate's build-time production public
   key constant. This trial ships none, so `trusted_update_key` reports updates
   as unavailable. There is no runtime override from an environment variable,
@@ -418,7 +434,10 @@ Known limitations of this trial slice:
   locks. These APIs do not authenticate arbitrary edits by another writer to
   that private storage. Paths returned in staging outcomes are diagnostic, not
   handles to verified files. There is no automatic pruning or real application
-  activation, and no Windows disk backend or startup/rollback transaction.
+  activation, and no Windows startup/rollback transaction or installer helper
+  handoff. Windows hosts implement the scoped state/staging backend with
+  handle-relative no-reparse I/O and owner-only DACLs, but Windows targets
+  remain explicit handoff-only.
 - The durable state store expects one application writer per data directory. A
   crashed writer's lock is released by the operating system when its handle
   closes; the lock file itself may remain as an empty file. Cross-process
@@ -742,9 +761,21 @@ Coverage includes:
   drops. Checks cover absolute identity after a working-directory change,
   no-follow storage, and a directory-sync error after rename that leaves the
   previous payload intact. Windows targets are handoff-only on supported
-  hosts; unsupported hosts do not read or write state;
-- trust availability: this trial reports updates unavailable with no production
-  key, from a nullary build-time-only entry point.
+  hosts;
+- Windows installed-EXE binding: an inert signed descriptor accepts the exact
+  Windows plan/installer bytes/target/version/arch/installed-EXE digest;
+  missing descriptors and non-Windows targets are unavailable; wrong installed
+  EXE digest, installer digest/size, version, architecture, path, wrong-key or
+  wrong-domain signatures, tampered payloads, malformed/unknown/duplicate/
+  positional fields, non-EXE paths, and unstable versions are refused; a V1
+  artifact with an added `installedExeSha256` field is rejected, proving the
+  catalog schema is unchanged; the bound update still stages as an explicit
+  Windows handoff only;
+- Windows host state/staging (Windows-only tests): atomic state record/load,
+  owner-only private root creation/reopen, exclusive trial lock, explicit
+  handoff-only Windows staging, and symlinked-parent refusal; scoped path
+  spelling and reparse-refusing round-trip unit tests compile and run on
+  Windows hosts;
 - trust availability: this trial reports updates unavailable with no production
   key, from a nullary build-time-only entry point.
 

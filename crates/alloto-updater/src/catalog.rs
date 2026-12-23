@@ -415,7 +415,10 @@ fn is_lower_hex_sha256(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn validate_artifact_path<'a>(path: &'a str, version: &Version) -> Result<&'a str, Error> {
+pub(crate) fn validate_artifact_path<'a>(
+    path: &'a str,
+    version: &Version,
+) -> Result<&'a str, Error> {
     if path.is_empty() || path.len() > MAX_ARTIFACT_PATH_BYTES || !path.is_ascii() {
         return Err(Error::ArtifactPath {
             reason: "must be non-empty ASCII and at most 256 bytes",
