@@ -11,20 +11,32 @@
 //!    expected new target-version installed-EXE digest), the accepted catalog
 //!    identity, the pinned per-user install facts, and the exact running
 //!    process identity;
-//! 2. the pinned per-user NSIS install location, current executable,
-//!    architecture, and version must all match before anything is prepared;
-//! 3. the private handoff lives outside the installer-owned install directory
+//! 2. the authenticated binding must declare the future installer capability
+//!    that guarantees the pinned actual HKCU target and busy refusal without
+//!    termination by image name. The current signed NSIS installer is
+//!    manual-only: it may restore a different destination from
+//!    `HKCU\Software\Alloto\Alloto` and terminate running processes by image
+//!    name, so it never reaches helper readiness or old-app exit;
+//! 3. the pinned per-user NSIS install location, the bound HKCU package
+//!    install directory (the same saved-location value and registry view the
+//!    stock NSIS installer uses), current executable, architecture, and
+//!    version must all match before anything is prepared; an ambiguous or
+//!    mismatched registry value gives manual official reinstall guidance;
+//! 4. the private handoff lives outside the installer-owned install directory
 //!    and uses a differently named helper executable;
-//! 4. the old application exits cleanly only after the exact helper process is
-//!    ready, holds the serialization/competing-process lock, and waits on an
-//!    owned OS handle to the old application process;
-//! 5. only after that owned handle is signaled may the installer run, through
+//! 5. the old application exits cleanly only after the exact launched helper
+//!    process handle/identity reports ready over the private handoff channel
+//!    for this transaction, holds the serialization/competing-process lock,
+//!    and owns the exact old-application process handle bound to this
+//!    transaction; another instance of the same signed helper cannot claim
+//!    readiness;
+//! 6. only after that owned handle is signaled may the installer run, through
 //!    an absolute `CreateProcessW` with the fixed non-elevating current-user
 //!    `/S /NS` switches and no shell, `runas`, or general command interface;
-//! 6. the installer must exit successfully and the signed NEW target-version
+//! 7. the installer must exit successfully and the signed NEW target-version
 //!    executable digest must be read from the exact same installed path before
 //!    the new ordinary application process may start;
-//! 7. partial install or unknown identity produces explicit manual official
+//! 8. partial install or unknown identity produces explicit manual official
 //!    reinstall guidance that preserves settings and the saved Key and makes
 //!    no automatic-rollback or unrelated-mutation claim.
 //!
@@ -34,8 +46,9 @@
 //! update trust is absent, Windows directory-entry durability remains
 //! fail-closed (`DIRECTORY_DURABILITY_PROVEN=false`), and no differently named
 //! helper binary is packaged yet, so the lifecycle is explicitly unavailable.
-//! This module never executes an installer, launches a helper, writes to the
-//! real install location, or reaches a real account. The native Windows
+//! The current signed NSIS installer is also manual-only even in the pure
+//! model. This module never executes an installer, launches a helper, writes to
+//! the real install location, or reaches a real account. The native Windows
 //! primitives in the child module are compile-checked for the Windows target
 //! but are not wired to the application in this slice.
 
@@ -43,7 +56,10 @@ use std::fmt;
 
 use semver::Version;
 
-use crate::{Arch, CatalogState, KeyIdentity, Os, Sha256Digest, UpdatePlan, VerifiedWindowsUpdate};
+use crate::{
+    Arch, CatalogState, KeyIdentity, Os, Sha256Digest, UpdatePlan, VerifiedWindowsUpdate,
+    WindowsInstallerCapability,
+};
 
 /// Pinned per-user NSIS install directory name (`%LOCALAPPDATA%\Alloto`).
 pub const WINDOWS_INSTALL_DIRECTORY_NAME: &str = "Alloto";
@@ -61,6 +77,10 @@ pub const WINDOWS_NSIS_SILENT_ARGS: [&str; 2] = ["/S", "/NS"];
 /// This stays outside the installer-owned `%LOCALAPPDATA%\Alloto` directory.
 pub const WINDOWS_PRIVATE_HANDOFF_COMPONENTS: [&str; 4] =
     ["AllotoData", "desktop", "updater", "handoff"];
+
+/// Stock NSIS saved-location key whose default value restores the previous
+/// `$INSTDIR` (`HKCU\Software\Alloto\Alloto`).
+pub const WINDOWS_PACKAGE_INSTALL_REGISTRY_KEY: &str = r"Software\Alloto\Alloto";
 
 /// No differently named helper executable is packaged in this slice.
 const WINDOWS_HELPER_PACKAGED: bool = false;
@@ -138,6 +158,7 @@ pub enum WindowsLifecycleRefusal {
     NotNewerVersion,
     InvalidLocalAppData,
     InstallLocationMismatch,
+    PackageInstallDirectoryMismatch,
     CurrentExecutableMismatch,
     ArchitectureMismatch,
     InstalledVersionMismatch,
@@ -149,9 +170,12 @@ pub enum WindowsLifecycleRefusal {
     HandoffPathOverlapsInstall,
     InvalidInstallerName,
     InvalidHelperPin,
+    InvalidHandoffIdentity,
     SerializationNotHeld,
     CompetingProcessDetected,
     HelperIdentityMismatch,
+    HelperChannelMismatch,
+    TransactionMismatch,
     ProcessHandleNotOwned,
     OutOfOrderEvent,
     InstallerHandleNotPinned,
@@ -169,6 +193,7 @@ impl WindowsLifecycleRefusal {
             self,
             Self::InvalidLocalAppData
                 | Self::InstallLocationMismatch
+                | Self::PackageInstallDirectoryMismatch
                 | Self::CurrentExecutableMismatch
                 | Self::ArchitectureMismatch
                 | Self::InstalledVersionMismatch
@@ -188,6 +213,9 @@ impl WindowsLifecycleRefusal {
             Self::InvalidLocalAppData => "the LocalAppData root is not an absolute drive path",
             Self::InstallLocationMismatch => {
                 "the install location is not the pinned per-user Alloto directory"
+            }
+            Self::PackageInstallDirectoryMismatch => {
+                "the HKCU package install directory is missing, ambiguous, or does not match the pinned per-user install location"
             }
             Self::CurrentExecutableMismatch => {
                 "the current executable is not the pinned installed executable"
@@ -218,13 +246,20 @@ impl WindowsLifecycleRefusal {
                 "the installer file name is not a safe, distinct .exe component"
             }
             Self::InvalidHelperPin => "the helper executable digest is not pinned",
+            Self::InvalidHandoffIdentity => {
+                "a handoff transaction, channel, or handle identity is zero"
+            }
             Self::SerializationNotHeld => "the update serialization lock is not held",
             Self::CompetingProcessDetected => "another update or helper process is already running",
             Self::HelperIdentityMismatch => {
-                "the ready process is not the exact pinned helper executable"
+                "the ready process is not the exact launched pinned helper executable"
             }
+            Self::HelperChannelMismatch => {
+                "readiness did not arrive over the private handoff channel for this launch"
+            }
+            Self::TransactionMismatch => "readiness is not bound to this handoff transaction",
             Self::ProcessHandleNotOwned => {
-                "the helper does not own an OS handle to the old application process"
+                "the helper does not own the exact bound OS handle to the old application process"
             }
             Self::OutOfOrderEvent => "the lifecycle event is not valid in this phase",
             Self::InstallerHandleNotPinned => {
@@ -250,7 +285,11 @@ impl fmt::Display for WindowsLifecycleRefusal {
 /// Why manual official reinstall guidance is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManualReinstallReason {
-    /// The observed installation does not match the pinned per-user identity.
+    /// The authenticated installer does not guarantee the pinned target and
+    /// safe busy handling (the current signed NSIS installer).
+    UnsupportedInstaller,
+    /// The observed installation or HKCU package install directory does not
+    /// match the pinned per-user identity.
     UnknownInstallIdentity,
     /// The installer started but the resulting identity is partial or unknown.
     PartialInstall,
@@ -294,8 +333,11 @@ impl ManualReinstallGuidance {
 
     pub const fn message(self) -> &'static str {
         match self.reason {
+            ManualReinstallReason::UnsupportedInstaller => {
+                "Automatic update is unavailable because this installer cannot guarantee the pinned Alloto install location and safe handling of a running Alloto. Download and run the official Alloto installer for Windows from the official Alloto release source to update manually. Your settings and saved Key remain in the separate Alloto user-data folder and are not changed by this updater. This updater does not roll back automatically and does not modify unrelated files."
+            }
             ManualReinstallReason::UnknownInstallIdentity => {
-                "Automatic update is unavailable for this installation because it does not match the pinned per-user Alloto install location, executable, architecture, and version. Download and run the official Alloto installer for Windows from the official Alloto release source to reinstall manually. Your settings and saved Key remain in the separate Alloto user-data folder and are not changed by this updater."
+                "Automatic update is unavailable for this installation because it does not match the pinned per-user Alloto install location, HKCU package install directory, executable, architecture, and version. Download and run the official Alloto installer for Windows from the official Alloto release source to reinstall manually. Your settings and saved Key remain in the separate Alloto user-data folder and are not changed by this updater."
             }
             ManualReinstallReason::PartialInstall
             | ManualReinstallReason::InstallerFailed
@@ -307,6 +349,20 @@ impl ManualReinstallGuidance {
     }
 }
 
+/// The HKCU package install directory observed from the stock NSIS
+/// saved-location value (`HKCU\Software\Alloto\Alloto` default value in the
+/// installer's registry view).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowsPackageInstallDirectory {
+    /// The observed registry views agree on this value.
+    Present(String),
+    /// The saved-location value is absent.
+    Missing,
+    /// The registry views disagree, the value is not a string, or it cannot be
+    /// read unambiguously.
+    Ambiguous,
+}
+
 /// Observed facts about the currently installed Windows application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsInstallFacts {
@@ -316,6 +372,9 @@ pub struct WindowsInstallFacts {
     pub install_location: String,
     /// Observed running process image path.
     pub current_executable: String,
+    /// The bound HKCU package install directory read from the same value the
+    /// stock NSIS installer uses to restore `$INSTDIR`.
+    pub package_install_directory: WindowsPackageInstallDirectory,
     /// Running/process architecture.
     pub arch: Arch,
     /// Installed/running application version.
@@ -359,6 +418,18 @@ impl WindowsInstallPin {
         let expected_install = child_path(&local_app_data, WINDOWS_INSTALL_DIRECTORY_NAME);
         if !install_location.eq_ignore_ascii_case(&expected_install) {
             return Err(WindowsLifecycleRefusal::InstallLocationMismatch);
+        }
+        let package_install_directory = match &facts.package_install_directory {
+            WindowsPackageInstallDirectory::Present(raw) => canonical_windows_absolute_path(raw)
+                .ok_or(WindowsLifecycleRefusal::PackageInstallDirectoryMismatch)?,
+            WindowsPackageInstallDirectory::Missing | WindowsPackageInstallDirectory::Ambiguous => {
+                return Err(WindowsLifecycleRefusal::PackageInstallDirectoryMismatch);
+            }
+        };
+        if !package_install_directory.eq_ignore_ascii_case(&expected_install)
+            || !package_install_directory.eq_ignore_ascii_case(&install_location)
+        {
+            return Err(WindowsLifecycleRefusal::PackageInstallDirectoryMismatch);
         }
         let current_executable = canonical_windows_absolute_path(&facts.current_executable)
             .ok_or(WindowsLifecycleRefusal::CurrentExecutableMismatch)?;
@@ -510,6 +581,105 @@ impl WindowsProcessIdentity {
     }
 }
 
+/// Nonzero identity of one OS handle owned for a Windows update handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsHandleIdentity(u64);
+
+impl WindowsHandleIdentity {
+    pub fn new(value: u64) -> Result<Self, WindowsLifecycleRefusal> {
+        if value == 0 {
+            return Err(WindowsLifecycleRefusal::InvalidHandoffIdentity);
+        }
+        Ok(Self(value))
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Nonzero identifier of one private app-to-helper handoff transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsLifecycleTransaction(u64);
+
+impl WindowsLifecycleTransaction {
+    pub fn new(value: u64) -> Result<Self, WindowsLifecycleRefusal> {
+        if value == 0 {
+            return Err(WindowsLifecycleRefusal::InvalidHandoffIdentity);
+        }
+        Ok(Self(value))
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Nonzero identifier of the private channel created for one helper launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsPrivateChannel(u64);
+
+impl WindowsPrivateChannel {
+    pub fn new(value: u64) -> Result<Self, WindowsLifecycleRefusal> {
+        if value == 0 {
+            return Err(WindowsLifecycleRefusal::InvalidHandoffIdentity);
+        }
+        Ok(Self(value))
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// App-owned handoff identities bound to one lifecycle request.
+///
+/// The transaction and private channel are minted for this single lifecycle;
+/// the old-application handle is the exact OS handle the app owns and hands to
+/// the launched helper. Readiness evidence must echo all three, so another
+/// signed helper instance cannot claim readiness for this transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsHandoffBinding {
+    transaction: WindowsLifecycleTransaction,
+    private_channel: WindowsPrivateChannel,
+    old_app_process_handle: WindowsHandleIdentity,
+}
+
+impl WindowsHandoffBinding {
+    pub const fn new(
+        transaction: WindowsLifecycleTransaction,
+        private_channel: WindowsPrivateChannel,
+        old_app_process_handle: WindowsHandleIdentity,
+    ) -> Self {
+        Self {
+            transaction,
+            private_channel,
+            old_app_process_handle,
+        }
+    }
+
+    pub const fn transaction(&self) -> WindowsLifecycleTransaction {
+        self.transaction
+    }
+
+    pub const fn private_channel(&self) -> WindowsPrivateChannel {
+        self.private_channel
+    }
+
+    pub const fn old_app_process_handle(&self) -> WindowsHandleIdentity {
+        self.old_app_process_handle
+    }
+}
+
+/// The exact launched helper process handle and identity the app retains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsLaunchedHelper {
+    /// Owned OS process handle retained by the app for this launch.
+    pub process_handle: WindowsHandleIdentity,
+    /// Exact process identity read through that retained handle.
+    pub process: WindowsProcessIdentity,
+}
+
 /// What the caller is allowed to start the lifecycle from.
 #[derive(Debug)]
 pub enum WindowsLifecycleEntry {
@@ -552,6 +722,7 @@ pub struct WindowsLifecycleRequest {
     pin: WindowsInstallPin,
     layout: WindowsHandoffLayout,
     process: WindowsProcessIdentity,
+    handoff: WindowsHandoffBinding,
     helper_sha256: Sha256Digest,
 }
 
@@ -565,6 +736,7 @@ impl fmt::Debug for WindowsLifecycleRequest {
             .field("install_pin", &self.pin)
             .field("handoff_layout", &self.layout)
             .field("process", &self.process)
+            .field("handoff", &self.handoff)
             .field("helper_sha256", &self.helper_sha256)
             .finish_non_exhaustive()
     }
@@ -597,6 +769,26 @@ impl WindowsLifecycleRequest {
 
     pub fn old_app_process(&self) -> &WindowsProcessIdentity {
         &self.process
+    }
+
+    pub fn handoff_binding(&self) -> &WindowsHandoffBinding {
+        &self.handoff
+    }
+
+    pub fn transaction(&self) -> WindowsLifecycleTransaction {
+        self.handoff.transaction()
+    }
+
+    pub fn private_channel(&self) -> WindowsPrivateChannel {
+        self.handoff.private_channel()
+    }
+
+    pub fn old_app_process_handle(&self) -> WindowsHandleIdentity {
+        self.handoff.old_app_process_handle()
+    }
+
+    pub fn installer_capability(&self) -> WindowsInstallerCapability {
+        self.bound.installer_capability()
     }
 
     pub fn helper_sha256(&self) -> Sha256Digest {
@@ -634,6 +826,9 @@ impl WindowsLifecycleRequest {
             expected_installed_exe_sha256: self.expected_installed_exe_sha256(),
             helper_sha256: self.helper_sha256,
             old_app_process: self.process.clone(),
+            transaction: self.handoff.transaction(),
+            private_channel: self.handoff.private_channel(),
+            old_app_handle: self.handoff.old_app_process_handle(),
             key_identity: self.key_identity,
         }
     }
@@ -646,6 +841,9 @@ pub struct WindowsLifecycleInputs<'a> {
     pub current_version: &'a Version,
     pub facts: &'a WindowsInstallFacts,
     pub process: &'a WindowsProcessIdentity,
+    /// App-owned transaction, private channel, and old-process handle bound to
+    /// this one lifecycle.
+    pub handoff: &'a WindowsHandoffBinding,
     pub helper_sha256: Sha256Digest,
 }
 
@@ -700,6 +898,18 @@ pub fn prepare_windows_lifecycle(
     if bound.binding().key_identity() != bound.key_identity() {
         return Err(WindowsLifecycleRefusal::KeyIdentityMismatch);
     }
+    // The current signed NSIS installer may restore a different destination
+    // from HKCU and terminate running processes by image name. Automatic
+    // handoff is fail-closed unless the authenticated binding declares the
+    // future installer capability.
+    if bound.installer_capability() != WindowsInstallerCapability::PinnedTargetBusyRefusalNoNameKill
+    {
+        return Ok(WindowsLifecycleStart::NotStarted(
+            WindowsLifecycleNotStarted::ManualReinstall(ManualReinstallGuidance::new(
+                ManualReinstallReason::UnsupportedInstaller,
+            )),
+        ));
+    }
     let pin = match WindowsInstallPin::pin(inputs.facts, plan, inputs.current_version) {
         Ok(pin) => pin,
         Err(error) if error.is_install_identity_mismatch() => {
@@ -722,19 +932,28 @@ pub fn prepare_windows_lifecycle(
         pin,
         layout,
         process: inputs.process.clone(),
+        handoff: *inputs.handoff,
         helper_sha256: inputs.helper_sha256,
     };
     Ok(WindowsLifecycleStart::Prepared(Box::new(request)))
 }
 
-/// Evidence from the exact helper process that it is ready to take over.
+/// Evidence from the exact launched helper process that it is ready to take
+/// over.
+///
+/// The evidence must arrive over the private handoff channel for this exact
+/// transaction, name the exact retained launched helper process identity, and
+/// carry the exact owned old-application process handle and identity. A
+/// different instance of the same signed helper cannot satisfy these bindings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsHelperReadyEvidence {
+    pub transaction: WindowsLifecycleTransaction,
+    pub private_channel: WindowsPrivateChannel,
     pub helper_process: WindowsProcessIdentity,
     pub helper_sha256: Sha256Digest,
+    pub old_app_handle: WindowsOldAppHandleEvidence,
     pub holds_serialization: bool,
     pub competing_processes: bool,
-    pub waits_on_owned_old_app_handle: bool,
 }
 
 /// The app-side action. The app exits cleanly only for [`Self::ExitCleanly`].
@@ -759,6 +978,7 @@ pub enum WindowsAppHandoffState {
 pub struct WindowsAppHandoff {
     request: WindowsLifecycleRequest,
     state: WindowsAppHandoffState,
+    launched_helper: Option<WindowsLaunchedHelper>,
     exit_helper: Option<WindowsProcessIdentity>,
 }
 
@@ -767,6 +987,7 @@ impl WindowsAppHandoff {
         Self {
             request,
             state: WindowsAppHandoffState::WaitingForExactHelperReady,
+            launched_helper: None,
             exit_helper: None,
         }
     }
@@ -777,6 +998,10 @@ impl WindowsAppHandoff {
 
     pub fn request(&self) -> &WindowsLifecycleRequest {
         &self.request
+    }
+
+    pub fn launched_helper(&self) -> Option<&WindowsLaunchedHelper> {
+        self.launched_helper.as_ref()
     }
 
     pub fn action(&self) -> WindowsAppAction {
@@ -791,10 +1016,38 @@ impl WindowsAppHandoff {
         }
     }
 
-    /// Accept helper readiness only from the exact pinned, differently named
-    /// helper that holds serialization, sees no competing process, and waits
-    /// on an owned OS handle to this old application process.
+    /// Record the exact helper process the app just launched and retained an
+    /// owned OS handle to.
     ///
+    /// Readiness is accepted only from this exact launched handle/identity
+    /// over the private channel and transaction bound at preparation.
+    pub fn helper_launched(
+        &mut self,
+        launched: &WindowsLaunchedHelper,
+    ) -> Result<(), WindowsLifecycleRefusal> {
+        if self.state != WindowsAppHandoffState::WaitingForExactHelperReady
+            || self.launched_helper.is_some()
+        {
+            return Err(WindowsLifecycleRefusal::OutOfOrderEvent);
+        }
+        let layout = self.request.handoff_layout();
+        if !launched.process.matches_executable(layout.helper_path())
+            || launched.process.pid() == self.request.old_app_process().pid()
+            || launched
+                .process
+                .is_same_process(self.request.old_app_process())
+        {
+            return Err(WindowsLifecycleRefusal::HelperIdentityMismatch);
+        }
+        self.launched_helper = Some(launched.clone());
+        Ok(())
+    }
+
+    /// Accept helper readiness only from the exact launched and retained
+    /// helper process handle/identity over this transaction's private channel,
+    /// carrying the exact owned old-application process handle and identity.
+    ///
+    /// The helper must also hold serialization and see no competing process.
     /// Any other evidence is refused and the app stays running.
     pub fn helper_ready(
         &mut self,
@@ -803,14 +1056,38 @@ impl WindowsAppHandoff {
         if self.state != WindowsAppHandoffState::WaitingForExactHelperReady {
             return Err(WindowsLifecycleRefusal::OutOfOrderEvent);
         }
+        let Some(launched) = self.launched_helper.as_ref() else {
+            return Err(WindowsLifecycleRefusal::OutOfOrderEvent);
+        };
+        let handoff = self.request.handoff_binding();
+        if ready.transaction != handoff.transaction() {
+            return Err(WindowsLifecycleRefusal::TransactionMismatch);
+        }
+        if ready.private_channel != handoff.private_channel() {
+            return Err(WindowsLifecycleRefusal::HelperChannelMismatch);
+        }
         let layout = self.request.handoff_layout();
-        if !ready
-            .helper_process
-            .matches_executable(layout.helper_path())
+        if ready.helper_sha256 != self.request.helper_sha256()
             || ready.helper_process.pid() == self.request.old_app_process().pid()
-            || ready.helper_sha256 != self.request.helper_sha256()
+            || !ready.helper_process.is_same_process(&launched.process)
+            || !ready
+                .helper_process
+                .matches_executable(layout.helper_path())
         {
             return Err(WindowsLifecycleRefusal::HelperIdentityMismatch);
+        }
+        if !ready.old_app_handle.owned_handle
+            || !ready.old_app_handle.wait_uses_handle_only
+            || ready.old_app_handle.handle != handoff.old_app_process_handle()
+        {
+            return Err(WindowsLifecycleRefusal::ProcessHandleNotOwned);
+        }
+        if !ready
+            .old_app_handle
+            .identity
+            .is_same_process(self.request.old_app_process())
+        {
+            return Err(WindowsLifecycleRefusal::ProcessIdentityMismatch);
         }
         if !ready.holds_serialization {
             return Err(WindowsLifecycleRefusal::SerializationNotHeld);
@@ -818,11 +1095,8 @@ impl WindowsAppHandoff {
         if ready.competing_processes {
             return Err(WindowsLifecycleRefusal::CompetingProcessDetected);
         }
-        if !ready.waits_on_owned_old_app_handle {
-            return Err(WindowsLifecycleRefusal::ProcessHandleNotOwned);
-        }
         self.state = WindowsAppHandoffState::ExitCleanly;
-        self.exit_helper = Some(ready.helper_process.clone());
+        self.exit_helper = Some(launched.process.clone());
         Ok(self.action())
     }
 
@@ -852,6 +1126,9 @@ pub struct WindowsHelperPlan {
     expected_installed_exe_sha256: Sha256Digest,
     helper_sha256: Sha256Digest,
     old_app_process: WindowsProcessIdentity,
+    transaction: WindowsLifecycleTransaction,
+    private_channel: WindowsPrivateChannel,
+    old_app_handle: WindowsHandleIdentity,
     key_identity: KeyIdentity,
 }
 
@@ -903,6 +1180,18 @@ impl WindowsHelperPlan {
     pub fn old_app_process(&self) -> &WindowsProcessIdentity {
         &self.old_app_process
     }
+
+    pub const fn transaction(&self) -> WindowsLifecycleTransaction {
+        self.transaction
+    }
+
+    pub const fn private_channel(&self) -> WindowsPrivateChannel {
+        self.private_channel
+    }
+
+    pub const fn old_app_handle(&self) -> WindowsHandleIdentity {
+        self.old_app_handle
+    }
 }
 
 /// Evidence that the helper read the bound installer through a pinned handle.
@@ -915,9 +1204,13 @@ pub struct WindowsInstallerEvidence {
     pub pinned_against_replacement: bool,
 }
 
-/// Evidence that the helper owns an OS handle to the exact old app process.
+/// Evidence that the helper owns the exact bound OS handle to the old app
+/// process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsOldAppHandleEvidence {
+    /// The exact old-application process handle identity bound to this
+    /// transaction.
+    pub handle: WindowsHandleIdentity,
     pub identity: WindowsProcessIdentity,
     pub owned_handle: bool,
     pub wait_uses_handle_only: bool,
@@ -934,6 +1227,9 @@ pub struct WindowsHelperArming {
 /// Observation that the owned old-application handle became signaled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsOldAppExitObservation {
+    /// The exact old-application process handle identity bound to this
+    /// transaction.
+    pub handle: WindowsHandleIdentity,
     pub identity: WindowsProcessIdentity,
     pub wait_returned_from_owned_handle: bool,
 }
@@ -979,7 +1275,10 @@ pub enum WindowsLifecycleOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowsHelperStep {
     SignalReady {
+        transaction: WindowsLifecycleTransaction,
+        private_channel: WindowsPrivateChannel,
         old_app_process: WindowsProcessIdentity,
+        old_app_handle: WindowsHandleIdentity,
     },
     RunInstaller {
         installer_path: String,
@@ -1063,7 +1362,10 @@ impl WindowsHelperLifecycle {
         if arming.competing_processes {
             return Err(WindowsLifecycleRefusal::CompetingProcessDetected);
         }
-        if !arming.old_app_handle.owned_handle || !arming.old_app_handle.wait_uses_handle_only {
+        if !arming.old_app_handle.owned_handle
+            || !arming.old_app_handle.wait_uses_handle_only
+            || arming.old_app_handle.handle != self.plan.old_app_handle
+        {
             return Err(WindowsLifecycleRefusal::ProcessHandleNotOwned);
         }
         if !arming
@@ -1075,7 +1377,10 @@ impl WindowsHelperLifecycle {
         }
         self.phase = WindowsHelperPhase::ReadySignaled;
         Ok(WindowsHelperStep::SignalReady {
+            transaction: self.plan.transaction,
+            private_channel: self.plan.private_channel,
             old_app_process: self.plan.old_app_process.clone(),
+            old_app_handle: self.plan.old_app_handle,
         })
     }
 
@@ -1088,14 +1393,16 @@ impl WindowsHelperLifecycle {
         if self.phase != WindowsHelperPhase::ReadySignaled {
             return Err(WindowsLifecycleRefusal::OutOfOrderEvent);
         }
+        if observation.handle != self.plan.old_app_handle
+            || !observation.wait_returned_from_owned_handle
+        {
+            return Err(WindowsLifecycleRefusal::ProcessHandleNotOwned);
+        }
         if !observation
             .identity
             .is_same_process(&self.plan.old_app_process)
         {
             return Err(WindowsLifecycleRefusal::ProcessIdentityMismatch);
-        }
-        if !observation.wait_returned_from_owned_handle {
-            return Err(WindowsLifecycleRefusal::ProcessHandleNotOwned);
         }
         self.phase = WindowsHelperPhase::InstallerRunning;
         Ok(WindowsHelperStep::RunInstaller {

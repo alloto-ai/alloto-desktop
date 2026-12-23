@@ -29,11 +29,14 @@
 //! installer must leave at the installed path. It is not the digest of the
 //! currently installed executable; proving the pre-install current path and
 //! version is a separate helper-stage obligation that this descriptor does not
-//! represent. Binding succeeds only when the descriptor fields equal the
-//! selected [`UpdatePlan`] and exact [`VerifiedUpdate`] bytes, and when the
-//! descriptor, the verified update, and the caller all name the same pinned
-//! [`UpdateKey`] identity. A missing descriptor or a non-Windows target is
-//! explicitly unavailable, never an unbound install path.
+//! represent. An optional `installerCapability` field may authenticate a
+//! future installer capability; absent or `manualOnlyNsis` keeps the current
+//! signed NSIS installer manual-only. Binding succeeds only when the
+//! descriptor fields equal the selected [`UpdatePlan`] and exact
+//! [`VerifiedUpdate`] bytes, and when the descriptor, the verified update, and
+//! the caller all name the same pinned [`UpdateKey`] identity. A missing
+//! descriptor or a non-Windows target is explicitly unavailable, never an
+//! unbound install path.
 //!
 //! The verified binding carries the expected installed-EXE digest as metadata
 //! and offers a post-install check over exact bytes or an already-open handle
@@ -80,6 +83,34 @@ pub const MAX_BINDING_ENVELOPE_BYTES: usize = 16 * 1024;
 /// Maximum accepted decoded binding payload size, before JSON parsing.
 pub const MAX_BINDING_PAYLOAD_BYTES: usize = 4 * 1024;
 
+/// Wire value of the optional authenticated `installerCapability` field that
+/// keeps the current signed NSIS installer manual-only.
+pub const WINDOWS_INSTALLER_CAPABILITY_MANUAL_ONLY: &str = "manualOnlyNsis";
+
+/// Wire value of a future authenticated installer capability that guarantees a
+/// pinned actual HKCU target, busy refusal instead of terminating running
+/// Alloto processes, and no termination by image name.
+pub const WINDOWS_INSTALLER_CAPABILITY_PINNED_TARGET: &str = "pinnedTargetBusyRefusalNoNameKill";
+
+/// What the authenticated Windows binding says about the installer's automatic
+/// lifecycle safety.
+///
+/// This value is derived only from the signed binding payload verified with the
+/// pinned update key. It is not a caller-supplied flag, so a lifecycle input
+/// cannot spoof it. The current signed NSIS installer is
+/// [`Self::ManualOnlyNsis`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsInstallerCapability {
+    /// The current signed NSIS installer: it may restore a different
+    /// destination from HKCU and terminate running processes by image name, so
+    /// automatic install is unavailable and only manual official reinstall is
+    /// offered.
+    ManualOnlyNsis,
+    /// A future authenticated installer that pins the actual target, refuses
+    /// while Alloto is busy, and never terminates processes by image name.
+    PinnedTargetBusyRefusalNoNameKill,
+}
+
 struct BindingEnvelopeWire {
     schema: String,
     payload: String,
@@ -121,6 +152,7 @@ struct BindingPayloadWire {
     size: u64,
     sha256: String,
     installed_exe_sha256: String,
+    installer_capability: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for BindingPayloadWire {
@@ -140,6 +172,8 @@ impl<'de> Deserialize<'de> for BindingPayloadWire {
             sha256: String,
             #[serde(rename = "installedExeSha256")]
             installed_exe_sha256: String,
+            #[serde(rename = "installerCapability")]
+            installer_capability: Option<String>,
         }
 
         let Wire {
@@ -151,6 +185,7 @@ impl<'de> Deserialize<'de> for BindingPayloadWire {
             size,
             sha256,
             installed_exe_sha256,
+            installer_capability,
         } = deserialize_object(deserializer)?;
         Ok(Self {
             schema,
@@ -161,6 +196,7 @@ impl<'de> Deserialize<'de> for BindingPayloadWire {
             size,
             sha256,
             installed_exe_sha256,
+            installer_capability,
         })
     }
 }
@@ -178,6 +214,7 @@ pub struct WindowsUpdateBinding {
     installer_size: u64,
     installer_sha256: Sha256Digest,
     installed_exe_sha256: Sha256Digest,
+    installer_capability: WindowsInstallerCapability,
     key_identity: KeyIdentity,
 }
 
@@ -212,6 +249,13 @@ impl WindowsUpdateBinding {
     /// the currently installed executable.
     pub fn expected_installed_exe_sha256(&self) -> Sha256Digest {
         self.installed_exe_sha256
+    }
+
+    /// The authenticated installer capability declared by the signed payload.
+    /// An absent field means the current signed NSIS installer, which is
+    /// manual-only.
+    pub fn installer_capability(&self) -> WindowsInstallerCapability {
+        self.installer_capability
     }
 
     /// The exact pinned key identity that authenticated this binding.
@@ -301,6 +345,11 @@ impl VerifiedWindowsUpdate {
     /// SHA-256 of the expected new target-version executable after NSIS.
     pub fn expected_installed_exe_sha256(&self) -> Sha256Digest {
         self.binding.expected_installed_exe_sha256()
+    }
+
+    /// The authenticated installer capability declared by the signed binding.
+    pub fn installer_capability(&self) -> WindowsInstallerCapability {
+        self.binding.installer_capability()
     }
 
     /// Post-install check over exact executable bytes.
@@ -460,6 +509,15 @@ fn validate_binding_payload(
         Sha256Digest::from_hex(&payload.sha256).map_err(|_| Error::WindowsBindingSha256)?;
     let installed_exe_sha256 = Sha256Digest::from_hex(&payload.installed_exe_sha256)
         .map_err(|_| Error::WindowsBindingInstalledExeSha256)?;
+    let installer_capability = match payload.installer_capability.as_deref() {
+        None | Some(WINDOWS_INSTALLER_CAPABILITY_MANUAL_ONLY) => {
+            WindowsInstallerCapability::ManualOnlyNsis
+        }
+        Some(WINDOWS_INSTALLER_CAPABILITY_PINNED_TARGET) => {
+            WindowsInstallerCapability::PinnedTargetBusyRefusalNoNameKill
+        }
+        Some(_) => return Err(Error::WindowsBindingInstallerCapability),
+    };
 
     Ok(WindowsUpdateBinding {
         version: payload.version,
@@ -468,6 +526,7 @@ fn validate_binding_payload(
         installer_size: payload.size,
         installer_sha256,
         installed_exe_sha256,
+        installer_capability,
         key_identity,
     })
 }

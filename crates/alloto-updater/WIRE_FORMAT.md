@@ -485,7 +485,8 @@ Payload (object-only, unknown/duplicate fields rejected, at most 4096 bytes):
   "path": "v0.4.0/windows/x86_64/Alloto-windows-x86_64.exe",
   "size": 12345678,
   "sha256": "<64 lowercase hex of the exact installer bytes>",
-  "installedExeSha256": "<64 lowercase hex of the expected NEW target-version EXE after NSIS>"
+  "installedExeSha256": "<64 lowercase hex of the expected NEW target-version EXE after NSIS>",
+  "installerCapability": "manualOnlyNsis"
 }
 ```
 
@@ -499,6 +500,14 @@ Rules:
 - `installedExeSha256` is the SHA-256 of the **expected new target-version
   executable** that the NSIS installer must leave at the installed path. It is
   not the digest of the currently installed executable;
+- `installerCapability` is optional. Absent or `manualOnlyNsis` keeps the
+  current signed NSIS installer manual-only.
+  `pinnedTargetBusyRefusalNoNameKill` is the only future automatic capability:
+  it declares that the signed installer pins the actual HKCU target, refuses
+  while Alloto is busy, and never terminates processes by image name. Unknown
+  values are refused. Because this field lives in the signed payload, the
+  capability is authenticated by the same pinned update key; it is not a
+  caller-supplied lifecycle flag;
 - the payload signature is verified over the exact decoded bytes before parsing,
   with the binding context above.
 
@@ -524,17 +533,31 @@ not represent.
 Handoff to the app-owned helper stage is modelled by the dormant
 `windows_lifecycle` module and is not live in this slice:
 
-- the model pins the per-user install location (`%LOCALAPPDATA%\Alloto`),
-  installed executable, architecture, and version, and requires the accepted
-  catalog generation, one pinned key, the bound installer, and the exact old
-  process identity;
+- the current signed NSIS installer is manual-only. It may restore a different
+  destination from `HKCU\Software\Alloto\Alloto` and terminate running processes
+  by image name, so automatic handoff is fail-closed before helper readiness or
+  old-app exit unless the signed binding declares
+  `installerCapability: "pinnedTargetBusyRefusalNoNameKill"`. An executable
+  scan alone cannot prove safety, and no caller-supplied flag can override
+  this;
+- the model pins the per-user install location (`%LOCALAPPDATA%\Alloto`), the
+  bound HKCU package install directory read from the same saved-location value
+  and registry view the stock NSIS installer uses, installed executable,
+  architecture, and version, and requires the accepted catalog generation, one
+  pinned key, the bound installer, and the exact old process identity.
+  Missing, ambiguous, cross-view-disagreeing, or mismatched registry state
+  returns manual official reinstall guidance that preserves settings and the
+  saved Key;
 - the private handoff stays outside the installer-owned directory and uses the
   differently named `alloto-update-helper.exe`; the app hands structured
   identity/evidence, never a shell command string; no shell, elevation, UAC
   prompt, `runas`, `cmd`, or PowerShell wrapper;
-- the app exits cleanly only after the exact helper is ready while holding the
-  serialization/competing-process check and waiting on an owned OS handle to
-  the old application;
+- the app exits cleanly only after the exact launched and retained helper
+  process handle/identity reports ready over the private channel for this
+  transaction, while holding the serialization/competing-process check and
+  owning the exact bound old-application process handle and identity. Another
+  instance of the same signed helper, a different transaction or channel, or a
+  different old-process handle is refused;
 - NSIS runs with absolute `CreateProcessW` and the fixed non-elevating
   current-user `/S /NS` switches only after that owned handle is signaled;
 - verified installer and post-install executable handles stay pinned against
@@ -542,16 +565,17 @@ Handoff to the app-owned helper stage is modelled by the dormant
   executable digest read from the exact same path are required before the new
   ordinary process starts;
 - disabled builds, 404, and tamper never prepare or launch the lifecycle;
-- partial install or unknown identity returns clear manual official reinstall
-  guidance that preserves settings and the saved Key, claims no automatic
-  rollback, and does not modify unrelated files.
+- unsupported installers and partial install or unknown identity return clear
+  manual official reinstall guidance that preserves settings and the saved Key,
+  claims no automatic rollback, and does not modify unrelated files.
 
 `windows_lifecycle_availability` reports the real build state: production trust
 is absent, Windows directory-entry durability is unproven
 (`DIRECTORY_DURABILITY_PROVEN=false`), and no helper is packaged, so the
-lifecycle is explicitly unavailable. Native Windows primitives cross-compile
-but private staging, helper launch/readiness transport, app wiring, and a
-hosted native install/relaunch proof remain unimplemented.
+lifecycle is explicitly unavailable. Native Windows primitives cross-compile,
+including read-only observation of the stock NSIS saved install location, but
+private staging, helper launch/readiness transport, app wiring, and a hosted
+native install/relaunch proof remain unimplemented.
 
 Descriptor signing, distribution, and publication are not part of this slice;
 missing production trust remains `trusted_update_key` unavailable.

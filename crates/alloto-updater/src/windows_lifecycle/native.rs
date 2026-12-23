@@ -28,8 +28,8 @@ use sha2::{Digest as _, Sha256};
 
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GENERIC_READ, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME,
+        GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -38,6 +38,10 @@ use windows_sys::Win32::{
     },
     System::{
         Com::CoTaskMemFree,
+        Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_SAM_FLAGS,
+            REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        },
         Threading::{
             CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessW,
             GetCurrentProcessId, GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE,
@@ -50,8 +54,9 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    Arch, WINDOWS_NSIS_SILENT_ARGS, WindowsInstallFacts, WindowsProcessIdentity,
-    build_windows_command_line, canonical_windows_absolute_path, same_windows_path,
+    Arch, WINDOWS_NSIS_SILENT_ARGS, WindowsInstallFacts, WindowsPackageInstallDirectory,
+    WindowsProcessIdentity, build_windows_command_line, canonical_windows_absolute_path,
+    same_windows_path,
 };
 
 const UPDATE_MUTEX_NAME: &str = "Local\\AllotoDesktopUpdateLifecycle";
@@ -454,10 +459,144 @@ pub(crate) fn current_local_app_data() -> io::Result<String> {
         .ok_or_else(|| invalid("LocalAppData path is not a canonical drive path"))
 }
 
+/// Stock NSIS saved-location key whose default value restores `$INSTDIR`.
+const PACKAGE_SAVED_LOCATION_KEY: &str = r"Software\Alloto\Alloto";
+
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper owns the key handle exactly once.
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+/// Read the stock NSIS saved install location from one registry view.
+///
+/// `Ok(None)` means the key or default value is absent. Any other error,
+/// non-string type, empty value, or malformed size is `Err(())` so the caller
+/// fails closed to manual guidance.
+fn read_saved_install_location(view: REG_SAM_FLAGS) -> Result<Option<String>, ()> {
+    let subkey: Vec<u16> = PACKAGE_SAVED_LOCATION_KEY
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut raw: HKEY = null_mut();
+    // SAFETY: subkey is NUL-terminated, raw is a valid out-pointer, and the
+    // requested access is read-only in the explicitly selected view.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_READ | view,
+            &mut raw,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS || raw.is_null() {
+        return Err(());
+    }
+    let key = RegKey(raw);
+    let default_value_name = [0_u16; 1];
+    let mut value_type: REG_VALUE_TYPE = 0;
+    let mut size: u32 = 0;
+    // SAFETY: the key handle is valid, the value name is the empty default
+    // name, and a null data pointer with a size out-pointer queries the size.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            default_value_name.as_ptr(),
+            null(),
+            &mut value_type,
+            null_mut(),
+            &mut size,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS || value_type != REG_SZ || size == 0 || size % 2 != 0 || size > 8192
+    {
+        return Err(());
+    }
+    let mut buffer = vec![0_u16; (size as usize) / 2];
+    let mut actual = size;
+    // SAFETY: buffer is writable for `size` bytes and actual is the matching
+    // capacity; the key handle remains valid for the call.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            default_value_name.as_ptr(),
+            null(),
+            &mut value_type,
+            buffer.as_mut_ptr().cast(),
+            &mut actual,
+        )
+    };
+    if status != ERROR_SUCCESS
+        || value_type != REG_SZ
+        || actual == 0
+        || actual % 2 != 0
+        || actual > size
+    {
+        return Err(());
+    }
+    let mut units = (actual as usize) / 2;
+    if buffer.get(units.saturating_sub(1)) != Some(&0) {
+        return Err(());
+    }
+    units -= 1;
+    if units == 0 {
+        return Err(());
+    }
+    String::from_utf16(&buffer[..units])
+        .map(Some)
+        .map_err(|_| ())
+}
+
+/// Read the HKCU package install directory from the same value the stock NSIS
+/// installer restores (`HKCU\Software\Alloto\Alloto` default value).
+///
+/// The stock NSIS installer is a 32-bit process, so its default registry view
+/// is the WOW64 32-bit view; the default and 64-bit views are cross-checked
+/// too. Absent views are skipped, but any disagreement, read failure, or
+/// non-string value is reported as ambiguous so the model fails closed.
+pub(crate) fn read_package_install_directory() -> WindowsPackageInstallDirectory {
+    let mut agreed: Option<String> = None;
+    for view in [KEY_WOW64_32KEY, KEY_WOW64_64KEY, 0] {
+        match read_saved_install_location(view) {
+            Ok(Some(raw)) => {
+                let Some(canonical) = canonical_windows_absolute_path(&raw) else {
+                    return WindowsPackageInstallDirectory::Ambiguous;
+                };
+                if let Some(previous) = &agreed {
+                    if !same_windows_path(previous, &canonical) {
+                        return WindowsPackageInstallDirectory::Ambiguous;
+                    }
+                } else {
+                    agreed = Some(canonical);
+                }
+            }
+            Ok(None) => {}
+            Err(()) => return WindowsPackageInstallDirectory::Ambiguous,
+        }
+    }
+    match agreed {
+        Some(value) => WindowsPackageInstallDirectory::Present(value),
+        None => WindowsPackageInstallDirectory::Missing,
+    }
+}
+
 /// Observe the current process facts used by the pure pinned-install check.
 ///
 /// This is read-only: it opens the current process handle, queries its exact
-/// image and creation time, and resolves the shell LocalAppData known folder.
+/// image and creation time, resolves the shell LocalAppData known folder, and
+/// reads the bound HKCU package install directory.
 pub(crate) fn observe_current_install(version: Version) -> io::Result<WindowsInstallFacts> {
     let process = PinnedProcessHandle::open_current()?;
     let current_executable = process.identity().image_path().to_owned();
@@ -470,6 +609,7 @@ pub(crate) fn observe_current_install(version: Version) -> io::Result<WindowsIns
         local_app_data: current_local_app_data()?,
         install_location,
         current_executable,
+        package_install_directory: read_package_install_directory(),
         arch: compiled_arch(),
         version,
     })

@@ -55,15 +55,19 @@
 //!   open-handle check that refuses old bytes. Missing descriptors or
 //!   non-Windows targets are unavailable, never an unbound install path;
 //! * a dormant app-owned Windows NSIS install/restart lifecycle model
-//!   ([`windows_lifecycle_availability`]): pinned per-user install identity,
-//!   private handoff with a differently named helper, exact-helper readiness
-//!   before clean app exit, owned old-app process handle wait with
-//!   serialization/competing checks, absolute non-elevating current-user
-//!   `CreateProcessW` `/S /NS`, pinned verified handles, installer exit 0 plus
-//!   same-path signed new-EXE digest before ordinary relaunch, and manual
-//!   official reinstall guidance for partial/unknown identity. It is
-//!   explicitly unavailable in this build (no production trust, unproven
-//!   Windows durability, no packaged helper) and is not wired to the app;
+//!   ([`windows_lifecycle_availability`]): pinned per-user install identity
+//!   including the bound HKCU package install directory, private handoff with
+//!   a differently named helper, exact launched-helper handle/identity and
+//!   private-channel readiness before clean app exit, owned old-app process
+//!   handle wait with serialization/competing checks, absolute non-elevating
+//!   current-user `CreateProcessW` `/S /NS`, pinned verified handles,
+//!   installer exit 0 plus same-path signed new-EXE digest before ordinary
+//!   relaunch, and manual official reinstall guidance for unsupported
+//!   installers and partial/unknown identity. The current signed NSIS
+//!   installer is manual-only: automatic handoff requires an authenticated
+//!   future installer capability. It is explicitly unavailable in this build
+//!   (no production trust, unproven Windows durability, no packaged helper)
+//!   and is not wired to the app;
 //! * build-time-only trust availability; this trial ships no production public
 //!   key, so updates report unavailable and there is no runtime override.
 //!
@@ -169,20 +173,23 @@ pub use version::{Arch, MACOS_MINIMUM, Os, OsVersion, Target, WINDOWS_MINIMUM};
 pub use windows_binding::{
     MAX_BINDING_ENVELOPE_BYTES, MAX_BINDING_PAYLOAD_BYTES, VerifiedWindowsUpdate,
     WINDOWS_BINDING_ENVELOPE_SCHEMA, WINDOWS_BINDING_SCHEMA, WINDOWS_BINDING_SIGNING_CONTEXT,
-    WindowsBindingOutcome, WindowsBindingUnavailable, WindowsUpdateBinding, bind_windows_update,
-    verify_windows_update_binding,
+    WINDOWS_INSTALLER_CAPABILITY_MANUAL_ONLY, WINDOWS_INSTALLER_CAPABILITY_PINNED_TARGET,
+    WindowsBindingOutcome, WindowsBindingUnavailable, WindowsInstallerCapability,
+    WindowsUpdateBinding, bind_windows_update, verify_windows_update_binding,
 };
 pub use windows_lifecycle::{
     ManualReinstallGuidance, ManualReinstallReason, WINDOWS_INSTALL_DIRECTORY_NAME,
     WINDOWS_INSTALLED_EXECUTABLE_NAME, WINDOWS_NSIS_SILENT_ARGS,
-    WINDOWS_PRIVATE_HANDOFF_COMPONENTS, WINDOWS_UPDATE_HELPER_NAME, WindowsAppAction,
-    WindowsAppHandoff, WindowsAppHandoffState, WindowsHandoffLayout, WindowsHelperArming,
+    WINDOWS_PACKAGE_INSTALL_REGISTRY_KEY, WINDOWS_PRIVATE_HANDOFF_COMPONENTS,
+    WINDOWS_UPDATE_HELPER_NAME, WindowsAppAction, WindowsAppHandoff, WindowsAppHandoffState,
+    WindowsHandleIdentity, WindowsHandoffBinding, WindowsHandoffLayout, WindowsHelperArming,
     WindowsHelperLifecycle, WindowsHelperPhase, WindowsHelperPlan, WindowsHelperReadyEvidence,
     WindowsHelperStep, WindowsInstallFacts, WindowsInstallPin, WindowsInstalledExecutableEvidence,
-    WindowsInstallerEvidence, WindowsInstallerExit, WindowsLifecycleEntry,
+    WindowsInstallerEvidence, WindowsInstallerExit, WindowsLaunchedHelper, WindowsLifecycleEntry,
     WindowsLifecycleEnvironment, WindowsLifecycleInputs, WindowsLifecycleNotStarted,
     WindowsLifecycleOutcome, WindowsLifecycleRefusal, WindowsLifecycleRequest,
-    WindowsLifecycleStart, WindowsLifecycleUnavailable, WindowsOldAppExitObservation,
-    WindowsOldAppHandleEvidence, WindowsProcessIdentity, WindowsStartedProcessEvidence,
+    WindowsLifecycleStart, WindowsLifecycleTransaction, WindowsLifecycleUnavailable,
+    WindowsOldAppExitObservation, WindowsOldAppHandleEvidence, WindowsPackageInstallDirectory,
+    WindowsPrivateChannel, WindowsProcessIdentity, WindowsStartedProcessEvidence,
     prepare_windows_lifecycle, windows_lifecycle_availability,
 };

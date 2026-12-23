@@ -166,6 +166,9 @@ pub enum Error {
     )]
     WindowsBindingInstalledExeSha256,
 
+    #[error("Windows update binding installer capability is not recognized")]
+    WindowsBindingInstallerCapability,
+
     #[error("Windows update binding version {binding} does not match the selected release {plan}")]
     WindowsBindingVersionMismatch { binding: String, plan: String },
 

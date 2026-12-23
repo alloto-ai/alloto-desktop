@@ -11,9 +11,10 @@ mod support;
 use alloto_updater::StageOutcome;
 use alloto_updater::{
     Arch, Error, Os, Sha256Digest, Target, UpdateTrust, VerifiedUpdate,
-    WINDOWS_BINDING_ENVELOPE_SCHEMA, WINDOWS_BINDING_SCHEMA, WINDOWS_MINIMUM,
-    WindowsBindingOutcome, WindowsBindingUnavailable, bind_windows_update, select_update,
-    verify_catalog, verify_windows_update_binding,
+    WINDOWS_BINDING_ENVELOPE_SCHEMA, WINDOWS_BINDING_SCHEMA,
+    WINDOWS_INSTALLER_CAPABILITY_MANUAL_ONLY, WINDOWS_INSTALLER_CAPABILITY_PINNED_TARGET,
+    WINDOWS_MINIMUM, WindowsBindingOutcome, WindowsBindingUnavailable, WindowsInstallerCapability,
+    bind_windows_update, select_update, verify_catalog, verify_windows_update_binding,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::Signer as _;
@@ -147,6 +148,75 @@ fn authenticated_binding_accepts_the_exact_windows_installer_and_expected_new_ex
     );
     assert_eq!(bound.plan().artifact().os, Os::Windows);
     assert_eq!(bound.plan().artifact().arch, Arch::X86_64);
+    assert_eq!(
+        bound.installer_capability(),
+        WindowsInstallerCapability::ManualOnlyNsis,
+        "a binding without the optional field stays manual-only"
+    );
+}
+
+#[test]
+fn installer_capability_is_optional_and_authenticated_by_the_signed_binding() {
+    let payload_bytes = binding_payload("0.4.0", Arch::X86_64);
+    let binding = verify_windows_update_binding(&binding_envelope(&payload_bytes), &update_key())
+        .expect("binding verifies");
+    assert_eq!(
+        binding.installer_capability(),
+        WindowsInstallerCapability::ManualOnlyNsis
+    );
+
+    let mut explicit_manual = binding_value("0.4.0", Arch::X86_64);
+    explicit_manual["installerCapability"] = json!(WINDOWS_INSTALLER_CAPABILITY_MANUAL_ONLY);
+    let manual_bytes = binding_payload_value(&explicit_manual);
+    let binding = verify_windows_update_binding(&binding_envelope(&manual_bytes), &update_key())
+        .expect("explicit manual-only capability verifies");
+    assert_eq!(
+        binding.installer_capability(),
+        WindowsInstallerCapability::ManualOnlyNsis
+    );
+
+    let mut capable = binding_value("0.4.0", Arch::X86_64);
+    capable["installerCapability"] = json!(WINDOWS_INSTALLER_CAPABILITY_PINNED_TARGET);
+    let capable_bytes = binding_payload_value(&capable);
+    let descriptor = binding_envelope(&capable_bytes);
+    let binding = verify_windows_update_binding(&descriptor, &update_key())
+        .expect("signed capability verifies with the pinned key");
+    assert_eq!(
+        binding.installer_capability(),
+        WindowsInstallerCapability::PinnedTargetBusyRefusalNoNameKill
+    );
+    let WindowsBindingOutcome::Verified(bound) = bind_windows_update(
+        windows_update("0.4.0", Arch::X86_64),
+        Some(&descriptor),
+        &update_key(),
+    )
+    .expect("binding succeeds") else {
+        panic!("a matching capability binding must be verified");
+    };
+    assert_eq!(
+        bound.installer_capability(),
+        WindowsInstallerCapability::PinnedTargetBusyRefusalNoNameKill
+    );
+
+    let mut unknown = binding_value("0.4.0", Arch::X86_64);
+    unknown["installerCapability"] = json!("unrecognizedCapability");
+    let error = verify_windows_update_binding(
+        &binding_envelope(&binding_payload_value(&unknown)),
+        &update_key(),
+    )
+    .expect_err("an unknown installer capability must fail");
+    assert!(
+        matches!(error, Error::WindowsBindingInstallerCapability),
+        "{error:?}"
+    );
+
+    let untrusted = binding_envelope_signed_by(&capable_bytes, &other_signing_key());
+    let error = verify_windows_update_binding(&untrusted, &update_key())
+        .expect_err("a capability signed by another key must fail");
+    assert!(
+        matches!(error, Error::WindowsBindingSignatureInvalid),
+        "{error:?}"
+    );
 }
 
 #[test]
