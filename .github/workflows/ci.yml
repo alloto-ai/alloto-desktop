@@ -33,7 +33,7 @@
 #     macos-26-intel and windows-11-arm) a real-window screenshot that the PNG
 #     validator accepts before it is uploaded.
 #   * `screenshots-macos-15-intel` is the required macOS lane. It also runs the
-#     headless UI harness and the 25 config-write cases (the Round 5 isolation
+#     headless UI harness and the 30 config-write cases (the Round 5 isolation
 #     standard). `ci-gate` requires both outcomes by name, so dropping them from
 #     the call fails the gate.
 #   * `screenshots-macos-15` and `screenshots-xcode-27` remain real ARM lanes,
@@ -293,7 +293,7 @@ jobs:
       os: macos-15
       native_platform_tests: true
 
-  # Required macOS lane. The headless UI harness and the 25 config-write cases
+  # Required macOS lane. The headless UI harness and the 30 config-write cases
   # (the Round 5 isolation standard) run here: their guards need only
   # GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted, which this hosted
   # Intel image provides, and the required screenshot already proves a real
@@ -1326,7 +1326,7 @@ jobs:
             fi
             {
               echo ""
-              echo "The headless UI harness and the 25 config-write cases passed on macos-15-intel."
+              echo "The headless UI harness and the 30 config-write cases passed on macos-15-intel."
             } >>"$summary"
           fi
 

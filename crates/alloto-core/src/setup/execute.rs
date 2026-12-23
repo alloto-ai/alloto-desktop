@@ -144,8 +144,78 @@ fn client_file_in(context: &TargetContext) -> Option<ClientFile> {
             |_| path.display().to_string(),
             |inside| format!("{home}{separator}{}", inside.display()),
         ),
-        points_at_alloto: adapters::detect_configured(context),
+        points_at_alloto: adapters::detect_configured(context) && !signed_in_since(context),
     })
+}
+
+/// Whether the client's credential file is no longer the one Alloto wrote: the
+/// user signed in or out since, so the address alone no longer connects.
+fn signed_in_since(context: &TargetContext) -> bool {
+    Store::for_context(context)
+        .load_record(&context.key())
+        .ok()
+        .flatten()
+        .and_then(|record| record.files.into_iter().find(|file| file.credential))
+        .is_some_and(|file| credential_state(&file) != CredentialState::Ours)
+}
+
+/// Whether the official sign-in moved aside is still in the backup folder.
+fn kept_aside(record: &Record, item: &OpaqueRecord) -> Result<bool, Issue> {
+    let Some(identity) = item.identity() else {
+        return Ok(false);
+    };
+    fsops::verify_retained_opaque_file(
+        &item.backup_path(),
+        record.opaque_backup_parents(item),
+        identity,
+        record.is_v2(),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CredentialState {
+    /// Exactly the object Alloto wrote.
+    Ours,
+    /// Removed, for example by signing out.
+    Gone,
+    /// Another object, or its folder was replaced as a whole.
+    Replaced,
+}
+
+fn credential_state(file: &FileRecord) -> CredentialState {
+    let ours = file.after_identity().is_some_and(|identity| {
+        fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity).unwrap_or(false)
+    });
+    if ours {
+        CredentialState::Ours
+    } else if fsops::verify_pinned_absent(&file.path(), &file.parents).unwrap_or(false) {
+        CredentialState::Gone
+    } else {
+        CredentialState::Replaced
+    }
+}
+
+/// The record without the parts that no longer describe the disk.
+///
+/// A credential file Alloto did not write is never touched. When it is simply
+/// gone, the sign-in kept aside can still come back. When there is a newer one,
+/// that one stays and the older sign-in remains in the backup folder.
+fn without_lost_credential(record: &Record) -> Record {
+    let mut record = record.clone();
+    let Some(index) = record.files.iter().position(|file| file.credential) else {
+        return record;
+    };
+    match credential_state(&record.files[index]) {
+        CredentialState::Ours => {}
+        CredentialState::Gone => {
+            record.files.remove(index);
+        }
+        CredentialState::Replaced => {
+            record.files.remove(index);
+            record.opaque.clear();
+        }
+    }
+    record
 }
 
 fn status_row(context: &TargetContext, store: &Store) -> Row {
@@ -156,25 +226,24 @@ fn status_row(context: &TargetContext, store: &Store) -> Row {
             return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
         }
     };
+    let mut can_undo = false;
     if let Some(record) = record {
-        return match record_state(context, store, &record) {
+        match record_state(context, store, &record) {
             RecordState::Matches => {
-                let mut row =
-                    Row::new(&context.client, &context.scope, RowState::Configured).with_undo(true);
-                if mode == SetupMode::RestartRequired {
-                    row = row.with_action(NextAction::Restart);
-                }
-                row
+                return configured_row(context, restart_action(mode), true);
             }
-            RecordState::Conflict => {
-                Row::new(&context.client, &context.scope, RowState::Conflict).with_undo(true)
+            RecordState::Changed => {
+                if adapters::detect_configured(context) && !signed_in_since(context) {
+                    return configured_row(context, restart_action(mode), true);
+                }
+                can_undo = true;
             }
             RecordState::Recovery => {
                 let mut row = Row::new(&context.client, &context.scope, RowState::RecoveryRequired);
                 row.error = Some(Issue::code(ErrorCode::RecoveryRequired));
-                row
+                return row;
             }
-        };
+        }
     }
 
     if mode == SetupMode::ManualSteps {
@@ -185,17 +254,25 @@ fn status_row(context: &TargetContext, store: &Store) -> Row {
     }
 
     if !adapters::installed(context) {
-        return Row::new(&context.client, &context.scope, RowState::NotInstalled);
+        return Row::new(&context.client, &context.scope, RowState::NotInstalled)
+            .with_undo(can_undo);
     }
-    if adapters::detect_configured(context) {
+    if !can_undo && adapters::detect_configured(context) {
         return Row::new(&context.client, &context.scope, RowState::Configured);
     }
-    Row::new(&context.client, &context.scope, RowState::NotConfigured)
+    Row::new(&context.client, &context.scope, RowState::NotConfigured).with_undo(can_undo)
+}
+
+fn restart_action(mode: SetupMode) -> Option<NextAction> {
+    (mode == SetupMode::RestartRequired).then_some(NextAction::Restart)
 }
 
 enum RecordState {
+    /// Every file is exactly as Alloto left it.
     Matches,
-    Conflict,
+    /// A client or the user changed a file since. Clients do this all the
+    /// time, so it never stops a write or an undo.
+    Changed,
     Recovery,
 }
 
@@ -203,49 +280,34 @@ fn record_state(context: &TargetContext, store: &Store, record: &Record) -> Reco
     if !record.is_applied() || store.validate_record(context, record).is_err() {
         return RecordState::Recovery;
     }
-    let credential = adapters::credential_path(context);
+    let mut changed = false;
     for file in &record.files {
         if file.existed && !file.backup_path().is_some_and(|backup| backup.exists()) {
             return RecordState::Recovery;
         }
-        if credential.as_deref() == Some(Path::new(&file.path)) {
-            let Some(identity) = file.after_identity() else {
+        changed |= if file.credential {
+            credential_state(file) != CredentialState::Ours
+        } else {
+            let (Some(identity), Some(hash)) = (file.stage_identity_value(), file.after()) else {
                 return RecordState::Recovery;
             };
-            match fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity) {
-                Ok(true) => {}
-                Ok(false) => return RecordState::Conflict,
-                Err(_) => return RecordState::Recovery,
-            }
-            continue;
-        }
-        if let (Some(identity), Some(hash)) = (file.stage_identity_value(), file.after()) {
-            match fsops::verify_pinned_file(&file.path(), &file.parents, identity, hash) {
-                Ok(true) => {}
-                Ok(false) => return RecordState::Conflict,
-                Err(_) => return RecordState::Recovery,
-            }
-            continue;
-        }
+            // An unreadable folder counts as changed: it was removed or
+            // replaced, and nothing Alloto wrote is left at this path.
+            !fsops::verify_pinned_file(&file.path(), &file.parents, identity, hash).unwrap_or(false)
+        };
+    }
+    if !record
+        .opaque
+        .iter()
+        .all(|item| kept_aside(record, item).unwrap_or(false))
+    {
         return RecordState::Recovery;
     }
-    for opaque in &record.opaque {
-        let Some(identity) = opaque.identity() else {
-            return RecordState::Recovery;
-        };
-        if !matches!(
-            fsops::verify_retained_opaque_file(
-                &opaque.backup_path(),
-                record.opaque_backup_parents(opaque),
-                identity,
-                record.is_v2(),
-            ),
-            Ok(true)
-        ) {
-            return RecordState::Recovery;
-        }
+    if changed {
+        RecordState::Changed
+    } else {
+        RecordState::Matches
     }
-    RecordState::Matches
 }
 
 pub fn fetch_models(key: &ApiKey) -> Result<Catalog, Issue> {
@@ -374,24 +436,21 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
     {
         return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
     }
-    if let Some(record) = &existing {
-        match record_state(context, &store, record) {
-            RecordState::Matches => {}
-            RecordState::Conflict => {
-                let mut row = Row::new(&context.client, &context.scope, RowState::Conflict);
-                row.error = Some(Issue::new(
-                    ErrorCode::Conflict,
-                    "A file changed after Alloto wrote it; nothing was changed.",
-                ));
-                return row;
-            }
-            RecordState::Recovery => {
-                let mut row = Row::new(&context.client, &context.scope, RowState::RecoveryRequired);
-                row.error = Some(Issue::code(ErrorCode::RecoveryRequired));
-                return row;
-            }
-        }
-    }
+    // A write replaces whatever the last one left, so no state of the client's
+    // own files stops it. A record that no longer proves anything (the folder
+    // was restored from a backup, say) is simply not carried forward.
+    let existing = existing
+        .filter(|record| record.is_applied() && store.validate_record(context, record).is_ok())
+        .map(|record| {
+            let mut record = without_lost_credential(&record);
+            record.opaque = record
+                .opaque
+                .iter()
+                .filter(|item| kept_aside(&record, item).unwrap_or(false))
+                .cloned()
+                .collect();
+            record
+        });
 
     let wire = Wire {
         key,
@@ -434,6 +493,62 @@ fn configured_row(context: &TargetContext, action: Option<NextAction>, can_undo:
         row = row.with_action(action);
     }
     row
+}
+
+/// What an undo after this write puts back for one file.
+enum Baseline {
+    /// The file is as Alloto left it: keep the original recorded back then.
+    Carried,
+    /// The file is new to Alloto, or it changed since. This is what it holds
+    /// without Alloto's settings.
+    Fresh(Vec<u8>),
+    Absent,
+}
+
+fn baseline_for(existing: Option<&FileRecord>, input: Option<&[u8]>) -> Result<Baseline, Issue> {
+    let Some(input) = input else {
+        return Ok(Baseline::Absent);
+    };
+    let Some(file) = existing else {
+        return Ok(Baseline::Fresh(input.to_vec()));
+    };
+    let original = match recorded_baseline(file) {
+        Ok(_) if file.after() == Some(fsops::hash_bytes(input)) => return Ok(Baseline::Carried),
+        Ok(original) => original,
+        // The original cannot be proven any more; take Alloto's settings out.
+        Err(_) => None,
+    };
+    adapters::restore_managed(
+        file.managed_format,
+        input,
+        original.as_deref(),
+        &file.managed,
+    )
+    .map(Baseline::Fresh)
+    .map_err(|issue| at_file(issue, file))
+}
+
+/// The proven bytes a file had before Alloto, or `None` when it did not exist.
+fn recorded_baseline(file: &FileRecord) -> Result<Option<Vec<u8>>, Issue> {
+    let Some(backup) = file.backup_path() else {
+        return Ok(None);
+    };
+    match fsops::read_verified_bytes(&backup)? {
+        Some((original, identity, hash))
+            if Some(hash) == file.before() && Some(identity) == file.backup_identity_value() =>
+        {
+            Ok(Some(original))
+        }
+        _ => Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone())),
+    }
+}
+
+fn at_file(issue: Issue, file: &FileRecord) -> Issue {
+    if issue.path.is_none() {
+        issue.at_path(file.path.clone())
+    } else {
+        issue
+    }
 }
 
 fn execute_plan_locked(
@@ -579,16 +694,6 @@ fn execute_plan_locked(
                 rollback_identity = None;
             }
         } else {
-            if let Some(file) = existing_file
-                && let Some(after) = file.after()
-                && write.input.as_deref().map(fsops::hash_bytes) != Some(after)
-            {
-                return Err(Issue::new(
-                    ErrorCode::Conflict,
-                    "A file changed after Alloto wrote it; nothing was changed.",
-                )
-                .at_path(write.path.display().to_string()));
-            }
             if let Some(expected) = write.expected_identity
                 && !fsops::object_identity_matches(&write.path, expected)?
             {
@@ -605,24 +710,32 @@ fn execute_plan_locked(
                 )
                 .at_path(write.path.display().to_string()));
             }
-            if let Some(file) = existing_file {
-                baseline_existed = file.existed;
-                baseline_backup = file.backup.clone();
-                baseline_hash = file.before_hash.clone();
-                baseline_identity = file
-                    .backup_identity_value()
-                    .map(|identity| identity.to_json());
-            } else if let Some(input) = &write.input {
-                let backup = store.write_baseline(&context.key(), &mutation_id, index, input)?;
-                baseline_existed = true;
-                baseline_backup = Some(backup.display().to_string());
-                baseline_hash = Some(fsops::hash_bytes(input).hex());
-                baseline_identity = Some(fsops::object_identity(&backup)?.to_json());
-            } else {
-                baseline_existed = false;
-                baseline_backup = None;
-                baseline_hash = None;
-                baseline_identity = None;
+            match (
+                baseline_for(existing_file, write.input.as_deref())?,
+                existing_file,
+            ) {
+                (Baseline::Carried, Some(file)) => {
+                    baseline_existed = file.existed;
+                    baseline_backup = file.backup.clone();
+                    baseline_hash = file.before_hash.clone();
+                    baseline_identity = file
+                        .backup_identity_value()
+                        .map(|identity| identity.to_json());
+                }
+                (Baseline::Fresh(bytes), _) => {
+                    let backup =
+                        store.write_baseline(&context.key(), &mutation_id, index, &bytes)?;
+                    baseline_existed = true;
+                    baseline_backup = Some(backup.display().to_string());
+                    baseline_hash = Some(fsops::hash_bytes(&bytes).hex());
+                    baseline_identity = Some(fsops::object_identity(&backup)?.to_json());
+                }
+                (Baseline::Carried | Baseline::Absent, _) => {
+                    baseline_existed = false;
+                    baseline_backup = None;
+                    baseline_hash = None;
+                    baseline_identity = None;
+                }
             }
             if let Some(input) = &write.input {
                 let backup = store.write_rollback(&context.key(), &mutation_id, index, input)?;
@@ -1602,6 +1715,7 @@ fn undo_record_inner(
     if !record.is_applied() {
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     }
+    let record = &without_lost_credential(record);
     let conflict_row = |issue: Option<Issue>| {
         let issue = issue.unwrap_or_else(|| {
             Issue::new(
@@ -1626,15 +1740,7 @@ fn undo_record_inner(
         })
     };
     for opaque in &record.opaque {
-        let Some(identity) = opaque.identity() else {
-            return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
-        };
-        if !fsops::verify_retained_opaque_file(
-            &opaque.backup_path(),
-            record.opaque_backup_parents(opaque),
-            identity,
-            record.is_v2(),
-        )? {
+        if !kept_aside(record, opaque)? {
             return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
         }
     }
@@ -1662,35 +1768,19 @@ fn undo_record_inner(
             if !fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity)? {
                 return Ok(conflict_row(changed_file(file)));
             }
-            plans.push(UndoFilePlan::Credential(identity));
+            plans.push((file, UndoFilePlan::Credential(identity)));
             continue;
         }
         let Some(captured) = fsops::read_optional_captured(&file.path())? else {
+            if policy == UndoPolicy::AllowMerge {
+                // The user already removed the file; there is nothing of
+                // Alloto's left in it to take out.
+                continue;
+            }
             return Ok(conflict_row(changed_file(file)));
         };
         let current_hash = fsops::hash_bytes(&captured.bytes);
-        if Some(current_hash) == file.after()
-            && Some(captured.identity) != file.stage_identity_value()
-        {
-            return Ok(conflict_row(Some(
-                Issue::new(
-                    ErrorCode::Conflict,
-                    "The file bytes match but its identity changed; nothing was changed.",
-                )
-                .at_path(file.path.clone()),
-            )));
-        }
-        let baseline = if let Some(backup) = file.backup_path() {
-            let Some((original, identity, hash)) = fsops::read_verified_bytes(&backup)? else {
-                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
-            };
-            if Some(hash) != file.before() || Some(identity) != file.backup_identity_value() {
-                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
-            }
-            Some(original)
-        } else {
-            None
-        };
+        let baseline = recorded_baseline(file)?;
         let restore = match decide_restore(
             file.after(),
             file.before(),
@@ -1713,22 +1803,21 @@ fn undo_record_inner(
                 return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
             }
             Err(issue) => {
-                let issue = if issue.path.is_none() {
-                    issue.at_path(file.path.clone())
-                } else {
-                    issue
-                };
+                let issue = at_file(issue, file);
                 if issue.code == ErrorCode::Conflict {
                     return Ok(conflict_row(Some(issue)));
                 }
                 return Err(issue);
             }
         };
-        plans.push(UndoFilePlan::Config {
-            captured,
-            current_hash,
-            restore,
-        });
+        plans.push((
+            file,
+            UndoFilePlan::Config {
+                captured,
+                current_hash,
+                restore,
+            },
+        ));
     }
 
     let mutation_id = new_mutation_id();
@@ -1742,9 +1831,9 @@ fn undo_record_inner(
         None => Vec::new(),
     };
     let mut files = Vec::new();
-    let mut restores = Vec::with_capacity(record.files.len());
-    let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(record.files.len());
-    for (file, plan) in record.files.iter().zip(plans) {
+    let mut restores = Vec::with_capacity(plans.len());
+    let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(plans.len());
+    for (file, plan) in plans {
         if let UndoFilePlan::Credential(identity) = plan {
             files.push(FileRecord {
                 path: file.path.clone(),
@@ -2502,31 +2591,209 @@ mod tests {
 
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
-    fn undo_stops_without_writing_when_a_managed_setting_changed() {
+    fn undo_keeps_an_address_someone_else_set() {
         let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
-        let state = temp.path().join("state");
-        std::fs::create_dir_all(home.join(".claude")).unwrap();
-        write_private_fixture(&home.join(".claude/settings.json"), b"{}\n");
-        let context = test_context("claude-code", &home, &state, Platform::MacOs);
-        let key = ApiKey::parse("sk-test").unwrap();
-        let plan = configure_plan(&context, &key);
-        let record = execute_plan(&context, plan).unwrap();
-
         let path = home.join(".claude/settings.json");
-        let text = std::fs::read_to_string(&path).unwrap();
-        let mut doc = crate::setup::jsonc::Doc::parse(&text).unwrap();
-        doc.set(
-            &["env", "ANTHROPIC_BASE_URL"],
-            &json!("https://elsewhere.example"),
-        )
-        .unwrap();
-        std::fs::write(&path, doc.source()).unwrap();
-        let before = std::fs::read(&path).unwrap();
+        write_private_fixture(&path, b"{}\n");
+        let context = test_context(
+            "claude-code",
+            &home,
+            &temp.path().join("state"),
+            Platform::MacOs,
+        );
+        write_client(&context, "sk-test");
+        edit(&path, Endpoint::PRODUCTION, "https://elsewhere.example");
 
-        let undo = undo_one_with_context(&record, &context);
-        assert!(matches!(undo.state, RowState::Conflict), "{undo:?}");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        undo_client(&context);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("https://elsewhere.example"), "{text}");
+        assert!(!text.contains("sk-test"), "{text}");
+    }
+
+    /// The real write route, which must end with the client connected.
+    fn write_client(context: &TargetContext, key: &str) -> Record {
+        let key = ApiKey::parse(key).unwrap();
+        let row = configure_one_at(&key, &catalog(&key), context);
+        assert!(matches!(row.state, RowState::Configured), "{row:?}");
+        assert!(client_file_in(context).unwrap().points_at_alloto);
+        Store::for_context(context)
+            .load_record(&context.key())
+            .unwrap()
+            .expect("active record")
+    }
+
+    /// The real undo route, which must end with no active record.
+    fn undo_client(context: &TargetContext) {
+        let target = Target::new(context.client.clone(), context.scope.clone());
+        let report = undo_internal_at(
+            Selection::Targets(vec![target]),
+            context.state_root.clone(),
+            &|_| Ok(context.clone()),
+        );
+        let row = &report.results[0];
+        assert!(matches!(row.state, RowState::NotConfigured), "{row:?}");
+        assert!(row.error.is_none(), "{row:?}");
+        let store = Store::for_context(context);
+        assert!(store.load_record(&context.key()).unwrap().is_none());
+        assert!(!client_file_in(context).unwrap().points_at_alloto);
+    }
+
+    /// Save a file the way clients do: a new file moved over the old one.
+    fn edit(path: &Path, from: &str, to: &str) {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains(from), "{text}");
+        let next = path.with_extension("next");
+        write_private_fixture(&next, text.replace(from, to).as_bytes());
+        std::fs::rename(next, path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn a_client_may_save_its_own_file_between_writes() {
+        let temp = isolated_mutation_test_tempdir();
+        let home = temp.path().join("home");
+        let config = home.join(".codex/config.toml");
+        write_private_fixture(&config, b"model = \"gpt-5\"\n");
+        let context = test_context("codex", &home, &temp.path().join("state"), Platform::MacOs);
+        write_client(&context, "sk-first");
+
+        // Codex saves the model picked in its menu and the folders it trusts.
+        edit(&config, "alloto-model-a", "alloto-model-b");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let trusted = "\n[projects.\"/work\"]\ntrust_level = \"trusted\"\n";
+        write_private_fixture(&config, format!("{text}{trusted}").as_bytes());
+        assert!(client_file_in(&context).unwrap().points_at_alloto);
+        let store = Store::for_context(&context);
+        let row = status_row(&context, &store);
+        assert!(matches!(row.state, RowState::Configured), "{row:?}");
+        assert!(row.can_undo);
+
+        write_client(&context, "sk-second");
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            text.contains("alloto-model-a") && text.contains("/work"),
+            "{text}"
+        );
+
+        undo_client(&context);
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            text.contains("model = \"gpt-5\"") && text.contains("/work"),
+            "{text}"
+        );
+        assert!(!text.contains("openai_base_url"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn a_newer_official_sign_in_is_kept() {
+        let temp = isolated_mutation_test_tempdir();
+        let home = temp.path().join("home");
+        let auth = home.join(".codex/auth.json");
+        write_private_fixture(&auth, b"first sign-in");
+        let context = test_context("codex", &home, &temp.path().join("state"), Platform::MacOs);
+        let record = write_client(&context, "sk-test");
+
+        // The user signs in again: Codex replaces Alloto's file.
+        std::fs::remove_file(&auth).unwrap();
+        write_private_fixture(&auth, b"second sign-in");
+        assert!(!client_file_in(&context).unwrap().points_at_alloto);
+        undo_client(&context);
+        assert_eq!(std::fs::read(&auth).unwrap(), b"second sign-in");
+        assert_eq!(
+            std::fs::read(record.opaque[0].backup_path()).unwrap(),
+            b"first sign-in"
+        );
+
+        // The same after another write: that write keeps the newer one aside.
+        write_client(&context, "sk-test");
+        std::fs::remove_file(&auth).unwrap();
+        write_private_fixture(&auth, b"third sign-in");
+        write_client(&context, "sk-test");
+        undo_client(&context);
+        assert_eq!(std::fs::read(&auth).unwrap(), b"third sign-in");
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn undo_after_signing_out_brings_the_official_sign_in_back() {
+        let temp = isolated_mutation_test_tempdir();
+        let home = temp.path().join("home");
+        let auth = home.join(".codex/auth.json");
+        write_private_fixture(&auth, b"official");
+        let context = test_context("codex", &home, &temp.path().join("state"), Platform::MacOs);
+        write_client(&context, "sk-test");
+        std::fs::remove_file(&auth).unwrap();
+        write_client(&context, "sk-test");
+        std::fs::remove_file(&auth).unwrap();
+        std::fs::remove_file(home.join(".codex/config.toml")).unwrap();
+        undo_client(&context);
+        assert_eq!(std::fs::read(&auth).unwrap(), b"official");
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn a_removed_client_folder_does_not_block_a_write_or_an_undo() {
+        for client in ["claude-code", "codex"] {
+            let temp = isolated_mutation_test_tempdir();
+            let home = temp.path().join("home");
+            let context = test_context(client, &home, &temp.path().join("state"), Platform::MacOs);
+            let folder = adapters::config_path(&context)
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            write_private_fixture(&folder.join("history"), b"");
+            write_client(&context, "sk-test");
+            std::fs::remove_dir_all(&folder).unwrap();
+            write_private_fixture(&folder.join("history"), b"");
+            write_client(&context, "sk-test");
+            std::fs::remove_dir_all(&folder).unwrap();
+            write_private_fixture(&folder.join("history"), b"");
+            undo_client(&context);
+        }
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn undo_and_a_new_write_survive_new_disk_numbers_after_a_restart() {
+        fn renumber(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (name, value) in map {
+                        match value.as_u64().filter(|_| name == "device") {
+                            Some(device) => *value = (device + 1000).into(),
+                            None => renumber(value),
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(renumber),
+                _ => {}
+            }
+        }
+        let temp = isolated_mutation_test_tempdir();
+        let home = temp.path().join("home");
+        let auth = home.join(".codex/auth.json");
+        write_private_fixture(&auth, b"official");
+        let context = test_context("codex", &home, &temp.path().join("state"), Platform::MacOs);
+        let record = Store::for_context(&context).record_path(&context.key());
+        let restart = || {
+            let mut saved = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            renumber(&mut saved);
+            write_private_fixture(&record, saved.to_string().as_bytes());
+        };
+        write_client(&context, "sk-test");
+        restart();
+        let store = Store::for_context(&context);
+        let row = status_row(&context, &store);
+        assert!(matches!(row.state, RowState::Configured), "{row:?}");
+        let saved = store.load_record(&context.key()).unwrap().unwrap();
+        assert!(store.verify_eligible_baseline(&saved).unwrap());
+        write_client(&context, "sk-test");
+        restart();
+        undo_client(&context);
+        assert_eq!(std::fs::read(&auth).unwrap(), b"official");
     }
 
     #[test]
@@ -3124,9 +3391,9 @@ mod tests {
             other => panic!("expected merged bytes, got {other:?}"),
         }
 
-        // A changed managed field stops the target.
+        // Another value in Alloto's place belongs to whoever set it.
         let changed = b"{\"env\":{\"K\":\"other\"}}\n";
-        let error = decide_restore(
+        let restored = decide_restore(
             Some(applied),
             Some(before),
             fsops::hash_bytes(changed),
@@ -3135,8 +3402,8 @@ mod tests {
             ManagedFormat::Jsonc,
             &fields,
         )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Conflict);
+        .unwrap();
+        assert_eq!(restored, Restore::Merged(changed.to_vec()));
     }
 
     #[test]
