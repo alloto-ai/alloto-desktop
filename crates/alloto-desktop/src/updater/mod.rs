@@ -82,18 +82,20 @@ use std::{
 
 #[cfg(any(target_os = "macos", feature = "update-test"))]
 use alloto_updater::Os;
+#[cfg(target_os = "macos")]
+use alloto_updater::StagedInstall;
 #[cfg(any(test, target_os = "macos", feature = "update-test"))]
 use alloto_updater::{Arch, MACOS_MINIMUM};
 use alloto_updater::{
     ArtifactDownload, ArtifactProgress, ArtifactProgressObserver, CatalogState, CatalogStateLock,
     CatalogStateStore, CheckError, CheckStatus, DownloadError, HttpTransport, ReleaseSources,
-    StageOutcome, StagedInstall, StateError, Target, TransportConfig, TrialError, UpdateKey,
-    UpdatePlan, VerifiedUpdate, check_update_persisted_with_acceptance,
-    fetch_verified_artifact_with_progress,
+    StageOutcome, StateError, Target, TransportConfig, TrialError, UpdateKey, UpdatePlan,
+    VerifiedUpdate, check_update_persisted_with_acceptance, fetch_verified_artifact_with_progress,
 };
 
 #[cfg(target_os = "macos")]
 mod inplace;
+#[cfg(target_os = "macos")]
 mod mac_candidate_preflight;
 
 #[cfg(target_os = "macos")]
@@ -105,12 +107,37 @@ pub fn accept_inplace_child_handoff() -> bool {
     inplace::accept_child_handoff().is_ok()
 }
 
+/// Opaque handle for an eligible swapped transaction that an ordinary new
+/// startup may finish only after its first ordinary window readiness.
+#[cfg(target_os = "macos")]
+pub struct InplaceStartupRecovery(inplace::StartupRecovery);
+
+#[cfg(target_os = "macos")]
+impl InplaceStartupRecovery {
+    /// Write the durable terminal record for this exact startup PID/start.
+    /// Returns false (and leaves the journal and both bundles untouched) on
+    /// any verification or flush failure.
+    pub fn finish(self) -> bool {
+        self.0.finish().is_ok()
+    }
+}
+
+/// Prepare ordinary startup recovery before any window or update trigger.
+/// Returns `(armed, state_seen)`: `state_seen` is true when an activation
+/// directory already exists (including active-helper or unverifiable state),
+/// so the fixture zero-argument launch does not auto-trigger a second trial.
+#[cfg(target_os = "macos")]
+pub fn prepare_inplace_startup_recovery() -> (Option<InplaceStartupRecovery>, bool) {
+    let (recovery, state_seen) = inplace::prepare_startup_recovery();
+    (recovery.map(InplaceStartupRecovery), state_seen)
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn helper_main() -> i32 {
     2
 }
 
-#[cfg(not(feature = "inplace-update-test"))]
+#[cfg(all(target_os = "macos", not(feature = "inplace-update-test")))]
 use mac_candidate_preflight::ApplePlatformVerifier;
 #[cfg(target_os = "macos")]
 use mac_candidate_preflight::{Architecture, OfferedRelease, Platform};
@@ -161,6 +188,7 @@ pub struct MacUpdateBackend {
     sources: ReleaseSources,
     target: Target,
     store: CatalogStateStore,
+    #[cfg(target_os = "macos")]
     state_root: PathBuf,
     transport: SharedTransport,
     config: TransportConfig,
@@ -200,6 +228,7 @@ impl MacUpdateBackend {
             sources,
             target,
             store,
+            #[cfg(target_os = "macos")]
             state_root,
             transport,
             config: TransportConfig::default(),
@@ -521,6 +550,10 @@ impl MacUpdateBackend {
         if self.lock_activation().is_some() {
             return Err(Issue::new(ErrorCode::FileBusy));
         }
+        let installed_executable = self
+            .installed_executable
+            .as_deref()
+            .ok_or_else(|| Issue::new(ErrorCode::UnsupportedReplace))?;
         let activation = {
             let guard = self.lock_staged();
             let Some(activation) = guard.as_ref() else {
@@ -531,10 +564,6 @@ impl MacUpdateBackend {
             }
             activation.clone()
         };
-        let installed_executable = self
-            .installed_executable
-            .as_deref()
-            .ok_or_else(|| Issue::new(ErrorCode::UnsupportedReplace))?;
         let installed_app = installed_app_from_executable(installed_executable)
             .ok_or_else(|| Issue::new(ErrorCode::UnsafePath))?;
         let offered = OfferedRelease {
@@ -1097,6 +1126,7 @@ pub mod hosted {
         Ready,
         NoReady,
         Tampered,
+        StartupRecovery,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1141,6 +1171,7 @@ pub mod hosted {
             "ready" => Some(FixtureCase::Ready),
             "no-ready" => Some(FixtureCase::NoReady),
             "tampered" => Some(FixtureCase::Tampered),
+            "startup-recovery" => Some(FixtureCase::StartupRecovery),
             _ => None,
         }
     }
@@ -1202,6 +1233,7 @@ pub mod hosted {
 
     /// Create the fixture subtree atomically owner-only and verify it was not
     /// adopted from a preexisting unsafe entry.
+    #[cfg(any(test, not(feature = "inplace-update-test")))]
     fn create_scratch_child(parent: &Path) -> Option<PathBuf> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

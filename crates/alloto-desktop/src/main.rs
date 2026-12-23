@@ -312,6 +312,7 @@ fn open_ordinary_window(
     cx: &mut App,
     ready: Option<UpdateReady>,
     manual_session: Option<UiSession>,
+    startup_recovery: Option<StartupRecovery>,
 ) {
     let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
     let window_options = WindowOptions {
@@ -327,6 +328,9 @@ fn open_ordinary_window(
         if let Some(ready) = ready {
             arm_update_ready(window, ready);
         }
+        if let Some(recovery) = startup_recovery {
+            arm_startup_recovery(window, recovery);
+        }
         cx.new(move |_| match manual_session {
             Some(session) => AllotoApp::new(session),
             None => ordinary_app(),
@@ -334,6 +338,29 @@ fn open_ordinary_window(
     })
     .detach_and_log_err(cx);
 }
+
+/// The verified swapped transaction an ordinary new startup may finish only
+/// after this ordinary window's first-frame readiness point.
+#[cfg(target_os = "macos")]
+type StartupRecovery = alloto_desktop::updater::InplaceStartupRecovery;
+#[cfg(not(target_os = "macos"))]
+struct StartupRecovery;
+
+/// Mirror the helper child's two-frame readiness point: the first callback
+/// registers the second; the second runs after the first frame's synchronous
+/// draw and present returned. A journal or flush failure never blocks or
+/// closes the ordinary window.
+#[cfg(target_os = "macos")]
+fn arm_startup_recovery(window: &Window, recovery: StartupRecovery) {
+    window.on_next_frame(move |window, _cx| {
+        window.on_next_frame(move |_window, _cx| {
+            let _ = recovery.finish();
+        });
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn arm_startup_recovery(_: &Window, _: StartupRecovery) {}
 
 /// The private inherited first-window channel from the update helper. The
 /// helper only accepts a READY line naming its exact transaction and exact
@@ -469,6 +496,16 @@ fn main() {
         eprintln!("ALLOTO_INPLACE_ERROR reason=child-handoff");
         std::process::exit(2);
     }
+    #[cfg(target_os = "macos")]
+    let (startup_recovery, recovery_state_seen) = if arguments.is_empty() {
+        alloto_desktop::updater::prepare_inplace_startup_recovery()
+    } else {
+        (None, false)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (startup_recovery, recovery_state_seen): (Option<StartupRecovery>, bool) = (None, false);
+    #[cfg(not(all(target_os = "macos", feature = "inplace-update-test")))]
+    let _ = recovery_state_seen;
     #[cfg(all(target_os = "macos", feature = "inplace-update-test"))]
     {
         // The installed-app proof trigger is the ordinary zero-argument launch
@@ -490,7 +527,8 @@ fn main() {
         let case_trigger = arguments.is_empty()
             && std::env::var_os("ALLOTO_UPDATE_TEST_CASE").is_some()
             && std::env::var_os("ALLOTO_UPDATE_READY_FD").is_none()
-            && std::env::var_os("ALLOTO_UPDATE_FAILED").is_none();
+            && std::env::var_os("ALLOTO_UPDATE_FAILED").is_none()
+            && !recovery_state_seen;
         if case_trigger && alloto_desktop::updater::run_update_trial_from_env() == 0 {
             return;
         }
@@ -586,7 +624,7 @@ fn main() {
             if probe_mode {
                 open_probe_window(cx, ready_file);
             } else {
-                open_ordinary_window(cx, update_ready, manual_session);
+                open_ordinary_window(cx, update_ready, manual_session, startup_recovery);
             }
             cx.activate(true);
         });

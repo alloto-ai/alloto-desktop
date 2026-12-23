@@ -14,7 +14,8 @@ answers only ``/desktop/latest.json`` and the exact app-archive path named by
 the signed catalog. The harness never follows a redirect, never proxies, and
 records only method, path, and time. For the ``tampered`` case it flips exactly
 one byte of the served archive so the product must refuse the body before any
-install or handoff.
+install or handoff. The ``startup-recovery`` case serves the exact untampered
+catalog and archive, like ``ready`` and ``no-ready``.
 
 A request or a HEAD is never counted as delivered. Only a GET whose complete
 response body was written and flushed without a client disconnect is recorded

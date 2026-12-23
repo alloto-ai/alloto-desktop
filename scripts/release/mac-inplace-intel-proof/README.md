@@ -28,7 +28,7 @@ The installed **app**, not the harness, performs the update. The harness only:
 3. copies the verified old app into an isolated `Applications/Alloto.app`
    before any trigger and proves that old baseline once in the fixture build's
    explicitly inert no-case baseline mode under an allowlisted private
-   environment (never an ordinary build/session fallback); all three case
+   environment (never an ordinary build/session fallback); all four case
    baselines are prepared before the first trigger, so no copy happens after
    the proof starts, and the build-tree app is never launched,
 4. serves one literal `127.0.0.1` catalog plus the exact app archive,
@@ -73,11 +73,13 @@ The recognized source contract is:
   only under `#[cfg(not(feature = "update-test"))]`), and requires the
   positively marked native Intel fixture route plus the canonical owner-only
   case-root executable,
-* `updater/inplace.rs` preserves `RUNNER_TEMP`, all three case variables and
-  `ALLOTO_UPDATE_TEST_TXN` in `UPDATE_TEST_ENV` for **both** the helper and the
-  product relaunch/restored-old children, so every product launch stays in the
-  fixture route; it defines the durable record schema/path below, the 30 s
-  readiness timeout, and the sanitized `ALLOTO_INPLACE_*` marks.
+* `updater/inplace.rs` preserves `RUNNER_TEMP`, all three case variables,
+  `ALLOTO_UPDATE_TEST_TXN` and the nondefault fixture-only
+  `ALLOTO_UPDATE_TEST_RENDEZVOUS` in `UPDATE_TEST_ENV` for **both** the helper
+  and the product relaunch/restored-old children, so every product launch stays
+  in the fixture route; it defines the durable record schema/path below, the
+  30 s readiness timeout, the sanitized `ALLOTO_INPLACE_*` marks, the checked
+  file/directory flush contract, and the startup recovery path.
 
 The old and new **app** binaries must carry the feature-only `ALLOTO_UPDATE_TEST_*`
 marks (including the typed artifact-integrity event) and window-readiness marks.
@@ -220,10 +222,20 @@ product's `pid-nanos` transaction directory (a copied `alloto-update-helper`
 must exist in that directory and hash to the record's `helper_sha256`).
 
 Record fields (exact set, unknown/missing fields fail closed): `schema`,
-`txn`, `phase`, `version`, `installed_app`, `candidate_app`, `payload_sha256`,
-`payload_size`, `helper_sha256`, `helper_pid`, `helper_start_sec`, `helper_start_usec`,
+`txn`, `phase`, `version`, `architecture`, `bundle_token`, `installed_app`,
+`candidate_app`, `payload_sha256`, `payload_size`, `helper_sha256`,
+`helper_pid`, `helper_start_sec`, `helper_start_usec`,
 `old_pid`, `old_start_sec`, `old_start_usec`,
 `child_pid`, `child_start_sec`, `child_start_usec`, `failure`.
+
+`architecture` is the exact offered native architecture. `bundle_token` is the
+existing pre-swap `PinnedSwap` identity evidence recorded before the exchange:
+`parent_vnode:candidate_vnode:old_bundle_vnode:old_executable_vnode:old_sha256:
+new_bundle_vnode:new_executable_vnode:new_sha256` (lowercase hex fields, 14
+colon-separated parts). The observer binds its old/new digests to the build
+manifest and, in the startup-recovery case, binds the pinned parent/candidate
+vnodes and both bundle/executable vnode+digest identities to the externally
+observed slots.
 
 Observed phases: `prepared`, `armed`, `swapping`, `swapped`, `spawned`,
 `child-stopped`, `rolling-back`, `rolled-back`, `committed`,
@@ -233,10 +245,47 @@ Observed phases: `prepared`, `armed`, `swapping`, `swapped`, `spawned`,
 PID/start; `version`, `installed_app`, `candidate_app`, `payload_sha256`, and
 `payload_size` must match the offered transaction exactly.
 The copied helper digest must also match the gated installed old helper. For
-both positive cases the observer checks the unchanged exact helper PID/start
-after reading the terminal phase and corresponding helper mark. The helper
-must already have exited before app-only teardown starts. Signals used during
-failure cleanup cannot contribute evidence to a passing verdict.
+both positive helper cases the observer checks the unchanged exact helper
+PID/start after reading the terminal phase and corresponding helper mark. The
+helper must already have exited before app-only teardown starts. Signals used
+during failure cleanup cannot contribute evidence to a passing verdict.
+
+### Durability and startup recovery contract
+
+* `updater/inplace.rs` uses checked flushes: regular files use Darwin
+  `fcntl(F_FULLFSYNC)` with an `fsync` fallback only on `ENOTSUP`; real sync
+  failures are returned. Directories use checked `fsync` on the pinned
+  directory descriptor. Extracted files are flushed after their final mode and
+  directories bottom-up; the transaction-directory and candidate-root parent
+  entries are persisted before the exchange; both pinned parent directories
+  are flushed after the swap and after any reversal.
+* Before the swap the record persists `architecture` and the pre-swap
+  `PinnedSwap` `bundle_token`. A flush error before the exchange stops without
+  swapping. After the exchange, a post-swap flush or record failure leaves both
+  bundles and the evidence in place, records `recovery-required`, and never
+  claims durable success.
+* An ordinary new startup (no helper handoff descriptors) opens the existing
+  per-install OFD lock independently, without creating or mutating anything.
+  Only under that exclusive lock and with a unique eligible transaction
+  (`swapping` only when the observed slots positively match the recorded
+  swapped pinned identities, `swapped`, or `spawned` with no failure/rollback
+  intent) does it verify the exact derived paths, both pinned identities,
+  loaded Mach-O vnode/architecture/version, and reuse the reviewed
+  prepared-candidate trust checks. Active helpers (busy lock), stale versions,
+  corrupt/multiple/unverifiable state, and nonterminal rollback/recovery phases
+  produce no mutation.
+* The startup may finish only at the first ordinary window readiness point
+  (the same second-frame callback used for READY). It rechecks the journal and
+  pinned identities, flushes both pinned parent directories, then writes the
+  durable terminal `committed` record for the same transaction naming its own
+  PID/start as `child_pid/child_start_sec/child_start_usec`. It never exchanges,
+  guesses or signals PIDs, promotes stale state, or removes either bundle or
+  the journal. Journal/flush failures never block the ordinary window.
+* Helper-supervised children remain the only post-spawn record writers: they
+  never run startup recovery, keep the two-frame READY behavior, and on a
+  broken handoff close only this process's inherited OFD lock reference (never
+  explicitly unlock the shared OFD) while reserving the inherited control
+  descriptor so a later open cannot reuse it.
 
 Sanitized markers parsed from the trigger log (the product currently emits
 these exact strings; there is no `ALLOTO_INPLACE_ARMED` printed mark — `armed`
@@ -332,6 +381,44 @@ Complete success requires all of:
   handoff ever appears; the state holds stable for 1 s after the integrity
   rejection marker and complete GETs are observed.
 
+### `startup-recovery`
+
+Complete success requires all of:
+
+* the old app trigger performs the real verified check, download, restart and
+  helper swap. Only for this fourth case, the trigger environment carries the
+  nondefault fixture-only `ALLOTO_UPDATE_TEST_RENDEZVOUS` private directory.
+  The helper pauses at a bounded (30 s) rendezvous only after the verified
+  actual `RENAME_SWAP` and the durable `swapped` record, before any child
+  spawn, writes its private `swapped` marker naming the transaction, and polls
+  for a `SIGKILL` command,
+* while the rendezvous holds, the observer externally corroborates the pinned
+  slots and exact owned helper: the durable record is the single transaction
+  in phase `swapped` with no failure/child; the installed parent and candidate
+  root vnodes equal the recorded token; the installed slot is the exact new
+  bundle token and the candidate slot is the exact old bundle token; the
+  helper PID/start equals the record identity, is owned by the current user,
+  maps the copied `txn/alloto-update-helper` vnode with the recorded digest,
+  and is the only live fixture process,
+* the observer writes the private `SIGKILL` command; the helper must SIGKILL
+  itself within the bounded window, leaving the durable `swapped` record and
+  both pinned bundles unchanged,
+* the observer then launches the installed new app with zero arguments on the
+  standard path: no handoff descriptors and no rendezvous variable. The launch
+  must not auto-trigger any trial/check/download (no new HTTP request and no
+  fixture trigger/refusal/readiness/error mark in its log),
+* success requires the verified installed image bound to the hashed new
+  executable, the exact launched PID's owned window, and the same
+  transaction's startup-written durable terminal record: phase `committed`,
+  failure `null`, unchanged helper/old identities, architecture and
+  `bundle_token`, and `child_pid/start` equal to the exact launched startup
+  PID/start. Both pinned bundles and the transaction journal (state record and
+  copied helper) must remain; the helper stays dead. The state holds stable
+  for 1 s.
+
+This fourth case uses no disk-full or power-loss injection; the only fault is
+the fixture-only helper self-SIGKILL at the exact post-swap durable boundary.
+
 ## Trigger and runner
 
 Only a push to the exact same-repository branch
@@ -358,12 +445,14 @@ is printed to the job log and step summary only.
 
 ## Current hosted blocker
 
-The known product ABI is from immutable trial commit `a4b16d6`. It does not
-have the verifier-specific artifact-integrity event or the durable exact helper
-identity required above. Preflight fails closed until those product changes
-land. That snapshot's no-ready child also exits after about 2 s and cannot
-prove `window-timeout`. The updated product path still needs hosted Intel
-runtime evidence; no observer-generated marks or cleanup substitute for it.
+The known product ABI from immutable trial commit `a4b16d6` does not have the
+verifier-specific artifact-integrity event, the durable exact helper identity,
+the recorded pinned-swap/architecture evidence, or the startup recovery path
+required above; preflight fails closed until those product changes are present.
+The no-ready child in that old snapshot also exits after about 2 s and cannot
+prove `window-timeout`. The updated product path and all four cases still need
+hosted Intel runtime evidence; no observer-generated marks or cleanup substitute
+for it.
 
 This branch is not pushed, dispatched, or merged by the authoring session.
 
@@ -378,3 +467,4 @@ This branch is not pushed, dispatched, or merged by the authoring session.
 | `fixture.py` | test signing, independent signature verification, exact loopback server, complete-GET accounting |
 | `observe.py` | inert confined baseline proof, one-launch case trigger, external PID/start/image/window observation, durable record/marker binding, verdict and summary |
 | `ed25519_verify.swift` | independent CryptoKit Ed25519 verifier for the exact bytes |
+| `tests/test_fixture_contract.py` | offline contract tests for the four-case registration, pinned-swap token evidence, and startup-recovery marker cleanliness |

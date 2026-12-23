@@ -48,6 +48,14 @@
 #     `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download reason=artifact-integrity` event, no
 #     activation record or handoff, unchanged bundle inode/digest, and the exact
 #     same old PID/start alive and windowed.
+#   * `startup-recovery`: the helper pauses at the bounded fixture-only
+#     rendezvous after the verified real swap and durable `swapped` record,
+#     before child spawn; the observer externally corroborates both pinned
+#     slots and the exact owned helper, commands that helper to SIGKILL itself,
+#     then launches the installed new app with zero arguments on the standard
+#     path (no handoff, no auto-trigger). Success requires the verified image,
+#     the exact PID-owned window, and the same transaction's startup-written
+#     durable committed record with both pinned bundles and the journal intact.
 #
 # What this workflow does not do: no copy, swap, restore, rollback, or readiness
 # action by the harness after the trigger; no Developer ID signing,
@@ -145,6 +153,8 @@ jobs:
             fail "an ambient ALLOTO_UPDATE_TEST_PORT would escape the proof fixture"
           [ -z "${ALLOTO_UPDATE_TEST_CASE:-}" ] ||
             fail "an ambient ALLOTO_UPDATE_TEST_CASE would pre-empt the chosen case"
+          [ -z "${ALLOTO_UPDATE_TEST_RENDEZVOUS:-}" ] ||
+            fail "an ambient ALLOTO_UPDATE_TEST_RENDEZVOUS would pre-empt the fixture rendezvous"
           existing_root="$(/usr/bin/find "$RUNNER_TEMP" -maxdepth 1 -name 'alloto-inplace-proof*' -print 2>/dev/null)"
           [ -z "$existing_root" ] ||
             fail "a prior proof root already exists: $existing_root"
@@ -266,7 +276,7 @@ jobs:
             --signer "$signer" \
             --verifier "$GITHUB_WORKSPACE/scripts/release/mac-inplace-intel-proof/ed25519_verify.swift"
 
-      - name: Prepare all three synthetic baselines before any trigger
+      - name: Prepare all four synthetic baselines before any trigger
         id: baselines
         shell: bash
         run: |
@@ -274,7 +284,7 @@ jobs:
           umask 077
           mkdir -p "$ALLOTO_INPLACE_ROOT/cases"
           chmod 700 "$ALLOTO_INPLACE_ROOT/cases"
-          for case in ready no-ready tampered; do
+          for case in ready no-ready tampered startup-recovery; do
             root="$ALLOTO_INPLACE_ROOT/cases/$case"
             mkdir -m 700 "$root"
             chmod 700 "$root"
@@ -286,14 +296,14 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Run ready, no-ready, and tampered cases with the app performing the update
+      - name: Run ready, no-ready, tampered, and startup-recovery cases with the app performing the update
         id: cases
         shell: bash
         run: |
           set -uo pipefail
           umask 077
           overall=0
-          for case in ready no-ready tampered; do
+          for case in ready no-ready tampered startup-recovery; do
             root="$ALLOTO_INPLACE_ROOT/cases/$case"
             if [ ! -f "$root/baseline.json" ]; then
               echo "case=${case} baseline=missing; no trigger"

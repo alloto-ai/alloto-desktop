@@ -24,9 +24,12 @@ Proposed interface (the product owner confirms the exact names):
   the observed durable record,
 * an installed-app action driven only by
   ``ALLOTO_UPDATE_TEST_ROOT``, ``ALLOTO_UPDATE_TEST_PORT`` and
-  ``ALLOTO_UPDATE_TEST_CASE=ready|no-ready|tampered`` that emits the sanitized
-  product markers and the durable
-  ``<case_root>/updater/activation/<txn>/state.json`` record,
+  ``ALLOTO_UPDATE_TEST_CASE=ready|no-ready|tampered|startup-recovery`` that
+  emits the sanitized product markers and the durable
+  ``<case_root>/updater/activation/<txn>/state.json`` record; the fourth case
+  additionally uses the nondefault fixture-only
+  ``ALLOTO_UPDATE_TEST_RENDEZVOUS`` private directory after the durable
+  ``swapped`` record,
 * a packager entry flag, ``--inplace-test`` by default, that compiles that
   feature and still emits the ordinary ``Alloto_<version>_x64.app.tar.gz``
   update payload from the real ``cargo-packager 0.11.8`` run.
@@ -52,6 +55,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from contract import (  # noqa: E402
     CASE_ENV_NAMES,
     DEFAULT_FEATURE,
+    RENDEZVOUS_ENV,
     fixture_source_problems,
 )
 
@@ -62,7 +66,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 # reviewable product change. The harness never accepts an arbitrary key.
 PUBLISHED_TEST_PUBLIC_KEY_SHA256_B64 = "BcpNuPqXR1M0EqTR1QbB7Fw7oH6U1BA/0Pmn3jCP5BM="
 
-CASE_LITERALS = ("no-ready", "tampered")
+CASE_LITERALS = ("no-ready", "tampered", "startup-recovery")
 PACKAGER_VERSION = "cargo-packager 0.11.8"
 REQUIRED_HOST = "alloto-ai/alloto-desktop"
 
@@ -195,7 +199,7 @@ def check_runner(checks: list[tuple[str, bool, str]]) -> None:
     else:
         result(checks, "RUNNER_TEMP scratch parent", False, "RUNNER_TEMP is unset, relative, or missing")
 
-    ambient = [name for name in CASE_ENV_NAMES if name in os.environ]
+    ambient = [name for name in (*CASE_ENV_NAMES, RENDEZVOUS_ENV) if name in os.environ]
     result(
         checks,
         "no ambient case variables",

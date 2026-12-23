@@ -97,6 +97,10 @@ const ARM_TIMEOUT: Duration = Duration::from_secs(15);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_GRACE: Duration = Duration::from_secs(3);
 const STOP_KILL_WAIT: Duration = Duration::from_secs(5);
+#[cfg(feature = "inplace-update-test")]
+const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "inplace-update-test")]
+const RENDEZVOUS_ENV: &str = "ALLOTO_UPDATE_TEST_RENDEZVOUS";
 const ARM_LINE_LIMIT: usize = 8192;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: u64 = 512 * 1024 * 1024;
@@ -132,18 +136,39 @@ pub(crate) enum ActivationError {
 
 impl std::fmt::Display for ActivationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Unsupported(_) => "in-place activation is unsupported for this install",
-            Self::UnsafePath => "an in-place activation path is unsafe",
-            Self::PermissionDenied => "the install location cannot be updated by this user",
-            Self::Locked => "another in-place activation already owns this install",
-            Self::StagedMismatch => "the staged payload does not match the accepted offer",
-            Self::Archive(_) => "the staged payload is not a supported signed app archive",
-            Self::Preflight(_) => "the candidate preflight refused the update",
-            Self::Helper(_) => "the update helper could not be verified",
-            Self::RecoveryRequired => "a prior in-place activation needs manual recovery",
-            Self::Io(_) => "in-place activation I/O failed",
-        })
+        match self {
+            Self::Unsupported(reason) => formatter.write_str(reason),
+            Self::UnsafePath => formatter.write_str("an in-place activation path is unsafe"),
+            Self::PermissionDenied => {
+                formatter.write_str("the install location cannot be updated by this user")
+            }
+            Self::Locked => {
+                formatter.write_str("another in-place activation already owns this install")
+            }
+            Self::StagedMismatch => {
+                formatter.write_str("the staged payload does not match the accepted offer")
+            }
+            Self::Archive(reason) => write!(
+                formatter,
+                "the staged payload is not a supported signed app archive ({reason})"
+            ),
+            Self::Preflight(error) => {
+                write!(
+                    formatter,
+                    "the candidate preflight refused the update: {error}"
+                )
+            }
+            Self::Helper(error) => {
+                write!(
+                    formatter,
+                    "the update helper could not be verified: {error}"
+                )
+            }
+            Self::RecoveryRequired => {
+                formatter.write_str("a prior in-place activation needs manual recovery")
+            }
+            Self::Io(_) => formatter.write_str("in-place activation I/O failed"),
+        }
     }
 }
 
@@ -252,9 +277,27 @@ fn verifier_for_build() -> Box<dyn PlatformVerifier> {
     }
 }
 
+fn architecture_text(architecture: Architecture) -> &'static str {
+    match architecture {
+        Architecture::X86_64 => "x86_64",
+        Architecture::Aarch64 => "aarch64",
+    }
+}
+
+fn parse_architecture(text: &str) -> Result<Architecture, ActivationError> {
+    match text {
+        "x86_64" => Ok(Architecture::X86_64),
+        "aarch64" => Ok(Architecture::Aarch64),
+        _ => Err(ActivationError::UnsafePath),
+    }
+}
+
 fn validate_offer_facts(offered: &OfferedRelease) -> Result<(), ActivationError> {
-    if offered.platform != Platform::Macos {
-        return Err(ActivationError::Unsupported("not a macOS offer"));
+    match offered.platform {
+        Platform::Macos => {}
+        Platform::Windows => {
+            return Err(ActivationError::Unsupported("not a macOS offer"));
+        }
     }
     if offered.version.is_empty()
         || offered.version.len() > 64
@@ -309,6 +352,10 @@ pub(crate) fn begin_activation(
     }
 
     let (txn, txn_root) = create_transaction(&activation)?;
+    if let Err(error) = sync_directory(&activation) {
+        let _ = fs::remove_dir_all(&txn_root);
+        return Err(error);
+    }
     let installed_parent = installed_app.parent().ok_or(ActivationError::UnsafePath)?;
     let candidate_root = match create_candidate_root(installed_parent, &txn) {
         Ok(root) => root,
@@ -317,6 +364,11 @@ pub(crate) fn begin_activation(
             return Err(error);
         }
     };
+    if let Err(error) = sync_directory(installed_parent) {
+        remove_private_tree(&candidate_root);
+        let _ = fs::remove_dir_all(&txn_root);
+        return Err(error);
+    }
     let prepared = (|| {
         let candidate_app = extract_app(&payload, &candidate_root)?;
         let pair = PinnedSwap::open(&installed_app, &candidate_root)?;
@@ -375,11 +427,22 @@ pub(crate) fn begin_activation(
             return Err(error);
         }
     };
+    let bundle_token = match pair.token() {
+        Ok(token) => token,
+        Err(error) => {
+            remove_private_tree(&candidate_root);
+            let _ = fs::remove_dir_all(&txn_root);
+            return Err(error);
+        }
+    };
+    let arm_arch = architecture_text(request.offered.architecture);
     let mut record = TrialRecord {
         schema: TXN_SCHEMA.to_owned(),
         txn: txn.clone(),
         phase: "prepared".to_owned(),
         version: request.offered.version.clone(),
+        architecture: arm_arch.to_owned(),
+        bundle_token: bundle_token.clone(),
         installed_app: installed_text,
         candidate_app: candidate_text,
         payload_sha256: request.staged.sha256.to_hex(),
@@ -410,10 +473,6 @@ pub(crate) fn begin_activation(
             return Err(error);
         }
     };
-    let arm_arch = match request.offered.architecture {
-        Architecture::X86_64 => "x86_64",
-        Architecture::Aarch64 => "aarch64",
-    };
     let arm = format!(
         "ARM {} {} {} {} {} {} {} {} {} {} {} {}\n",
         txn,
@@ -425,7 +484,7 @@ pub(crate) fn begin_activation(
         helper_sha.to_hex(),
         hex_encode(record.installed_app.as_bytes()),
         hex_encode(record.candidate_app.as_bytes()),
-        pair.token()?,
+        bundle_token,
         helper_stamp.0.token(),
         main_image_address(),
     );
@@ -491,7 +550,7 @@ pub(crate) fn begin_activation(
 /// old -> helper -> new / old-failure relaunch. No other parent environment is
 /// inherited by the helper or its children.
 #[cfg(feature = "inplace-update-test")]
-const UPDATE_TEST_ENV: [&str; 10] = [
+const UPDATE_TEST_ENV: [&str; 11] = [
     "GITHUB_ACTIONS",
     "RUNNER_ENVIRONMENT",
     "RUNNER_OS",
@@ -502,6 +561,7 @@ const UPDATE_TEST_ENV: [&str; 10] = [
     "ALLOTO_UPDATE_TEST_PORT",
     "ALLOTO_UPDATE_TEST_CASE",
     "ALLOTO_UPDATE_TEST_TXN",
+    "ALLOTO_UPDATE_TEST_RENDEZVOUS",
 ];
 
 fn helper_environment() -> Vec<(OsString, OsString)> {
@@ -523,7 +583,7 @@ fn helper_environment() -> Vec<(OsString, OsString)> {
     env
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Vnode(u64, u64);
 
 impl Vnode {
@@ -535,6 +595,80 @@ impl Vnode {
     fn token(self) -> String {
         format!("{:x}:{:x}", self.0, self.1)
     }
+}
+
+/// The exact pre-swap `PinnedSwap` identity evidence recorded in the durable
+/// transaction before the exchange. It names the pinned installed parent, the
+/// pinned candidate root, and the old/new bundle directory, executable vnode
+/// and executable digest of both slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BundleToken {
+    bundle: Vnode,
+    executable: Vnode,
+    digest: String,
+}
+
+impl BundleToken {
+    fn text(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.bundle.token(),
+            self.executable.token(),
+            self.digest
+        )
+    }
+
+    fn parse(fields: &[&str]) -> Result<Self, ActivationError> {
+        if fields.len() != 5 {
+            return Err(ActivationError::UnsafePath);
+        }
+        let digest = fields[4];
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ActivationError::UnsafePath);
+        }
+        Ok(Self {
+            bundle: parse_vnode(fields[0], fields[1])?,
+            executable: parse_vnode(fields[2], fields[3])?,
+            digest: digest.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SwapToken {
+    parent: Vnode,
+    candidate: Vnode,
+    old: BundleToken,
+    new: BundleToken,
+}
+
+impl SwapToken {
+    fn parse(text: &str) -> Result<Self, ActivationError> {
+        let fields: Vec<&str> = text.split(':').collect();
+        if fields.len() != 14 {
+            return Err(ActivationError::UnsafePath);
+        }
+        Ok(Self {
+            parent: parse_vnode(fields[0], fields[1])?,
+            candidate: parse_vnode(fields[2], fields[3])?,
+            old: BundleToken::parse(&fields[4..9])?,
+            new: BundleToken::parse(&fields[9..14])?,
+        })
+    }
+}
+
+fn parse_vnode(dev: &str, ino: &str) -> Result<Vnode, ActivationError> {
+    let parse = |value: &str| {
+        (!value.is_empty() && value.len() <= 16)
+            .then(|| u64::from_str_radix(value, 16).ok())
+            .flatten()
+            .ok_or(ActivationError::UnsafePath)
+    };
+    Ok(Vnode(parse(dev)?, parse(ino)?))
 }
 
 fn directory_at(parent: RawFd, name: &OsStr) -> Result<File, ActivationError> {
@@ -618,13 +752,12 @@ impl BundleFiles {
         Ok(())
     }
 
-    fn token(&self) -> Result<String, ActivationError> {
-        Ok(format!(
-            "{}:{}:{}",
-            Vnode::of(&self.bundle)?.token(),
-            self.stamp.0.token(),
-            self.digest.to_hex()
-        ))
+    fn bundle_token(&self) -> Result<BundleToken, ActivationError> {
+        Ok(BundleToken {
+            bundle: Vnode::of(&self.bundle)?,
+            executable: self.stamp.0,
+            digest: self.digest.to_hex(),
+        })
     }
 }
 
@@ -680,14 +813,33 @@ impl PinnedSwap {
         Ok(pair)
     }
 
+    fn swap_token(&self) -> Result<SwapToken, ActivationError> {
+        Ok(SwapToken {
+            parent: Vnode::of(&self.parent)?,
+            candidate: Vnode::of(&self.candidate)?,
+            old: self.old.bundle_token()?,
+            new: self.new.bundle_token()?,
+        })
+    }
+
     fn token(&self) -> Result<String, ActivationError> {
+        let token = self.swap_token()?;
         Ok(format!(
             "{}:{}:{}:{}",
-            Vnode::of(&self.parent)?.token(),
-            Vnode::of(&self.candidate)?.token(),
-            self.old.token()?,
-            self.new.token()?
+            token.parent.token(),
+            token.candidate.token(),
+            token.old.text(),
+            token.new.text()
         ))
+    }
+
+    /// Flush both pinned parent directories: the installed parent (whose
+    /// `Alloto.app` entry changes on exchange) and the candidate root (whose
+    /// `Alloto.app` entry changes on exchange). Directory durability uses the
+    /// documented `fsync` directory flush and never ignores an error.
+    fn sync_pinned_parents(&self) -> Result<(), ActivationError> {
+        sync_directory_handle(&self.parent)?;
+        sync_directory_handle(&self.candidate)
     }
 
     fn check(&self, reversed: bool) -> Result<(), ActivationError> {
@@ -729,6 +881,11 @@ impl PinnedSwap {
         {
             return Err(io::Error::last_os_error().into());
         }
+        // Persist the exchanged directory entries in both pinned parents before
+        // claiming the exchange durable. A failure here leaves both bundles in
+        // place and the caller records recovery-required; it never claims
+        // durable success and never removes either bundle.
+        self.sync_pinned_parents()?;
         self.check(!reversed)
     }
 }
@@ -800,9 +957,11 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         || arm.old_pid != record.old_pid
         || arm.old_start != (record.old_start_sec, record.old_start_usec)
         || arm.version != record.version
+        || architecture_text(arm.architecture) != record.architecture
         || arm.helper_sha256 != record.helper_sha256
         || arm.installed_app.as_os_str().as_bytes() != record.installed_app.as_bytes()
         || arm.candidate_app.as_os_str().as_bytes() != record.candidate_app.as_bytes()
+        || arm.bundle_token != record.bundle_token
     {
         return Err(ActivationError::UnsafePath);
     }
@@ -832,7 +991,9 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         return Err(ActivationError::UnsafePath);
     }
     let pair = PinnedSwap::open(&installed_app, &candidate_root)?;
-    if pair.token()? != arm.bundle_token {
+    if pair.token()? != arm.bundle_token
+        || pair.swap_token()? != SwapToken::parse(&record.bundle_token)?
+    {
         return Err(ActivationError::UnsafePath);
     }
 
@@ -947,12 +1108,21 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
     {
         return Ok(mark_recovery(&mut record, &txn_root, "identity"));
     }
+    // Persist the transaction-directory and candidate-root parent entries
+    // before any exchange. A flush error stops here, before the swap.
+    if sync_directory(&activation).is_err() || layout.pair.sync_pinned_parents().is_err() {
+        return Ok(mark_recovery(&mut record, &txn_root, "durable"));
+    }
 
     if layout.pair.exchange(false, &layout.lock_path).is_err() {
         return Ok(mark_recovery(&mut record, &txn_root, "swap"));
     }
     if mark_phase(&mut record, "swapped", &txn_root).is_err() {
         return Ok(mark_recovery(&mut record, &txn_root, "record"));
+    }
+    #[cfg(feature = "inplace-update-test")]
+    if let Err(reason) = fixture_swapped_rendezvous(&state_root, &txn_root, &record) {
+        return Ok(mark_recovery(&mut record, &txn_root, reason));
     }
 
     let (ready_parent, ready_child) = match socket_pair() {
@@ -1061,6 +1231,94 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
             }
             Ok(rollback(&mut record, &txn_root, &layout, verifier.as_ref()))
         }
+    }
+}
+
+/// Fixture-only bounded rendezvous after the verified exchange and durable
+/// `swapped` record, before any child is spawned. It is compiled only with the
+/// nondefault `inplace-update-test` feature and only active when the private
+/// `ALLOTO_UPDATE_TEST_RENDEZVOUS` directory variable is present. The helper
+/// writes a private `swapped` readiness marker and polls for a `SIGKILL`
+/// command from the harness; on that command it SIGKILLs itself, leaving the
+/// durable `swapped` record and both bundles in place for the startup
+/// recovery case. Any invalid path, command, or timeout fails closed with a
+/// recovery record and never swaps back or removes a bundle.
+#[cfg(feature = "inplace-update-test")]
+fn fixture_swapped_rendezvous(
+    state_root: &Path,
+    txn_root: &Path,
+    record: &TrialRecord,
+) -> Result<(), &'static str> {
+    let Some(value) = std::env::var_os(RENDEZVOUS_ENV) else {
+        return Ok(());
+    };
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err("rendezvous");
+    }
+    let case_root = state_root.parent().ok_or("rendezvous")?;
+    let expected_activation = state_root.join(ACTIVATION_DIR);
+    let directory = private_directory(&path).map_err(|_| "rendezvous")?;
+    if directory != path
+        || directory == case_root
+        || !directory.starts_with(case_root)
+        || txn_root.parent() != Some(expected_activation.as_path())
+    {
+        return Err("rendezvous");
+    }
+    if record.phase != "swapped" || record.failure.is_some() || record.child_pid.is_some() {
+        return Err("rendezvous");
+    }
+    let ready_path = directory.join("swapped");
+    let temporary_ready = directory.join(".swapped.tmp");
+    let mut ready = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temporary_ready)
+        .map_err(|_| "rendezvous")?;
+    ready
+        .write_all(format!("{}\n", record.txn).as_bytes())
+        .map_err(|_| "rendezvous")?;
+    sync_file(&ready).map_err(|_| "rendezvous")?;
+    drop(ready);
+    fs::rename(&temporary_ready, &ready_path).map_err(|_| "rendezvous")?;
+    sync_directory(&directory).map_err(|_| "rendezvous")?;
+
+    let command_path = directory.join("command");
+    let deadline = Instant::now() + RENDEZVOUS_TIMEOUT;
+    loop {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&command_path)
+        {
+            Ok(mut command) => {
+                let metadata = command.metadata().map_err(|_| "rendezvous-command")?;
+                if !metadata.file_type().is_file() || metadata.len() > 32 {
+                    return Err("rendezvous-command");
+                }
+                let mut bytes = Vec::new();
+                command
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "rendezvous-command")?;
+                if bytes == b"SIGKILL\n" || bytes == b"SIGKILL" {
+                    // SAFETY: getpid and SIGKILL have no preconditions; the
+                    // fixture command explicitly asks this helper to kill
+                    // itself without touching either bundle or the record.
+                    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                    return Err("rendezvous-command");
+                }
+                return Err("rendezvous-command");
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("rendezvous-command"),
+        }
+        if Instant::now() >= deadline {
+            return Err("rendezvous-timeout");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1517,12 +1775,473 @@ pub fn accept_child_handoff() -> Result<(), ActivationError> {
         let terminal = format!("TERMINAL {txn} {phase}\n");
         let mut received = vec![0; terminal.len()];
         if control.read_exact(&mut received).is_err() || received != terminal.as_bytes() {
-            // EOF is not a terminal result. Keep exclusion
-            // until this process exits; the durable record requires recovery.
-            let _ = lock.into_raw_fd();
+            // Broken handoff: close only this process's reference to the
+            // shared OFD lock (dropping `lock` below); never explicitly unlock
+            // the shared open file description. Keep the inherited control
+            // descriptor reserved so a later open cannot reuse fd 3 while the
+            // ordinary window may still attempt its READY write.
+            let _ = control.into_raw_fd();
         }
+        drop(lock);
     })?;
     Ok(())
+}
+
+/// One verified, still-unmodified eligible transaction discovered by an
+/// ordinary new startup under the independently opened per-install OFD lock.
+/// Finishing is deferred until the ordinary window reaches its first-frame
+/// readiness point; nothing is exchanged, signaled, promoted from stale state,
+/// or removed here.
+pub(crate) struct StartupRecovery {
+    lock_file: File,
+    txn_root: PathBuf,
+    record: TrialRecord,
+    pair: PinnedSwap,
+}
+
+struct RecoveryCandidate {
+    txn: String,
+    txn_root: PathBuf,
+    record: TrialRecord,
+}
+
+/// Ordinary new startup recovery entry point. Helper-supervised children carry
+/// the inherited handoff descriptors and are never startup recovery writers.
+/// Any absent, active, or unverifiable state produces no mutation.
+pub(crate) fn prepare_startup_recovery() -> (Option<StartupRecovery>, bool) {
+    if [
+        "ALLOTO_UPDATE_CONTROL_FD",
+        "ALLOTO_UPDATE_READY_FD",
+        "ALLOTO_UPDATE_LOCK_FD",
+        "ALLOTO_UPDATE_FAILED",
+        "ALLOTO_UPDATE_TXN",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+    {
+        return (None, false);
+    }
+    let Ok(expected_state_root) = trusted_state_root() else {
+        return (None, false);
+    };
+    let Ok(current_exe) = std::env::current_exe().and_then(fs::canonicalize) else {
+        return (None, false);
+    };
+    let Some(installed_app) = super::installed_app_from_executable(&current_exe) else {
+        return (None, false);
+    };
+    let Ok(installed_app) = validated_installed_app(&installed_app) else {
+        return (None, false);
+    };
+    if current_exe != installed_app.join(APP_EXECUTABLE) {
+        return (None, false);
+    }
+    let verifier = verifier_for_build();
+    prepare_startup_recovery_at(
+        &expected_state_root,
+        &installed_app,
+        verifier.as_ref(),
+        &|vnode| process_image_matches(std::process::id(), main_image_address(), vnode),
+    )
+}
+
+fn prepare_startup_recovery_at(
+    state_root: &Path,
+    installed_app: &Path,
+    verifier: &dyn PlatformVerifier,
+    loaded_image_matches: &dyn Fn(Vnode) -> bool,
+) -> (Option<StartupRecovery>, bool) {
+    if !state_root.exists() && !state_root.is_symlink() {
+        return (None, false);
+    }
+    let Ok(state_root) = private_directory(state_root) else {
+        return (None, true);
+    };
+    let activation = state_root.join(ACTIVATION_DIR);
+    if !activation.exists() && !activation.is_symlink() {
+        return (None, false);
+    }
+    let Ok(activation) = private_directory(&activation) else {
+        return (None, true);
+    };
+    if activation != state_root.join(ACTIVATION_DIR) {
+        return (None, true);
+    }
+    let lock_path = activation.join(CURRENT_LOCK);
+    let Ok(lock_file) = open_existing_lock(&lock_path) else {
+        return (None, true);
+    };
+    if lock_exclusive(&lock_file).is_err() {
+        return (None, true);
+    }
+    if verify_inherited_lock(lock_file.as_raw_fd(), &lock_path).is_err() {
+        return (None, true);
+    }
+    let Ok(Some(candidate)) = scan_recovery_records(&activation) else {
+        return (None, true);
+    };
+    match verify_recovery_candidate(
+        &activation,
+        installed_app,
+        &candidate,
+        lock_file,
+        verifier,
+        loaded_image_matches,
+    ) {
+        Ok(recovery) => (Some(recovery), true),
+        Err(_) => (None, true),
+    }
+}
+
+fn scan_recovery_records(activation: &Path) -> Result<Option<RecoveryCandidate>, ActivationError> {
+    let entries = fs::read_dir(activation).map_err(ActivationError::Io)?;
+    let mut eligible: Option<RecoveryCandidate> = None;
+    let mut blocking = false;
+    for entry in entries {
+        let entry = entry.map_err(ActivationError::Io)?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(ActivationError::Io)?;
+        if metadata.file_type().is_symlink() {
+            return Err(ActivationError::UnsafePath);
+        }
+        if metadata.file_type().is_file() {
+            if entry.file_name() == OsStr::new(CURRENT_LOCK) {
+                continue;
+            }
+            return Err(ActivationError::UnsafePath);
+        }
+        if !metadata.file_type().is_dir() {
+            return Err(ActivationError::UnsafePath);
+        }
+        let Some(txn) = entry.file_name().to_str().map(str::to_owned) else {
+            return Err(ActivationError::UnsafePath);
+        };
+        if !valid_txn_name(&txn) {
+            return Err(ActivationError::UnsafePath);
+        }
+        let state_path = path.join(STATE_FILE);
+        if !state_path.exists() && !state_path.is_symlink() {
+            // A transaction directory created before its prepared record is
+            // residue only and can never be promoted.
+            continue;
+        }
+        let record = read_record(&path)?;
+        validate_record_shape(&record, &txn)?;
+        match record.phase.as_str() {
+            "committed" | "rolled-back" => {}
+            "swapping" | "swapped" | "spawned" => {
+                validate_eligible_record(&record)?;
+                if eligible.is_some() {
+                    return Err(ActivationError::UnsafePath);
+                }
+                eligible = Some(RecoveryCandidate {
+                    txn: txn.clone(),
+                    txn_root: path,
+                    record,
+                });
+            }
+            _ => blocking = true,
+        }
+    }
+    if blocking {
+        return Err(ActivationError::UnsafePath);
+    }
+    Ok(eligible)
+}
+
+fn validate_record_shape(record: &TrialRecord, txn: &str) -> Result<(), ActivationError> {
+    if record.schema != TXN_SCHEMA || record.txn != txn || !valid_txn_name(txn) {
+        return Err(ActivationError::UnsafePath);
+    }
+    if !matches!(
+        record.phase.as_str(),
+        "prepared"
+            | "armed"
+            | "swapping"
+            | "swapped"
+            | "spawned"
+            | "child-stopped"
+            | "rolling-back"
+            | "rolled-back"
+            | "committed"
+            | "recovery-required"
+            | "swap-failed"
+    ) {
+        return Err(ActivationError::UnsafePath);
+    }
+    let architecture = parse_architecture(&record.architecture)?;
+    let offered = OfferedRelease {
+        version: record.version.clone(),
+        architecture,
+        platform: Platform::Macos,
+    };
+    validate_offer_facts(&offered)?;
+    SwapToken::parse(&record.bundle_token)?;
+    if record.payload_size == 0
+        || record.payload_size > MAX_ARCHIVE_BYTES
+        || !is_lower_hex64(&record.payload_sha256)
+        || !is_lower_hex64(&record.helper_sha256)
+        || record.old_pid == 0
+        || record.old_start_usec >= 1_000_000
+        || !record.installed_app.starts_with('/')
+        || !record.candidate_app.starts_with('/')
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    if let Some(failure) = &record.failure
+        && !matches!(
+            failure.as_str(),
+            "spawn-failed" | "window-timeout" | "child-exited" | "invalid-ack"
+        )
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    match (
+        record.child_pid,
+        record.child_start_sec,
+        record.child_start_usec,
+    ) {
+        (None, None, None) => {}
+        (Some(pid), Some(sec), Some(usec))
+            if pid > 0 && sec > 0 && usec < 1_000_000 && pid != record.old_pid => {}
+        _ => return Err(ActivationError::UnsafePath),
+    }
+    match (
+        record.helper_pid,
+        record.helper_start_sec,
+        record.helper_start_usec,
+    ) {
+        (None, None, None) if record.phase == "prepared" => {}
+        (Some(pid), Some(sec), Some(usec))
+            if pid > 0
+                && sec > 0
+                && usec < 1_000_000
+                && (pid, sec, usec)
+                    != (record.old_pid, record.old_start_sec, record.old_start_usec)
+                && record.child_pid != Some(pid) => {}
+        _ => return Err(ActivationError::UnsafePath),
+    }
+    Ok(())
+}
+
+fn validate_eligible_record(record: &TrialRecord) -> Result<(), ActivationError> {
+    if record.failure.is_some()
+        || record.helper_pid.is_none()
+        || record.helper_start_sec.is_none()
+        || record.helper_start_usec.is_none()
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    match record.phase.as_str() {
+        "swapping" | "swapped" => {
+            if record.child_pid.is_some()
+                || record.child_start_sec.is_some()
+                || record.child_start_usec.is_some()
+            {
+                return Err(ActivationError::UnsafePath);
+            }
+        }
+        "spawned" => {
+            if record.child_pid.is_none()
+                || record.child_start_sec.is_none()
+                || record.child_start_usec.is_none()
+            {
+                return Err(ActivationError::UnsafePath);
+            }
+        }
+        _ => return Err(ActivationError::UnsafePath),
+    }
+    Ok(())
+}
+
+fn verify_recovery_candidate(
+    activation: &Path,
+    installed_app: &Path,
+    candidate: &RecoveryCandidate,
+    lock_file: File,
+    verifier: &dyn PlatformVerifier,
+    loaded_image_matches: &dyn Fn(Vnode) -> bool,
+) -> Result<StartupRecovery, ActivationError> {
+    let record = &candidate.record;
+    let txn = &candidate.txn;
+    if candidate.txn_root != activation.join(txn)
+        || candidate.txn_root.parent() != Some(activation)
+        || private_directory(&candidate.txn_root)? != candidate.txn_root
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    validate_eligible_record(record)?;
+    if record.version != env!("CARGO_PKG_VERSION") {
+        return Err(ActivationError::UnsafePath);
+    }
+    let architecture = parse_architecture(&record.architecture)?;
+    let offered = OfferedRelease {
+        version: record.version.clone(),
+        architecture,
+        platform: Platform::Macos,
+    };
+    validate_offer_facts(&offered)?;
+    let installed_app = canonical_app(installed_app)?;
+    if absolute_text(&installed_app)? != record.installed_app {
+        return Err(ActivationError::UnsafePath);
+    }
+    let installed_parent = installed_app.parent().ok_or(ActivationError::UnsafePath)?;
+    let candidate_root = installed_parent.join(format!(".alloto-inplace-{txn}"));
+    if private_directory(&candidate_root)? != candidate_root {
+        return Err(ActivationError::UnsafePath);
+    }
+    let candidate_app = PathBuf::from(&record.candidate_app);
+    let candidate_app = canonical_app(&candidate_app)?;
+    if absolute_text(&candidate_app)? != record.candidate_app
+        || candidate_app != candidate_root.join(APP_BUNDLE_NAME)
+        || candidate_root.parent() != Some(installed_parent)
+        || installed_app.parent() != Some(installed_parent)
+        || installed_app == candidate_app
+        || !same_volume_strict(&installed_app, &candidate_root)
+        || !same_volume_strict(&installed_app, &candidate_app)
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    verify_copied_helper_file(&candidate.txn_root, &record.helper_sha256)?;
+    let pair = PinnedSwap::open(&installed_app, &candidate_root)?;
+    let recorded = SwapToken::parse(&record.bundle_token)?;
+    let observed = pair.swap_token()?;
+    if observed.parent != recorded.parent
+        || observed.candidate != recorded.candidate
+        || observed.old != recorded.new
+        || observed.new != recorded.old
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    pair.check(false)?;
+    verify_recovered_bundles(
+        &installed_app,
+        &candidate_root,
+        &candidate_app,
+        &offered,
+        verifier,
+    )?;
+    pair.check(false)?;
+    if !loaded_image_matches(pair.old.stamp.0) {
+        return Err(ActivationError::UnsafePath);
+    }
+    verify_native_architecture(&installed_app.join(APP_EXECUTABLE), architecture)?;
+    let lock_path = activation.join(CURRENT_LOCK);
+    verify_inherited_lock(lock_file.as_raw_fd(), &lock_path)?;
+    Ok(StartupRecovery {
+        lock_file,
+        txn_root: candidate.txn_root.clone(),
+        record: record.clone(),
+        pair,
+    })
+}
+
+/// Reuse the reviewed prepared-candidate trust checks for the swapped state:
+/// the old bundle now sits in the candidate slot and the new bundle is
+/// installed. Both signatures, their common Team, both metadata contracts,
+/// the exact offered version, minimum OS and native Mach-O architecture are
+/// checked by `verify_prepared_candidate` without any new trust path.
+fn verify_recovered_bundles(
+    installed_app: &Path,
+    candidate_root: &Path,
+    candidate_app: &Path,
+    offered: &OfferedRelease,
+    verifier: &dyn PlatformVerifier,
+) -> Result<(), ActivationError> {
+    let old_bundle = canonical_app(candidate_app)?;
+    let new_bundle = canonical_app(installed_app)?;
+    let parent =
+        canonical_parent_directory(installed_app.parent().ok_or(ActivationError::UnsafePath)?)?;
+    let root = private_directory(candidate_root)?;
+    if old_bundle != candidate_app
+        || new_bundle != installed_app
+        || new_bundle != parent.join(APP_BUNDLE_NAME)
+        || root != candidate_root
+        || old_bundle.parent() != Some(root.as_path())
+        || old_bundle == new_bundle
+        || !same_volume_strict(&old_bundle, &new_bundle)
+        || !same_volume_strict(&old_bundle, &parent)
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    let verified = verify_prepared_candidate(&old_bundle, &parent, &new_bundle, offered, verifier)?;
+    if verified.app() != new_bundle
+        || verified.executable() != new_bundle.join(APP_EXECUTABLE)
+        || verified.info_plist() != new_bundle.join("Contents/Info.plist")
+        || verified.version() != offered.version
+        || verified.architecture() != offered.architecture
+    {
+        return Err(ActivationError::StagedMismatch);
+    }
+    Ok(())
+}
+
+impl StartupRecovery {
+    /// Finish only at the ordinary window's first-frame readiness point. Both
+    /// pinned parent directories are flushed before the durable terminal
+    /// `committed` record naming this exact startup PID/start is written. On
+    /// any error nothing is exchanged, removed, or claimed durable.
+    pub(crate) fn finish(self) -> Result<(), ActivationError> {
+        let activation = self.txn_root.parent().ok_or(ActivationError::UnsafePath)?;
+        let lock_path = activation.join(CURRENT_LOCK);
+        verify_inherited_lock(self.lock_file.as_raw_fd(), &lock_path)?;
+        let current = read_record(&self.txn_root)?;
+        if current != self.record {
+            return Err(ActivationError::UnsafePath);
+        }
+        validate_eligible_record(&current)?;
+        self.pair.check(false)?;
+        let recorded = SwapToken::parse(&self.record.bundle_token)?;
+        let observed = self.pair.swap_token()?;
+        if observed.parent != recorded.parent
+            || observed.candidate != recorded.candidate
+            || observed.old != recorded.new
+            || observed.new != recorded.old
+        {
+            return Err(ActivationError::UnsafePath);
+        }
+        let identity = process_identity(std::process::id()).ok_or(ActivationError::UnsafePath)?;
+        self.pair.sync_pinned_parents()?;
+        let mut terminal = self.record.clone();
+        terminal.phase = "committed".to_owned();
+        terminal.failure = None;
+        terminal.child_pid = Some(std::process::id());
+        terminal.child_start_sec = Some(identity.0);
+        terminal.child_start_usec = Some(identity.1);
+        persist_record(&self.txn_root, &terminal)?;
+        Ok(())
+    }
+}
+
+fn verify_copied_helper_file(
+    txn_root: &Path,
+    expected_sha256: &str,
+) -> Result<(), ActivationError> {
+    let path = txn_root.join(HELPER_FILE);
+    let metadata = fs::symlink_metadata(&path).map_err(|_| ActivationError::UnsafePath)?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != effective_uid()
+        || metadata.mode() & 0o077 != 0
+        || metadata.mode() & 0o100 == 0
+        || metadata.nlink() != 1
+        || metadata.len() == 0
+        || metadata.len() > MAX_HELPER_BYTES
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    let mut file = open_bounded_regular(&path, MAX_HELPER_BYTES)?;
+    let bytes = read_file_bounded(&mut file, MAX_HELPER_BYTES)?;
+    if Sha256Digest::of(&bytes).to_hex() != expected_sha256 {
+        return Err(ActivationError::UnsafePath);
+    }
+    Ok(())
+}
+
+fn is_lower_hex64(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn arm_parent_exit(pid: u32) -> Result<RawFd, ActivationError> {
@@ -1601,7 +2320,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() % 2 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
         return None;
     }
     let value = |byte: u8| match byte {
@@ -1610,7 +2329,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         _ => None,
     };
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((value(pair[0])? << 4) | value(pair[1])?);
     }
     Some(out)
@@ -1723,6 +2442,8 @@ fn validate_prepared_record(record: &TrialRecord, txn: &str) -> Result<(), Activ
         || record.payload_size > MAX_ARCHIVE_BYTES
         || record.payload_sha256.len() != 64
         || record.helper_sha256.len() != 64
+        || parse_architecture(&record.architecture).is_err()
+        || SwapToken::parse(&record.bundle_token).is_err()
     {
         return Err(ActivationError::UnsafePath);
     }
@@ -2159,6 +2880,22 @@ fn open_current_lock(path: &Path) -> Result<File, ActivationError> {
     Ok(file)
 }
 
+/// Open the existing per-install lock without creating it. Startup recovery
+/// must never mutate an absent or unverifiable activation state.
+fn open_existing_lock(path: &Path) -> Result<File, ActivationError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::EMLINK) => ActivationError::UnsafePath,
+            _ => ActivationError::Io(error),
+        })?;
+    verify_lock_descriptor(file.as_raw_fd(), path)?;
+    Ok(file)
+}
+
 fn verify_lock_descriptor(fd: RawFd, path: &Path) -> Result<Vnode, ActivationError> {
     if !valid_fd(fd) {
         return Err(ActivationError::UnsafePath);
@@ -2571,12 +3308,12 @@ fn codesign_identity(path: &Path) -> Result<(String, Option<String>), Activation
                     NativeVerificationError::IdentityUnreadable,
                 ));
             }
-        } else if let Some(value) = line.strip_prefix("TeamIdentifier=") {
-            if team.replace(value.to_owned()).is_some() {
-                return Err(ActivationError::Helper(
-                    NativeVerificationError::IdentityUnreadable,
-                ));
-            }
+        } else if let Some(value) = line.strip_prefix("TeamIdentifier=")
+            && team.replace(value.to_owned()).is_some()
+        {
+            return Err(ActivationError::Helper(
+                NativeVerificationError::IdentityUnreadable,
+            ));
         }
     }
     let identifier = identifier.ok_or(ActivationError::Helper(
@@ -3085,6 +3822,9 @@ fn walk(
         for child in children {
             walk(&child.path(), root, count, total)?;
         }
+        // Directories are flushed bottom-up after their final mode and all
+        // children are durable.
+        sync_tree_directory(path)?;
         return Ok(());
     }
     if !metadata.file_type().is_file() {
@@ -3098,6 +3838,8 @@ fn walk(
     let executable = metadata.mode() & 0o100 != 0;
     let mode = if executable { 0o755 } else { 0o644 };
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(ActivationError::Io)?;
+    // Checked flush after the final file mode is applied.
+    sync_tree_file(path)?;
     Ok(())
 }
 
@@ -3194,19 +3936,84 @@ fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-fn sync_full(file: &File) -> Result<(), ActivationError> {
-    // SAFETY: fcntl only acts on the live file description.
-    let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
-    file.sync_all().map_err(ActivationError::Io)
+/// Checked flush for a regular file on Darwin.
+///
+/// `fsync(2)` only flushes host buffers to the drive; `fcntl(F_FULLFSYNC)`
+/// additionally asks the drive to flush its buffered data to permanent
+/// storage. Filesystems that do not implement `F_FULLFSYNC` report `ENOTSUP`
+/// and fall back to `fsync`; every other failure is a real sync failure and
+/// is returned, never ignored.
+fn sync_file(file: &File) -> Result<(), ActivationError> {
+    loop {
+        // SAFETY: fcntl only acts on the live file description.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.raw_os_error() == Some(libc::ENOTSUP) {
+            return file.sync_all().map_err(ActivationError::Io);
+        }
+        return Err(ActivationError::Io(error));
+    }
+}
+
+/// Checked flush for a directory on Darwin. Directory entries are made durable
+/// with `fsync(2)` on the pinned directory descriptor; `F_FULLFSYNC` is a file
+/// data flush, not the directory-entry primitive, and is not used here.
+fn sync_directory_handle(directory: &File) -> Result<(), ActivationError> {
+    loop {
+        // SAFETY: fsync only acts on the live directory descriptor.
+        if unsafe { libc::fsync(directory.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(ActivationError::Io(error));
+    }
 }
 
 fn sync_directory(path: &Path) -> Result<(), ActivationError> {
-    let directory = File::open(path).map_err(ActivationError::Io)?;
-    // SAFETY: fsync only acts on the live directory descriptor.
-    if unsafe { libc::fsync(directory.as_raw_fd()) } != 0 {
-        return Err(ActivationError::Io(io::Error::last_os_error()));
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(ActivationError::Io)?;
+    sync_directory_handle(&directory)
+}
+
+fn sync_tree_file(path: &Path) -> Result<(), ActivationError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(ActivationError::Io)?;
+    if !file
+        .metadata()
+        .map_err(ActivationError::Io)?
+        .file_type()
+        .is_file()
+    {
+        return Err(ActivationError::Archive("tree"));
     }
-    Ok(())
+    sync_file(&file)
+}
+
+fn sync_tree_directory(path: &Path) -> Result<(), ActivationError> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(ActivationError::Io)?;
+    sync_directory_handle(&directory)
+}
+
+fn sync_full(file: &File) -> Result<(), ActivationError> {
+    sync_file(file)
 }
 
 fn remove_private_tree(path: &Path) {
@@ -3265,6 +4072,8 @@ struct TrialRecord {
     txn: String,
     phase: String,
     version: String,
+    architecture: String,
+    bundle_token: String,
     installed_app: String,
     candidate_app: String,
     payload_sha256: String,
@@ -3390,5 +4199,498 @@ impl PlatformVerifier for FixturePlatformVerifier {
 
     fn read_metadata(&self, info_plist: &Path) -> Result<BundleMetadata, NativeVerificationError> {
         ApplePlatformVerifier::new().read_metadata(info_plist)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::mac_candidate_preflight::{BundleMetadata, VerifiedIdentity};
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
+
+    struct TempTree {
+        path: PathBuf,
+    }
+
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            let nonce = NEXT_TEST.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let base = fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+            let path = base.join(format!(
+                "alloto-inplace-test-{label}-{}-{nanos}-{nonce}",
+                std::process::id()
+            ));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("create private test root");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct FakeVerifier;
+
+    impl PlatformVerifier for FakeVerifier {
+        fn verify_developer_id(
+            &self,
+            _bundle: &Path,
+            expected_team: Option<VerifiedTeam>,
+        ) -> Result<VerifiedIdentity, NativeVerificationError> {
+            let team = VerifiedTeam::from_verified_text("FIXTURE001")
+                .ok_or(NativeVerificationError::IdentityUnreadable)?;
+            if expected_team.is_some_and(|expected| expected != team) {
+                return Err(NativeVerificationError::TeamMismatch);
+            }
+            Ok(VerifiedIdentity {
+                identifier: APP_IDENTIFIER.to_owned(),
+                team,
+            })
+        }
+
+        fn read_metadata(
+            &self,
+            info_plist: &Path,
+        ) -> Result<BundleMetadata, NativeVerificationError> {
+            let text = fs::read_to_string(info_plist)
+                .map_err(|_| NativeVerificationError::MetadataUnreadable)?;
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|_| NativeVerificationError::MetadataInvalid)?;
+            let field = |name: &str| {
+                value
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or(NativeVerificationError::MetadataInvalid)
+            };
+            Ok(BundleMetadata {
+                identifier: field("CFBundleIdentifier")?,
+                executable: field("CFBundleExecutable")?,
+                package_type: field("CFBundlePackageType")?,
+                short_version: field("CFBundleShortVersionString")?,
+                minimum_os: field("LSMinimumSystemVersion")?,
+            })
+        }
+    }
+
+    fn macho_bytes(architecture: Architecture) -> Vec<u8> {
+        let (cputype, cpusubtype): (u32, u32) = match architecture {
+            Architecture::X86_64 => (0x0100_0007, 3),
+            Architecture::Aarch64 => (0x0100_000c, 0),
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        bytes.extend_from_slice(&cputype.to_le_bytes());
+        bytes.extend_from_slice(&cpusubtype.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&24u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0x32u32.to_le_bytes());
+        bytes.extend_from_slice(&24u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0x000c_0000u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes
+    }
+
+    fn write_bundle(app: &Path, version: &str, architecture: Architecture) {
+        let macos = app.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).expect("create bundle dirs");
+        fs::write(macos.join("alloto-desktop"), macho_bytes(architecture))
+            .expect("write executable");
+        fs::write(
+            app.join("Contents").join("Info.plist"),
+            serde_json::json!({
+                "CFBundleIdentifier": APP_IDENTIFIER,
+                "CFBundleExecutable": "alloto-desktop",
+                "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": version,
+                "LSMinimumSystemVersion": "12.0",
+            })
+            .to_string(),
+        )
+        .expect("write plist");
+    }
+
+    struct RecoveryFixture {
+        _tree: TempTree,
+        state_root: PathBuf,
+        activation: PathBuf,
+        installed_app: PathBuf,
+        candidate_app: PathBuf,
+        txn_root: PathBuf,
+        record: TrialRecord,
+    }
+
+    fn recovery_fixture(swapped: bool, phase: &str) -> RecoveryFixture {
+        let tree = TempTree::new("recovery");
+        let state_root = tree.path.join("updater");
+        let activation = state_root.join(ACTIVATION_DIR);
+        let applications = tree.path.join("Applications");
+        for directory in [&state_root, &activation, &applications] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(directory)
+                .expect("create private directory");
+        }
+        let txn = "4242-99".to_owned();
+        let txn_root = activation.join(&txn);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&txn_root)
+            .expect("create transaction root");
+        let installed_app = applications.join(APP_BUNDLE_NAME);
+        let candidate_root = applications.join(format!(".alloto-inplace-{txn}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&candidate_root)
+            .expect("create candidate root");
+        let candidate_app = candidate_root.join(APP_BUNDLE_NAME);
+        let architecture = Architecture::X86_64;
+        let current_version = env!("CARGO_PKG_VERSION");
+        if swapped {
+            write_bundle(&installed_app, current_version, architecture);
+            write_bundle(&candidate_app, "0.0.9", architecture);
+        } else {
+            write_bundle(&installed_app, "0.0.9", architecture);
+            write_bundle(&candidate_app, current_version, architecture);
+        }
+        let pair = PinnedSwap::open(&installed_app, &candidate_root).expect("open pinned pair");
+        let observed = pair.swap_token().expect("observed token");
+        let recorded = if swapped {
+            SwapToken {
+                parent: observed.parent,
+                candidate: observed.candidate,
+                old: observed.new.clone(),
+                new: observed.old.clone(),
+            }
+        } else {
+            observed
+        };
+        let bundle_token = format!(
+            "{}:{}:{}:{}",
+            recorded.parent.token(),
+            recorded.candidate.token(),
+            recorded.old.text(),
+            recorded.new.text()
+        );
+        let helper_sha = Sha256Digest::of(b"copied helper").to_hex();
+        let record = TrialRecord {
+            schema: TXN_SCHEMA.to_owned(),
+            txn: txn.clone(),
+            phase: phase.to_owned(),
+            version: current_version.to_owned(),
+            architecture: architecture_text(architecture).to_owned(),
+            bundle_token,
+            installed_app: absolute_text(&installed_app).unwrap(),
+            candidate_app: absolute_text(&candidate_app).unwrap(),
+            payload_sha256: "a".repeat(64),
+            payload_size: 1024,
+            helper_sha256: helper_sha,
+            old_pid: 7001,
+            old_start_sec: 100,
+            old_start_usec: 5,
+            child_pid: None,
+            child_start_sec: None,
+            child_start_usec: None,
+            helper_pid: Some(7002),
+            helper_start_sec: Some(200),
+            helper_start_usec: Some(6),
+            failure: None,
+        };
+        persist_record(&txn_root, &record).expect("persist record");
+        let lock_path = activation.join(CURRENT_LOCK);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+            .expect("create lock");
+        drop(lock);
+        let helper_path = txn_root.join(HELPER_FILE);
+        fs::write(&helper_path, b"copied helper").expect("write helper copy");
+        fs::set_permissions(&helper_path, fs::Permissions::from_mode(0o700))
+            .expect("mode helper copy");
+        RecoveryFixture {
+            _tree: tree,
+            state_root,
+            activation,
+            installed_app,
+            candidate_app,
+            txn_root,
+            record,
+        }
+    }
+
+    fn prepare(fixture: &RecoveryFixture) -> (Option<StartupRecovery>, bool) {
+        prepare_startup_recovery_at(
+            &fixture.state_root,
+            &fixture.installed_app,
+            &FakeVerifier,
+            &|_| true,
+        )
+    }
+
+    fn record_at(fixture: &RecoveryFixture) -> TrialRecord {
+        read_record(&fixture.txn_root).expect("record reads")
+    }
+
+    #[test]
+    fn token_round_trips_and_rejects_malformed_shapes() {
+        let fixture = recovery_fixture(true, "swapped");
+        let token = SwapToken::parse(&fixture.record.bundle_token).expect("token parses");
+        assert_eq!(
+            format!(
+                "{}:{}:{}:{}",
+                token.parent.token(),
+                token.candidate.token(),
+                token.old.text(),
+                token.new.text()
+            ),
+            fixture.record.bundle_token
+        );
+        assert!(SwapToken::parse("1:2:3").is_err());
+        let mut wrong_digest = fixture.record.bundle_token.clone();
+        wrong_digest.pop();
+        wrong_digest.push('z');
+        assert!(SwapToken::parse(&wrong_digest).is_err());
+    }
+
+    #[test]
+    fn sync_helpers_succeed_on_regular_file_and_directory() {
+        let tree = TempTree::new("sync");
+        let file_path = tree.path.join("file");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file_path)
+            .unwrap();
+        file.write_all(b"durable").unwrap();
+        sync_file(&file).unwrap();
+        drop(file);
+        sync_directory(&tree.path).unwrap();
+        sync_tree_file(&file_path).unwrap();
+    }
+
+    #[test]
+    fn swapped_eligible_phases_arm_and_finish_writes_committed_without_removal() {
+        for phase in ["swapping", "swapped", "spawned"] {
+            let mut fixture = recovery_fixture(true, phase);
+            if phase == "spawned" {
+                fixture.record.child_pid = Some(7003);
+                fixture.record.child_start_sec = Some(300);
+                fixture.record.child_start_usec = Some(7);
+                persist_record(&fixture.txn_root, &fixture.record).unwrap();
+            }
+            let (recovery, state_seen) = prepare(&fixture);
+            assert!(state_seen);
+            let recovery = recovery.unwrap_or_else(|| panic!("{phase} must arm recovery"));
+            recovery.finish().expect("finish succeeds");
+            let terminal = record_at(&fixture);
+            assert_eq!(terminal.phase, "committed");
+            assert_eq!(terminal.failure, None);
+            let identity = process_identity(std::process::id()).unwrap();
+            assert_eq!(terminal.child_pid, Some(std::process::id()));
+            assert_eq!(terminal.child_start_sec, Some(identity.0));
+            assert_eq!(terminal.child_start_usec, Some(identity.1));
+            assert_eq!(terminal.helper_pid, fixture.record.helper_pid);
+            assert_eq!(terminal.old_pid, fixture.record.old_pid);
+            assert_eq!(terminal.bundle_token, fixture.record.bundle_token);
+            assert!(
+                fixture.candidate_app.is_dir(),
+                "candidate old bundle remains"
+            );
+            assert!(
+                fixture.txn_root.join(STATE_FILE).is_file(),
+                "journal remains"
+            );
+            assert!(
+                fixture.txn_root.join(HELPER_FILE).is_file(),
+                "helper copy remains"
+            );
+            assert!(
+                fixture.installed_app.is_dir(),
+                "installed new bundle remains"
+            );
+            // The independent startup lock is released only after the durable record.
+            let lock_path = fixture.activation.join(CURRENT_LOCK);
+            let probe = open_existing_lock(&lock_path).unwrap();
+            lock_exclusive(&probe).expect("lock is released after finish");
+        }
+    }
+
+    #[test]
+    fn swapping_before_exchange_is_not_promoted() {
+        let fixture = recovery_fixture(false, "swapping");
+        let before = record_at(&fixture);
+        let (recovery, state_seen) = prepare(&fixture);
+        assert!(state_seen);
+        assert!(recovery.is_none(), "unswapped slots must not be promoted");
+        assert_eq!(record_at(&fixture), before);
+        assert!(fixture.candidate_app.is_dir());
+    }
+
+    #[test]
+    fn active_helper_lock_blocks_mutation() {
+        let fixture = recovery_fixture(true, "swapped");
+        let before = record_at(&fixture);
+        let lock_path = fixture.activation.join(CURRENT_LOCK);
+        let held = open_existing_lock(&lock_path).unwrap();
+        lock_exclusive(&held).unwrap();
+        let (recovery, state_seen) = prepare(&fixture);
+        assert!(state_seen);
+        assert!(recovery.is_none());
+        assert_eq!(record_at(&fixture), before);
+        drop(held);
+        let (recovery, _) = prepare(&fixture);
+        assert!(
+            recovery.is_some(),
+            "the same state arms after the helper lock is gone"
+        );
+    }
+
+    #[test]
+    fn failure_rollback_and_nonterminal_phases_block_mutation() {
+        for (phase, failure) in [
+            ("spawned", Some("window-timeout")),
+            ("child-stopped", None),
+            ("rolling-back", None),
+            ("armed", None),
+            ("recovery-required", None),
+            ("swap-failed", None),
+            ("prepared", None),
+        ] {
+            let mut fixture = recovery_fixture(true, phase);
+            if phase == "spawned" {
+                fixture.record.child_pid = Some(7003);
+                fixture.record.child_start_sec = Some(300);
+                fixture.record.child_start_usec = Some(7);
+            }
+            if phase == "prepared" {
+                fixture.record.helper_pid = None;
+                fixture.record.helper_start_sec = None;
+                fixture.record.helper_start_usec = None;
+            }
+            fixture.record.failure = failure.map(str::to_owned);
+            persist_record(&fixture.txn_root, &fixture.record).unwrap();
+            let before = record_at(&fixture);
+            let (recovery, state_seen) = prepare(&fixture);
+            assert!(state_seen);
+            assert!(recovery.is_none(), "phase {phase} must not arm recovery");
+            assert_eq!(record_at(&fixture), before);
+        }
+    }
+
+    #[test]
+    fn multiple_eligible_transactions_block_mutation() {
+        let fixture = recovery_fixture(true, "swapped");
+        let second_txn = "4243-100";
+        let second_root = fixture.activation.join(second_txn);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&second_root)
+            .unwrap();
+        let mut second = fixture.record.clone();
+        second.txn = second_txn.to_owned();
+        persist_record(&second_root, &second).unwrap();
+        let before = record_at(&fixture);
+        let (recovery, state_seen) = prepare(&fixture);
+        assert!(state_seen);
+        assert!(recovery.is_none());
+        assert_eq!(record_at(&fixture), before);
+        assert_eq!(read_record(&second_root).unwrap(), second);
+    }
+
+    #[test]
+    fn stale_version_and_mismatched_pinned_identity_block_mutation() {
+        let mut stale = recovery_fixture(true, "swapped");
+        stale.record.version = "9.9.9".to_owned();
+        persist_record(&stale.txn_root, &stale.record).unwrap();
+        let before = record_at(&stale);
+        let (recovery, _) = prepare(&stale);
+        assert!(recovery.is_none());
+        assert_eq!(record_at(&stale), before);
+
+        let mut mismatched = recovery_fixture(true, "swapped");
+        let mut token = SwapToken::parse(&mismatched.record.bundle_token).unwrap();
+        token.new.digest = "c".repeat(64);
+        mismatched.record.bundle_token = format!(
+            "{}:{}:{}:{}",
+            token.parent.token(),
+            token.candidate.token(),
+            token.old.text(),
+            token.new.text()
+        );
+        persist_record(&mismatched.txn_root, &mismatched.record).unwrap();
+        let before = record_at(&mismatched);
+        let (recovery, _) = prepare(&mismatched);
+        assert!(recovery.is_none());
+        assert_eq!(record_at(&mismatched), before);
+    }
+
+    #[test]
+    fn corrupt_record_blocks_mutation() {
+        let fixture = recovery_fixture(true, "swapped");
+        fs::write(fixture.txn_root.join(STATE_FILE), b"{not-json").unwrap();
+        let raw = fs::read(fixture.txn_root.join(STATE_FILE)).unwrap();
+        let (recovery, state_seen) = prepare(&fixture);
+        assert!(state_seen);
+        assert!(recovery.is_none());
+        assert_eq!(fs::read(fixture.txn_root.join(STATE_FILE)).unwrap(), raw);
+    }
+
+    #[test]
+    fn corrupted_copied_helper_blocks_mutation() {
+        let fixture = recovery_fixture(true, "swapped");
+        fs::write(fixture.txn_root.join(HELPER_FILE), b"tampered helper").unwrap();
+        let before = record_at(&fixture);
+        let (recovery, state_seen) = prepare(&fixture);
+        assert!(state_seen);
+        assert!(recovery.is_none());
+        assert_eq!(record_at(&fixture), before);
+        assert_eq!(
+            fs::read(fixture.txn_root.join(HELPER_FILE)).unwrap(),
+            b"tampered helper"
+        );
+    }
+
+    #[test]
+    fn finish_refuses_if_record_or_pinned_bundle_changed_after_prepare() {
+        let mut changed_record = recovery_fixture(true, "swapped");
+        let (recovery, _) = prepare(&changed_record);
+        let recovery = recovery.expect("armed");
+        changed_record.record.phase = "rolled-back".to_owned();
+        persist_record(&changed_record.txn_root, &changed_record.record).unwrap();
+        assert!(recovery.finish().is_err());
+        assert_eq!(record_at(&changed_record).phase, "rolled-back");
+        assert!(changed_record.candidate_app.is_dir());
+
+        let changed_bundle = recovery_fixture(true, "swapped");
+        let (recovery, _) = prepare(&changed_bundle);
+        let recovery = recovery.expect("armed");
+        let executable = changed_bundle.installed_app.join(APP_EXECUTABLE);
+        fs::write(&executable, b"changed installed executable").unwrap();
+        assert!(recovery.finish().is_err());
+        assert_eq!(record_at(&changed_bundle).phase, "swapped");
+        assert!(changed_bundle.candidate_app.is_dir());
+        assert!(changed_bundle.txn_root.join(STATE_FILE).is_file());
     }
 }

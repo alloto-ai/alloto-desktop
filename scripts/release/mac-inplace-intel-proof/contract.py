@@ -31,7 +31,9 @@ CASE_ENV_ROOT = "ALLOTO_UPDATE_TEST_ROOT"
 CASE_ENV_PORT = "ALLOTO_UPDATE_TEST_PORT"
 CASE_ENV_CASE = "ALLOTO_UPDATE_TEST_CASE"
 CASE_ENV_NAMES = (CASE_ENV_ROOT, CASE_ENV_PORT, CASE_ENV_CASE)
-CASE_VALUES = ("ready", "no-ready", "tampered")
+RENDEZVOUS_ENV = "ALLOTO_UPDATE_TEST_RENDEZVOUS"
+CASE_VALUES = ("ready", "no-ready", "tampered", "startup-recovery")
+STARTUP_RECOVERY_CASE = "startup-recovery"
 
 UPDATER_DIR = "updater"
 ACTIVATION_DIR = "activation"
@@ -44,6 +46,8 @@ TRIAL_RECORD_KEYS = (
     "txn",
     "phase",
     "version",
+    "architecture",
+    "bundle_token",
     "installed_app",
     "candidate_app",
     "payload_sha256",
@@ -250,6 +254,13 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
         MARKER_INPLACE_ERROR,
         MARKER_READY_TIMEOUT,
         "struct TrialRecord",
+        "fn sync_file(",
+        "fn sync_directory_handle(",
+        "fn sync_pinned_parents(",
+        "fn prepare_startup_recovery(",
+        "fn verify_recovered_bundles(",
+        "fn fixture_swapped_rendezvous(",
+        "RENDEZVOUS_ENV",
     ):
         need("updater/inplace.rs", updater_inplace, token)
     trial_record = re.search(r"struct TrialRecord\s*\{([^}]+)\}", updater_inplace)
@@ -262,7 +273,14 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
     env_block = re.search(
         r"const UPDATE_TEST_ENV[^=]*=\s*\[(.*?)\];", updater_inplace, flags=re.DOTALL
     )
-    env_names = ("RUNNER_TEMP", CASE_ENV_ROOT, CASE_ENV_PORT, CASE_ENV_CASE, "ALLOTO_UPDATE_TEST_TXN")
+    env_names = (
+        "RUNNER_TEMP",
+        CASE_ENV_ROOT,
+        CASE_ENV_PORT,
+        CASE_ENV_CASE,
+        "ALLOTO_UPDATE_TEST_TXN",
+        RENDEZVOUS_ENV,
+    )
     if env_block is None or any(f'"{name}"' not in env_block.group(1) for name in env_names):
         problems.append(
             "updater/inplace.rs UPDATE_TEST_ENV must preserve RUNNER_TEMP and all fixture case/txn variables across relaunch"
@@ -272,6 +290,59 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
             "updater/inplace.rs must pass UPDATE_TEST_ENV to both the helper and the product relaunch children"
         )
     return problems
+
+
+def parse_swap_token(text: object) -> dict:
+    """Parse the exact pre-swap PinnedSwap evidence recorded in state.json.
+
+    Format: ``parent_dev:parent_ino:candidate_dev:candidate_ino`` then the old
+    bundle token and new bundle token, each ``bundle_dev:bundle_ino:
+    executable_dev:executable_ino:sha256`` (14 lowercase hex/colon fields).
+    Raises ValueError for any other shape.
+    """
+    if not isinstance(text, str):
+        raise ValueError("bundle_token is not a string")
+    fields = text.split(":")
+    if len(fields) != 14:
+        raise ValueError("bundle_token does not have 14 fields")
+
+    def vnode(dev: str, ino: str) -> dict:
+        if not (dev and ino and len(dev) <= 16 and len(ino) <= 16):
+            raise ValueError("bundle_token vnode field is empty or overlong")
+        if not all(character in "0123456789abcdef" for character in dev + ino):
+            raise ValueError("bundle_token vnode field is not lowercase hex")
+        return {"dev": int(dev, 16), "ino": int(ino, 16)}
+
+    def bundle_token(part: list[str]) -> dict:
+        if len(part) != 5:
+            raise ValueError("bundle_token bundle field is malformed")
+        digest = part[4]
+        if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+            raise ValueError("bundle_token digest is not a lowercase SHA-256")
+        return {
+            "bundle": vnode(part[0], part[1]),
+            "executable": vnode(part[2], part[3]),
+            "digest": digest,
+        }
+
+    return {
+        "parent": vnode(fields[0], fields[1]),
+        "candidate": vnode(fields[2], fields[3]),
+        "old": bundle_token(fields[4:9]),
+        "new": bundle_token(fields[9:14]),
+    }
+
+
+def bundle_token_from_state(bundle: dict) -> dict:
+    """Build the same token component from an observed bundle_state dict."""
+    return {
+        "bundle": {"dev": int(bundle["app"]["dev"]), "ino": int(bundle["app"]["ino"])},
+        "executable": {
+            "dev": int(bundle["executable"]["dev"]),
+            "ino": int(bundle["executable"]["ino"]),
+        },
+        "digest": bundle["executable"]["sha256"],
+    }
 
 
 def compiled_marker_problems(payload: bytes, markers: tuple[str, ...]) -> list[str]:

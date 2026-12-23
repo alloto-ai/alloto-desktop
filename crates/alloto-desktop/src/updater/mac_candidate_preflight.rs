@@ -106,6 +106,9 @@ certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
     Macos,
+    // Kept in the closed platform vocabulary for explicit non-macOS refusal;
+    // the reviewed in-place path only ever constructs Macos.
+    #[allow(dead_code)]
     Windows,
 }
 
@@ -726,6 +729,7 @@ impl ApplePlatformVerifier {
 
     /// Construct a verifier over inert fake tools for offline tests.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn with_tool_paths(codesign: PathBuf, plutil: PathBuf) -> Self {
         Self { codesign, plutil }
     }
