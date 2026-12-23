@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import hmac
+import io
 import json
 import os
 import secrets
@@ -11,6 +12,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -32,6 +34,7 @@ HOSTED_51054669860_NEW = "7c39d64ab578eddb3adf7260afe9128d36a8ffb784b9d59a677e8b
 HOSTED_51054669860_URL = "https://github.com/alloto-ai/alloto-desktop/actions/runs/51054669860"
 GATE_BASELINE_REF = "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0"
 CLOSED_GATE = {"post-upgrade-undo": {"gate": "setup-write-gate", "open": False}}
+WINDOWS_MANUAL_CELLS = {("windows-x64", "manual-overlay"), ("windows-arm64", "manual-overlay")}
 
 
 def hosted_evidence(old_ref: str = OLD_REF, new_ref: str = NEW_REF) -> dict:
@@ -40,6 +43,10 @@ def hosted_evidence(old_ref: str = OLD_REF, new_ref: str = NEW_REF) -> dict:
         "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157",
         "source": {"old_ref": old_ref, "new_ref": new_ref},
     }
+
+
+def stamped_source() -> dict:
+    return {"ref": OLD_REF, "old_version": "0.1.0", "new_version": "0.1.1", "harness_ref": "c" * 40}
 
 
 def key_probe(**overrides) -> dict:
@@ -121,16 +128,16 @@ class MatrixValidationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.matrix = um._load_valid_matrix(um.DEFAULT_MATRIX)
 
-    def test_committed_matrix_is_valid_with_15_pending_and_one_mixed_pair_blocked_cell(self) -> None:
+    def test_committed_matrix_passes_only_two_windows_manual_cells(self) -> None:
         self.assertEqual(len(self.matrix["targets"]), 4)
         self.assertEqual(len(self.matrix["modes"]), 4)
         self.assertEqual(len(self.matrix["cells"]), 16)
         self.assertNotEqual(self.matrix["old"]["version"], self.matrix["new"]["version"])
         statuses = [cell["status"] for cell in self.matrix["cells"]]
-        self.assertEqual(statuses.count("pending"), 15)
+        self.assertEqual(statuses.count("pending"), 13)
         self.assertEqual(statuses.count("blocked"), 1)
         self.assertEqual(statuses.count("failed"), 0)
-        self.assertEqual(statuses.count("passed"), 0)
+        self.assertEqual(statuses.count("passed"), 2)
         self.assertEqual(statuses.count("passed-reauth"), 0)
         for cell in self.matrix["cells"]:
             self.assertTrue(cell["reason"].strip())
@@ -142,6 +149,10 @@ class MatrixValidationTests(unittest.TestCase):
             if (cell["target"], cell["mode"]) == ("macos-x64", "manual-overlay"):
                 self.assertEqual(cell["status"], "blocked")
                 self.assertIsNone(um.common_source_pair(cell["checks"]))
+                for check_id in um.CHECK_IDS:
+                    self.assertEqual(cell["checks"][check_id]["status"], "passed")
+            elif (cell["target"], cell["mode"]) in WINDOWS_MANUAL_CELLS:
+                self.assertEqual(cell["status"], "passed")
                 for check_id in um.CHECK_IDS:
                     self.assertEqual(cell["checks"][check_id]["status"], "passed")
             else:
@@ -267,6 +278,8 @@ class MatrixValidationTests(unittest.TestCase):
                         cell["checks"][check_id]["status"], {"passed", "passed-reauth"}
                     )
         for cell in self.matrix["cells"]:
+            if not cell["target"].startswith("macos-"):
+                continue
             if (cell["target"], cell["mode"]) == ("macos-x64", "manual-overlay"):
                 self.assertEqual(cell["checks"]["key"]["status"], "passed")
             else:
@@ -348,6 +361,48 @@ class MatrixValidationTests(unittest.TestCase):
         errors = um.validate_matrix(matrix)
         self.assertTrue(any("one exact old/new pair" in error for error in errors), errors)
         self.assertEqual(um.derive_cell_status(cell["checks"], cell["mode"]), "blocked")
+
+    def test_same_source_version_stamps_must_match_matrix_on_each_check(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        index = cell_index(matrix, "windows-x64", "manual-overlay")
+        cell = fully_passed_cell(matrix, index, key=silent_key(probe=False))
+        for check in cell["checks"].values():
+            check["evidence"]["source"] = stamped_source()
+        self.assertEqual(um.validate_matrix(matrix), [])
+
+        for label, source in (
+            ("missing old stamp", {k: v for k, v in stamped_source().items() if k != "old_version"}),
+            ("missing new stamp", {k: v for k, v in stamped_source().items() if k != "new_version"}),
+            ("equal stamps", dict(stamped_source(), new_version="0.1.0")),
+            ("reversed stamps", dict(stamped_source(), old_version="0.1.1", new_version="0.1.0")),
+            ("different matrix version", dict(stamped_source(), new_version="0.1.2")),
+            ("abbreviated SHA", dict(stamped_source(), ref=OLD_REF[:7])),
+            ("harness as source", dict(stamped_source(), ref="c" * 40)),
+            ("mixed source fields", dict(stamped_source(), old_ref=OLD_REF, new_ref=NEW_REF)),
+            ("legacy equal refs", {"old_ref": OLD_REF, "new_ref": OLD_REF}),
+            ("legacy harness as source", {"old_ref": OLD_REF, "new_ref": NEW_REF, "harness_ref": NEW_REF}),
+        ):
+            with self.subTest(label=label):
+                # Even agreement across all checks cannot make an invalid source a pass.
+                for check in cell["checks"].values():
+                    check["evidence"]["source"] = source
+                self.assertTrue(um.validate_matrix(matrix))
+                imported = {"schema": 1, "kind": um.EVIDENCE_KIND, "cells": {"windows-x64|manual-overlay": cell}}
+                self.assertTrue(um.validate_evidence(imported, self.matrix))
+
+    def test_whole_cell_requires_one_source_sha_and_does_not_mix_pairing_forms(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        index = cell_index(matrix, "windows-x64", "manual-overlay")
+        cell = fully_passed_cell(matrix, index, key=silent_key(probe=False))
+        for check in cell["checks"].values():
+            check["evidence"]["source"] = stamped_source()
+        for other in (dict(stamped_source(), ref=NEW_REF), hosted_evidence()["source"]):
+            with self.subTest(other=other):
+                cell["checks"]["key"]["evidence"]["source"] = other
+                self.assertEqual(um.derive_cell_status(cell["checks"], cell["mode"]), "blocked")
+                self.assertTrue(um.validate_matrix(matrix))
+                imported = {"schema": 1, "kind": um.EVIDENCE_KIND, "cells": {"windows-x64|manual-overlay": cell}}
+                self.assertTrue(um.validate_evidence(imported, self.matrix))
 
     def test_passed_reauth_key_is_distinct_and_rendered(self) -> None:
         matrix = copy.deepcopy(self.matrix)
@@ -723,6 +778,27 @@ class RecordAndRenderTests(unittest.TestCase):
         self.assertEqual(cell["status"], "pending")
         self.assertEqual(cell["checks"]["settings"]["status"], "passed")
 
+    def test_cli_records_validates_and_renders_same_source_version_pair(self) -> None:
+        evidence_arg = ["--evidence", str(self.evidence)]
+        record_args = [
+            "record", *evidence_arg, "--target", "windows-x64", "--mode", "manual-overlay",
+            "--status", "passed", "--run-url", hosted_evidence()["run_url"],
+            "--source-ref", OLD_REF, "--source-old-version", "0.1.0", "--source-harness-ref", "c" * 40,
+        ]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(um.main([*record_args, "--check", "settings"]), 1)
+            self.assertFalse(self.evidence.exists())
+            for check in um.CHECK_IDS:
+                proof = ["--old-item-present", "--prompt", "none"] if check == "key" else []
+                self.assertEqual(um.main([*record_args, "--source-new-version", "0.1.1", "--check", check, *proof]), 0)
+            self.assertEqual(um.main(["validate", *evidence_arg]), 0)
+        with redirect_stdout(io.StringIO()) as rendered:
+            self.assertEqual(um.main(["render", *evidence_arg]), 0)
+        cell = um.load_json(self.evidence)["cells"]["windows-x64|manual-overlay"]
+        self.assertEqual(cell["status"], "passed")
+        self.assertEqual(cell["checks"]["settings"]["evidence"]["source"], stamped_source())
+        self.assertIn("@ aaaaaaa (0.1.0→0.1.1)", rendered.getvalue())
+
     def test_record_passed_reauth_key_requires_manual_prompt_and_denial_proof(self) -> None:
         with self.assertRaises(um.HarnessError):
             um.record(
@@ -954,10 +1030,10 @@ class RecordAndRenderTests(unittest.TestCase):
         self.assertIn("| install/relaunch |", markdown)
         self.assertIn("URL https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157", markdown)
 
-    def test_render_shows_15_pending_and_one_mixed_pair_blocked_cell(self) -> None:
+    def test_render_shows_two_passed_13_pending_and_one_mixed_pair_blocked_cell(self) -> None:
         markdown = um.render_markdown(self.matrix, None)
-        self.assertIn("| **Whole cells** | 0 | 0 | 1 | 15 | 0 |", markdown)
-        self.assertIn("| Key | 1 | 0 | 15 | 0 | 0 |", markdown)
+        self.assertIn("| **Whole cells** | 2 | 0 | 1 | 13 | 0 |", markdown)
+        self.assertIn("| Key | 3 | 0 | 13 | 0 | 0 |", markdown)
         self.assertIn("51054669860", markdown)
         self.assertIn("main baseline #97 (`e1c2f25`)", markdown)
         self.assertIn("`SETUP_WRITES_AVAILABLE=true`", markdown)
