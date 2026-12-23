@@ -3272,18 +3272,13 @@ impl UiSession {
         self.state.steps_focus = Some(client);
     }
 
-    /// What a person should know before writing to a listed client.
-    pub fn visible_warnings(&self) -> Vec<(ClientId, String)> {
-        if self.state.screen != Screen::Clients {
-            return Vec::new();
-        }
-        self.writable_clients()
-            .into_iter()
-            .filter_map(|status| {
-                let warning = self.copy().client_warning(status.client)?;
-                Some((status.client, warning))
-            })
-            .collect()
+    /// What a person should know before writing to the listed clients.
+    pub fn session_warning(&self) -> Option<String> {
+        self.copy().session_warning(
+            self.writable_clients()
+                .into_iter()
+                .map(|status| status.client),
+        )
     }
 
     /// Every sentence and value on the current page, in reading order. The view
@@ -3405,7 +3400,9 @@ impl UiSession {
             RowState::Failed => self
                 .outcome(target)
                 .map(|outcome| (Tone::Bad, copy.write_failure(outcome.issue.as_ref()))),
-            RowState::NeedsRestart => Some((Tone::Warn, copy.restart_client().to_owned())),
+            RowState::NeedsRestart => {
+                Some((Tone::Warn, copy.restart_client(status.client).to_owned()))
+            }
             RowState::NeedsConfirmation => Some((Tone::Warn, copy.confirm_in_client().to_owned())),
             RowState::Written | RowState::NotWritten => status
                 .config_path
@@ -3446,7 +3443,7 @@ impl UiSession {
         if !self.writable_clients().is_empty() {
             notes.push(copy.backup_note().to_owned());
         }
-        notes.extend(self.visible_warnings().into_iter().map(|(_, text)| text));
+        notes.extend(self.session_warning());
         if self.has_wsl_scopes() {
             notes.push(copy.wsl_note(self.wsl_setup_selectable()).to_owned());
         }

@@ -33,6 +33,12 @@ pub enum ManagedFormat {
     None,
     Jsonc,
     Toml,
+    /// The whole file is Alloto's. The client may rewrite it, and undo
+    /// deletes it whatever it holds by then.
+    Own,
+    /// Claude Desktop's list of connections. Alloto's part is its entry and
+    /// the choice of that entry; the managed fields only name the entry.
+    ProfileList,
 }
 
 /// One configuration field Alloto wrote. `path` is an adapter-defined locator

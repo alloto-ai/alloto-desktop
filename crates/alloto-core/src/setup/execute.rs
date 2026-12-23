@@ -467,7 +467,7 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
     // carried forward, never undone in a separate step.
     match execute_plan_locked(context, &store, plan, existing.as_ref(), &mut lock) {
         Ok(_) => {
-            let action = adapters::default_action(&context.client);
+            let action = adapters::default_action(context);
             configured_row(context, action, true)
         }
         Err(issue) => Row::new(&context.client, &context.scope, RowState::Error).with_error(issue),
@@ -505,12 +505,26 @@ enum Baseline {
     Absent,
 }
 
-fn baseline_for(existing: Option<&FileRecord>, input: Option<&[u8]>) -> Result<Baseline, Issue> {
-    let Some(input) = input else {
+fn baseline_for(
+    existing: Option<&FileRecord>,
+    write: &adapters::PlannedWrite,
+) -> Result<Baseline, Issue> {
+    let Some(input) = write.input.as_deref() else {
         return Ok(Baseline::Absent);
     };
+    let without_alloto = |format, original: Option<&[u8]>, managed: &[_]| {
+        adapters::restore_managed(format, input, original, managed)
+            .map(|bytes| bytes.map_or(Baseline::Absent, Baseline::Fresh))
+    };
     let Some(file) = existing else {
-        return Ok(Baseline::Fresh(input.to_vec()));
+        // These say themselves which part is Alloto's, so a leftover from a
+        // lost record is not mistaken for the user's own setting.
+        return match write.format {
+            ManagedFormat::Own | ManagedFormat::ProfileList => {
+                without_alloto(write.format, None, &write.managed)
+            }
+            _ => Ok(Baseline::Fresh(input.to_vec())),
+        };
     };
     let original = match recorded_baseline(file) {
         Ok(_) if file.after() == Some(fsops::hash_bytes(input)) => return Ok(Baseline::Carried),
@@ -518,14 +532,8 @@ fn baseline_for(existing: Option<&FileRecord>, input: Option<&[u8]>) -> Result<B
         // The original cannot be proven any more; take Alloto's settings out.
         Err(_) => None,
     };
-    adapters::restore_managed(
-        file.managed_format,
-        input,
-        original.as_deref(),
-        &file.managed,
-    )
-    .map(Baseline::Fresh)
-    .map_err(|issue| at_file(issue, file))
+    without_alloto(file.managed_format, original.as_deref(), &file.managed)
+        .map_err(|issue| at_file(issue, file))
 }
 
 /// The proven bytes a file had before Alloto, or `None` when it did not exist.
@@ -710,10 +718,7 @@ fn execute_plan_locked(
                 )
                 .at_path(write.path.display().to_string()));
             }
-            match (
-                baseline_for(existing_file, write.input.as_deref())?,
-                existing_file,
-            ) {
+            match (baseline_for(existing_file, write)?, existing_file) {
                 (Baseline::Carried, Some(file)) => {
                     baseline_existed = file.existed;
                     baseline_backup = file.backup.clone();
@@ -1700,7 +1705,10 @@ fn decide_restore(
             None => Restore::Absent,
         });
     }
-    super::adapters::restore_managed(format, current_bytes, baseline, managed).map(Restore::Merged)
+    Ok(
+        super::adapters::restore_managed(format, current_bytes, baseline, managed)?
+            .map_or(Restore::Absent, Restore::Merged),
+    )
 }
 
 fn undo_record_inner(
@@ -2166,17 +2174,11 @@ pub(crate) fn test_context(
         dirs: std::collections::BTreeMap::new(),
         hosted: false,
     };
-    let default = match client {
-        "claude-code" => home.join(".claude"),
-        _ => home.join(".codex"),
+    match client {
+        "claude-code" => context.dirs.insert("claude-code", home.join(".claude")),
+        "codex" => context.dirs.insert("codex", home.join(".codex")),
+        _ => None,
     };
-    context.dirs.insert(
-        match client {
-            "claude-code" => "claude-code",
-            _ => "codex",
-        },
-        default,
-    );
     context
 }
 
@@ -2207,10 +2209,12 @@ mod tests {
 
     fn catalog(key: &ApiKey) -> Catalog {
         Catalog::new(
-            vec![Model {
-                id: "alloto-model-a".to_owned(),
-                name: None,
-            }],
+            ["alloto-model-a", "claude-model-a"]
+                .map(|id| Model {
+                    id: id.to_owned(),
+                    name: None,
+                })
+                .to_vec(),
             Endpoint::production(),
             key,
         )
@@ -3020,7 +3024,7 @@ mod tests {
                 .as_str(),
         )
         .unwrap();
-        let merged = adapters::restore_managed(
+        let merged = adapters::restore(
             configured.files[0].managed_format,
             &current,
             Some(&original),
@@ -3840,6 +3844,48 @@ mod tests {
             .load_record(&context.key())
             .unwrap()
             .expect("applied record")
+    }
+
+    /// Claude Desktop rewrites the profile on its next start: a new file, with
+    /// the key sealed. Neither a second write nor any way back may mind.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn claude_desktop_can_be_undone_after_the_app_sealed_the_key() {
+        let before = r#"{"appliedId":"work","entries":[{"id":"work","name":"Work"}]}"#;
+        for original in [None, Some(before)] {
+            for exact in [false, true] {
+                let temp = test_tempdir();
+                let home = temp.path().join("home");
+                let state = temp.path().join("state");
+                let context = test_context("claude-desktop", &home, &state, Platform::MacOs);
+                let paths = adapters::potential_paths(&context);
+                let [profile, list] = paths.as_slice() else {
+                    panic!("{paths:?}");
+                };
+                std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+                if let Some(original) = original {
+                    write_private_fixture(list, original.as_bytes());
+                }
+                write_client(&context, "sk-first");
+                edit(profile, "sk-first", "__sealed__:v1:first");
+                let record = write_client(&context, "sk-second");
+                edit(profile, "sk-second", "__sealed__:v1:second");
+
+                let row = status_row(&context, &Store::for_context(&context));
+                assert!(matches!(row.state, RowState::Configured), "{row:?}");
+                assert!(row.can_undo, "{row:?}");
+                assert_eq!(row.next_action, Some(NextAction::Restart));
+                if exact {
+                    let report = restore_for(&context, &[backup_ref(&record)]);
+                    let row = &report.results[0];
+                    assert!(row.undo_completed, "{row:?}");
+                } else {
+                    undo_client(&context);
+                }
+                assert!(!profile.exists());
+                assert_eq!(std::fs::read_to_string(list).ok().as_deref(), original);
+            }
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -444,7 +444,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
     }
     for client in ClientId::all() {
         strings.push(copy.client_name(client).to_owned());
-        strings.extend(copy.client_warning(client));
+        strings.extend(copy.session_warning([client].into_iter()));
         strings.push(copy.manual_title(client));
     }
     for scope in [Scope::Native, Scope::wsl("Ubuntu-22.04")] {
@@ -502,7 +502,10 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.models_heading(),
         copy.writing(),
         copy.all_written(),
-        copy.restart_client(),
+        copy.restart_client(ClientId::from_static("claude-desktop")),
+        copy.restart_client(ClientId::from_static("codex")),
+        copy.write_failure(Some(&Issue::new(ErrorCode::NoModels)))
+            .leak(),
         copy.confirm_in_client(),
         copy.by_hand(),
         copy.unsupported_heading(),
@@ -718,16 +721,10 @@ fn known_errors_are_chinese_only_and_always_have_a_next_step() {
 }
 
 #[test]
-fn warnings_name_only_the_clients_this_build_writes() {
+fn one_warning_names_every_desktop_app_this_build_writes() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    assert_eq!(session.state.screen, Screen::Clients);
-    // Claude Desktop is detected but not offered, so its warning would only
-    // be noise.
-    let warnings = session.visible_warnings();
-    assert_eq!(warnings.len(), 1);
-    let (client, text) = &warnings[0];
-    assert_eq!(client.as_str(), "codex");
-    assert!(text.starts_with("Codex："));
+    let text = session.session_warning().expect("two apps are listed");
+    assert!(text.starts_with("Claude 桌面端、Codex："), "{text}");
     assert!(text.contains("桌面端看不到原来账号下的会话"));
     assert!(text.contains("什么都不会删"));
 
@@ -742,7 +739,7 @@ fn warnings_name_only_the_clients_this_build_writes() {
         "the warning stays once after the write"
     );
     session.set_screen(Screen::Settings);
-    assert!(session.visible_warnings().is_empty());
+    assert!(!session.text_snapshot().contains(&text));
 }
 
 #[test]
@@ -754,17 +751,20 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
             .map(|status| status.client.as_str())
             .collect()
     };
-    assert_eq!(ids(session.writable_clients()), ["claude-code", "codex"]);
+    assert_eq!(
+        ids(session.writable_clients()),
+        ["claude-code", "claude-desktop", "codex"]
+    );
     assert_eq!(ids(session.manual_clients()), ["cursor", "cline"]);
-    assert_eq!(session.unsupported_clients().len(), 4);
+    assert_eq!(session.unsupported_clients().len(), 3);
     assert_eq!(session.uninstalled_count(), 5);
-    assert_eq!(session.others_count(), 9);
+    assert_eq!(session.others_count(), 8);
 
     let closed = session.text_snapshot();
     assert!(
         closed
             .iter()
-            .any(|line| line == "另外 4 个暂不支持，5 个没有检测到")
+            .any(|line| line == "另外 3 个暂不支持，5 个没有检测到")
     );
     assert!(closed.iter().any(|line| line == "Claude Code — 未配置"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
@@ -772,7 +772,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 
     session.toggle_others();
     let open = session.text_snapshot();
-    for name in ["OpenCode", "Claude 桌面端", "WorkBuddy"] {
+    for name in ["OpenCode", "Cherry Studio", "WorkBuddy"] {
         assert!(open.iter().any(|line| line == name), "missing {name}");
     }
 
@@ -924,7 +924,7 @@ fn results_show_only_the_supported_preview_rows() {
     let report = session.state.results.as_ref().expect("results");
     assert_eq!(report.failed_count(), 1);
     assert_eq!(report.manual_count(), 0);
-    assert_eq!(report.configured_count(), 1);
+    assert_eq!(report.configured_count(), 2);
     assert_eq!(report.stats().awaiting, 0);
 
     let codex = report
@@ -939,14 +939,7 @@ fn results_show_only_the_supported_preview_rows() {
         Some(ErrorCode::PermissionDenied)
     );
 
-    for client in [
-        "cursor",
-        "cline",
-        "claude-desktop",
-        "cherry-studio",
-        "opencode",
-        "kilo-code",
-    ] {
+    for client in ["cursor", "cline", "cherry-studio", "opencode", "kilo-code"] {
         assert!(
             report
                 .outcomes
@@ -2508,7 +2501,11 @@ fn unsupported_preview_targets_are_never_selected_or_routed() {
 
     assert_eq!(
         session.selected_targets(),
-        vec![claude.clone(), codex],
+        vec![
+            claude.clone(),
+            Target::native(ClientId::from_static("claude-desktop")),
+            codex
+        ],
         "only native supported clients are pre-selected"
     );
     assert!(!session.is_setup_supported(&Target::native(opencode)));
@@ -2739,9 +2736,10 @@ fn a_write_covers_only_what_is_still_to_be_done() {
     let codex = ClientId::from_static("codex");
     let claude_target = Target::native(ClientId::from_static("claude-code"));
     let codex_target = Target::native(codex);
-    assert_eq!(session.pending_targets().len(), 2);
+    assert_eq!(session.pending_targets().len(), 3);
     assert!(!session.all_written());
 
+    session.toggle_client(ClientId::from_static("claude-desktop"));
     session.toggle_client(codex);
     session.configure().expect("the first client is written");
     assert_eq!(
@@ -2781,9 +2779,9 @@ fn another_key_makes_every_selected_client_worth_writing_again() {
     session.submit_key().expect("the second key is valid");
     session.set_screen(Screen::Clients);
     assert!(!session.all_written(), "the files still hold the first key");
-    assert_eq!(session.pending_targets().len(), 2);
+    assert_eq!(session.pending_targets().len(), 3);
     session.configure().expect("written with the second key");
-    assert_eq!(stats.borrow().last_configure_targets.len(), 2);
+    assert_eq!(stats.borrow().last_configure_targets.len(), 3);
     assert!(session.all_written());
 }
 
@@ -2833,6 +2831,7 @@ fn undo_all_restores_only_successful_writes_across_configure_runs() {
     let claude = Target::native(ClientId::from_static("claude-code"));
     let codex_target = Target::native(codex);
 
+    session.toggle_client(ClientId::from_static("claude-desktop"));
     session.toggle_client(codex);
     let first = session.configure().expect("first report");
     assert_eq!(
@@ -2956,15 +2955,19 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (2, 2, 0, 0, 0)
+        (3, 3, 0, 0, 0)
     );
-    assert_eq!(stats.needs_restart, 0);
+    assert_eq!(stats.needs_restart, 1);
 
     let unique: BTreeSet<Target> = report.outcomes.iter().map(|o| o.target.clone()).collect();
-    assert_eq!(unique.len(), 2, "each client + scope appears once");
+    assert_eq!(unique.len(), 3, "each client + scope appears once");
 
     let lines = session.text_snapshot();
-    for line in ["Claude Code — 已写入", "Codex — 已写入"] {
+    for line in [
+        "Claude Code — 已写入",
+        "Claude 桌面端 — 需要重启",
+        "Codex — 已写入",
+    ] {
         assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }
     assert!(
@@ -2992,7 +2995,7 @@ fn partial_failure_summary_adds_up_for_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (2, 1, 1, 0, 0)
+        (3, 2, 1, 0, 0)
     );
 }
 
@@ -3025,9 +3028,9 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
 
     let report = session.state.results.as_ref().expect("results");
     let stats = report.stats();
-    assert_eq!(stats.total(), 2);
+    assert_eq!(stats.total(), 3);
     assert_eq!(stats.failed, 0);
-    assert_eq!(stats.configured, 2);
+    assert_eq!(stats.configured, 3);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
