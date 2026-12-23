@@ -176,6 +176,30 @@ class InstalledKeyWorkflowTests(unittest.TestCase):
         self.assertNotIn("alloto-installed-key/evidence\n", upload)
         self.assertNotIn("evidence/*", upload)
 
+    def test_only_final_successful_step_claims_upload_with_artifact_link(self) -> None:
+        job = job_text()
+        final = job.split("      - name: Record capability limits and non-claims\n", 1)[1]
+        self.assertIn("if: always()", final)
+        self.assertIn(
+            'if ($env:BUILD_OUTCOME -eq "success" -and $env:TRIAL_OUTCOME -eq "success" '
+            '-and $env:VERDICT_OUTCOME -eq "success" -and $env:UPLOAD_OUTCOME -eq "success" '
+            '-and -not [string]::IsNullOrWhiteSpace($env:ARTIFACT_URL))',
+            final,
+        )
+        self.assertIn(
+            "ARTIFACT_URL: ${{ steps.evidence-upload.outputs.artifact-url }}", final
+        )
+        success_branch = final.split("} else {", 1)[0]
+        self.assertIn("only those five PNGs were uploaded as one short-lived artifact", success_branch)
+        self.assertIn("Evidence artifact: $env:ARTIFACT_URL", success_branch)
+        failure_branch = final.split("} else {", 1)[1]
+        self.assertNotIn("uploaded", failure_branch.lower())
+        verdict_step = job.split(
+            "      - name: Validate automated setup, controls, and captured evidence\n", 1
+        )[1].split("      - name: Upload the five installed-key startup evidence PNGs", 1)[0]
+        self.assertNotIn("uploaded", verdict_step.lower())
+        self.assertNotIn("ARTIFACT_URL", verdict_step)
+
     def test_existing_packaging_prototype_contract_is_preserved(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
         for label in ("macos-15", "macos-15-intel", "windows-2022", "windows-11-arm"):

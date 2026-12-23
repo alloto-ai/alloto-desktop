@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -731,8 +733,127 @@ class VerdictTests(unittest.TestCase):
             self.assertIn("待人工目视，未判定 Key 状态", summary)
             self.assertIn("absent_entry.png", summary)
             self.assertIn("SETUP_OK", summary)
+            self.assertIn("automated setup verified: **yes**", summary)
+            self.assertIn("manual visual review: **pending**", summary)
+            self.assertIn("Inspect the five evidence PNGs", summary)
+            self.assertNotIn("uploaded", summary.lower())
             for forbidden in ("bgra", "image_base64", contract.SYNTHETIC_KEY_PREFIX):
                 self.assertNotIn(forbidden, summary.lower())
+
+    def test_failed_summary_claims_only_supported_diagnostics_and_manual_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observation, evidence = self._valid(root)
+            observation["scenarios"][1]["witness"].update(
+                {
+                    "captured": False,
+                    "reason": "window_occluded",
+                    "attempt_results": ["window_occluded"],
+                    "attempts": 1,
+                    "file": None,
+                    "bytes": None,
+                    "sha256": None,
+                }
+            )
+            errors, verdict = contract.evaluate(
+                observation,
+                CONFIG,
+                reviewed_sha=REVIEWED,
+                evidence_dir=evidence,
+                temp_root=root,
+            )
+            self.assertEqual(verdict["verdict"], "FAIL")
+            summary = contract.render_summary(verdict, observation)
+            self.assertIn("automated setup verified: **no**", summary)
+            self.assertIn("manual visual review: **pending**", summary)
+            self.assertIn("待人工目视，未判定 Key 状态", summary)
+            self.assertIn("Failures:", summary)
+            self.assertIn("unproven", summary)
+            lowered = summary.lower()
+            self.assertNotIn("uploaded", lowered)
+            for unsupported in (
+                "observed only on this fresh",
+                "was installed silently",
+                "synthetic key a was seeded",
+                "deleted only when exactly a",
+                "preferences record was seeded",
+                "each launch was the ordinary",
+            ):
+                self.assertNotIn(unsupported, lowered)
+
+    def test_verdict_console_is_ascii_under_cp1252_stdout_with_utf8_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observation, evidence = self._valid(root)
+            observation_path = root / "observation.json"
+            observation_path.write_text(json.dumps(observation), encoding="utf-8")
+            summary_path = root / "summary.md"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(NATIVE_DIR / "installed_key_contract.py"),
+                    "--reviewed-sha",
+                    REVIEWED,
+                    "--observation",
+                    str(observation_path),
+                    "--evidence-dir",
+                    str(evidence),
+                    "--github-summary",
+                    str(summary_path),
+                ],
+                capture_output=True,
+                env={
+                    **os.environ,
+                    "PYTHONIOENCODING": "cp1252",
+                    "RUNNER_TEMP": str(root),
+                },
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr.decode("cp1252", "replace"))
+            stdout = result.stdout.decode("ascii")
+            self.assertIn("verdict=SETUP_OK", stdout)
+            self.assertIn("key_state=human_review_pending", stdout)
+            self.assertNotIn("\\u", stdout)
+            self.assertNotIn("待", stdout)
+            self.assertIn(
+                "待人工目视，未判定 Key 状态", summary_path.read_text(encoding="utf-8")
+            )
+
+    def test_unreadable_observation_console_and_summary_are_truthful_under_cp1252(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            summary_path = root / "summary.md"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(NATIVE_DIR / "installed_key_contract.py"),
+                    "--reviewed-sha",
+                    REVIEWED,
+                    "--observation",
+                    str(root / "missing-observation.json"),
+                    "--evidence-dir",
+                    str(root / "evidence"),
+                    "--github-summary",
+                    str(summary_path),
+                ],
+                capture_output=True,
+                env={
+                    **os.environ,
+                    "PYTHONIOENCODING": "cp1252",
+                    "RUNNER_TEMP": str(root),
+                },
+                check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(b"UnicodeEncodeError", result.stderr)
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("automated setup verified: **no**", summary)
+            self.assertIn("manual visual review: **pending**", summary)
+            self.assertIn("待人工目视，未判定 Key 状态", summary)
+            self.assertIn("no automated installed-key startup result is claimed", summary)
+            self.assertNotIn("uploaded", summary.lower())
 
     def test_evidence_file_names_are_the_exact_five_scenarios(self) -> None:
         self.assertEqual(

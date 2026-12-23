@@ -1418,6 +1418,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str]) -> int:
+    contract._harden_console_streams()
     args = parse_args(argv)
     if not trial.is_windows_host():
         print(
@@ -1448,7 +1449,8 @@ def main(argv: list[str]) -> int:
     print(
         "ok    installed-key observations and evidence captured; run "
         "installed_key_contract.py for the automated setup/control verdict; "
-        "Key state: 待人工目视，未判定 Key 状态"
+        f"key_state={contract.KEY_STATE_MACHINE} "
+        "(manual visual review pending; key state not judged)"
     )
     return 0
 

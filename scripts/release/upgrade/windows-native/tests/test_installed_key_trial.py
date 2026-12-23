@@ -7,8 +7,10 @@ no Windows API, installer, credential, preference directory, or process runs.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
+import io
 import json
 import os
 import struct
@@ -1073,6 +1075,62 @@ class CaptureIntegrityTests(unittest.TestCase):
                 record, called = self._capture(foreground=foreground)
                 self.assertEqual(record, {"captured": False, "reason": "window_not_foreground"})
                 self.assertFalse(called)
+
+
+class TrialConsoleTests(unittest.TestCase):
+    def test_main_ok_stdout_is_ascii_under_cp1252_and_reports_pending_token(self) -> None:
+        observation = {
+            "scenarios": [
+                {
+                    "name": "remember_on",
+                    "expected": "loaded",
+                    "witness": {
+                        "captured": True,
+                        "reason": "captured_verified_client",
+                        "attempts": 1,
+                        "file": "remember_on.png",
+                        "bytes": 123,
+                        "width": 64,
+                        "height": 40,
+                    },
+                }
+            ]
+        }
+        stdout_buffer = io.BytesIO()
+        stderr_buffer = io.BytesIO()
+        stdout = io.TextIOWrapper(
+            stdout_buffer, encoding="cp1252", errors="strict", newline="\n"
+        )
+        stderr = io.TextIOWrapper(
+            stderr_buffer, encoding="cp1252", errors="strict", newline="\n"
+        )
+        with (
+            mock.patch.object(runner.trial, "is_windows_host", return_value=True),
+            mock.patch.object(runner, "run_trial", return_value=(observation, [])),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = runner.main(
+                [
+                    "--reviewed-sha",
+                    REVIEWED,
+                    "--manifest",
+                    "manifest.json",
+                    "--observation",
+                    "observation.json",
+                    "--evidence-dir",
+                    "evidence",
+                ]
+            )
+            stdout.flush()
+            stderr.flush()
+        self.assertEqual(code, 0)
+        text = stdout_buffer.getvalue().decode("ascii")
+        self.assertIn("scenario  remember_on", text)
+        self.assertIn("key_state=human_review_pending", text)
+        self.assertNotIn("\\u", text)
+        self.assertNotIn("待", text)
+        self.assertEqual(stderr_buffer.getvalue(), b"")
 
 
 class DiagnosticLineTests(unittest.TestCase):

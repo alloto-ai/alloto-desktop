@@ -97,6 +97,10 @@ CAPTURE_ATTEMPTS_MIN = 1
 CAPTURE_ATTEMPTS_MAX = 24
 EVIDENCE_MAX_BYTES = 32 * 1024 * 1024
 HUMAN_KEY_STATE = "待人工目视，未判定 Key 状态"
+# ASCII console token for the same pending state. The Chinese state text is
+# written only to the explicitly UTF-8 step summary, never to stdout, so a
+# redirected non-UTF-8 Windows console stream cannot raise UnicodeEncodeError.
+KEY_STATE_MACHINE = "human_review_pending"
 
 # Scenario order: the absent-entry control runs before A is seeded; the loaded
 # and opt-out/locked controls run with A present; cleanup deletes only A.
@@ -1154,15 +1158,26 @@ def _load_json(path: Path, label: str) -> Any:
         raise InstalledKeyContractError(f"cannot read {label} {path}: {exc}") from exc
 
 
+def _harden_console_streams() -> None:
+    """Keep redirected non-UTF-8 console streams from raising UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
+
+
 def render_summary(verdict: dict[str, Any], observation: Any) -> str:
     record = observation if isinstance(observation, dict) else {}
     harness = record.get("harness") if isinstance(record.get("harness"), dict) else {}
     product = record.get("product") if isinstance(record.get("product"), dict) else {}
+    passed = verdict.get("verdict") == "SETUP_OK" and not verdict.get("errors")
     lines = [
         "",
         "### Windows installed-key startup trial",
         "",
         f"- automated setup and controls: **{verdict.get('verdict')}**",
+        f"- automated setup verified: **{'yes' if passed else 'no'}**",
+        "- manual visual review: **pending**",
         f"- key state: **{verdict.get('key_state', HUMAN_KEY_STATE)}**",
         f"- harness reviewed SHA: `{harness.get('reviewed_sha')}`",
         f"- exact product archive SHA: `{product.get('archive_sha')}`",
@@ -1183,33 +1198,47 @@ def render_summary(verdict: dict[str, Any], observation: Any) -> str:
             f"| {scenario.get('name')} | {scenario.get('expected_label')} | "
             f"{scenario.get('file')} | {size} | {captured} |"
         )
-    lines.extend(
-        [
-            "",
-            "The automated verdict checks only the hosted setup, fixture/credential and "
-            "preferences controls, cleanup, and capture provenance (exactly one verified "
-            "foreground, unobstructed cropped app-client PNG per scenario). It does not "
-            "interpret pixels, thresholds, or OCR and does not judge the Key state: "
-            f"**{HUMAN_KEY_STATE}**. Inspect the five uploaded PNGs against the expected "
-            "states in the table above.",
-            "",
-            "Observed only on this fresh GitHub-hosted windows-2022 runner: the exact pinned "
-            "product archive was built with the guarded package-windows.ps1 and rebuilt with "
-            "the witnessed external makensis; the package was installed silently with /S /NS; "
-            "synthetic key A was seeded through the fixture-only credentials helper at the "
-            "actual product entry after a missing preflight, and deleted only when exactly A; "
-            "the actual LocalAppData preferences record was seeded with the two safe switches "
-            "off; each launch was the ordinary zero-argument installed window.",
-            "",
-            "Not claimed: Key state judgement, human visual review, OCR, accessibility-tree "
-            "text, keyboard or mouse interaction, Settings clicks, macOS or ARM64 behavior, "
-            "signed or released packages, network egress beyond the temporary exact-program "
-            "outbound firewall block, or any production contact. Missing evidence, an "
-            "unavailable desktop, occlusion, or a privacy obstruction is unproven and never "
-            "passes.",
-            "",
-        ]
-    )
+    if passed:
+        lines.extend(
+            [
+                "",
+                "The automated verdict verified only the hosted setup, fixture/credential and "
+                "preferences controls, cleanup, and capture provenance (exactly one verified "
+                "foreground, unobstructed cropped app-client PNG per scenario). It does not "
+                "interpret pixels, thresholds, or OCR and does not judge the Key state: "
+                f"**{HUMAN_KEY_STATE}**. Inspect the five evidence PNGs listed in the table "
+                "above against the expected states; only a successful final workflow step "
+                "claims an evidence upload and records its artifact link.",
+                "",
+                "Verified on this fresh GitHub-hosted windows-2022 runner: the exact pinned "
+                "product archive was built with the guarded package-windows.ps1 and rebuilt with "
+                "the witnessed external makensis; the package was installed silently with /S /NS; "
+                "synthetic key A was seeded through the fixture-only credentials helper at the "
+                "actual product entry after a missing preflight, and deleted only when exactly A; "
+                "the actual LocalAppData preferences record was seeded with the two safe switches "
+                "off; each launch was the ordinary zero-argument installed window.",
+                "",
+                "Not claimed: Key state judgement, human visual review, OCR, accessibility-tree "
+                "text, keyboard or mouse interaction, Settings clicks, macOS or ARM64 behavior, "
+                "signed or released packages, network egress beyond the temporary exact-program "
+                "outbound firewall block, or any production contact. Missing evidence, an "
+                "unavailable desktop, occlusion, or a privacy obstruction is unproven and never "
+                "passes.",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "Automated setup and controls failed, so no automated installed-key startup "
+                "result is claimed: installation, credential seeding or cleanup, preferences "
+                "controls, completed launches, captures, and evidence upload are not claimed as "
+                "completed. Only the failures and diagnostics above are supported. The Key state "
+                f"is not judged: **{HUMAN_KEY_STATE}**; manual visual review is pending.",
+                "",
+            ]
+        )
     if verdict.get("errors"):
         lines.append("Failures:")
         lines.extend(f"- {error}" for error in verdict["errors"])
@@ -1235,6 +1264,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str]) -> int:
+    _harden_console_streams()
     args = parse_args(argv)
     if args.bind_dispatch:
         head = git_head(REPO_ROOT)
@@ -1287,6 +1317,8 @@ def main(argv: list[str]) -> int:
                     "### Windows installed-key startup trial",
                     "",
                     "- automated setup and controls: **FAIL**",
+                    "- automated setup verified: **no**",
+                    "- manual visual review: **pending**",
                     f"- key state: **{HUMAN_KEY_STATE}**",
                     f"- the observation could not be evaluated: {type(exc).__name__}",
                     "- no automated installed-key startup result is claimed.",
@@ -1311,7 +1343,7 @@ def main(argv: list[str]) -> int:
     for error in errors:
         print(f"FAIL  {error}", file=sys.stderr)
     print(f"verdict={verdict['verdict']}")
-    print(f"key_state={verdict['key_state']}")
+    print(f"key_state={KEY_STATE_MACHINE}")
     _append_summary(args.github_summary, render_summary(verdict, observation))
     return 0 if not errors else 1
 
