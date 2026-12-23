@@ -28,6 +28,18 @@ gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "531fd5d
     "runtime_shaders",
 ] }
 
+# The included UI modules compile their Windows-only preferences path and
+# durable store code on a Windows target. Mirror the product crate's exact
+# locked version and features without changing the product manifest.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
+
 [[test]]
 name = "native_font_fit"
 path = "tests/native_font_fit.rs"
