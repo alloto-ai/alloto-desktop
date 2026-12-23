@@ -1353,9 +1353,15 @@ for part, private in (
         sys.exit(f"backup path component mode is not 700: {part}")
 if os.path.realpath(backups) != backups or not backups.startswith(state_real + os.sep):
     sys.exit("the backup root is redirected outside the synthetic Alloto state root")
-# SetupStore hashes TargetContext::key() and seals both byte backups for this one write.
+# SetupStore hashes TargetContext::key() and seals both byte backups for this one
+# write. forward-0 is the client file itself, moved here when the new one took its
+# place: it keeps its own mode (seeded 600), and an editor may still hold it open.
 target_digest = hashlib.sha256(b"claude-code@native").hexdigest()
-expected = {("files", "0.baseline"), ("rollback", "0.rollback")}
+expected = {
+    ("files", "0.baseline"): 0o400,
+    ("rollback", "0.rollback"): 0o400,
+    ("rollback", "forward-0"): 0o600,
+}
 found = set()
 mutations = set()
 for base, directories, names in os.walk(backups):
@@ -1373,23 +1379,26 @@ for base, directories, names in os.walk(backups):
         info = os.lstat(child)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             sys.exit(f"backup file is not one regular non-symlink file: {name}")
-        if stat.S_IMODE(info.st_mode) != 0o400 or info.st_uid != os.getuid() or info.st_nlink != 1:
-            sys.exit(f"backup file is not private and sealed (expected 400): {name}")
+        if info.st_uid != os.getuid() or info.st_nlink != 1:
+            sys.exit(f"backup file is not privately owned: {name}")
         if not os.path.realpath(child).startswith(backups + os.sep):
             sys.exit(f"backup file is redirected outside the backup root: {name}")
         parts = os.path.relpath(child, backups).split(os.sep)
         if (len(parts) != 4 or parts[0] != target_digest
                 or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", parts[1]) or tuple(parts[2:]) not in expected):
             sys.exit(f"unexpected Claude Code backup path: {name}")
+        mode = expected[tuple(parts[2:])]
+        if stat.S_IMODE(info.st_mode) != mode:
+            sys.exit(f"backup file mode is {stat.S_IMODE(info.st_mode):o}, expected {mode:o}: {name}")
         with open(child, "rb") as stream:
             if stream.read() != original:
                 sys.exit(f"backup does not hold the exact original settings bytes: {name}")
         found.add(tuple(parts[2:]))
         mutations.add(parts[1])
-if found != expected or len(mutations) != 1:
-    sys.exit("missing the sealed files/0.baseline and rollback/0.rollback pair for one mutation")
+if found != set(expected) or len(mutations) != 1:
+    sys.exit("missing files/0.baseline, rollback/0.rollback or rollback/forward-0 for one mutation")
 ' "$settings" "$origin" "$home" "$originals" || return 1
-  echo "configured settings: exact Claude auth/base/managed fields, mode=600, unrelated keys preserved; sealed files/0.baseline and rollback/0.rollback, mode=400, both hold exact original bytes"
+  echo "configured settings: exact Claude auth/base/managed fields, mode=600, unrelated keys preserved; sealed files/0.baseline and rollback/0.rollback, mode=400, and the moved original rollback/forward-0, mode=600, all hold exact original bytes"
 }
 
 assert_restored_settings() {
@@ -1631,7 +1640,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
       echo "- interactions: Paste -> Continue -> Set up -> Undo; screenshots and OCR located controls only, and the authenticated fixture request had to be recorded before Continue was accepted"
       echo "- loopback fixture: $fixture_line authenticated \`GET /v1/models\` request(s) with the fixed synthetic key and model \`$model\`; the key value was not recorded or printed"
       echo "- Claude Code configuration (synthetic HOME): file mode 600; \`env.ANTHROPIC_BASE_URL\` exactly the loopback origin, \`env.ANTHROPIC_AUTH_TOKEN\` exactly the synthetic key (not printed), \`env.ALLOTO_MANAGED=1\`, and unrelated env/permission entries preserved"
-      echo "- Alloto backups: private, contained, non-symlink directories mode 700; the native Claude Code mutation's \`files/0.baseline\` and \`rollback/0.rollback\` are both sealed mode 400 and hold the exact original settings bytes"
+      echo "- Alloto backups: private, contained, non-symlink directories mode 700; the native Claude Code mutation's \`files/0.baseline\` and \`rollback/0.rollback\` are both sealed mode 400, \`rollback/forward-0\` is the moved original file at its own mode 600, and all three hold the exact original settings bytes"
       echo "- Undo: the exact original Claude Code settings bytes and mode were restored ($restored_digest)"
       echo "- final capture: \`$(basename "$screenshot_path")\` sha256 \`$screenshot_digest\` (visual record only; not evidence of the result)"
       echo "- launch path: installed copy only; the build-tree app was never launched"
