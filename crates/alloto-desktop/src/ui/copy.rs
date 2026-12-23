@@ -19,9 +19,9 @@
 
 use alloto_credentials::{CredentialError, KeyIssue};
 
-use super::contract::{ClientId, ConfigureMethod, ErrorCode, Issue, Scope, Target};
-use super::credentials::{CredentialAvailability, KeyEntryStatus};
-use super::model::{ManualCopyUnavailable, Screen};
+use super::contract::{ClientId, ErrorCode, Issue, Scope, Target};
+use super::credentials::KeyEntryStatus;
+use super::model::{ManualCopyUnavailable, ManualField, RowState, Screen, Tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
@@ -137,51 +137,36 @@ macro_rules! button_labels {
 
 button_labels! {
     Continue => "Continue", "继续";
-    SaveKey => "Save key", "保存 Key";
-    TestKey => "Test key", "测试 Key";
-    LoadSavedKey => "Load saved key", "载入已保存的 Key";
-    PasteKey => "Paste", "粘贴";
-    UseSessionKey => "Use for this run", "仅在本次运行中使用";
-    Validating => "Validating…", "验证中";
-    Configure => "Configure", "配置";
-    ConfigureSelected => "Configure selected", "配置选中的客户端";
+    Connecting => "Connecting", "正在连接";
+    Paste => "Paste", "粘贴";
+    LoadSavedKey => "Load saved key", "载入保存的 Key";
+    CreateKey => "Create one", "去新建";
+    ChangeKey => "Change", "更换";
+    RemoveKey => "Remove", "删除";
+    UseDemoToken => "Use demo token", "使用演示令牌";
+    Rescan => "Scan again", "重新检测";
     Retry => "Retry", "重试";
     Undo => "Undo", "撤销";
     UndoAll => "Undo all", "全部撤销";
+    ShowSteps => "Show steps", "查看步骤";
     Back => "Back", "返回";
-    BackToResults => "Back to results", "返回结果";
-    BackToClients => "Back to clients", "返回客户端";
+    FilledIn => "Done", "我填好了";
     Copy => "Copy", "复制";
-    Refresh => "Refresh", "刷新";
-    Show => "Show", "显示";
-    Hide => "Hide", "隐藏";
-    Expand => "Expand", "展开";
-    Collapse => "Collapse", "收起";
-    Settings => "Settings", "设置";
-    SelectAll => "Select all", "全选";
-    Clear => "Clear", "清除";
-    ViewSteps => "View steps", "查看步骤";
-    ChangeKey => "Change key", "更换密钥";
-    RemoveKey => "Remove saved key", "删除已保存的 Key";
-    UseDemoToken => "Use demo token", "使用演示令牌";
-    OpenCherryStudio => "Open Cherry Studio", "打开 Cherry Studio";
-    RestartClaudeDesktop => "Restart Claude Desktop", "重启 Claude 桌面端";
-    SyncNow => "Sync now", "立即同步";
+    Copied => "Copied", "已复制";
+    RefreshModels => "Refresh models", "刷新模型";
+    Downloads => "Downloads", "下载页";
+    Restore => "Restore", "还原";
     CheckForUpdates => "Check for updates", "检查更新";
     DownloadUpdate => "Download update", "下载更新";
     UpdateLater => "Later", "稍后";
     RestartToUpdate => "Restart to update", "重启以更新";
-    GetApiKey => "Get API key", "获取密钥";
-    Done => "Done", "完成";
-    FilledIn => "I've filled it in", "我填好了";
-    Close => "Close", "关闭";
 }
 
 impl ButtonLabel {
-    pub fn text(self, language: Language) -> String {
+    pub const fn text(self, language: Language) -> &'static str {
         match language {
-            Language::English => self.english().to_owned(),
-            Language::Chinese => self.chinese().to_owned(),
+            Language::English => self.english(),
+            Language::Chinese => self.chinese(),
         }
     }
 }
@@ -194,8 +179,11 @@ pub struct ErrorText {
 }
 
 impl ErrorText {
+    /// Title and next step in one line, with the punctuation of the title's
+    /// language.
     pub fn combined(&self) -> String {
-        format!("{}：{}", self.title, self.guidance)
+        let colon = if self.title.is_ascii() { ": " } else { "：" };
+        format!("{}{colon}{}", self.title, self.guidance)
     }
 }
 
@@ -222,19 +210,11 @@ impl Copy {
         self.platform == CopyPlatform::Windows
     }
 
-    pub fn is_chinese(self) -> bool {
-        self.language.is_chinese()
-    }
-
     pub fn text(self, zh: &'static str, en: &'static str) -> &'static str {
         match self.language {
             Language::Chinese => zh,
             Language::English => en,
         }
-    }
-
-    pub fn app_name(self) -> &'static str {
-        "Alloto"
     }
 
     /// Label shown only when the preview is launched with a `--scenario`
@@ -243,241 +223,96 @@ impl Copy {
         self.text("演示数据", "Demo data")
     }
 
-    /// Compatibility hook for the old shell. A renders the demo label through
-    /// [`Copy::demo_data_badge`] only in development scenarios.
-    pub fn trial_badge(self) -> &'static str {
-        self.demo_data_badge()
-    }
-
-    /// The old trial disclaimer is intentionally gone from the product UI.
-    pub fn trial_note(self) -> &'static str {
-        ""
-    }
-
-    pub fn nav_label(self, screen: Screen) -> &'static str {
-        match screen {
-            Screen::Key => self.text("连接", "Connect"),
-            Screen::Clients => self.text("客户端", "Clients"),
-            Screen::Results => self.text("结果", "Results"),
-            Screen::Steps => self.text("步骤", "Steps"),
-            Screen::Settings => self.text("设置", "Settings"),
-        }
-    }
+    // ---- shell -----------------------------------------------------------
 
     pub fn screen_title(self, screen: Screen) -> &'static str {
         match screen {
-            Screen::Key => self.text("连接你的 Alloto 账号", "Connect your Alloto account"),
-            Screen::Clients => self.text("选择要配置的客户端", "Choose clients to configure"),
-            Screen::Results => self.text("配置结果", "Configuration results"),
-            Screen::Steps => self.text("手动配置 Cursor", "Set up Cursor manually"),
+            Screen::Key => self.text("连接", "Connection"),
+            Screen::Clients => self.text("客户端", "Clients"),
+            Screen::Steps => self.text("手动配置", "Manual setup"),
             Screen::Settings => self.text("设置", "Settings"),
         }
     }
 
-    pub fn screen_subtitle(self, screen: Screen) -> &'static str {
-        match screen {
-            Screen::Key => self.text(
-                "先获取 API Key，之后 Alloto 会配置你电脑上的编程工具。",
-                "Get an API key; Alloto then configures the coding tools on this computer.",
-            ),
-            Screen::Clients => self.text(
-                "只显示检测到安装证据的客户端；其余收成一行，展开后可以查看。",
-                "Only clients with install evidence are shown; the rest collapse into one row you can expand.",
-            ),
-            Screen::Results => self.text(
-                "写入结果和每个客户端的下一步都在这里。",
-                "Write results and the next step for each client are listed here.",
-            ),
-            Screen::Steps => self.text(
-                "Cursor 和 Cline 不会自动写入，照着三步填入你自己的值。",
-                "Alloto does not write Cursor or Cline; follow the three steps with your own values.",
-            ),
-            Screen::Settings => self.text(
-                "账号、更新、备份和语言。",
-                "Account, updates, backups, and language.",
-            ),
+    pub fn connection_status(self, connected: bool, models: usize) -> String {
+        match (connected, self.language) {
+            (false, Language::Chinese) => "未连接".to_owned(),
+            (false, Language::English) => "Not connected".to_owned(),
+            (true, Language::Chinese) => format!("已连接 · {models} 个模型"),
+            (true, Language::English) if models == 1 => "Connected · 1 model".to_owned(),
+            (true, Language::English) => format!("Connected · {models} models"),
         }
     }
 
-    pub fn screen_kicker(self, screen: Screen) -> &'static str {
-        match screen {
-            Screen::Key => self.text("第 1 步，共 4 步", "Step 1 of 4"),
-            Screen::Clients => self.text("第 2 步，共 4 步", "Step 2 of 4"),
-            Screen::Results => self.text("第 3 步，共 4 步", "Step 3 of 4"),
-            Screen::Steps => self.text("第 4 步，共 4 步", "Step 4 of 4"),
-            Screen::Settings => self.text("偏好设置", "Preferences"),
-        }
-    }
+    // ---- key -------------------------------------------------------------
 
-    pub fn client_name(self, client: ClientId) -> &'static str {
-        match (self.language, client.as_str()) {
-            // D0 registers the Chinese product name for this one client.
-            // English UI uses the product's English name, without adding a
-            // Chinese suffix to the product name.
-            (Language::English, "claude-desktop") => "Claude Desktop",
-            _ => client.display_name(),
-        }
-    }
-
-    pub fn method_badge(self, method: ConfigureMethod) -> &'static str {
-        match method {
-            ConfigureMethod::Automatic => self.text("自动写入", "Automatic"),
-            ConfigureMethod::AutomaticRestart => self.text("需重启", "Restart needed"),
-            ConfigureMethod::Confirm => self.text("需确认", "Confirm in app"),
-            ConfigureMethod::Steps => self.text("照步骤", "Manual steps"),
-            ConfigureMethod::Unsupported => self.text("暂不支持", "Not supported yet"),
-        }
-    }
-
-    pub fn method_explanation(self, method: ConfigureMethod) -> &'static str {
-        match method {
-            ConfigureMethod::Automatic => self.text(
-                "Alloto 只改自己需要的键，写入前先备份。",
-                "Alloto changes only its own keys and backs up first.",
-            ),
-            ConfigureMethod::AutomaticRestart => self.text(
-                "写入后需要重启该客户端才会读到新配置。",
-                "Restart the client after writing so it reads the new configuration.",
-            ),
-            ConfigureMethod::Confirm => self.text(
-                "由你在对方应用中确认导入。",
-                "You confirm the import in the other app.",
-            ),
-            ConfigureMethod::Steps => self.text(
-                "Alloto 不写配置，只显示步骤和要填的值。",
-                "Alloto does not write this client; it shows steps and values.",
-            ),
-            ConfigureMethod::Unsupported => self.text(
-                "这个版本还不能自动配置该客户端，也不会改动它的文件。",
-                "This build cannot configure this client automatically and will not change its files.",
-            ),
-        }
-    }
-
-    pub fn scope_label(self, scope: &Scope) -> String {
-        match scope {
-            Scope::Native => self.text("本机", "This device").to_owned(),
-            Scope::Wsl { distro } => format!("WSL · {distro}"),
-        }
-    }
-
-    pub fn scope_note(self, scope: &Scope, method: ConfigureMethod) -> &'static str {
-        match scope {
-            Scope::Native => self.text(
-                "写入当前系统的用户配置目录。",
-                "Writes to the current system's user configuration directory.",
-            ),
-            Scope::Wsl { .. } => match method {
-                ConfigureMethod::Steps => self.text(
-                    "Alloto 不写入该发行版；请按步骤在应用中手动填写。",
-                    "Alloto does not write inside this distribution; follow the steps in the app.",
-                ),
-                ConfigureMethod::Unsupported => self.text(
-                    "这个版本还不能配置该发行版，也不会改动它的文件。",
-                    "This build cannot configure this distribution and will not change its files.",
-                ),
-                ConfigureMethod::Automatic
-                | ConfigureMethod::AutomaticRestart
-                | ConfigureMethod::Confirm => self.text(
-                    "通过 \\\\wsl.localhost 写入该发行版内的配置。",
-                    "Writes inside this distribution through \\\\wsl.localhost.",
-                ),
-            },
-        }
-    }
-
-    /// The required session-loss warning for Claude Desktop and Codex.
-    ///
-    /// Both rows use the same sentence in both the list and the results screen.
-    pub fn client_warning(self, client: ClientId) -> Option<String> {
-        let prefix = match (self.language, client.as_str()) {
-            (_, "claude-desktop") => self.client_name(client),
-            (_, "codex") => "Codex",
-            _ => return None,
-        };
-        let text = self.text(
-            "切换后，桌面端看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。",
-            "After switching, the desktop app cannot see sessions from the original account. Switch back to the original login and they return; nothing is deleted.",
-        );
-        Some(format!("{prefix}：{text}"))
-    }
-
-    pub fn key_heading(self) -> &'static str {
-        self.text("API Key", "API key")
+    pub fn connect_title(self) -> &'static str {
+        self.text("连接 Alloto", "Connect Alloto")
     }
 
     pub fn key_label(self) -> &'static str {
-        self.text("API Key", "API key")
+        "API Key"
     }
 
     pub fn key_placeholder(self) -> &'static str {
-        self.text("未填写", "Not set")
+        self.text("粘贴你的 API Key", "Paste your API key")
     }
 
-    pub fn key_guidance(self) -> &'static str {
-        self.text(
-            "Alloto 会验证这份 Key，并读取可用的模型。",
-            "Alloto validates this key and reads the available models.",
-        )
+    pub fn remember_label(self) -> &'static str {
+        self.text("在这台电脑上记住", "Remember on this computer")
     }
 
-    pub fn key_storage_note(self) -> &'static str {
-        self.text(
-            "Key 只在本次运行中使用，不会写入磁盘。",
-            "The key is used only for this run and never written to disk.",
-        )
+    /// The row that says where the key is, when there is no choice about it.
+    pub fn key_storage_heading(self) -> &'static str {
+        self.text("Key 的保存位置", "Where the key is kept")
     }
 
-    pub fn footer_storage_note(self) -> &'static str {
-        self.text(
-            "Key 只在本次运行中使用",
-            "The key is used only for this run",
-        )
-    }
-
-    pub fn key_validation_note(self) -> &'static str {
-        self.text(
-            "读取模型清单时会同时验证 Key，后续配置复用这份清单。",
-            "Reading the model list also validates the key; later configuration reuses that list.",
-        )
-    }
-
-    /// Shown on the ordinary Key screen. Saving does not make a network request;
-    /// the explicit Test action validates the private draft (or the loaded key)
-    /// with one model-list request.
-    pub fn key_entry_guidance(self) -> &'static str {
-        self.text(
-            "可以输入并保存这份 Key。保存不会联网；点“测试 Key”会用当前输入或已载入的 Key 请求一次模型清单；在会保存 Key 的平台上，当前输入测试成功后保存才会替换已保存的 Key。",
-            "You can enter and save this key. Saving makes no network request; Test key validates the current draft or loaded key with one model-list request; on a platform that saves the key, Save replaces the stored key only after the current draft has tested successfully.",
-        )
-    }
-
-    /// A validation request is running off the UI thread.
-    pub fn key_validation_running(self) -> &'static str {
-        self.text(
-            "正在后台验证 Key 并读取模型…",
-            "Validating the key and reading models in the background…",
-        )
-    }
-
-    /// The successful validation summary. Model ids follow on their own lines.
-    pub fn key_validation_success(self, count: usize) -> String {
-        match self.language {
-            Language::Chinese => format!("验证成功，返回 {count} 个模型。"),
-            Language::English => format!("Validated successfully; {count} models returned."),
+    pub fn key_storage_system(self) -> &'static str {
+        if self.is_windows() {
+            self.text(
+                "存在 Windows 凭据管理器里",
+                "Kept in Windows Credential Manager",
+            )
+        } else {
+            self.text("存在 macOS 钥匙串里", "Kept in the macOS Keychain")
         }
     }
 
-    /// Shown beside a key that belongs to the credential lifecycle.
-    pub fn key_not_copyable_note(self) -> &'static str {
+    pub fn key_storage_not_remembered(self) -> &'static str {
+        self.text("不会保存到这台电脑", "Not saved on this computer")
+    }
+
+    /// Remembering is off, but a key saved earlier is still in the store.
+    pub fn key_storage_still_saved(self) -> &'static str {
+        if self.is_windows() {
+            self.text(
+                "之前存的 Key 还在 Windows 凭据管理器里，用这个 Windows 账户运行的其他程序也可能读到。不需要时可以删除。",
+                "The key saved earlier is still in Windows Credential Manager, and other programs running under this Windows account may be able to read it. Remove it if you no longer need it.",
+            )
+        } else {
+            self.text(
+                "之前存的 Key 还在 macOS 钥匙串里。不需要时可以删除。",
+                "The key saved earlier is still in the macOS Keychain. Remove it if you no longer need it.",
+            )
+        }
+    }
+
+    pub fn key_storage_session(self) -> &'static str {
         self.text(
-            "Key 不会在这里显示或复制。",
-            "The key is never shown or copied here.",
+            "只在这次运行中使用，退出后需要重新输入",
+            "Used only until you quit; enter it again next time",
         )
     }
 
-    /// The exact approved Windows Credential Manager notice used on both the
-    /// Key screen and Settings when automatic loading is enabled.
+    pub fn key_storage_unavailable(self) -> &'static str {
+        self.text(
+            "这台电脑用不了系统的密码存储",
+            "The system credential store is not available on this computer",
+        )
+    }
+
+    /// The exact approved Windows Credential Manager notice, shown where a key
+    /// is in use and loads automatically.
     pub fn windows_key_storage_note(self) -> &'static str {
         self.text(
             "Key 存在 Windows 凭据管理器里，下次打开会自动载入。用这个 Windows 账户运行的其他程序也可能读到。",
@@ -485,267 +320,154 @@ impl Copy {
         )
     }
 
-    /// The exact approved Windows notice when automatic loading is explicitly
-    /// off or cannot be confirmed. It never promises automatic loading.
-    pub fn windows_key_storage_unavailable_note(self) -> &'static str {
-        self.text(
-            "Key 可以存在 Windows 凭据管理器里。自动载入未开启或无法确认，重启后请点‘载入已保存的 Key’。用这个 Windows 账户运行的其他程序也可能读到。",
-            "Your key can be stored in Windows Credential Manager. Automatic loading is off or could not be confirmed; after restarting, choose Load saved key. Other programs running under this Windows account may be able to read it.",
-        )
-    }
-
-    /// The Windows notice for the session's automatic-load state. The enabled
-    /// wording is kept only when automatic loading is actually allowed.
-    pub fn windows_key_storage_notice(self, automatic_load: bool) -> String {
-        if automatic_load {
-            self.windows_key_storage_note().to_owned()
-        } else {
-            self.windows_key_storage_unavailable_note().to_owned()
-        }
-    }
-
-    /// Shown on Clients when Continue verified the Key but the automatic save
-    /// did not store it. It never includes the key or any fragment of it.
+    /// Continue verified the key but could not store it. It never includes the
+    /// key or any fragment of it.
     pub fn key_continue_unsaved_warning(self) -> &'static str {
         self.text(
-            "这个 Key 没有保存到系统凭据；下次打开时需要重新输入。",
-            "This key was not saved to the system credential; you will need to enter it again next time.",
+            "这个 Key 没有存下来，下次打开时需要重新输入。",
+            "This key was not saved. You will need to enter it again next time.",
         )
     }
 
-    /// Storage explanation for the explicit credential lifecycle. The preview
-    /// keeps the older session-only note through [`Copy::key_storage_note`].
-    pub fn key_entry_storage_note(self, availability: CredentialAvailability) -> &'static str {
-        match availability {
-            CredentialAvailability::Persistent => {
-                if self.is_windows() {
-                    self.windows_key_storage_note()
-                } else {
-                    self.text(
-                        "Key 保存到系统钥匙串的 Alloto 专用条目；更新构建后可能需要重新授权或重新输入。",
-                        "The key is saved in the system keychain under Alloto's fixed item. After a build change you may need to authorize it again or re-enter the key.",
-                    )
-                }
-            }
-            CredentialAvailability::SessionOnly => self.text(
-                "Key 只在本次运行中使用；重启后需要重新输入，不会写入文件或其他存储。",
-                "The key is used only for this run. After a restart you must re-enter it; it is never written to a file or another store.",
-            ),
-            CredentialAvailability::Unavailable => self.text(
-                "此构建无法使用系统凭据存储；不会改用文件、环境变量或其他存储。",
-                "This build cannot use the system credential store. It does not fall back to a file, an environment variable, or another store.",
-            ),
+    /// Why Alloto did not accept the key, and what to do about it.
+    pub fn key_problem(self, issue: &Issue) -> String {
+        match issue.code {
+            ErrorCode::InvalidKey => self
+                .text(
+                    "这个 Key 无效。检查有没有复制完整，或者去控制台新建一个。",
+                    "This key is not valid. Check that you copied all of it, or create a new one in the console.",
+                )
+                .to_owned(),
+            ErrorCode::Network => self
+                .text(
+                    "连不上 Alloto。检查网络或代理后再试一次。",
+                    "Could not reach Alloto. Check your connection or proxy, then try again.",
+                )
+                .to_owned(),
+            ErrorCode::NoModels => self
+                .text(
+                    "这个 Key 没有可用的模型。确认套餐后再试一次。",
+                    "This key has no available models. Check your plan, then try again.",
+                )
+                .to_owned(),
+            _ => self.error(issue).combined(),
         }
     }
 
-    pub fn key_entry_missing_guidance(self) -> &'static str {
-        self.text(
-            "还没有可用的 Key。输入后保存，或载入系统凭据中已保存的 Key。",
-            "No key is available yet. Enter and save one, or load a key already saved in the system credential store.",
-        )
-    }
-
-    /// The manual-steps screen never shows or copies a real credential.
-    pub fn key_entry_steps_deferred(self) -> &'static str {
-        self.text(
-            "还没有同一次测试成功的模型清单；回到连接页点“测试 Key”后，可复制服务地址和模型名。Key 不会在这里显示或复制。",
-            "No model list from a successful test yet. Test the key on the connect screen to copy the service address and model name. The key is never shown or copied here.",
-        )
-    }
-
-    /// A status line for the explicit Key lifecycle. It never includes the key
-    /// or a fragment of it.
-    pub fn key_entry_status_text(
-        self,
-        status: &KeyEntryStatus,
-        has_draft: bool,
-        has_active: bool,
-        availability: CredentialAvailability,
-    ) -> String {
-        match status {
-            KeyEntryStatus::Idle if availability == CredentialAvailability::SessionOnly => self
-                .text(
-                    "输入后仅在本次运行中使用；重启后需要重新输入。",
-                    "After you enter it, the key is used for this run only; re-enter it after a restart.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Idle if has_draft => self
-                .text(
-                    "输入后先测试当前 Key；测试成功后才能保存。",
-                    "Test the current draft first; Save becomes available after a successful Test.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Idle => self
-                .text(
-                    "尚未检查系统凭据；选择载入已保存的 Key。",
-                    "The system store has not been checked; choose Load saved key.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Loading => self
-                .text(
-                    "正在读取系统凭据。若系统提示解锁或允许访问，请先完成。",
-                    "Reading the system credential. If the system asks you to unlock or allow access, complete that first.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Saving => self
-                .text(
-                    "正在保存到系统凭据。若系统提示允许访问，请先完成。关闭窗口后，已经开始的保存可能仍会完成；如果退出应用前未确认结果，则保存结果未知。",
-                    "Saving to the system credential. If the system asks you to allow access, complete that first. A save already underway may finish after closing the window. If the app exits before confirming the save, the result is unknown.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Removing => self
-                .text(
-                    "正在删除系统凭据中保存的 Key。若系统提示确认，请先完成。",
-                    "Removing the saved key from the system credential. If the system asks you to confirm, complete that first.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Loaded => self
-                .text(
-                    "已从系统凭据读取已保存的 Key，本次运行可以使用。",
-                    "The saved key was read from the system store and is available for this run.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Saved => self
-                .text(
-                    "已保存到系统凭据，遮罩后的重试草稿已清除。",
-                    "Saved to the system credential; the masked retry draft was cleared.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Missing => self
-                .text(
-                    "系统凭据中没有 Alloto 的 Key。输入后可以保存。",
-                    "No Alloto key is stored. You can enter one and save it.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Denied => self
-                .text(
-                    "系统拒绝访问，或系统提示未获批准。系统接口无法区分拒绝和取消，请重试；更新构建后可能需要重新授权或重新输入 Key。",
-                    "The system refused access, or its prompt was not approved. The native API cannot tell a refusal from a cancelled prompt; retry. After a build change you may need to authorize it again or re-enter the key.",
-                )
-                .to_owned(),
-            KeyEntryStatus::InteractionRequired => self
-                .text(
-                    "读取已保存的 Key 还需要你在系统中完成一步操作。请选择“载入已保存的 Key”重试，或重新输入 Key。",
-                    "Reading the saved key needs one more step in the operating system. Choose Load saved key to retry, or enter the key again.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Unavailable => self
-                .text(
-                    "此构建无法使用系统凭据存储；不会改用文件或其他存储。",
-                    "This build cannot use the system credential store; it does not fall back to a file or another store.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Invalid(issue) => match issue {
-                KeyIssue::Empty => self
-                    .text("Key 不能为空。", "The key cannot be empty.")
-                    .to_owned(),
-                KeyIssue::ControlCharacter => self
-                    .text(
-                        "Key 不能包含换行或其他控制字符；一次只粘贴一行纯文本。",
-                        "The key cannot contain a newline or another control character; paste one plain-text line at a time.",
-                    )
-                    .to_owned(),
-                KeyIssue::TooLong => self
-                    .text("Key 太长。", "The key is too long.")
-                    .to_owned(),
-            },
-            KeyEntryStatus::NothingToPaste => self
-                .text(
-                    "剪贴板里没有文字。请先复制 API Key，再粘贴。",
+    /// The line under the key field for the credential lifecycle. States that
+    /// need no words return `None`. It never includes the key or a fragment of
+    /// it.
+    pub fn key_status(self, status: &KeyEntryStatus) -> Option<(Tone, String)> {
+        let (tone, text) = match status {
+            KeyEntryStatus::Idle
+            | KeyEntryStatus::Missing
+            | KeyEntryStatus::Saved
+            | KeyEntryStatus::SessionOnly => return None,
+            KeyEntryStatus::Loading => (
+                Tone::Quiet,
+                self.text(
+                    "正在读取存下的 Key。系统弹出提示时，请先允许。",
+                    "Reading the saved key. If the system asks for permission, allow it first.",
+                ),
+            ),
+            KeyEntryStatus::Saving => (
+                Tone::Quiet,
+                self.text(
+                    "正在保存 Key。系统弹出提示时，请先允许。",
+                    "Saving the key. If the system asks for permission, allow it first.",
+                ),
+            ),
+            KeyEntryStatus::Removing => (
+                Tone::Quiet,
+                self.text("正在删除存下的 Key。", "Removing the saved key."),
+            ),
+            KeyEntryStatus::Loaded => (
+                Tone::Quiet,
+                self.text("已载入存下的 Key。", "The saved key is loaded."),
+            ),
+            KeyEntryStatus::Denied => (
+                Tone::Bad,
+                self.text(
+                    "系统没有允许使用存下的 Key。再试一次，或者重新粘贴 Key。",
+                    "The system did not allow access to the saved key. Try again, or paste the key.",
+                ),
+            ),
+            KeyEntryStatus::InteractionRequired => (
+                Tone::Warn,
+                self.text(
+                    "读取存下的 Key 需要你在系统里确认。点「载入保存的 Key」再试，或者重新粘贴。",
+                    "The system needs your confirmation to read the saved key. Choose Load saved key, or paste the key.",
+                ),
+            ),
+            KeyEntryStatus::Unavailable => (Tone::Warn, self.key_storage_unavailable()),
+            KeyEntryStatus::Invalid(KeyIssue::Empty) => {
+                (Tone::Bad, self.text("Key 不能为空。", "The key is empty."))
+            }
+            KeyEntryStatus::Invalid(KeyIssue::ControlCharacter) => (
+                Tone::Bad,
+                self.text(
+                    "Key 里不能有换行。只复制 Key 那一行，再粘贴。",
+                    "The key cannot contain a line break. Copy only the key, then paste it.",
+                ),
+            ),
+            KeyEntryStatus::Invalid(KeyIssue::TooLong) => (
+                Tone::Bad,
+                self.text(
+                    "这段文字太长，不是 API Key。",
+                    "That text is too long to be an API key.",
+                ),
+            ),
+            KeyEntryStatus::NothingToPaste => (
+                Tone::Bad,
+                self.text(
+                    "剪贴板里没有文字。先复制 API Key，再粘贴。",
                     "There is no text on the clipboard. Copy your API key first, then paste it.",
-                )
-                .to_owned(),
-            KeyEntryStatus::ManualFixtureOnly => self
-                .text(
+                ),
+            ),
+            KeyEntryStatus::ManualFixtureOnly => (
+                Tone::Bad,
+                self.text(
                     "此手动测试窗口仅接受公开的测试 Key。",
                     "This manual test window accepts only its public fixture key.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Unsaved(error) => {
-                let reason = match error {
-                    CredentialError::AccessDenied => self.text(
-                        "保存失败，保存结果未确认：系统拒绝访问，或提示未获批准。",
-                        "Save failed and the result is unconfirmed: the system refused access, or its prompt was not approved. ",
-                    ),
-                    CredentialError::InteractionRequired => self.text(
-                        "保存失败，保存结果未确认：系统还需要一步操作才能完成这次保存。",
-                        "Save failed and the result is unconfirmed: the system needs one more step before this save can complete. ",
-                    ),
-                    _ => self.text(
-                        "保存失败，保存结果未确认。",
-                        "Save failed and the result is unconfirmed. ",
-                    ),
-                };
-                let consequence = if has_active {
-                    self.text(
-                        "已保留遮罩后的重试输入，原来保存或载入的 Key 仍在使用；请重新测试后再保存。",
-                        "The masked retry input is kept and the previously saved or loaded key is still in use; test it again before retrying the save.",
-                    )
-                } else {
-                    self.text(
-                        "已保留遮罩后的重试输入；本次会话没有已载入的旧 Key，请重新测试后再保存。",
-                        "The masked retry input is kept; this session has no previously loaded key. Test it again before retrying the save.",
-                    )
-                };
-                format!("{reason}{consequence}")
-            }
-            KeyEntryStatus::SessionOnly => self
-                .text(
-                    "已转为本次运行使用，输入草稿已清除；重启后需要重新输入，未写入任何持久存储。",
-                    "Moved into this run and the input draft was cleared; after a restart you must re-enter it, and nothing was persisted.",
-                )
-                .to_owned(),
-            KeyEntryStatus::Failed(_) => self
-                .text(
-                    "读取或保存系统凭据失败。请重试；不会改用文件或其他存储。",
-                    "The system credential operation failed. Retry; there is no file or alternate-store fallback.",
-                )
-                .to_owned(),
-        }
-    }
-
-    /// Guidance after an explicit Test fails in the ordinary Key lifecycle.
-    ///
-    /// On a session-only platform there is no stored key to load, so the next
-    /// step is to check or re-enter the key and test it again. The wording is
-    /// neutral: a failed Test says nothing about a lock or an authorization.
-    pub fn key_entry_test_failure(
-        self,
-        issue: &Issue,
-        availability: CredentialAvailability,
-    ) -> ErrorText {
-        if availability != CredentialAvailability::SessionOnly {
-            return self.error(issue);
-        }
-        let guidance = match issue.code {
-            ErrorCode::InvalidKey => self.text(
-                "Key 没有被接受。请重新输入 Key 后再点“测试 Key”；本次运行不会写入持久存储。",
-                "The key was not accepted. Re-enter the key and choose Test key again; nothing is persisted in this run.",
+                ),
             ),
-            ErrorCode::Network => self.text(
-                "没能验证这个 Key。检查网络或代理后，再点“测试 Key”；本次运行不会写入持久存储。",
-                "The key could not be validated. Check the connection or proxy and choose Test key again; nothing is persisted in this run.",
+            KeyEntryStatus::Unsaved(CredentialError::AccessDenied) => (
+                Tone::Bad,
+                self.text(
+                    "Key 没有存下来：系统没有允许。再试一次，或者关掉「在这台电脑上记住」。",
+                    "The key was not saved because the system did not allow it. Try again, or turn off Remember on this computer.",
+                ),
             ),
-            ErrorCode::NoModels => self.text(
-                "这个 Key 没有返回可用模型。确认套餐后重试，必要时重新输入 Key；本次运行不会写入持久存储。",
-                "The key returned no models. Confirm the plan and retry, re-entering the key if needed; nothing is persisted in this run.",
+            KeyEntryStatus::Unsaved(_) => (
+                Tone::Bad,
+                self.text(
+                    "Key 没有存下来。再试一次，或者关掉「在这台电脑上记住」。",
+                    "The key was not saved. Try again, or turn off Remember on this computer.",
+                ),
             ),
-            _ => self.text(
-                "Key 没能验证。请重新输入 Key 后再点“测试 Key”；本次运行不会写入持久存储。",
-                "The key could not be validated. Re-enter it and choose Test key again; nothing is persisted in this run.",
+            KeyEntryStatus::Failed(_) => (
+                Tone::Bad,
+                self.text(
+                    "没能读取存下的 Key。再试一次，或者重新粘贴 Key。",
+                    "The saved key could not be read. Try again, or paste the key.",
+                ),
             ),
         };
-        ErrorText {
-            title: self.text("Key 未能通过测试", "Key test failed").to_owned(),
-            guidance: guidance.to_owned(),
-            original: None,
-        }
+        Some((tone, text.to_owned()))
     }
 
     pub fn no_key_guidance(self) -> &'static str {
         self.text(
-            "还没有可用的 Key。先获取 Key，再点“继续”。",
-            "No key available yet. Get a key, then choose Continue.",
+            "还没有可用的 Key。先在「连接」里填好。",
+            "There is no usable key yet. Add one under Connection first.",
+        )
+    }
+
+    /// Shown when this build cannot accept or validate a key.
+    pub fn key_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本不能连接 Alloto。",
+            "This build cannot connect to Alloto.",
         )
     }
 
@@ -755,6 +477,12 @@ impl Copy {
             "No network. Check the connection or proxy, then retry.",
         )
     }
+
+    pub fn models_heading(self) -> &'static str {
+        self.text("可用模型", "Models")
+    }
+
+    // ---- preview scenarios -----------------------------------------------
 
     pub fn simulated_offline_guidance_text(self) -> &'static str {
         self.text(
@@ -801,239 +529,368 @@ impl Copy {
         }
     }
 
-    pub fn results_simulated_note(self) -> &'static str {
-        self.text(
-            "只会改动选中的客户端，写入前自动备份。",
-            "Only selected clients are changed, and a backup is made before each write.",
-        )
-    }
+    // ---- clients ---------------------------------------------------------
 
-    pub fn clients_empty_title(self) -> &'static str {
-        self.text("没有检测到安装证据", "No install evidence detected")
-    }
-
-    pub fn clients_empty_guidance(self) -> &'static str {
-        self.text(
-            "这个版本按系统读取安装证据：macOS 的应用位置、Windows 卸载注册表和 WSL2 注册状态，以及 PATH 命令和 VS Code 扩展目录。WSL2 只确认发行版注册，不读取发行版内部；没有证据不等于没有安装。安装后点“刷新”重新检测，也可以展开下面的列表查看其余客户端。",
-            "This build reads evidence per system: macOS application locations, the Windows uninstall registry and WSL2 registrations, plus PATH commands and VS Code extension directories. WSL2 registrations are checked, but distribution interiors are not read; no evidence does not mean a client is missing. Install one and choose Refresh, or expand the list to see the other clients.",
-        )
-    }
-
-    /// Shown when this platform has no supported evidence source at all.
-    pub fn clients_no_detection_title(self) -> &'static str {
-        self.text(
-            "本机还没有可用的安装检测",
-            "Install detection is not available on this system",
-        )
-    }
-
-    pub fn clients_no_detection_guidance(self) -> &'static str {
-        self.text(
-            "这台系统没有可用的安装证据来源；下面的列表不代表客户端没有安装。",
-            "No install evidence source is available on this system; the list below does not mean those clients are missing.",
-        )
-    }
-
-    /// Shown when some sources were readable but at least one was not.
-    pub fn clients_partial_title(self) -> &'static str {
-        self.text(
-            "部分安装证据读取不到",
-            "Some install evidence could not be read",
-        )
-    }
-
-    pub fn clients_partial_guidance(self) -> &'static str {
-        self.text(
-            "读取失败的客户端没有列在下面；WSL2 发行版只确认注册，不读取内部，因此也不会列出。这不代表没有安装。",
-            "Clients whose evidence could not be read are omitted below. WSL2 distributions are checked only for registration, not their interiors, so they are not listed either. This does not mean they are missing.",
-        )
-    }
-
-    pub fn installed_heading(self) -> &'static str {
-        self.text("已检测到安装证据", "Install evidence found")
-    }
-
-    pub fn uninstalled_heading(self) -> &'static str {
-        self.text("没有安装证据", "No install evidence")
-    }
-
-    pub fn uninstalled_summary(self, count: usize) -> String {
-        match self.language {
-            Language::Chinese => format!("另有 {count} 个没有安装证据"),
-            Language::English => format!("{count} more without install evidence"),
+    pub fn client_name(self, client: ClientId) -> &'static str {
+        match (self.language, client.as_str()) {
+            // D0 registers the Chinese product name for this one client.
+            // English UI uses the product's English name, without adding a
+            // Chinese suffix to the product name.
+            (Language::English, "claude-desktop") => "Claude Desktop",
+            _ => client.display_name(),
         }
     }
 
-    pub fn uninstalled_disclosure(self, count: usize) -> String {
-        match self.language {
+    pub fn scope_label(self, scope: &Scope) -> String {
+        match scope {
+            Scope::Native => self.text("本机", "This computer").to_owned(),
+            Scope::Wsl { distro } => format!("WSL · {distro}"),
+        }
+    }
+
+    pub fn row_state(self, state: RowState) -> &'static str {
+        match state {
+            RowState::NotWritten => self.text("未配置", "Not set up"),
+            RowState::Written => self.text("已写入", "Written"),
+            RowState::NeedsRestart => self.text("需要重启", "Restart needed"),
+            RowState::NeedsConfirmation => self.text("等待确认", "Confirm in app"),
+            RowState::Failed => self.text("没写成", "Failed"),
+        }
+    }
+
+    pub fn writing(self) -> &'static str {
+        self.text("写入中", "Writing")
+    }
+
+    /// The write button. `again` means every client it covers already uses
+    /// Alloto, so the write only refreshes the key and the model.
+    pub fn write_button(self, targets: usize, again: bool) -> String {
+        match (again, self.language) {
+            (true, _) => self.text("重新写入", "Set up again").to_owned(),
+            (false, Language::Chinese) if targets > 1 => format!("写入 {targets} 个"),
+            (false, Language::English) if targets > 1 => format!("Set up {targets}"),
+            (false, _) => self.text("写入配置", "Set up").to_owned(),
+        }
+    }
+
+    pub fn all_written(self) -> &'static str {
+        self.text(
+            "写好了。重新打开客户端就会用上 Alloto。",
+            "Done. Reopen the client to start using Alloto.",
+        )
+    }
+
+    pub fn write_failure(self, issue: Option<&Issue>) -> String {
+        match issue {
+            Some(issue) if issue.code == ErrorCode::PermissionDenied => self
+                .text(
+                    "没有权限改这个文件。改好权限后重试，原文件没有动过。",
+                    "No permission to change this file. Fix its permission and retry; nothing was modified.",
+                )
+                .to_owned(),
+            Some(issue) => self.error(issue).combined(),
+            None => self
+                .text(
+                    "没能写入配置文件。关掉这个客户端后重试。",
+                    "The configuration file could not be written. Close the client and retry.",
+                )
+                .to_owned(),
+        }
+    }
+
+    pub fn restart_client(self) -> &'static str {
+        self.text("重启这个客户端后生效。", "Restart this client to apply it.")
+    }
+
+    pub fn confirm_in_client(self) -> &'static str {
+        self.text(
+            "在这个客户端里确认导入后生效。",
+            "Confirm the import in this client to apply it.",
+        )
+    }
+
+    pub fn by_hand(self) -> &'static str {
+        self.text("需要手动填写", "Set up by hand")
+    }
+
+    /// The line that opens the rest of the client list.
+    pub fn others_summary(self, unsupported: usize, uninstalled: usize) -> String {
+        match (self.language, unsupported, uninstalled) {
+            (Language::Chinese, 0, _) => format!("另外 {uninstalled} 个没有检测到"),
+            (Language::Chinese, _, 0) => format!("另外 {unsupported} 个暂不支持"),
+            (Language::Chinese, _, _) => {
+                format!("另外 {unsupported} 个暂不支持，{uninstalled} 个没有检测到")
+            }
+            (Language::English, 0, _) => format!("{uninstalled} more not found"),
+            (Language::English, _, 0) => format!("{unsupported} more not supported yet"),
+            (Language::English, _, _) => {
+                format!("{unsupported} more not supported yet, {uninstalled} not found")
+            }
+        }
+    }
+
+    pub fn unsupported_heading(self) -> &'static str {
+        self.text("暂不支持", "Not supported yet")
+    }
+
+    pub fn backup_note(self) -> &'static str {
+        self.text(
+            "写入前会先备份原文件，随时可以撤销。",
+            "The original file is backed up first. You can undo at any time.",
+        )
+    }
+
+    /// The required session-loss warning for Claude Desktop and Codex.
+    pub fn client_warning(self, client: ClientId) -> Option<String> {
+        if !matches!(client.as_str(), "claude-desktop" | "codex") {
+            return None;
+        }
+        let name = self.client_name(client);
+        Some(match self.language {
             Language::Chinese => format!(
-                "默认只显示检测到安装证据的客户端。这里还有 {count} 个没有安装证据；安装后点“刷新”重新检测。"
+                "{name}：切换后，桌面端看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。"
             ),
             Language::English => format!(
-                "Only clients with install evidence are shown by default. {count} more have no evidence; install one and choose Refresh to detect it."
+                "{name}: after switching, the desktop app cannot see sessions from the original account. Switch back to the original login and they return; nothing is deleted."
             ),
-        }
-    }
-
-    /// Short label for one row without supported install evidence.
-    pub fn no_install_evidence(self) -> &'static str {
-        self.text("本机未检测到安装证据", "No install evidence on this device")
-    }
-
-    pub fn not_installed_note(self) -> &'static str {
-        self.text(
-            "未检测到安装证据。这不代表没有安装；这个版本只读取本机支持的安装证据。",
-            "No install evidence. This does not mean it is not installed; this build reads only supported install evidence on this machine.",
-        )
-    }
-
-    pub fn installed_note(self) -> &'static str {
-        self.text("已检测到安装证据", "Install evidence found")
-    }
-
-    pub fn configured_note(self) -> &'static str {
-        self.text("已配置", "Configured")
-    }
-
-    pub fn wsl_heading(self) -> &'static str {
-        self.text("WSL2 发行版", "WSL2 distributions")
+        })
     }
 
     pub fn wsl_note(self, selectable: bool) -> &'static str {
         if selectable {
             self.text(
-                "勾选发行版会一并配置装在 WSL2 里的命令行工具。",
-                "Selecting a distribution also configures the command-line tool installed inside WSL2.",
+                "勾选 WSL 发行版，会一并配置装在里面的命令行工具。",
+                "Selecting a WSL distribution also sets up the command-line tool installed inside it.",
             )
         } else {
             self.text(
-                "这里只列出检测到的 WSL2 发行版；这个版本不会写入发行版内的配置。",
-                "WSL2 distributions are listed for reference; this build does not write inside them yet.",
+                "WSL 发行版只是列出来，这个版本不会写入里面的配置。",
+                "WSL distributions are listed only; this version does not write inside them.",
             )
         }
     }
 
-    /// Only the selected count: the list above already shows how many clients
-    /// are installed, so the summary does not repeat it.
-    pub fn selection_summary(self, selected: usize, _installed: usize) -> String {
-        match self.language {
-            Language::Chinese => format!("已选 {selected} 个"),
-            Language::English => format!("{selected} selected"),
-        }
+    pub fn clients_empty(self) -> &'static str {
+        self.text(
+            "没有找到能配置的客户端。装好后点「重新检测」。",
+            "No supported client was found. Install one, then choose Scan again.",
+        )
+    }
+
+    /// This platform has no supported install evidence at all.
+    pub fn clients_no_detection(self) -> &'static str {
+        self.text(
+            "这个系统上还不能检测已安装的客户端。",
+            "Installed clients cannot be detected on this system yet.",
+        )
+    }
+
+    /// Some sources were readable but at least one was not.
+    pub fn clients_partial(self) -> &'static str {
+        self.text(
+            "有些位置读取不到，列表可能不完整。",
+            "Some locations could not be read, so the list may be incomplete.",
+        )
+    }
+
+    pub fn not_connected_guidance(self) -> &'static str {
+        self.text(
+            "先在「连接」里填好 API Key，再写入。",
+            "Add your API key under Connection first.",
+        )
     }
 
     pub fn no_selection_guidance(self) -> &'static str {
-        self.text(
-            "还没有选择客户端。勾选至少一个客户端或 WSL 发行版，再点“配置选中的客户端”。",
-            "Nothing selected. Tick at least one client or WSL distribution, then choose Configure selected.",
-        )
-    }
-
-    pub fn results_empty_title(self) -> &'static str {
-        self.text("还没有配置结果", "No results yet")
-    }
-
-    pub fn results_empty_guidance(self) -> &'static str {
-        self.text(
-            "先在客户端列表选择要配置的客户端，再点“配置选中的客户端”。",
-            "Choose clients on the client list, then use Configure selected.",
-        )
-    }
-
-    pub fn results_summary(self, stats: &super::contract::ReportStats) -> String {
-        let mut counts = Vec::new();
-        match self.language {
-            Language::Chinese => {
-                counts.push(format!("完成 {} 项", stats.configured));
-                counts.push(format!("失败 {} 项", stats.failed));
-                counts.push(format!("需手动 {} 项", stats.manual));
-                counts.push(format!("待确认 {} 项", stats.awaiting));
-                if stats.undone > 0 {
-                    counts.push(format!("已撤销 {} 项", stats.undone));
-                }
-                if stats.skipped > 0 {
-                    counts.push(format!("已跳过 {} 项", stats.skipped));
-                }
-                format!("共 {} 项目标：{}", stats.total(), counts.join("，"))
-            }
-            Language::English => {
-                counts.push(format!("{} completed", stats.configured));
-                counts.push(format!("{} failed", stats.failed));
-                counts.push(format!("{} need manual steps", stats.manual));
-                counts.push(format!("{} awaiting confirmation", stats.awaiting));
-                if stats.undone > 0 {
-                    counts.push(format!("{} undone", stats.undone));
-                }
-                if stats.skipped > 0 {
-                    counts.push(format!("{} skipped", stats.skipped));
-                }
-                format!("{} targets: {}", stats.total(), counts.join(", "))
-            }
-        }
-    }
-
-    /// Shown when this build cannot accept or validate a key yet.
-    pub fn key_unavailable_guidance(self) -> &'static str {
-        self.text(
-            "这个版本还没有接通 Key 输入和验证，不会真的联网。先到“客户端”页查看本机安装检测结果。",
-            "This build does not accept or validate a key yet and makes no network request. Use the client list to see what this computer actually reports.",
-        )
+        self.text("勾选要写入的客户端。", "Select the clients to set up.")
     }
 
     /// Shown when this platform or build cannot write client configuration.
     pub fn configure_unavailable_guidance(self) -> &'static str {
         self.text(
-            "当前平台或构建不支持配置写入，选中项不会改动任何文件。",
-            "This platform or build does not support writing client configuration; the selection changes nothing on disk.",
+            "这个版本不能写入配置，不会改动任何文件。",
+            "This build cannot write client configuration and changes no file.",
         )
     }
 
     /// Shown when this platform or build cannot restore a backup.
     pub fn undo_unavailable_guidance(self) -> &'static str {
         self.text(
-            "当前平台或构建不支持撤销，备份不会被恢复。",
-            "This platform or build does not support undo; no backup is restored.",
+            "这个版本不能撤销，没有改动任何文件。",
+            "This build cannot undo; no file was changed.",
         )
     }
 
-    /// Shown when this build cannot sync the model catalog yet.
-    pub fn sync_unavailable_guidance(self) -> &'static str {
+    pub fn undo_next_step(self) -> &'static str {
         self.text(
-            "这个版本还没有接通模型同步，不会更新同步时间。",
-            "This build does not sync the model list yet, so no sync time is recorded.",
+            "已换回原来的配置。客户端开着的话，重新打开后生效。",
+            "The original configuration is back. Reopen the client if it is running.",
         )
     }
 
-    /// Shown when this build cannot check for a newer release yet.
-    pub fn update_unavailable_guidance(self) -> &'static str {
+    /// The adapter did not report the requested target as undone.
+    pub fn undo_nothing_changed(self) -> &'static str {
         self.text(
-            "这个版本还没有接通更新检查，不会显示已是最新版。",
-            "This build does not check for updates yet, so it never claims to be current.",
+            "没有可以撤销的改动。",
+            "There was nothing to undo; nothing changed.",
         )
+    }
+
+    // ---- manual steps ----------------------------------------------------
+
+    pub fn manual_title(self, client: ClientId) -> String {
+        let name = self.client_name(client);
+        match self.language {
+            Language::Chinese => format!("手动配置 {name}"),
+            Language::English => format!("Set up {name}"),
+        }
+    }
+
+    /// The three steps, each with the value to copy for it.
+    pub fn manual_steps(self, client: ClientId) -> [(&'static str, Option<ManualField>); 3] {
+        let cline = client.as_str() == "cline";
+        [
+            (
+                if cline {
+                    self.text(
+                        "打开 Cline 的设置，API Provider（接口类型）选 OpenAI Compatible（兼容 OpenAI）。",
+                        "Open Cline settings and set API Provider to OpenAI Compatible.",
+                    )
+                } else {
+                    self.text(
+                        "打开 Cursor，进入 Settings（设置）→ Models（模型）。",
+                        "Open Cursor and go to Settings → Models.",
+                    )
+                },
+                None,
+            ),
+            (
+                if cline {
+                    self.text("在 Base URL（基础地址）里填：", "Fill in Base URL:")
+                } else {
+                    self.text(
+                        "打开 Override OpenAI Base URL（覆盖 OpenAI 基础地址），填：",
+                        "Turn on Override OpenAI Base URL and enter:",
+                    )
+                },
+                Some(ManualField::BaseUrl),
+            ),
+            (
+                self.text(
+                    "填入你的 API Key，再添加模型：",
+                    "Enter your API key, then add the model:",
+                ),
+                Some(ManualField::Model),
+            ),
+        ]
+    }
+
+    pub fn field_label(self, field: ManualField) -> &'static str {
+        match field {
+            ManualField::BaseUrl => "Base URL",
+            ManualField::Key => self.key_label(),
+            ManualField::Model => self.text("模型", "Model"),
+        }
+    }
+
+    /// What the manual screen says instead of offering a value it cannot
+    /// prove. Each reason has a concrete next step and none renders a
+    /// placeholder address or token as real configuration.
+    pub fn manual_copy_unavailable(self, reason: ManualCopyUnavailable) -> ErrorText {
+        let (title, guidance) = match reason {
+            ManualCopyUnavailable::DemoData => (
+                self.text(
+                    "演示数据不能作为可用配置",
+                    "Demo data is not a usable configuration",
+                ),
+                self.text(
+                    "请从普通启动连接 Alloto，再复制真实值。",
+                    "Start the normal app and connect to Alloto before copying real values.",
+                ),
+            ),
+            ManualCopyUnavailable::NoKey => (
+                self.text("还没有可以填的值", "No values to copy yet"),
+                self.text(
+                    "先在「连接」里填好 API Key。",
+                    "Add your API key under Connection first.",
+                ),
+            ),
+            ManualCopyUnavailable::NoCatalog => (
+                self.text("还没有可用模型", "No usable models yet"),
+                self.text(
+                    "在「连接」里换一个有可用模型的 Key。",
+                    "Use a key with available models under Connection.",
+                ),
+            ),
+            ManualCopyUnavailable::Offline => (
+                self.text("当前离线", "You are offline"),
+                self.text(
+                    "网络恢复后，在「连接」里重新填一次 Key。",
+                    "When the network is back, enter your key again under Connection.",
+                ),
+            ),
+            ManualCopyUnavailable::NotWired => (
+                self.text("这个版本没有服务地址", "This build has no service address"),
+                self.text("请换用正式版本。", "Use a release build instead."),
+            ),
+            ManualCopyUnavailable::KeyNotCopyable => (
+                self.text("Key 不会在这里显示", "The key is not shown here"),
+                self.text(
+                    "请从控制台复制你的 API Key。",
+                    "Copy your API key from the console.",
+                ),
+            ),
+        };
+        ErrorText {
+            title: title.to_owned(),
+            guidance: guidance.to_owned(),
+            original: None,
+        }
+    }
+
+    // ---- settings --------------------------------------------------------
+
+    pub fn settings_language_heading(self) -> &'static str {
+        self.text("语言", "Language")
+    }
+
+    pub fn language_setting_label(self, setting: LanguageSetting) -> &'static str {
+        match setting {
+            LanguageSetting::System => self.text("跟随系统", "System"),
+            LanguageSetting::English => "English",
+            LanguageSetting::Chinese => "中文",
+        }
+    }
+
+    pub fn settings_version_heading(self) -> &'static str {
+        self.text("版本", "Version")
+    }
+
+    pub fn about_version(self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
     }
 
     /// Shown when a settings switch has no durable store. An in-memory value
     /// must never be painted as a saved preference.
     pub fn settings_preferences_unavailable(self) -> &'static str {
         self.text(
-            "这个版本还不能保存设置偏好，开关已停用，不会写入任何存储。",
-            "This build cannot save settings preferences yet; the switches are disabled and nothing is stored.",
+            "这个版本还不能保存设置，没有改动。",
+            "This build cannot save settings; nothing was changed.",
         )
     }
 
     /// Shown when reading or writing the saved switches failed.
     pub fn settings_preferences_failed(self) -> &'static str {
         self.text(
-            "偏好没有保存，开关保持原状。",
-            "The preference was not saved; the switches are unchanged.",
+            "没能读取保存的设置，先使用默认值。",
+            "The saved settings could not be read, so the defaults are in use.",
         )
     }
 
     /// Shown when a language or remember-key choice could not be stored.
     pub fn settings_preference_failed(self) -> &'static str {
         self.text(
-            "偏好没有保存，已保持原来的值。",
-            "The preference was not saved; the previous value is unchanged.",
+            "设置没有保存，已保持原来的值。",
+            "The setting was not saved; the previous value is unchanged.",
         )
     }
 
@@ -1051,410 +908,99 @@ impl Copy {
     /// that it was unchanged, and disables further writes.
     pub fn settings_preferences_unconfirmed(self) -> &'static str {
         self.text(
-            "写入结果不确定，且无法重新读取存储确认；已停用设置写入，避免覆盖磁盘上的值。",
-            "The write result is unconfirmed and the stored values could not be re-read; settings writes are disabled so they cannot overwrite what is on disk.",
+            "写入结果不确定，也没能重新读取。为了不覆盖磁盘上的值，设置暂时不能再改。",
+            "The write result is unconfirmed and could not be re-read. Settings are locked so they cannot overwrite what is on disk.",
         )
     }
 
     /// Shown when this platform or build cannot persist the remember-key
-    /// choice. The switch stays disabled instead of claiming the key returns.
+    /// choice.
     pub fn settings_remember_unavailable(self) -> &'static str {
         self.text(
-            "这个平台或构建还不能保存记住选择，开关已停用。",
-            "This platform or build cannot persist the remember choice, so the switch is disabled.",
+            "这台电脑上不能记住 Key。",
+            "The key cannot be remembered on this computer.",
         )
     }
 
-    /// Shown after a manual sync fails. The last successful time is retained.
-    pub fn settings_sync_failed(self) -> &'static str {
-        self.text(
-            "同步失败，上次成功时间保持不变。",
-            "Sync failed; the last successful time is unchanged.",
-        )
-    }
-
-    /// Shown when a manual sync is requested without a loaded or saved key.
-    /// The store is never read by the sync action itself.
-    pub fn settings_sync_needs_key(self) -> &'static str {
-        self.text(
-            "先在连接页载入或保存 Key，再同步；同步只使用当前 Key 读取模型清单。",
-            "Load or save the current Key on the connect screen before syncing; sync only reads the model list with that Key.",
-        )
-    }
-
-    /// Shown while the manual sync runs on the background executor.
-    pub fn settings_sync_running(self) -> &'static str {
-        self.text(
-            "正在后台同步模型清单。",
-            "Syncing the model list in the background.",
-        )
-    }
-
-    /// Shown when another Key operation already occupies the one request slot.
-    pub fn settings_sync_busy(self) -> &'static str {
-        self.text(
-            "当前 Key 操作尚未完成，请稍后再同步。",
-            "A Key operation is still running; sync again when it finishes.",
-        )
-    }
-
-    pub fn result_status(self, status: super::contract::OutcomeStatus) -> &'static str {
-        use super::contract::OutcomeStatus;
-        match status {
-            OutcomeStatus::Configured => self.text("已写入", "Written"),
-            OutcomeStatus::NeedsRestart => self.text("已写入 · 需重启", "Written · restart needed"),
-            OutcomeStatus::ManualSteps => self.text("需要照步骤", "Manual steps required"),
-            OutcomeStatus::AwaitingConfirmation => {
-                self.text("等待对方确认", "Waiting for confirmation")
-            }
-            OutcomeStatus::Failed => self.text("失败", "Failed"),
-            OutcomeStatus::Undone => self.text("已撤销", "Undone"),
-            OutcomeStatus::Skipped => self.text("已跳过", "Skipped"),
-        }
-    }
-
-    pub fn result_next_step(self, outcome: &super::contract::TargetOutcome) -> String {
-        use super::contract::OutcomeStatus;
-        match outcome.status {
-            OutcomeStatus::Configured => self.text(
-                "已写入并备份原文件。下次启动客户端会读到新配置。",
-                "Written and the old file backed up. The client reads it on next launch.",
-            )
-            .to_owned(),
-            OutcomeStatus::NeedsRestart => self.text(
-                "已写入。请手动重启 Claude 桌面端，重启完成后再确认配置。",
-                "Written. Restart Claude Desktop yourself, then confirm the configuration.",
-            )
-            .to_owned(),
-            OutcomeStatus::ManualSteps => self.text(
-                "Alloto 没有改它。点“查看步骤”，照着填几个值。",
-                "Alloto did not change it. Choose View steps and fill in the values.",
-            )
-            .to_owned(),
-            OutcomeStatus::AwaitingConfirmation => self.text(
-                "请打开 Cherry Studio，确认导入后再继续。",
-                "Open Cherry Studio and confirm the import before continuing.",
-            )
-            .to_owned(),
-            OutcomeStatus::Failed => outcome
-                .issue
-                .as_ref()
-                .map(|issue| self.error(issue).combined())
-                .unwrap_or_else(|| {
-                    self.text(
-                        "没能写入配置文件，请关闭它后重试。",
-                        "The configuration file could not be written. Close it and try again.",
-                    )
-                    .to_owned()
-                }),
-            OutcomeStatus::Undone => self.text(
-                "已恢复写入前的备份。若客户端正在运行，重启后再确认。",
-                "The pre-write backup was restored. Restart the client if it is running, then verify.",
-            )
-            .to_owned(),
-            OutcomeStatus::Skipped => self.text(
-                "已跳过，没有改动这个客户端。",
-                "Skipped without changing this client.",
-            )
-            .to_owned(),
-        }
-    }
-
-    pub fn undo_next_step(self) -> &'static str {
-        self.text(
-            "已恢复写入前的备份。若客户端正在运行，重启后再确认。",
-            "The pre-write backup was restored. Restart the client if it is running, then verify.",
-        )
-    }
-
-    /// The adapter did not report the requested target as undone.
-    pub fn undo_nothing_changed(self) -> &'static str {
-        self.text(
-            "没有可撤销的改动；状态未变。",
-            "There was nothing to undo; nothing changed.",
-        )
-    }
-
-    pub fn backups_heading(self) -> &'static str {
-        self.text("备份", "Backups")
-    }
-
-    pub fn backup_empty(self) -> &'static str {
-        self.text(
-            "还没有备份。第一次写入前会自动创建一份。",
-            "No backups yet. One is created before the first write.",
-        )
-    }
-
-    /// A retained displaced file is not the same as a managed backup.
-    pub fn retained_files_note(self) -> &'static str {
-        self.text(
-            "写入启用后，被替换的旧文件会留在原目录；它可能含密钥或之后才写入的编辑，Alloto 不会自动清理。",
-            "Once writes are enabled, the old file is kept beside the new one. It may contain secrets or edits saved later; Alloto never removes it automatically.",
-        )
-    }
-
-    pub fn undo_note(self) -> &'static str {
-        self.text(
-            "撤销会恢复该客户端写入前的备份；每家可以单独撤销，也可以全部撤销。全部撤销按记录的更改执行，不只是当前显示的行。",
-            "Undo restores that client's pre-write backup. You can undo one client or all of them. Undo all follows the recorded changes, not only the rendered rows.",
-        )
-    }
-
-    pub fn restart_note(self) -> &'static str {
-        self.text(
-            "请手动重启，重启完成后再确认配置。",
-            "Restart it manually, then confirm the configuration when it finishes.",
-        )
-    }
-
-    pub fn cherry_note(self) -> &'static str {
-        self.text(
-            "请手动打开 Cherry Studio，确认模型后再继续。",
-            "Open Cherry Studio yourself and verify the models before continuing.",
-        )
-    }
-
-    pub fn steps_intro(self) -> &'static str {
-        self.text(
-            "Cursor 和 Cline 不会自动写入；照着三步填入上面的 Alloto 服务值。",
-            "Alloto does not write Cursor or Cline; follow the three steps with the Alloto service values above.",
-        )
-    }
-
-    /// What the manual screen says instead of offering a value it cannot
-    /// prove. Each reason has a concrete next step and none renders a
-    /// placeholder address or token as real configuration.
-    pub fn manual_copy_unavailable(self, reason: ManualCopyUnavailable) -> ErrorText {
-        match reason {
-            ManualCopyUnavailable::DemoData => ErrorText {
-                title: self
-                    .text(
-                        "演示数据不能作为可用配置",
-                        "Demo data is not a usable configuration",
-                    )
-                    .to_owned(),
-                guidance: self
-                    .text(
-                        "当前窗口使用演示数据。请从普通启动验证 Key 并读取模型后，再复制真实值。",
-                        "This window uses demo data. Start the normal app, validate a key, and load models before copying real values.",
-                    )
-                    .to_owned(),
-                original: None,
-            },
-            ManualCopyUnavailable::NoKey => ErrorText {
-                title: self.text("还没有可复制的 Key", "No key to copy yet").to_owned(),
-                guidance: self
-                    .text(
-                        "先回到连接页获取并验证 Key，再查看步骤。",
-                        "Return to the connect screen to get and validate a key, then view the steps.",
-                    )
-                    .to_owned(),
-                original: None,
-            },
-            ManualCopyUnavailable::NoCatalog => ErrorText {
-                title: self
-                    .text("还没有可用模型", "No usable models yet")
-                    .to_owned(),
-                guidance: self
-                    .text(
-                        "先返回连接页验证 Key，成功读取模型后再复制。",
-                        "Return to the connect screen, validate the key, and load models before copying.",
-                    )
-                    .to_owned(),
-                original: None,
-            },
-            ManualCopyUnavailable::Offline => ErrorText {
-                title: self
-                    .text(
-                        "当前离线，无法确认配置可用",
-                        "Offline; the configuration cannot be confirmed",
-                    )
-                    .to_owned(),
-                guidance: self
-                    .text(
-                        "恢复网络并重新验证 Key 后再复制。",
-                        "Restore the network and validate the key again before copying.",
-                    )
-                    .to_owned(),
-                original: None,
-            },
-            ManualCopyUnavailable::NotWired => ErrorText {
-                title: self
-                    .text(
-                        "还没有接通真实服务地址",
-                        "No real service address is wired yet",
-                    )
-                    .to_owned(),
-                guidance: self
-                    .text(
-                        "当前版本没有可用的复制能力；请改用可以自动配置的客户端，或等待接入真实服务地址的版本。",
-                        "This build has no copy capability. Use a client that can be configured automatically, or wait for a build that wires the real service address.",
-                    )
-                    .to_owned(),
-                original: None,
-            },
-            ManualCopyUnavailable::KeyNotCopyable => ErrorText {
-                title: self
-                    .text(
-                        "Key 不会在这里显示或复制",
-                        "The key is not shown or copied here",
-                    )
-                    .to_owned(),
-                guidance: self.key_not_copyable_note().to_owned(),
-                original: None,
-            },
-        }
-    }
-
-    pub fn steps_no_key(self) -> &'static str {
-        self.text(
-            "还没有可用的 Key。先回到连接页获取，再查看步骤。",
-            "No key available yet. Return to the connect screen to get one, then view the steps.",
-        )
-    }
-
-    pub fn base_url_label(self) -> &'static str {
-        self.text("Base URL", "Base URL")
-    }
-
-    pub fn model_label(self) -> &'static str {
-        self.text("模型", "Model")
-    }
-
-    pub fn cursor_steps(self) -> [&'static str; 3] {
-        [
-            self.text(
-                "打开 Cursor，进入 Settings（设置）→ Models（模型）。",
-                "Open Cursor and go to Settings → Models.",
-            ),
-            self.text(
-                "勾选 Override OpenAI Base URL（覆盖 OpenAI 基础地址），填入你的 Alloto Base URL。",
-                "Turn on Override OpenAI Base URL, then enter your Alloto Base URL.",
-            ),
-            self.text(
-                "在 OpenAI API Key 一栏填入你的 Alloto Key，再添加你的模型名。",
-                "Enter your Alloto key in OpenAI API Key, then add your model name.",
-            ),
-        ]
-    }
-
-    pub fn cline_steps(self) -> [&'static str; 3] {
-        [
-            self.text(
-                "在 Cline 设置里把 API Provider（接口提供方）选为 OpenAI Compatible。",
-                "In Cline settings, set API Provider to OpenAI Compatible.",
-            ),
-            self.text(
-                "填入你的 Alloto Base URL、Key 和模型名。",
-                "Enter your Alloto Base URL, key, and model name.",
-            ),
-            self.text(
-                "填好后回到 Alloto，点“我填好了”。",
-                "When finished, return to Alloto and choose I've filled it in.",
-            ),
-        ]
-    }
-
-    pub fn settings_key_heading(self) -> &'static str {
-        self.text("API Key", "API key")
-    }
-
-    pub fn settings_remember_heading(self) -> &'static str {
-        self.text("在此设备上记住 API Key", "Remember API key on this device")
-    }
-
-    /// Settings heading on native Windows when no loaded preference store can
-    /// show the remember switch. Credential Manager still persists the key; the
-    /// storage notice states whether the automatic startup load is available.
-    pub fn settings_native_windows_heading(self) -> &'static str {
-        self.text("Windows API Key 存储", "Windows API key storage")
-    }
-
-    pub fn settings_remember_note(self) -> &'static str {
-        self.text(
-            "这个选择会随重启和覆盖升级保留；保存 Key 仍只在连接页明确操作。",
-            "This choice survives restarts and installer upgrades; saving a key still takes the explicit connect-screen action.",
-        )
-    }
-
-    pub fn settings_key_present(self) -> &'static str {
-        self.text("本次运行已使用 Key。", "Key in use for this run.")
-    }
-
-    /// Shown after an explicit Settings removal of the saved fixed item.
+    /// Shown after an explicit removal of the saved fixed item.
     pub fn settings_key_removed(self) -> &'static str {
-        self.text(
-            "已删除系统凭据中保存的 Key；本次运行的副本也已清除。",
-            "The saved key was removed from the system credential, and this run's copy was cleared too.",
-        )
+        self.text("存下的 Key 已删除。", "The saved key was removed.")
     }
 
     /// Shown when an explicit removal failed. The stored item may still exist.
     pub fn settings_key_remove_failed(self) -> &'static str {
         self.text(
-            "删除保存的 Key 失败；系统凭据中的项目可能仍然存在。",
-            "The saved key could not be removed; the system credential item may still exist.",
+            "没能删除存下的 Key，它可能还在。再试一次。",
+            "The saved key could not be removed and may still exist. Try again.",
         )
     }
 
-    pub fn settings_key_missing(self) -> &'static str {
+    // ---- model list ------------------------------------------------------
+
+    /// Shown when this build cannot refresh the model list.
+    pub fn sync_unavailable_guidance(self) -> &'static str {
         self.text(
-            "还没有可用的 Key。回到连接页获取。",
-            "No key available yet. Return to the connect screen to get one.",
+            "这个版本不能刷新模型。",
+            "This build cannot refresh the models.",
         )
     }
 
-    pub fn settings_sync_heading(self) -> &'static str {
-        self.text("自动同步新模型", "Sync new models automatically")
-    }
-
-    pub fn settings_sync_note(self) -> &'static str {
+    pub fn settings_sync_failed(self) -> &'static str {
         self.text(
-            "启动时检查新模型并更新清单。",
-            "Check for new models at launch and update the list.",
+            "没能刷新模型，列表保持不变。检查网络后再试一次。",
+            "The models could not be refreshed; the list is unchanged. Check your connection and try again.",
         )
     }
 
-    /// Shown when automatic sync at launch is not implemented yet. The manual
-    /// sync action next to it is still available.
+    pub fn settings_sync_needs_key(self) -> &'static str {
+        self.text(
+            "先填好 API Key，再刷新模型。",
+            "Add your API key before refreshing the models.",
+        )
+    }
+
+    pub fn settings_sync_running(self) -> &'static str {
+        self.text("正在刷新模型。", "Refreshing the models.")
+    }
+
+    /// Shown when another key operation already occupies the one request slot.
+    pub fn settings_sync_busy(self) -> &'static str {
+        self.text(
+            "上一步还没有完成，稍后再刷新。",
+            "The previous step is still running; refresh again in a moment.",
+        )
+    }
+
     pub fn settings_sync_automatic_unavailable(self) -> &'static str {
         self.text(
-            "启动时自动同步尚未实现；手动同步仍可使用。",
-            "Automatic sync at launch is not implemented yet; manual sync is still available.",
+            "还不能在启动时自动刷新模型。",
+            "Models cannot be refreshed automatically at launch yet.",
         )
     }
 
-    pub fn settings_sync_last(self, last: Option<&str>) -> String {
-        match (self.language, last) {
-            (Language::Chinese, Some(value)) => format!("上次同步：{value}"),
-            (Language::Chinese, None) => "还没有同步记录。".to_owned(),
-            (Language::English, Some(value)) => format!("Last sync: {value}"),
-            (Language::English, None) => "No sync yet.".to_owned(),
-        }
+    // ---- updates ---------------------------------------------------------
+
+    /// Shown when this build cannot check for a newer release.
+    pub fn update_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本不能自动更新，新版本在下载页。",
+            "This build does not update itself. New versions are on the downloads page.",
+        )
     }
 
     pub fn settings_update_heading(self) -> &'static str {
         self.text("更新", "Updates")
     }
 
-    pub fn settings_update_note(self) -> &'static str {
-        self.text(
-            "打开开关后自动检查签名更新；下载和重启都需要你确认。",
-            "When the switch is on, signed updates are checked automatically; download and restart always need your confirmation.",
-        )
+    pub fn settings_auto_update(self) -> &'static str {
+        self.text("自动检查更新", "Check for updates automatically")
     }
 
     pub fn update_state(self, state: &super::model::UpdateState) -> String {
         use super::model::UpdateState;
         match state {
             UpdateState::Idle => self.text("还没有检查。", "Not checked yet.").to_owned(),
-            UpdateState::Unavailable => self
-                .text(
-                    "这个版本没有可用的签名更新组件，不会检查、下载或重启。",
-                    "This build has no signed update helper; it does not check, download, or restart.",
-                )
-                .to_owned(),
+            UpdateState::Unavailable => self.update_unavailable_guidance().to_owned(),
             UpdateState::Checking => self.text("正在检查…", "Checking…").to_owned(),
             UpdateState::UpToDate => self.text("已是最新。", "Up to date.").to_owned(),
             UpdateState::NoCompatibleRelease => self
@@ -1469,17 +1015,24 @@ impl Copy {
                     format!("Version {version} is available; it downloads only after you confirm.")
                 }
             },
-            UpdateState::Downloading { version, progress } => self.update_downloading(version, *progress),
+            UpdateState::Downloading { version, progress } => {
+                self.update_downloading(version, *progress)
+            }
             UpdateState::Staged(version) => match self.language {
                 Language::Chinese => {
                     format!("已下载并验证 {version}，重启后才会应用。")
                 }
                 Language::English => {
-                    format!("Version {version} is downloaded and verified; it applies after you restart.")
+                    format!(
+                        "Version {version} is downloaded and verified; it applies after you restart."
+                    )
                 }
             },
             UpdateState::Restarting => self
-                .text("正在请求重启以应用更新…", "Requesting a restart to apply the update…")
+                .text(
+                    "正在请求重启以应用更新…",
+                    "Requesting a restart to apply the update…",
+                )
                 .to_owned(),
             UpdateState::RestartRequested => self.update_restart_succeeded().to_owned(),
             UpdateState::Failed(issue) => self.error(issue).combined(),
@@ -1600,35 +1153,36 @@ impl Copy {
         )
     }
 
-    pub fn settings_backup_heading(self) -> &'static str {
-        self.text("配置备份", "Configuration backups")
+    // ---- backups ---------------------------------------------------------
+
+    pub fn backups_heading(self) -> &'static str {
+        self.text("备份", "Backups")
     }
 
-    /// The exact scope of a listed backup. A WSL entry keeps its distribution
-    /// name and is never painted as native.
-    pub fn backup_scope_label(self, scope: &Scope) -> String {
-        match scope {
-            Scope::Native => self.text("本机", "This computer").to_owned(),
-            Scope::Wsl { distro } => format!("WSL · {distro}"),
-        }
-    }
-
-    /// The exact client + scope key used by a keyed restore result.
-    pub fn backup_target_label(self, target: &Target) -> String {
-        format!(
-            "{} · {}",
-            self.client_name(target.client),
-            self.backup_scope_label(&target.scope)
+    pub fn backup_empty(self) -> &'static str {
+        self.text(
+            "还没有备份。第一次写入前会自动创建一份。",
+            "No backups yet. One is created before the first write.",
         )
+    }
+
+    /// The exact client and scope of a backup. A WSL entry keeps its
+    /// distribution name and is never painted as native.
+    pub fn backup_target_label(self, target: &Target) -> String {
+        let name = self.client_name(target.client);
+        match &target.scope {
+            Scope::Native => name.to_owned(),
+            scope => format!("{name} · {}", self.scope_label(scope)),
+        }
     }
 
     pub fn backup_restored(self, label: &str) -> String {
         match self.language {
             Language::Chinese => {
-                format!("已恢复所选备份：{label}。若客户端正在运行，重启后再确认。")
+                format!("{label} 已换回备份里的配置。客户端开着的话，重新打开后生效。")
             }
             Language::English => format!(
-                "The selected backup for {label} was restored. Restart the client if it is running, then verify."
+                "{label} uses the backed-up configuration again. Reopen the client if it is running."
             ),
         }
     }
@@ -1636,75 +1190,27 @@ impl Copy {
     pub fn backup_restore_failed(self, label: &str, issue: &Issue) -> String {
         let error = self.error(issue).combined();
         match self.language {
-            Language::Chinese => format!("{label} 的备份未恢复：{error}"),
-            Language::English => {
-                format!("The selected backup for {label} was not restored: {error}")
-            }
+            Language::Chinese => format!("{label} 的备份没有还原。{error}"),
+            Language::English => format!("The backup for {label} was not restored. {error}"),
         }
     }
 
     pub fn backup_restore_nothing(self, label: &str) -> String {
         match self.language {
-            Language::Chinese => format!("{label} 没有可恢复的更改；状态未变。"),
-            Language::English => {
-                format!("The selected backup for {label} had nothing to restore; nothing changed.")
-            }
+            Language::Chinese => format!("{label} 没有可以还原的改动。"),
+            Language::English => format!("There was nothing to restore for {label}."),
         }
     }
 
     pub fn backup_refresh_failed(self, issue: &Issue) -> String {
         let error = self.error(issue).combined();
         match self.language {
-            Language::Chinese => format!("刷新备份列表失败：{error}"),
-            Language::English => format!("The backup list could not be refreshed: {error}"),
+            Language::Chinese => format!("没能刷新备份列表。{error}"),
+            Language::English => format!("The backup list could not be refreshed. {error}"),
         }
     }
 
-    pub fn settings_language_heading(self) -> &'static str {
-        self.text("语言", "Language")
-    }
-
-    pub fn language_setting_label(self, setting: LanguageSetting) -> &'static str {
-        match setting {
-            LanguageSetting::System => self.text("跟随系统", "System"),
-            LanguageSetting::English => "English",
-            LanguageSetting::Chinese => "中文",
-        }
-    }
-
-    pub fn language_current(self, language: Language) -> String {
-        match (self.language, language) {
-            (Language::Chinese, Language::Chinese) => "当前使用：中文".to_owned(),
-            (Language::Chinese, Language::English) => "当前使用：English".to_owned(),
-            (Language::English, Language::Chinese) => "Currently using: 中文".to_owned(),
-            (Language::English, Language::English) => "Currently using: English".to_owned(),
-        }
-    }
-
-    pub fn settings_about_heading(self) -> &'static str {
-        self.text("关于", "About")
-    }
-
-    pub fn about_version(self) -> &'static str {
-        env!("CARGO_PKG_VERSION")
-    }
-
-    pub fn about_lines(self) -> [&'static str; 3] {
-        [
-            self.text(
-                "Alloto 帮你把模型配置写入本机的编程工具，写入前自动备份。",
-                "Alloto writes model configuration into local coding tools and backs up first.",
-            ),
-            self.text(
-                "需要重启或手动确认的客户端会在结果页单独提示。",
-                "Clients that need a restart or manual confirmation are called out on the results screen.",
-            ),
-            self.text(
-                "正式版会复用 cc-switch 和 magpie 的 MIT 代码并保留版权声明。",
-                "The production build reuses MIT-licensed cc-switch and magpie code with notices preserved.",
-            ),
-        ]
-    }
+    // ---- errors ----------------------------------------------------------
 
     pub fn unknown_error(self, detail: &str) -> ErrorText {
         match self.language {
@@ -1783,7 +1289,7 @@ impl Copy {
                 },
                 ErrorCode::RecoveryRequired => ErrorText {
                     title: "需要先恢复".to_owned(),
-                    guidance: "上次写入未完成；先在设置里恢复备份，再重试。".to_owned(),
+                    guidance: "上次写入未完成；先在「设置」里还原备份，再重试。".to_owned(),
                     original: None,
                 },
                 ErrorCode::Unknown => self.unknown_error(if detail.is_empty() {

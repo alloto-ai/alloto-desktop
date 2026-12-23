@@ -1014,10 +1014,10 @@ impl KeyEntry {
         })
     }
 
-    /// Start one Settings sync for the current active key. Only an explicitly
-    /// loaded or saved key qualifies; an unsaved draft is never used. The same
-    /// serialization as Test applies: no credential operation, Test, or sync may
-    /// already be in flight.
+    /// Read the model list again for the key in use: the verified key the user
+    /// is connected with, saved or not, or else the loaded one. A draft that
+    /// was never verified is not used. The same serialization as Test applies:
+    /// no credential operation, Test, or sync may already be in flight.
     pub(crate) fn begin_sync(
         &mut self,
         validator: Arc<dyn KeyValidator>,
@@ -1025,7 +1025,11 @@ impl KeyEntry {
         if self.sync_in_flight || self.validation_in_flight || self.in_flight.is_some() {
             return None;
         }
-        let key = UiApiKey::new(self.active.as_ref()?.expose().to_owned());
+        let key = if self.current_is_validated() {
+            self.test_candidate()?
+        } else {
+            UiApiKey::new(self.active.as_ref()?.expose().to_owned())
+        };
         self.sync_request = self.sync_request.wrapping_add(1);
         self.sync_in_flight = true;
         Some(KeyValidationJob {

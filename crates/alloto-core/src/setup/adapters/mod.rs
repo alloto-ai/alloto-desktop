@@ -287,6 +287,15 @@ pub fn detect_configured(context: &TargetContext) -> bool {
     }
 }
 
+/// The file a write changes first, for display.
+pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
+    match context.client.as_str() {
+        "claude-code" => Some(claude_code_path(context)),
+        "codex" => Some(codex_config_path(context)),
+        _ => None,
+    }
+}
+
 fn claude_code_dir(context: &TargetContext) -> PathBuf {
     context.client_dir(|| context.home.join(".claude"))
 }

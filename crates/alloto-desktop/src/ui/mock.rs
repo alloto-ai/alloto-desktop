@@ -171,6 +171,11 @@ pub fn fake_status(scenario: Scenario) -> Report {
             method: expected_method(client),
             scopes,
             configured: false,
+            config_path: match client.as_str() {
+                "claude-code" => Some("~/.claude/settings.json".to_owned()),
+                "codex" => Some("~/.codex/config.toml".to_owned()),
+                _ => None,
+            },
         });
     }
 
@@ -504,9 +509,6 @@ pub fn preview_session(scenario: Scenario, screen: Screen, setting: LanguageSett
     if screen != Screen::Key {
         let validated = session.use_demo_token().is_ok();
         if validated {
-            if matches!(screen, Screen::Results | Screen::Steps) {
-                let _ = session.configure();
-            }
             if screen == Screen::Steps {
                 session.open_steps(ClientId::from_static("cursor"));
             } else {

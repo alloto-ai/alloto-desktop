@@ -315,10 +315,7 @@ fn ordinary_window_min_size() -> gpui::Size<gpui::Pixels> {
 fn open_ordinary_window(cx: &mut App, manual_session: Option<UiSession>) {
     let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
     let window_options = WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some(WINDOW_TITLE.into()),
-            ..Default::default()
-        }),
+        titlebar: Some(alloto_desktop::ui::titlebar(WINDOW_TITLE)),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(ordinary_window_min_size()),
         ..Default::default()
@@ -395,9 +392,9 @@ fn main() {
         .run(move |cx: &mut App| {
             if !ui_assets::install_fonts(cx) {
                 eprintln!(
-                    "UI_FONT_FALLBACK family={} asset={}",
-                    ui_assets::SERIF_FAMILY,
-                    ui_assets::FONT_PATH
+                    "UI_FONT_FALLBACK families={},{}",
+                    ui_assets::SANS_FAMILY,
+                    ui_assets::MONO_FAMILY
                 );
             }
 

@@ -25,17 +25,16 @@ use super::preferences::{LoadedPreferences, PreferenceApi, PreferenceError, Sett
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Screen {
     Key,
+    /// The client list. A write shows its result in the same rows.
     Clients,
-    Results,
     Steps,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 5] = [
+    pub const ALL: [Screen; 4] = [
         Screen::Key,
         Screen::Clients,
-        Screen::Results,
         Screen::Steps,
         Screen::Settings,
     ];
@@ -44,7 +43,6 @@ impl Screen {
         match self {
             Self::Key => "key",
             Self::Clients => "clients",
-            Self::Results => "results",
             Self::Steps => "steps",
             Self::Settings => "settings",
         }
@@ -62,6 +60,25 @@ pub enum KeyState {
     Validating,
     Valid,
     Invalid(Issue),
+}
+
+/// How a line of status text is meant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Quiet,
+    Good,
+    Warn,
+    Bad,
+}
+
+/// What a client row shows for one scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowState {
+    NotWritten,
+    Written,
+    NeedsRestart,
+    NeedsConfirmation,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,9 +430,11 @@ pub struct UiState {
     pub key_state: KeyState,
     pub catalog: Option<Catalog>,
     pub status: Report,
+    /// What each write, retry, and undo of this run reported, one outcome per
+    /// client and scope.
     pub results: Option<Report>,
     pub selected: BTreeSet<Target>,
-    pub show_uninstalled: bool,
+    pub show_others: bool,
     pub steps_focus: Option<ClientId>,
     pub settings: SettingsState,
     pub notice: Option<String>,
@@ -494,6 +513,8 @@ pub struct UiSession {
     pending_continue_save_job: Option<CredentialJob>,
     key_continue_unsaved: bool,
     evidence_request: u64,
+    /// The accepted Test whose key the rows in `results` were written with.
+    results_request: u64,
     preferences: Option<std::sync::Arc<dyn PreferenceApi>>,
     /// True only after a durable read succeeded. A failed read keeps the store
     /// attached but leaves every switch non-interactive, so a blank default can
@@ -629,7 +650,7 @@ impl UiSession {
             status,
             results: None,
             selected: BTreeSet::new(),
-            show_uninstalled: false,
+            show_others: false,
             steps_focus: None,
             settings: SettingsState {
                 update: initial_update,
@@ -651,6 +672,7 @@ impl UiSession {
             pending_continue_save_job: None,
             key_continue_unsaved: false,
             evidence_request: 0,
+            results_request: 0,
             preferences: None,
             preferences_loaded: false,
             preferences_write_uncertain: false,
@@ -793,6 +815,11 @@ impl UiSession {
         if screen == Screen::Settings && self.state.screen != screen && !self.preferences_loaded {
             self.refresh_preferences();
         }
+        if self.state.screen != screen {
+            // Both messages answer an action on the page being left.
+            self.state.settings.notice = None;
+            self.state.settings.restore = None;
+        }
         self.key_continue_unsaved = false;
         self.state.screen = screen;
         self.state.notice = None;
@@ -808,7 +835,14 @@ impl UiSession {
         }
         let previous = self.state.language_setting;
         self.state.language_setting = setting;
-        self.state.language = setting.resolve(self.state.system_language);
+        let language = setting.resolve(self.state.system_language);
+        if language != self.state.language {
+            // These were written in the language being left.
+            self.state.notice = None;
+            self.state.settings.notice = None;
+            self.state.settings.restore = None;
+        }
+        self.state.language = language;
         if previous == setting || !self.preferences_loaded {
             return;
         }
@@ -903,16 +937,6 @@ impl UiSession {
         self.state.key_input = super::mock::DEMO_TOKEN.to_owned();
         self.state.key_state = KeyState::Ready;
         self.submit_key()
-    }
-
-    /// The error shown after an explicit Test in the ordinary Key lifecycle.
-    /// A session-only platform gets neutral re-enter guidance because it has
-    /// no stored key to load.
-    pub fn key_entry_error_text(&self, issue: &Issue) -> ErrorText {
-        let availability = self
-            .key_entry_availability()
-            .unwrap_or(CredentialAvailability::Unavailable);
-        self.copy().key_entry_test_failure(issue, availability)
     }
 
     pub fn error_text(&self, issue: &Issue) -> ErrorText {
@@ -1150,6 +1174,92 @@ impl UiSession {
                 .is_some_and(KeyEntry::current_is_validated)
     }
 
+    /// Whether the connection page has a verified key to describe. Until then
+    /// it asks for one. Saving that key because the user turned remembering on
+    /// keeps the page; the save Continue starts belongs to asking for the key.
+    pub fn connected(&self) -> bool {
+        match &self.pending_continue_save {
+            Some(pending) => !pending.advance,
+            None if self.key_entry.is_some() => self.key_entry_current_verified(),
+            None => self.state.key_state == KeyState::Valid,
+        }
+    }
+
+    /// Whether Continue is checking or storing the key right now.
+    pub fn connecting(&self) -> bool {
+        self.key_entry_is_validating()
+            || self.key_entry_is_saving()
+            || self.state.key_state == KeyState::Validating
+    }
+
+    /// Whether loading a key saved earlier can still help: the store may hold
+    /// one, and nothing has been typed or loaded in its place.
+    pub fn key_entry_can_load(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(|entry| {
+            entry.availability() == CredentialAvailability::Persistent
+                && entry.accepts_edits()
+                && !entry.is_pending()
+                && !entry.has_draft()
+                && !entry.has_active()
+                && *entry.status() != KeyEntryStatus::Missing
+        })
+    }
+
+    /// The one line under the key field.
+    pub fn key_message(&self) -> Option<(Tone, String)> {
+        let copy = self.copy();
+        if let KeyState::Invalid(issue) = &self.state.key_state {
+            let text = if self.state.simulated {
+                self.error_text(issue).guidance
+            } else {
+                copy.key_problem(issue)
+            };
+            return Some((Tone::Bad, text));
+        }
+        if let Some(entry) = &self.key_entry {
+            return copy.key_status(entry.status());
+        }
+        if !self.capabilities().demo_token {
+            return Some((Tone::Quiet, copy.key_unavailable_guidance().to_owned()));
+        }
+        (self.state.status.network == NetworkState::Offline)
+            .then(|| (Tone::Warn, self.network_guidance_text().to_owned()))
+    }
+
+    /// Where the key is kept, in one line.
+    pub fn key_storage_line(&self) -> &'static str {
+        let copy = self.copy();
+        match self.key_entry_availability() {
+            Some(CredentialAvailability::Persistent) => {
+                if self.automatic_key_load_allowed() {
+                    copy.key_storage_system()
+                } else {
+                    copy.key_storage_not_remembered()
+                }
+            }
+            Some(CredentialAvailability::Unavailable) => copy.key_storage_unavailable(),
+            Some(CredentialAvailability::SessionOnly) | None => copy.key_storage_session(),
+        }
+    }
+
+    /// The storage line of the connection page, where a key is in use.
+    pub fn connected_key_storage_line(&self) -> &'static str {
+        let copy = self.copy();
+        if matches!(self.key_entry_status(), Some(KeyEntryStatus::Unsaved(_))) {
+            return copy.key_continue_unsaved_warning();
+        }
+        if self.key_entry_availability() != Some(CredentialAvailability::Persistent) {
+            return self.key_storage_line();
+        }
+        if !self.automatic_key_load_allowed() && self.key_entry_has_active() {
+            return copy.key_storage_still_saved();
+        }
+        if copy.is_windows() && self.automatic_key_load_allowed() {
+            return copy.windows_key_storage_note();
+        }
+        self.key_storage_line()
+    }
+
     /// Continue for an already verified current Key. When automatic saving is
     /// allowed and a verified draft exists, this starts the existing Save Key
     /// path and returns [`ContinueStep::Saving`]; its completion enters
@@ -1198,7 +1308,7 @@ impl UiSession {
         if self.key_entry_has_draft() {
             self.refresh_continue_key_preference();
             match self.automatic_key_policy() {
-                AutomaticKeyPolicy::Allowed => match self.begin_continue_save() {
+                AutomaticKeyPolicy::Allowed => match self.begin_continue_save(true) {
                     ContinueSaveStart::Started(job) => {
                         self.pending_continue_save_job = Some(job);
                         return ContinueStep::Saving;
@@ -1250,8 +1360,20 @@ impl UiSession {
         }
     }
 
-    /// Start the existing Save Key path for a verified draft during Continue.
-    fn begin_continue_save(&mut self) -> ContinueSaveStart {
+    /// Store the verified key after the user turned remembering on for it, and
+    /// stay on the page. Returns `None` when there is nothing left to store.
+    pub fn begin_remembered_key_save(&mut self) -> Option<CredentialJob> {
+        if !self.remember_key_on() || !self.key_entry_current_verified() {
+            return None;
+        }
+        match self.begin_continue_save(false) {
+            ContinueSaveStart::Started(job) => Some(job),
+            _ => None,
+        }
+    }
+
+    /// Start the existing Save Key path for a verified draft.
+    fn begin_continue_save(&mut self, advance: bool) -> ContinueSaveStart {
         if !self.key_entry_has_draft() {
             return ContinueSaveStart::NothingToSave;
         }
@@ -1275,7 +1397,7 @@ impl UiSession {
         self.pending_continue_save = Some(PendingContinueSave {
             revision: *generation,
             validated_revision,
-            advance: true,
+            advance,
         });
         ContinueSaveStart::Started(job)
     }
@@ -1355,26 +1477,6 @@ impl UiSession {
     /// Whether the one automatic startup read is permitted for this session.
     fn automatic_key_load_allowed(&self) -> bool {
         self.automatic_key_policy() == AutomaticKeyPolicy::Allowed
-    }
-
-    /// The Windows Credential Manager storage notice for this session. The
-    /// exact enabled text is used only when automatic loading is allowed; off
-    /// or unconfirmed states use the exact disabled/unconfirmed help.
-    pub fn windows_key_storage_notice(&self) -> String {
-        self.copy()
-            .windows_key_storage_notice(self.automatic_key_load_allowed())
-    }
-
-    /// Storage notice for the explicit Key screen, including the Windows
-    /// disabled/unconfirmed help when it applies. Non-Windows platforms and
-    /// non-persistent stores keep the existing copy unchanged.
-    pub fn key_entry_storage_notice(&self, availability: CredentialAvailability) -> String {
-        let copy = self.copy();
-        if copy.is_windows() && availability == CredentialAvailability::Persistent {
-            self.windows_key_storage_notice()
-        } else {
-            copy.key_entry_storage_note(availability).to_owned()
-        }
     }
 
     /// Start the one startup read of a saved key without allowing an operating
@@ -1662,11 +1764,13 @@ impl UiSession {
         }
     }
 
-    /// A non-online report permanently withdraws this validation's copyable
+    /// An offline report permanently withdraws this validation's copyable
     /// evidence. A later online report cannot restore it: copying requires a
-    /// fresh successful validation.
+    /// fresh successful validation. `Unknown` is a report that did not look at
+    /// the network, such as every status read of the ordinary app, and proves
+    /// nothing against a validation that just succeeded.
     fn observe_network(&mut self, network: NetworkState) {
-        if network != NetworkState::Online
+        if network == NetworkState::Offline
             && let Some(endpoint) = self.manual.as_mut().and_then(|e| e.endpoint.as_mut())
         {
             endpoint.network = network;
@@ -1805,13 +1909,30 @@ impl UiSession {
             .collect()
     }
 
-    pub fn visible_clients(&self) -> Vec<&ClientStatus> {
-        self.state
-            .status
-            .clients
-            .iter()
-            .filter(|client| client.installed || self.state.show_uninstalled)
-            .collect()
+    /// Installed clients Alloto writes for the user.
+    pub fn writable_clients(&self) -> Vec<&ClientStatus> {
+        let mut clients = self.installed_clients();
+        clients.retain(|status| self.client_has_setup_supported(status.client));
+        clients
+    }
+
+    /// Installed clients the user fills in by hand.
+    pub fn manual_clients(&self) -> Vec<&ClientStatus> {
+        let mut clients = self.installed_clients();
+        clients.retain(|status| status.method == ConfigureMethod::Steps);
+        // The same order as the switch on the page with the steps.
+        clients.sort_by_key(|status| status.client.as_str() != "cursor");
+        clients
+    }
+
+    /// Installed clients this version cannot set up yet.
+    pub fn unsupported_clients(&self) -> Vec<&ClientStatus> {
+        let mut clients = self.installed_clients();
+        clients.retain(|status| {
+            status.method != ConfigureMethod::Steps
+                && !self.client_has_setup_supported(status.client)
+        });
+        clients
     }
 
     pub fn uninstalled_count(&self) -> usize {
@@ -1823,8 +1944,13 @@ impl UiSession {
             .count()
     }
 
-    pub fn toggle_uninstalled(&mut self) {
-        self.state.show_uninstalled = !self.state.show_uninstalled;
+    /// How many clients the closing disclosure of the list holds.
+    pub fn others_count(&self) -> usize {
+        self.unsupported_clients().len() + self.uninstalled_count()
+    }
+
+    pub fn toggle_others(&mut self) {
+        self.state.show_others = !self.state.show_others;
     }
 
     pub fn status_for(&self, client: ClientId) -> Option<&ClientStatus> {
@@ -1903,6 +2029,94 @@ impl UiSession {
         self.state.selected.len()
     }
 
+    /// How the notice on the client list is meant. It reports either the undo
+    /// that just worked or a reason nothing happened.
+    pub fn notice_tone(&self) -> Tone {
+        if self.state.notice.as_deref() == Some(self.copy().undo_next_step()) {
+            Tone::Good
+        } else {
+            Tone::Warn
+        }
+    }
+
+    /// What this run reported for one client and scope.
+    pub fn outcome(&self, target: &Target) -> Option<&TargetOutcome> {
+        self.state.results.as_ref()?.outcome_for(target)
+    }
+
+    /// What a row shows for one client and scope: this run's own report first,
+    /// then what the client's configuration file says.
+    pub fn row_state(&self, target: &Target) -> RowState {
+        match self.outcome(target).map(|outcome| outcome.status) {
+            Some(OutcomeStatus::Configured) => RowState::Written,
+            Some(OutcomeStatus::NeedsRestart) => RowState::NeedsRestart,
+            Some(OutcomeStatus::AwaitingConfirmation) => RowState::NeedsConfirmation,
+            Some(OutcomeStatus::Failed) => RowState::Failed,
+            Some(OutcomeStatus::Undone | OutcomeStatus::Skipped | OutcomeStatus::ManualSteps)
+            | None => {
+                if target.scope.is_native()
+                    && self
+                        .status_for(target.client)
+                        .is_some_and(|status| status.configured)
+                {
+                    RowState::Written
+                } else {
+                    RowState::NotWritten
+                }
+            }
+        }
+    }
+
+    /// Whether a row may offer to put the original file back.
+    pub fn can_undo(&self, target: &Target) -> bool {
+        self.capabilities().undo
+            && matches!(
+                self.row_state(target),
+                RowState::Written | RowState::NeedsRestart
+            )
+            && (self.outcome(target).is_some_and(|outcome| outcome.can_undo)
+                || self
+                    .state
+                    .status
+                    .backups
+                    .iter()
+                    .any(|backup| backup.reference.target == *target))
+    }
+
+    /// Selected targets the next write covers: everything selected except what
+    /// this run already wrote with the key in use.
+    pub fn pending_targets(&self) -> Vec<Target> {
+        let same_key = self.results_request == self.evidence_request;
+        self.state
+            .selected
+            .iter()
+            .filter(|target| {
+                !(same_key
+                    && self.outcome(target).is_some_and(|outcome| {
+                        matches!(
+                            outcome.status,
+                            OutcomeStatus::Configured
+                                | OutcomeStatus::NeedsRestart
+                                | OutcomeStatus::AwaitingConfirmation
+                        )
+                    }))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the write button may act. The reason it may not is on the page.
+    pub fn can_write(&self) -> bool {
+        self.capabilities().configure && self.connected() && !self.pending_targets().is_empty()
+    }
+
+    /// Whether everything selected has been written in this run.
+    pub fn all_written(&self) -> bool {
+        self.state.results.is_some()
+            && !self.state.selected.is_empty()
+            && self.pending_targets().is_empty()
+    }
+
     /// The exact key/catalog pair an accepted explicit Test left for
     /// configuration and retry.
     ///
@@ -1958,69 +2172,61 @@ impl UiSession {
     }
 
     fn configure_inner(&mut self) -> bool {
-        if let Some((key, catalog)) = self.verified_handoff() {
-            let targets = self.selected_targets();
-            if targets.is_empty() {
-                self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
-                return false;
-            }
-            if let Some(report) = self.reject_stale_selection(&targets) {
-                self.state.results = Some(report);
-                self.state.screen = Screen::Results;
-                self.state.notice = None;
-                return true;
-            }
-            let Some(mut report) = self.core.configure_validated(&key, &catalog, &targets) else {
-                self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-                return false;
-            };
-            // One row per client + scope keeps the summary and the detail equal.
-            report.dedupe_outcomes();
-            self.observe_network(report.network);
-            self.state.results = Some(report);
-            self.state.screen = Screen::Results;
-            self.state.notice = None;
-            return true;
-        }
-
+        let handoff = self.verified_handoff();
         // Only the explicit preview fake may fall back to its fixed token and
         // presentation catalog. A real ordinary core never configures from
         // display data.
-        if !self.capabilities().demo_token {
+        let preview = self
+            .state
+            .catalog
+            .clone()
+            .filter(|_| self.capabilities().demo_token && self.manual.is_some());
+        if handoff.is_none() && preview.is_none() {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return false;
         }
-        let Some(catalog) = self.state.catalog.clone() else {
-            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-            return false;
-        };
-        if self.manual.is_none() {
-            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-            return false;
-        }
-        let targets = self.selected_targets();
+        let targets = self.pending_targets();
         if targets.is_empty() {
             self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
             return false;
         }
-        if let Some(report) = self.reject_stale_selection(&targets) {
-            self.state.results = Some(report);
-            self.state.screen = Screen::Results;
-            self.state.notice = None;
-            return true;
-        }
+        let report = if let Some(report) = self.reject_stale_selection(&targets) {
+            report
+        } else if let Some((key, catalog)) = handoff {
+            let Some(report) = self.core.configure_validated(&key, &catalog, &targets) else {
+                self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+                return false;
+            };
+            report
+        } else if let Some(catalog) = preview {
+            // Preview and test cores ignore the key value.
+            let key = ApiKey::new(super::mock::DEMO_TOKEN);
+            self.core.configure(&key, &catalog, &targets)
+        } else {
+            return false;
+        };
+        self.record_write(report);
+        self.state.notice = None;
+        true
+    }
 
-        // The ordinary launch never reaches this path because configure is
-        // disabled. Preview/test cores ignore the key value.
-        let key = ApiKey::new(super::mock::DEMO_TOKEN);
-        let mut report = self.core.configure(&key, &catalog, &targets);
+    /// Merge one write's outcomes into the rows and read the files again, so
+    /// the list and the backups match what is on disk now.
+    fn record_write(&mut self, mut report: Report) {
         // One row per client + scope keeps the summary and the detail equal.
         report.dedupe_outcomes();
         self.observe_network(report.network);
-        self.state.results = Some(report);
-        self.state.screen = Screen::Results;
-        self.state.notice = None;
-        true
+        let issue = report.issue.clone();
+        match self.state.results.as_mut() {
+            Some(results) if self.results_request == self.evidence_request => {
+                results.replace_outcomes(report);
+                results.issue = issue;
+            }
+            // Rows written with another key say nothing about this one.
+            _ => self.state.results = Some(report),
+        }
+        self.results_request = self.evidence_request;
+        self.refresh_status();
     }
 
     /// A selection may become stale between a toggle and submit. Recheck every
@@ -2119,27 +2325,9 @@ impl UiSession {
     /// Replace only the retried rows and keep a request-level failure in one
     /// notice, as the existing retry contract requires.
     fn apply_retry_report(&mut self, mut report: Report) {
-        report.dedupe_outcomes();
-        self.observe_network(report.network);
-        let issue = report.issue.clone();
-        if let Some(results) = self.state.results.as_mut() {
-            results.replace_outcomes(report);
-        } else {
-            self.state.results = Some(report);
-        }
+        let issue = report.issue.take();
+        self.record_write(report);
         self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
-    }
-
-    pub fn back_to_results(&mut self) {
-        // Manual steps can be opened from Clients before any configure report
-        // exists. Finishing there must not land on an empty Results screen;
-        // only a real report makes the results route meaningful.
-        self.state.screen = if self.state.results.is_some() {
-            Screen::Results
-        } else {
-            Screen::Clients
-        };
-        self.state.notice = None;
     }
 
     pub fn back_to_clients(&mut self) {
@@ -2184,6 +2372,7 @@ impl UiSession {
         // A request-level failure changes no row and is shown once. A success
         // is claimed only when the adapter explicitly reported this target as
         // undone.
+        self.refresh_status();
         self.state.notice = match issue {
             Some(issue) => Some(self.copy().error(&issue).combined()),
             None if changed => Some(self.copy().undo_next_step().to_owned()),
@@ -2274,9 +2463,10 @@ impl UiSession {
         } else {
             self.state.results = Some(report);
         }
+        self.refresh_status();
         self.state.notice = match issue {
             Some(issue) => Some(self.copy().error(&issue).combined()),
-            None => Some(self.copy().undo_note().to_owned()),
+            None => Some(self.copy().undo_next_step().to_owned()),
         };
     }
 
@@ -2289,18 +2479,6 @@ impl UiSession {
             .into_iter()
             .filter(|target| self.is_setup_supported(target))
             .collect();
-    }
-
-    pub fn request_restart(&mut self, client: ClientId) {
-        self.state.notice = Some(format!(
-            "{}：{}",
-            self.copy().client_name(client),
-            self.copy().restart_note()
-        ));
-    }
-
-    pub fn request_cherry_confirmation(&mut self) {
-        self.state.notice = Some(self.copy().cherry_note().to_owned());
     }
 
     /// Whether this session can offer any update action.
@@ -2820,12 +2998,12 @@ impl UiSession {
             return None;
         }
 
-        // The ordinary launch syncs the current authenticated key through the
-        // same read-only model transport the explicit Test uses. The key comes
-        // only from the credential lifecycle's active slot; this action never
-        // reads the store or uses an unsaved draft.
+        // The ordinary launch reads the list for the key in use through the
+        // same read-only model transport that verified it. This action never
+        // reads the store or uses a draft that was not verified.
         if let Some(entry) = self.key_entry.as_ref()
             && !entry.has_active()
+            && !entry.current_is_validated()
         {
             self.state.settings.notice = Some(self.copy().settings_sync_needs_key().to_owned());
             return None;
@@ -2846,10 +3024,7 @@ impl UiSession {
         match self.core.sync_models() {
             Ok(last_sync) => {
                 self.state.settings.last_sync = last_sync;
-                self.state.settings.notice = Some(
-                    self.copy()
-                        .settings_sync_last(self.state.settings.last_sync.as_deref()),
-                );
+                self.state.settings.notice = None;
             }
             Err(_) => {
                 // A failed sync never advances or clears the last successful
@@ -2872,10 +3047,22 @@ impl UiSession {
             return false;
         };
         match result {
-            Ok(_) => {
-                let last_sync = utc_now_label();
-                self.state.settings.last_sync = Some(last_sync.clone());
-                self.state.settings.notice = Some(self.copy().settings_sync_last(Some(&last_sync)));
+            Ok(validation) => {
+                self.state.settings.last_sync = Some(utc_now_label());
+                self.state.settings.notice = None;
+                // The same key just returned a newer list, so the values it
+                // offers and the next write follow that list.
+                if let Some(evidence) = self.manual.as_mut()
+                    && self
+                        .key_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.revision() == evidence.revision)
+                {
+                    evidence.model = validation.catalog.first_model_id().map(str::to_owned);
+                    evidence.endpoint = validation.endpoint;
+                    evidence.shared_catalog = validation.shared_catalog;
+                    self.state.catalog = Some(validation.catalog);
+                }
             }
             Err(_) => {
                 self.state.settings.notice = Some(self.copy().settings_sync_failed().to_owned());
@@ -3068,350 +3255,263 @@ impl UiSession {
         self.state.steps_focus = Some(client);
     }
 
-    /// Warnings required on both the list and results screens.
-    pub fn visible_warnings(&self) -> Vec<String> {
-        let copy = self.copy();
-        let clients: Vec<ClientId> = match self.state.screen {
-            Screen::Clients => self
-                .visible_clients()
-                .into_iter()
-                .map(|status| status.client)
-                .collect(),
-            Screen::Results => self
-                .state
-                .results
-                .as_ref()
-                .map(|report| {
-                    report
-                        .outcomes
-                        .iter()
-                        .map(|outcome| outcome.target.client)
-                        .filter(|client| matches!(client.as_str(), "claude-desktop" | "codex"))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        let mut warnings = Vec::new();
-        for client in clients {
-            if let Some(warning) = copy.client_warning(client)
-                && !warnings.contains(&warning)
-            {
-                warnings.push(warning);
-            }
+    /// What a person should know before writing to a listed client.
+    pub fn visible_warnings(&self) -> Vec<(ClientId, String)> {
+        if self.state.screen != Screen::Clients {
+            return Vec::new();
         }
-        warnings
+        self.writable_clients()
+            .into_iter()
+            .filter_map(|status| {
+                let warning = self.copy().client_warning(status.client)?;
+                Some((status.client, warning))
+            })
+            .collect()
     }
 
-    /// A plain-text view of the current screen. The GPUI view uses the same
-    /// copy methods; tests use this snapshot to assert guidance is present.
+    /// Every sentence and value on the current page, in reading order. The view
+    /// takes them from the same methods; tests read them here.
     pub fn text_snapshot(&self) -> Vec<String> {
         let copy = self.copy();
-        let capabilities = self.capabilities();
-        let mut lines = vec![
-            format!("Alloto — {}", copy.screen_title(self.state.screen)),
-            copy.screen_subtitle(self.state.screen).to_owned(),
-        ];
+        let mut lines = vec![copy.screen_title(self.state.screen).to_owned()];
         if self.state.simulated {
             lines.push(copy.demo_data_badge().to_owned());
         }
-        if self.state.screen != Screen::Results {
-            lines.extend(self.visible_warnings());
-        }
-        if self.state.status.network == super::contract::NetworkState::Offline {
-            lines.push(self.network_guidance_text().to_owned());
-        }
-
+        lines.push(copy.connection_status(self.connected(), self.model_count()));
         match self.state.screen {
-            Screen::Key => {
-                lines.push(copy.key_heading().to_owned());
-                if self.key_entry_enabled() {
-                    let availability = self
-                        .key_entry_availability()
-                        .unwrap_or(CredentialAvailability::Unavailable);
-                    lines.push(copy.key_entry_guidance().to_owned());
-                    lines.push(self.key_entry_storage_notice(availability));
-                    lines.push(copy.key_entry_status_text(
-                        self.key_entry_status().unwrap_or(&KeyEntryStatus::Idle),
-                        self.key_entry_has_draft(),
-                        self.key_entry_has_active(),
-                        availability,
-                    ));
-                    if self.key_entry_mask().is_some() {
-                        lines.push(format!("{}: {KEY_MASK}", copy.key_label()));
-                    }
-                } else {
-                    if capabilities.demo_token {
-                        lines.push(copy.key_guidance().to_owned());
-                        lines.push(copy.key_validation_note().to_owned());
-                    } else {
-                        lines.push(copy.key_unavailable_guidance().to_owned());
-                    }
-                    lines.push(copy.key_storage_note().to_owned());
-                    if self.manual.is_none() && capabilities.demo_token {
-                        lines.push(copy.no_key_guidance().to_owned());
-                    }
-                }
-                if matches!(self.state.key_state, KeyState::Validating) {
-                    lines.push(if self.key_entry_enabled() {
-                        copy.key_validation_running().to_owned()
-                    } else {
-                        copy.text("正在验证…", "Validating…").to_owned()
-                    });
-                }
-                if let KeyState::Invalid(issue) = &self.state.key_state {
-                    let error = if self.key_entry_enabled() {
-                        self.key_entry_error_text(issue)
-                    } else {
-                        self.error_text(issue)
-                    };
-                    lines.push(error.title);
-                    lines.push(error.guidance);
-                }
-                if self.key_entry_enabled()
-                    && self.state.key_state == KeyState::Valid
-                    && let Some(catalog) = &self.state.catalog
-                {
-                    lines.push(copy.key_validation_success(catalog.models.len()));
-                    for model in &catalog.models {
-                        lines.push(format!("{}: {}", copy.model_label(), model.id));
-                    }
-                }
-            }
-            Screen::Clients => {
-                if self.installed_clients().is_empty() {
-                    if self.state.status.install_detection
-                        == super::contract::InstallDetection::Unsupported
-                    {
-                        lines.push(copy.clients_no_detection_title().to_owned());
-                        lines.push(copy.clients_no_detection_guidance().to_owned());
-                    } else {
-                        lines.push(copy.clients_empty_title().to_owned());
-                        lines.push(copy.clients_empty_guidance().to_owned());
-                    }
-                } else {
-                    lines.push(copy.installed_heading().to_owned());
-                    for status in self.installed_clients() {
-                        lines.push(format!(
-                            "{} — {}",
-                            copy.client_name(status.client),
-                            copy.method_badge(self.client_method(status))
-                        ));
-                        for scope in status
-                            .scopes
-                            .iter()
-                            .filter(|scope| matches!(scope, Scope::Wsl { .. }))
-                        {
-                            let method = self.scope_method(status, scope);
-                            lines.push(format!(
-                                "{} — {}",
-                                copy.scope_label(scope),
-                                copy.method_badge(method)
-                            ));
-                            lines.push(copy.scope_note(scope, method).to_owned());
-                        }
-                    }
-                }
-                if !self.state.show_uninstalled {
-                    lines.push(copy.uninstalled_summary(self.uninstalled_count()));
-                    lines.push(copy.uninstalled_disclosure(self.uninstalled_count()));
-                } else {
-                    lines.push(copy.uninstalled_heading().to_owned());
-                    for status in self.uninstalled_clients() {
-                        lines.push(format!(
-                            "{} — {}",
-                            copy.client_name(status.client),
-                            copy.no_install_evidence()
-                        ));
-                    }
-                }
-                if self.state.status.install_detection == super::contract::InstallDetection::Partial
-                {
-                    lines.push(copy.clients_partial_title().to_owned());
-                    lines.push(copy.clients_partial_guidance().to_owned());
-                }
-                lines.push(copy.selection_summary(
-                    self.selected_target_count(),
-                    self.installed_clients().len(),
-                ));
-                if self.has_wsl_scopes() {
-                    lines.push(copy.wsl_note(self.wsl_setup_selectable()).to_owned());
-                }
-                if self.selected_target_count() == 0 {
-                    lines.push(copy.no_selection_guidance().to_owned());
-                }
-                if self.state.key_state != KeyState::Valid && capabilities.demo_token {
-                    lines.push(copy.no_key_guidance().to_owned());
-                }
-                if self.key_entry_enabled() && self.masked_key().is_none() {
-                    lines.push(copy.key_entry_missing_guidance().to_owned());
-                }
-                if let Some(warning) = self.key_continue_unsaved_notice() {
-                    lines.push(warning.to_owned());
-                }
-                if !capabilities.configure {
-                    lines.push(copy.configure_unavailable_guidance().to_owned());
-                }
-            }
-            Screen::Results => {
-                if let Some(report) = &self.state.results {
-                    if let Some(issue) = &report.issue {
-                        let error = self.error_text(issue);
-                        lines.push(error.title);
-                        lines.push(error.guidance);
-                    }
-                    lines.push(copy.results_summary(&report.stats()));
-                    for outcome in &report.outcomes {
-                        lines.push(format!(
-                            "{} — {}",
-                            copy.client_name(outcome.target.client),
-                            copy.result_status(outcome.status)
-                        ));
-                        lines.push(copy.result_next_step(outcome));
-                        if let Some(warning) = copy.client_warning(outcome.target.client) {
-                            lines.push(warning);
-                        }
-                    }
-                    lines.push(copy.undo_note().to_owned());
-                } else {
-                    lines.push(copy.results_empty_title().to_owned());
-                    lines.push(copy.results_empty_guidance().to_owned());
-                    if !capabilities.configure {
-                        lines.push(copy.configure_unavailable_guidance().to_owned());
-                    } else if self.manual.is_none() {
-                        lines.push(copy.no_key_guidance().to_owned());
-                    }
-                    if self.key_entry_enabled() && self.masked_key().is_none() {
-                        lines.push(copy.key_entry_missing_guidance().to_owned());
-                    }
-                }
-            }
-            Screen::Steps => {
-                lines.push(copy.steps_intro().to_owned());
-                match self.manual_config() {
-                    Ok(config) => {
-                        lines.push(format!(
-                            "{}: {}",
-                            copy.base_url_label(),
-                            config.value(ManualField::BaseUrl)
-                        ));
-                        lines.push(format!(
-                            "{}: {}",
-                            copy.model_label(),
-                            config.value(ManualField::Model)
-                        ));
-                    }
-                    Err(reason) => {
-                        let unavailable = copy.manual_copy_unavailable(reason);
-                        lines.push(unavailable.title);
-                        lines.push(unavailable.guidance);
-                        if self.manual.is_none() {
-                            if self.key_entry_enabled() {
-                                lines.push(if self.masked_key().is_none() {
-                                    copy.key_entry_missing_guidance().to_owned()
-                                } else {
-                                    copy.key_entry_steps_deferred().to_owned()
-                                });
-                            } else {
-                                lines.push(if capabilities.demo_token {
-                                    copy.steps_no_key().to_owned()
-                                } else {
-                                    copy.key_unavailable_guidance().to_owned()
-                                });
-                            }
-                        }
-                    }
-                }
-                if self.has_key() {
-                    lines.extend(copy.cursor_steps().into_iter().map(str::to_owned));
-                    lines.extend(copy.cline_steps().into_iter().map(str::to_owned));
-                }
-            }
-            Screen::Settings => {
-                if let Some(warning) = self.settings_preferences_warning() {
-                    lines.push(warning.to_owned());
-                }
-                lines.push(copy.settings_key_heading().to_owned());
-                lines.push(if self.masked_key().is_some() {
-                    copy.settings_key_present().to_owned()
-                } else if self.key_entry_enabled() {
-                    copy.key_entry_missing_guidance().to_owned()
-                } else {
-                    copy.settings_key_missing().to_owned()
-                });
-                if self.native_windows_storage_note() {
-                    lines.push(copy.settings_native_windows_heading().to_owned());
-                    lines.push(self.windows_key_storage_notice());
-                } else {
-                    lines.push(copy.settings_remember_heading().to_owned());
-                    lines.push(if self.remember_key_available() {
-                        if copy.is_windows() {
-                            self.windows_key_storage_notice()
-                        } else {
-                            copy.settings_remember_note().to_owned()
-                        }
-                    } else {
-                        copy.settings_remember_unavailable().to_owned()
-                    });
-                }
-                lines.push(copy.settings_sync_heading().to_owned());
-                lines.push(if self.sync_toggle_available() {
-                    copy.settings_sync_note().to_owned()
-                } else if capabilities.sync_models {
-                    copy.settings_sync_automatic_unavailable().to_owned()
-                } else {
-                    copy.sync_unavailable_guidance().to_owned()
-                });
-                lines.push(copy.settings_sync_last(self.state.settings.last_sync.as_deref()));
-                lines.push(copy.settings_update_heading().to_owned());
-                lines.push(if self.update_supported() {
-                    copy.settings_update_note().to_owned()
-                } else {
-                    copy.update_unavailable_guidance().to_owned()
-                });
-                lines.push(copy.update_state(&self.state.settings.update));
-                if (capabilities.sync_models || self.update_supported())
-                    && !self.preferences_available()
-                {
-                    lines.push(copy.settings_preferences_unavailable().to_owned());
-                }
-                lines.push(copy.settings_backup_heading().to_owned());
-                if self.state.status.backups.is_empty() {
-                    lines.push(copy.backup_empty().to_owned());
-                } else {
-                    for backup in &self.state.status.backups {
-                        lines.push(format!(
-                            "{} · {} · {}",
-                            self.copy().backup_target_label(&backup.reference.target),
-                            backup.created_at,
-                            backup.path
-                        ));
-                    }
-                }
-                if let Some(feedback) = &self.state.settings.restore {
-                    lines.push(feedback.message.clone());
-                }
-                if let Some(issue) = &self.state.status.issue {
-                    lines.push(self.copy().error(issue).combined());
-                }
-                lines.push(copy.retained_files_note().to_owned());
-                lines.push(copy.settings_language_heading().to_owned());
-                lines.push(copy.language_current(self.state.language));
-                lines.push(copy.settings_about_heading().to_owned());
-                lines.extend(copy.about_lines().into_iter().map(str::to_owned));
-            }
+            Screen::Key if self.connected() => self.connection_lines(copy, &mut lines),
+            Screen::Key => self.key_lines(copy, &mut lines),
+            Screen::Clients => self.client_lines(copy, &mut lines),
+            Screen::Steps => self.step_lines(copy, &mut lines),
+            Screen::Settings => self.settings_lines(copy, &mut lines),
         }
-
-        if let Some(notice) = &self.state.notice {
-            lines.push(notice.clone());
-        }
+        lines.extend(self.state.notice.clone());
         lines
     }
-}
 
-/// Scopes a result row can show, flattened and de-duplicated for rendering.
-pub fn scope_chips(status: &ClientStatus) -> Vec<Scope> {
-    status.scopes.clone()
+    pub fn model_count(&self) -> usize {
+        self.state
+            .catalog
+            .as_ref()
+            .map_or(0, |catalog| catalog.models.len())
+    }
+
+    fn key_lines(&self, copy: Copy, lines: &mut Vec<String>) {
+        lines.push(copy.connect_title().to_owned());
+        lines.push(copy.key_label().to_owned());
+        lines.extend(self.masked_key());
+        lines.extend(self.key_message().map(|(_, text)| text));
+        lines.extend(self.settings_notice().map(str::to_owned));
+        lines.push(self.key_storage_line().to_owned());
+    }
+
+    fn connection_lines(&self, copy: Copy, lines: &mut Vec<String>) {
+        lines.push(copy.key_label().to_owned());
+        lines.extend(self.masked_key());
+        lines.push(copy.remember_label().to_owned());
+        lines.push(self.connected_key_storage_line().to_owned());
+        lines.extend(self.settings_notice().map(str::to_owned));
+        lines.push(copy.models_heading().to_owned());
+        for model in self
+            .state
+            .catalog
+            .iter()
+            .flat_map(|catalog| &catalog.models)
+        {
+            lines.push(model.id.clone());
+        }
+    }
+
+    fn client_lines(&self, copy: Copy, lines: &mut Vec<String>) {
+        lines.extend(self.clients_guidance().map(|(_, text)| text));
+        lines.extend(self.key_continue_unsaved_notice().map(str::to_owned));
+        if let Some(issue) = self.state.results.as_ref().and_then(|r| r.issue.as_ref()) {
+            lines.push(self.error_text(issue).combined());
+        }
+        if self.all_written() && self.state.notice.is_none() {
+            lines.push(copy.all_written().to_owned());
+        }
+        for status in self.writable_clients() {
+            for scope in &status.scopes {
+                let target = Target {
+                    client: status.client,
+                    scope: scope.clone(),
+                };
+                let name = copy.backup_target_label(&target);
+                if self.is_setup_supported(&target) {
+                    lines.push(format!(
+                        "{name} — {}",
+                        copy.row_state(self.row_state(&target))
+                    ));
+                } else {
+                    lines.push(format!("{name} — {}", copy.unsupported_heading()));
+                }
+                lines.extend(self.row_detail(status, &target).map(|(_, text)| text));
+            }
+        }
+        for status in self.manual_clients() {
+            lines.push(format!(
+                "{} — {}",
+                copy.client_name(status.client),
+                copy.by_hand()
+            ));
+        }
+        if self.others_count() > 0 {
+            lines.push(
+                copy.others_summary(self.unsupported_clients().len(), self.uninstalled_count()),
+            );
+            if self.state.show_others {
+                lines.extend(
+                    self.unsupported_clients()
+                        .into_iter()
+                        .chain(self.uninstalled_clients())
+                        .map(|status| copy.client_name(status.client).to_owned()),
+                );
+            }
+        }
+        lines.extend(self.clients_notes());
+    }
+
+    /// The small line under a client's name: why it failed, what is left to
+    /// do, or the file a write changes.
+    pub fn row_detail(&self, status: &ClientStatus, target: &Target) -> Option<(Tone, String)> {
+        let copy = self.copy();
+        match self.row_state(target) {
+            RowState::Failed => self
+                .outcome(target)
+                .map(|outcome| (Tone::Bad, copy.write_failure(outcome.issue.as_ref()))),
+            RowState::NeedsRestart => Some((Tone::Warn, copy.restart_client().to_owned())),
+            RowState::NeedsConfirmation => Some((Tone::Warn, copy.confirm_in_client().to_owned())),
+            RowState::Written | RowState::NotWritten => status
+                .config_path
+                .clone()
+                .filter(|_| target.scope.is_native())
+                .map(|path| (Tone::Quiet, path)),
+        }
+    }
+
+    /// What stops the list from being useful, most important first.
+    pub fn clients_guidance(&self) -> Option<(Tone, String)> {
+        let copy = self.copy();
+        let detection = self.state.status.install_detection;
+        if self.writable_clients().is_empty() && self.manual_clients().is_empty() {
+            return Some((
+                Tone::Warn,
+                if detection == super::contract::InstallDetection::Unsupported {
+                    copy.clients_no_detection().to_owned()
+                } else {
+                    copy.clients_empty().to_owned()
+                },
+            ));
+        }
+        if !self.capabilities().configure {
+            return Some((Tone::Warn, copy.configure_unavailable_guidance().to_owned()));
+        }
+        if !self.connected() {
+            return Some((Tone::Warn, copy.not_connected_guidance().to_owned()));
+        }
+        (self.state.selected.is_empty() && !self.writable_clients().is_empty())
+            .then(|| (Tone::Quiet, copy.no_selection_guidance().to_owned()))
+    }
+
+    /// The quiet notes under the list.
+    pub fn clients_notes(&self) -> Vec<String> {
+        let copy = self.copy();
+        let mut notes = Vec::new();
+        if !self.writable_clients().is_empty() {
+            notes.push(copy.backup_note().to_owned());
+        }
+        notes.extend(self.visible_warnings().into_iter().map(|(_, text)| text));
+        if self.has_wsl_scopes() {
+            notes.push(copy.wsl_note(self.wsl_setup_selectable()).to_owned());
+        }
+        if self.state.status.install_detection == super::contract::InstallDetection::Partial {
+            notes.push(copy.clients_partial().to_owned());
+        }
+        notes
+    }
+
+    fn step_lines(&self, copy: Copy, lines: &mut Vec<String>) {
+        let client = self.steps_client();
+        lines.push(copy.manual_title(client));
+        let config = self.manual_config();
+        if let Err(reason) = &config {
+            lines.push(copy.manual_copy_unavailable(*reason).combined());
+        }
+        for (text, field) in copy.manual_steps(client) {
+            lines.push(text.to_owned());
+            if let (Some(field), Ok(config)) = (field, &config) {
+                lines.push(format!(
+                    "{}: {}",
+                    copy.field_label(field),
+                    config.value(field)
+                ));
+            }
+        }
+    }
+
+    /// The client whose manual steps are open.
+    pub fn steps_client(&self) -> ClientId {
+        self.state
+            .steps_focus
+            .unwrap_or_else(|| ClientId::from_static("cursor"))
+    }
+
+    fn settings_lines(&self, copy: Copy, lines: &mut Vec<String>) {
+        lines.extend(self.settings_preferences_warning().map(str::to_owned));
+        lines.extend(self.settings_notice().map(str::to_owned));
+        lines.push(copy.settings_language_heading().to_owned());
+        lines.push(format!(
+            "{} {}",
+            copy.settings_version_heading(),
+            copy.about_version()
+        ));
+        if self.update_supported() || self.update_restart_requested() {
+            lines.push(copy.settings_update_heading().to_owned());
+            lines.push(self.update_text());
+        }
+        lines.push(copy.backups_heading().to_owned());
+        lines.extend(
+            self.state
+                .settings
+                .restore
+                .as_ref()
+                .map(|r| r.message.clone()),
+        );
+        lines.extend(
+            self.state
+                .status
+                .issue
+                .as_ref()
+                .map(|issue| copy.error(issue).combined()),
+        );
+        if self.state.status.backups.is_empty() {
+            lines.push(copy.backup_empty().to_owned());
+        }
+        for backup in &self.state.status.backups {
+            lines.push(format!(
+                "{} · {} · {}",
+                copy.backup_target_label(&backup.reference.target),
+                backup.created_at,
+                backup.path
+            ));
+        }
+    }
+
+    /// The state of the update row.
+    pub fn update_text(&self) -> String {
+        let copy = self.copy();
+        match &self.state.settings.update {
+            UpdateState::RestartRequested => self
+                .update_handoff_version()
+                .map(|version| copy.update_restart_requested_for(version))
+                .unwrap_or_else(|| copy.update_state(&self.state.settings.update)),
+            UpdateState::Staged(_) if !self.update_restart_supported() => {
+                copy.update_staged_handoff_pending().to_owned()
+            }
+            state => copy.update_state(state),
+        }
+    }
 }
 
 /// The completion time recorded only after a verified model-list response.

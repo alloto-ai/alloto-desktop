@@ -1,4 +1,4 @@
-//! Five-screen GPUI desktop UI.
+//! The GPUI desktop UI.
 //!
 //! The ordinary `alloto-desktop` launch opens this view through `main.rs` with
 //! the honest core in `ordinary.rs`: real install evidence and every unwired
@@ -27,12 +27,13 @@ pub mod credentials;
 pub mod menu;
 pub mod mock;
 pub mod model;
+pub mod motion;
 pub mod ordinary;
 pub mod preferences;
 pub mod theme;
 
 #[allow(unused_imports)]
-pub use app::{AllotoApp, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
+pub use app::{AllotoApp, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, titlebar};
 #[allow(unused_imports)]
 pub use contract::{
     ApiKey, AvailableUpdate, Backup, Capabilities, Catalog, ClientId, ClientStatus,

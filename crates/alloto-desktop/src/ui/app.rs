@@ -4,6 +4,16 @@
 //! reads and saves to `UiSession`'s credential lifecycle on the background
 //! executor. The view itself does not perform network I/O, write client
 //! configuration, or start an application, and no other screen persists a key.
+//!
+//! This file holds the window: its state, the background jobs, the sidebar and
+//! the change of pages. Each page has its own module under `app/`.
+
+mod clients;
+mod connection;
+mod gate;
+mod settings;
+mod steps;
+mod widgets;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -13,50 +23,54 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardItem,
-    Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight, KeyDownEvent, Pixels,
-    ScrollHandle, SharedString, Subscription, TimedTransformation, Transformation, Window,
-    WindowAppearance, canvas, div, point, px, size, svg,
+    Animation, AnimationElement, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent,
+    ClipboardItem, Context, Div, ElementId, FocusHandle, Font, FontFallbacks, KeyDownEvent, Pixels,
+    Point, Rgba, ScrollHandle, SharedString, Stateful, Subscription, TimedTransformation,
+    TitlebarOptions, Transformation, Window, WindowAppearance, canvas, div, point, px, size, svg,
 };
 use zeroize::Zeroizing;
 
 use super::assets;
 use super::clipboard;
-use super::contract::{
-    ClientId, ClientStatus, ConfigureMethod, NetworkState, OutcomeStatus, Scope, Target,
-    TargetOutcome,
-};
-use super::copy::{ButtonLabel, Copy, ErrorText, Language, LanguageSetting};
-use super::credentials::{CredentialAvailability, CredentialJob, KeyEntryStatus};
+use super::contract::{ClientId, ClientStatus, Scope, Target};
+use super::copy::{ButtonLabel, Copy, Language, LanguageSetting};
+use super::credentials::CredentialJob;
 use super::menu::{
     self, CloseWindow, FocusNext, FocusPrevious, MinimizeWindow, OpenSettings, Paste,
 };
-use super::model::{KeyState, ManualField, Screen, UiSession, UpdateJob, UpdateState};
-use super::theme::{ButtonState, Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
+use super::model::{
+    KeyState, ManualField, RowState, Screen, Tone, UiSession, UpdateJob, UpdateState,
+};
+use super::motion;
+use super::theme::{Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
+use widgets::{Look, brand_mark, hint, icon, mix, sans, spring, window_drag_strip};
 
-const SIDEBAR_WIDTH: f32 = 220.0;
 /// Smallest ordinary-window size covered by the headless layout harness.
 /// Shared with the production `WindowOptions` so the enforced minimum matches
 /// the tested layouts, including the supported 760x480 smaller-screen case.
 pub const MIN_WINDOW_WIDTH: f32 = 760.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
-const CARD_RADIUS: f32 = 14.0;
-const FIELD_RADIUS: f32 = 16.0;
-const BUTTON_RADIUS: f32 = 10.0;
-const LOGO_RADIUS: f32 = 9.0;
-const SEGMENT_RADIUS: f32 = 10.0;
+
+/// On macOS the app draws up to the top edge, below the three window buttons.
+const TRANSPARENT_TITLE_BAR: bool = cfg!(target_os = "macos");
+const SIDEBAR_WIDTH: f32 = 200.0;
+const SIDEBAR_TOP: f32 = if TRANSPARENT_TITLE_BAR { 50.0 } else { 20.0 };
+const CONTENT_TOP: f32 = 26.0;
+const NAV_HEIGHT: f32 = 34.0;
+const NAV_GAP: f32 = 2.0;
 // Paste is available only where the native clipboard can be inspected and
 // decoded without GPUI's lossy text projection; typing still works everywhere.
 const KEY_PASTE_SUPPORTED: bool = cfg!(any(test, target_os = "macos", target_os = "windows"));
 
-// Motion timings from the approved motion table. They are only ever applied to
-// opacity, offset and (for SVG) scale, and all use the same ease-out curve.
-const MOTION_CHECK_MS: u64 = 160;
-const MOTION_STEP_MS: u64 = 240;
-const MOTION_PAGE_MS: u64 = 220;
-const MOTION_ROW_MS: u64 = 220;
-const MOTION_ROW_STAGGER_MS: u64 = 40;
-const MOTION_FOCUS_MS: u64 = 120;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    /// Asks for a key and fills the window.
+    Gate,
+    Connection,
+    Clients,
+    Steps,
+    Settings,
+}
 
 /// One frame's worth of focus bookkeeping.
 ///
@@ -117,15 +131,26 @@ pub struct AllotoApp {
     focus_tracking: FocusTracking,
     content_scroll: ScrollHandle,
     appearance_subscription: Option<Subscription>,
+    fixed_appearance: Option<WindowAppearance>,
     active_validation_attempt: Option<u64>,
     next_validation_attempt: u64,
     keys_bound: Cell<bool>,
     menu_language: Cell<Option<Language>>,
-    last_screen: Cell<Option<Screen>>,
-    page_animation_enabled: Cell<bool>,
+    last_page: Cell<Option<Page>>,
+    pages_move: Cell<bool>,
+    sidebar_moves: Cell<bool>,
+    activation_subscription: Option<Subscription>,
+    /// Controls under the pointer, by element id.
+    hovered: RefCell<HashSet<SharedString>>,
+    /// Rows shown as being written until the write that was asked for runs.
+    writing: Vec<Target>,
+    /// The value whose copy button says so at the moment.
+    copied: Option<ManualField>,
+    copies: usize,
+    refreshes: usize,
+    /// Natural height of the disclosed client names.
+    others_height: Rc<Cell<Pixels>>,
     startup_key_load_started: bool,
-    #[cfg(test)]
-    rendered_result_scopes: RefCell<Vec<String>>,
     #[cfg(test)]
     appearance_notifications: Cell<usize>,
     #[cfg(test)]
@@ -144,15 +169,22 @@ impl AllotoApp {
             focus_tracking: FocusTracking::default(),
             content_scroll: ScrollHandle::new(),
             appearance_subscription: None,
+            fixed_appearance: None,
             active_validation_attempt: None,
             next_validation_attempt: 0,
             keys_bound: Cell::new(false),
             menu_language: Cell::new(None),
-            last_screen: Cell::new(None),
-            page_animation_enabled: Cell::new(false),
+            last_page: Cell::new(None),
+            pages_move: Cell::new(false),
+            sidebar_moves: Cell::new(false),
+            activation_subscription: None,
+            hovered: RefCell::new(HashSet::new()),
+            writing: Vec::new(),
+            copied: None,
+            copies: 0,
+            refreshes: 0,
+            others_height: Rc::new(Cell::new(px(0.))),
             startup_key_load_started: false,
-            #[cfg(test)]
-            rendered_result_scopes: RefCell::new(Vec::new()),
             #[cfg(test)]
             appearance_notifications: Cell::new(0),
             #[cfg(test)]
@@ -249,11 +281,6 @@ impl AllotoApp {
             bounds.top() + shift_y >= viewport.top()
                 && bounds.bottom() + shift_y <= viewport.bottom(),
         )
-    }
-
-    #[cfg(test)]
-    pub fn rendered_result_scopes(&self) -> Vec<String> {
-        self.rendered_result_scopes.borrow().clone()
     }
 
     #[cfg(test)]
@@ -370,7 +397,9 @@ impl AllotoApp {
             }
             if dispatch {
                 this.active_validation_attempt = None;
-                let _ = this.session.use_demo_token();
+                if this.session.use_demo_token().is_ok() {
+                    this.session.set_screen(Screen::Clients);
+                }
                 cx.notify();
             } else {
                 // Re-arm so the next frame paints the loading state before
@@ -738,6 +767,13 @@ impl AllotoApp {
         self.reveal_focused(window, cx);
     }
 
+    /// Draw in one appearance instead of following the window. GPUI's test
+    /// platform is always light, so pictures and tests use this.
+    pub fn with_appearance(mut self, appearance: WindowAppearance) -> Self {
+        self.fixed_appearance = Some(appearance);
+        self
+    }
+
     /// Preview-only presentation switch. Production sessions never show the
     /// demo label; the preview shows it only when `--scenario` was explicit.
     pub fn with_demo_badge(mut self, show: bool) -> Self {
@@ -757,2646 +793,269 @@ impl AllotoApp {
         &mut self.session
     }
 
-    fn shell(
-        &self,
-        copy: Copy,
-        theme: Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let screen = self.session.state.screen;
-        // The launch surface is already settled: the 220 ms fade belongs to
-        // moving between pages. Once the user has navigated at least once,
-        // every page change (including returning to the first page) animates.
-        if self.last_screen.get() != Some(screen) {
-            self.page_animation_enabled
-                .set(self.last_screen.get().is_some());
-            self.last_screen.set(Some(screen));
+    /// The page the current state shows. The key screen fills the window until
+    /// a key is verified, and describes that key afterwards.
+    fn page(&self) -> Page {
+        match self.session.state.screen {
+            Screen::Key if !self.session.connected() => Page::Gate,
+            Screen::Key => Page::Connection,
+            Screen::Clients => Page::Clients,
+            Screen::Steps => Page::Steps,
+            Screen::Settings => Page::Settings,
         }
-        let content = self.screen_content(copy, theme, window, cx);
-        let root_focus = self.root_focus(cx);
-        let offline = self.session.state.status.network == NetworkState::Offline;
-        let width = content_width(screen);
-        let top = content_top(screen);
-        let page_ms = if self.page_animation_enabled.get() {
-            MOTION_PAGE_MS
-        } else {
-            1
-        };
-        let page = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(content)
-            .with_animation(
-                ElementId::Name(SharedString::from(format!("page-{}", screen.name()))),
-                Animation::new(Duration::from_millis(page_ms)).with_easing(ease_out),
-                |this, delta| this.opacity(delta).relative().top(px(8.0 * (1.0 - delta))),
-            );
+    }
 
-        div()
+    /// Whether Continue is working, in the ordinary app or in the preview.
+    fn connecting(&self) -> bool {
+        self.session.connecting() || self.active_validation_attempt.is_some()
+    }
+
+    fn continue_from_gate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.key_entry_enabled() {
+            self.start_key_continue(cx);
+        } else {
+            self.begin_demo_validation(window, cx);
+        }
+    }
+
+    fn shell(&self, look: Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let page = self.page();
+        // The window opens on a settled page. Every later change of page
+        // moves, and so does the sidebar when it first appears.
+        let previous = self.last_page.replace(Some(page));
+        if previous.is_some_and(|previous| previous != page) {
+            self.pages_move.set(true);
+            if previous == Some(Page::Gate) {
+                self.sidebar_moves.set(true);
+            }
+            self.content_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        let theme = look.theme;
+        let root_focus = self.root_focus(cx);
+        let content = match page {
+            Page::Gate => self.gate(look, window, cx),
+            Page::Connection => self.connection_page(look, cx),
+            Page::Clients => self.clients_page(look, cx),
+            Page::Steps => self.steps_page(look, cx),
+            Page::Settings => self.settings_page(look, cx),
+        };
+        let content = arriving(
+            div()
+                .w_full()
+                .when(page == Page::Gate, |this| this.h_full()),
+            format!("page-{page:?}"),
+            self.pages_move.get(),
+            point(px(0.), px(motion::PAGE_RISE)),
+        )
+        .child(content);
+
+        let root = div()
             .id("app-root")
             .size_full()
             .flex()
-            .flex_row()
             .bg(color(theme.app_bg))
             .text_color(color(theme.text))
+            .font(sans())
+            .text_size(px(14.))
+            .line_height(px(21.))
             .track_focus(&root_focus)
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_previous))
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| window.minimize_window()))
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
-            .child(self.sidebar(copy, theme, cx))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()));
+        if page == Page::Gate {
+            return root.child(content).into_any_element();
+        }
+        root.child(self.sidebar(page, look, cx))
             .child(
                 div()
-                    .id("content-scroll")
                     .flex_1()
                     .min_w(px(0.))
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.content_scroll)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .px(px(40.))
+                    .h_full()
+                    // Only the empty space above the title moves the window.
+                    .child(window_drag_strip(CONTENT_TOP))
                     .child(
                         div()
-                            .w_full()
-                            .max_w(px(width))
+                            .id("content-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.content_scroll)
                             // Padding, not margin: GPUI computes a scroll
                             // container's extent from its children's layout
-                            // bounds, so a top margin would leave the last
-                            // `top` points permanently below the reachable
-                            // bottom.
-                            .pt(px(top))
-                            .pb(px(40.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .when(offline, |this| {
-                                this.child(warning_note(
-                                    theme,
-                                    self.session.network_guidance_text(),
-                                ))
-                            })
-                            .child(page),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn sidebar(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut nav = div().flex().flex_col().gap(px(2.));
-        for screen in [Screen::Key, Screen::Clients, Screen::Results, Screen::Steps] {
-            nav = nav.child(self.nav_item(screen, copy, theme, cx));
-        }
-
-        div()
-            .w(px(SIDEBAR_WIDTH))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(color(theme.sidebar_bg))
-            .border_r_1()
-            .border_color(color(theme.line))
-            .px(px(12.))
-            .pt(px(44.))
-            .pb(px(16.))
-            .child(
-                div()
-                    .font(serif(WEIGHT_MEDIUM))
-                    .text_size(px(22.))
-                    .text_color(color(theme.text))
-                    .px(px(10.))
-                    .pb(px(22.))
-                    .child("Alloto"),
-            )
-            .child(nav)
-            .child(div().flex_1())
-            .child(self.nav_item(Screen::Settings, copy, theme, cx))
-            .when(self.demo_badge, |this| {
-                this.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(color(theme.muted))
-                        .px(px(10.))
-                        .pt(px(12.))
-                        .child(copy.demo_data_badge()),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn nav_item(
-        &self,
-        screen: Screen,
-        copy: Copy,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = self.session.state.screen == screen;
-        let tone = if active { theme.text } else { theme.muted };
-        let id = format!("nav-{}", screen.name());
-        let focus = self.focus_for(&id, cx);
-        let handler = cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.open_screen(screen, cx);
-        });
-
-        div()
-            .id(id)
-            .debug_selector({
-                let value = format!("nav-{}", screen.name());
-                move || value.clone()
-            })
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .h(px(36.))
-            .px(px(10.))
-            .rounded(px(8.))
-            .when(active, |this| this.bg(color(theme.active_bg)))
-            .hover(move |style| style.bg(color(theme.active_bg)))
-            .cursor_pointer()
-            .track_focus(&focus)
-            .tab_stop(true)
-            .focus_visible({
-                let ring = focus_ring(theme);
-                move |style| style.shadow(ring.clone())
-            })
-            .on_click(handler)
-            .child(icon(screen_icon(screen), 18.0, tone))
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(if active {
-                        WEIGHT_MEDIUM
-                    } else {
-                        WEIGHT_REGULAR
-                    })
-                    .text_color(color(tone))
-                    .child(copy.nav_label(screen)),
-            )
-            .into_any_element()
-    }
-
-    fn page_header(
-        &self,
-        copy: Copy,
-        theme: Theme,
-        screen: Screen,
-        subtitle: Option<String>,
-    ) -> AnyElement {
-        let mut column = div().flex().flex_col().gap(px(12.));
-
-        if screen != Screen::Settings {
-            let step = screen_step(screen);
-            let mut bars = div().flex().gap(px(4.));
-            for index in 1..=4 {
-                bars = bars.child(step_bar(index, step, theme));
-            }
-            column = column.child(
-                div().flex().items_center().gap(px(12.)).child(bars).child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(color(theme.muted))
-                        .child(copy.screen_kicker(screen)),
-                ),
-            );
-        }
-
-        column
-            .child(
-                div()
-                    .font(serif(WEIGHT_REGULAR))
-                    .text_size(px(36.))
-                    .line_height(px(43.))
-                    .text_color(color(theme.text))
-                    .child(copy.screen_title(screen)),
-            )
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .line_height(px(24.))
-                    .text_color(color(theme.muted))
-                    .child(subtitle.unwrap_or_else(|| copy.screen_subtitle(screen).to_owned())),
-            )
-            .into_any_element()
-    }
-
-    fn screen_content(
-        &self,
-        copy: Copy,
-        theme: Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match self.session.state.screen {
-            Screen::Key => self.screen_key(copy, theme, window, cx),
-            Screen::Clients => self.screen_clients(copy, theme, cx),
-            Screen::Results => self.screen_results(copy, theme, cx),
-            Screen::Steps => self.screen_steps(copy, theme, cx),
-            Screen::Settings => self.screen_settings(copy, theme, cx),
-        }
-    }
-
-    fn screen_key(
-        &self,
-        copy: Copy,
-        theme: Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let state = &self.session.state;
-        let error = match &state.key_state {
-            KeyState::Invalid(issue) => Some(self.session.error_text(issue)),
-            _ => None,
-        };
-        let offline = state.status.network == NetworkState::Offline;
-        let model_count = state
-            .catalog
-            .as_ref()
-            .map(|catalog| catalog.models.len())
-            .unwrap_or_default();
-        let input_focus = self.focus_for("key-input-field", cx);
-        let focused = input_focus.is_focused(window);
-        let can_validate = self.session.capabilities().demo_token;
-        let key_entry = self.session.key_entry_enabled();
-        let availability = self
-            .session
-            .key_entry_availability()
-            .unwrap_or(CredentialAvailability::Unavailable);
-        let key_status = self
-            .session
-            .key_entry_status()
-            .cloned()
-            .unwrap_or(KeyEntryStatus::Idle);
-        let key_pending = self.session.key_entry_is_pending();
-        let key_accepts_edits = self.session.key_entry_accepts_edits();
-        let key_validating = self.session.key_entry_is_validating();
-        let can_test = self.session.key_entry_can_test();
-        let can_save = self.session.key_entry_can_save();
-
-        // A click sets a view-local pending flag and paints one loading frame
-        // before the synchronous demo dispatch runs, so the spinner is real
-        // without changing the state machine. Only the preview core advertises
-        // this seam; the ordinary launch renders a disabled action instead.
-        let validating = can_validate
-            && (self.active_validation_attempt.is_some()
-                || state.key_state == KeyState::Validating);
-        let (border, trailing, helper, helper_tone) = if key_entry {
-            let text = copy.key_entry_status_text(
-                &key_status,
-                self.session.key_entry_has_draft(),
-                self.session.key_entry_has_active(),
-                availability,
-            );
-            match &key_status {
-                KeyEntryStatus::Loading | KeyEntryStatus::Saving | KeyEntryStatus::Removing => (
-                    theme.input_line,
-                    Some(assets::ICON_SPINNER),
-                    text,
-                    theme.muted,
-                ),
-                KeyEntryStatus::Loaded | KeyEntryStatus::Saved => (
-                    theme.success,
-                    Some(assets::ICON_CHECK_CIRCLE),
-                    text,
-                    theme.success,
-                ),
-                KeyEntryStatus::Denied
-                | KeyEntryStatus::Unsaved(_)
-                | KeyEntryStatus::Failed(_)
-                | KeyEntryStatus::ManualFixtureOnly
-                | KeyEntryStatus::NothingToPaste
-                | KeyEntryStatus::Invalid(_) => (
-                    theme.danger,
-                    Some(assets::ICON_X_CIRCLE),
-                    text,
-                    theme.danger,
-                ),
-                KeyEntryStatus::InteractionRequired => {
-                    (theme.warn, Some(assets::ICON_WARNING), text, theme.warn)
-                }
-                KeyEntryStatus::SessionOnly => {
-                    (theme.input_line, Some(assets::ICON_INFO), text, theme.muted)
-                }
-                KeyEntryStatus::Unavailable => {
-                    (theme.input_line, Some(assets::ICON_INFO), text, theme.muted)
-                }
-                KeyEntryStatus::Idle | KeyEntryStatus::Missing => {
-                    (theme.input_line, None, text, theme.muted)
-                }
-            }
-        } else if validating {
-            (
-                theme.input_line,
-                Some(assets::ICON_SPINNER),
-                copy.text("正在验证…", "Validating…").to_owned(),
-                theme.muted,
-            )
-        } else if !can_validate {
-            (
-                theme.input_line,
-                Some(assets::ICON_INFO),
-                copy.key_unavailable_guidance().to_owned(),
-                theme.muted,
-            )
-        } else {
-            match &state.key_state {
-                KeyState::Missing if offline => (
-                    theme.input_line,
-                    Some(assets::ICON_WARNING),
-                    self.session.network_guidance_text().to_owned(),
-                    theme.warn,
-                ),
-                KeyState::Missing | KeyState::Ready => (
-                    theme.input_line,
-                    None,
-                    copy.key_guidance().to_owned(),
-                    theme.muted,
-                ),
-                KeyState::Validating => (
-                    theme.input_line,
-                    Some(assets::ICON_SPINNER),
-                    copy.text("正在验证…", "Validating…").to_owned(),
-                    theme.muted,
-                ),
-                KeyState::Valid => (
-                    theme.success,
-                    Some(assets::ICON_CHECK_CIRCLE),
-                    match copy.language {
-                        super::copy::Language::Chinese => {
-                            format!("Key 有效，可用 {model_count} 个模型。")
-                        }
-                        super::copy::Language::English => {
-                            format!("The key is valid and can use {model_count} models.")
-                        }
-                    },
-                    theme.success,
-                ),
-                KeyState::Invalid(issue) => {
-                    let tone = match issue.code {
-                        super::contract::ErrorCode::Network
-                        | super::contract::ErrorCode::NoModels => theme.warn,
-                        _ => theme.danger,
-                    };
-                    let status_icon = match issue.code {
-                        super::contract::ErrorCode::Network
-                        | super::contract::ErrorCode::NoModels => assets::ICON_WARNING,
-                        _ => assets::ICON_X_CIRCLE,
-                    };
-                    (
-                        tone,
-                        Some(status_icon),
-                        error
-                            .as_ref()
-                            .map(|error| error.guidance.clone())
-                            .unwrap_or_default(),
-                        tone,
-                    )
-                }
-            }
-        };
-        let focusable_field = (key_entry && self.session.key_entry_can_input())
-            || (can_validate
-                && (validating
-                    || matches!(
-                        state.key_state,
-                        KeyState::Missing | KeyState::Ready | KeyState::Validating
-                    )));
-        let border = if focused && focusable_field {
-            theme.accent
-        } else {
-            border
-        };
-        let border_width = if focused || border == theme.danger {
-            1.5
-        } else {
-            1.0
-        };
-
-        // One dot per typed character, so typing is visible. A stored key
-        // keeps the fixed mask.
-        let draft_chars = self.session.key_entry_draft_chars();
-        let masked = if draft_chars > 0 {
-            Some("•".repeat(draft_chars))
-        } else {
-            self.session.masked_key()
-        };
-        let has_value = masked.is_some();
-        let caret = (key_entry && focused && key_accepts_edits).then(|| {
-            div()
-                .debug_selector(|| "key-input-caret".to_owned())
-                .flex_none()
-                .w(px(1.5))
-                .h(px(18.))
-                .bg(color(theme.accent))
-        });
-
-        let mut field = div()
-            .id("key-input-field")
-            .debug_selector(|| "key-input-field".to_owned())
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .min_h(px(46.))
-            .pl(px(16.))
-            .pr(px(12.))
-            .py(px(11.))
-            .rounded(px(FIELD_RADIUS))
-            .bg(color(theme.card))
-            .border(px(border_width))
-            .border_color(color(border))
-            .cursor_text()
-            .track_focus(&input_focus)
-            .tab_stop(focusable_field)
-            .focus_visible({
-                let ring = focus_ring(theme);
-                move |style| style.shadow(ring.clone())
-            })
-            .on_click({
-                let handle = input_focus.clone();
-                move |_: &ClickEvent, window, cx| {
-                    if focusable_field {
-                        handle.focus(window, cx);
-                    }
-                }
-            })
-            .when(key_entry, |this| {
-                this.on_key_down(cx.listener(Self::on_key_entry_key_down))
-            })
-            .child(self.focus_probe("key-input-field"))
-            .child(icon(assets::ICON_KEY, 18.0, theme.muted))
-            .child(
-                // The content is at least as wide as the field, so short input
-                // starts at the left; longer input keeps its end and the caret
-                // in view.
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .flex()
-                    .justify_end()
-                    .text_size(px(14.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .min_w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .whitespace_nowrap()
-                            .when_some(masked, |this, masked| {
-                                this.child(
-                                    div()
-                                        .debug_selector(|| "key-input-value".to_owned())
-                                        .font(mono())
-                                        .text_color(color(theme.text))
-                                        .child(masked),
-                                )
-                            })
-                            .children(caret)
-                            .when(!has_value, |this| {
-                                this.child(
-                                    div()
-                                        .text_color(color(theme.muted))
-                                        .child(copy.key_placeholder()),
-                                )
-                            }),
-                    ),
-            )
-            .when_some(trailing, |this, trailing| {
-                this.child(if trailing == assets::ICON_SPINNER {
-                    spinner_icon(18.0, helper_tone)
-                } else {
-                    icon(trailing, 18.0, helper_tone)
-                })
-            });
-
-        if key_entry {
-            if key_pending {
-                field = field.child(loading_button(
-                    copy.text("处理中…", "Working…").to_owned(),
-                    theme,
-                ));
-            } else {
-                if can_save {
-                    let label = if availability == CredentialAvailability::SessionOnly {
-                        ButtonLabel::UseSessionKey
-                    } else {
-                        ButtonLabel::SaveKey
-                    };
-                    field = field.child(primary_button(
-                        "btn-save-key".to_owned(),
-                        self.focus_for("btn-save-key", cx),
-                        self.focus_probe("btn-save-key"),
-                        label.text(copy.language),
-                        Some(assets::ICON_CHECK_CIRCLE),
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.start_key_save(cx);
-                        }),
-                    ));
-                } else {
-                    let label = if availability == CredentialAvailability::SessionOnly {
-                        ButtonLabel::UseSessionKey
-                    } else {
-                        ButtonLabel::SaveKey
-                    };
-                    field = field.child(disabled_button(
-                        "btn-save-key-disabled",
-                        label.text(copy.language),
-                        Some(assets::ICON_CHECK_CIRCLE),
-                        theme,
-                    ));
-                }
-                // Test is an explicit action independent of saving/loading.
-                // Only this button can start the one model-list request.
-                if key_validating {
-                    field = field.child(loading_button(
-                        ButtonLabel::Validating.text(copy.language),
-                        theme,
-                    ));
-                } else if can_test {
-                    field = field.child(secondary_button(
-                        "btn-test-key".to_owned(),
-                        self.focus_for("btn-test-key", cx),
-                        self.focus_probe("btn-test-key"),
-                        ButtonLabel::TestKey.text(copy.language),
-                        Some(assets::ICON_BOLT),
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.start_key_test(cx);
-                        }),
-                    ));
-                } else {
-                    field = field.child(disabled_button(
-                        "btn-test-key-disabled",
-                        ButtonLabel::TestKey.text(copy.language),
-                        Some(assets::ICON_BOLT),
-                        theme,
-                    ));
-                }
-            }
-            // Continue runs the same explicit Test when the current Key is not
-            // verified yet; a verified current Key advances without another probe.
-            let can_continue = self.session.key_entry_can_continue();
-            if can_continue {
-                field = field.child(primary_button(
-                    "btn-continue-key".to_owned(),
-                    self.focus_for("btn-continue-key", cx),
-                    self.focus_probe("btn-continue-key"),
-                    ButtonLabel::Continue.text(copy.language),
-                    Some(assets::ICON_ARROW_RIGHT),
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.start_key_continue(cx);
-                    }),
-                ));
-            } else {
-                field = field.child(disabled_button(
-                    "btn-continue-key-disabled",
-                    ButtonLabel::Continue.text(copy.language),
-                    Some(assets::ICON_ARROW_RIGHT),
-                    theme,
-                ));
-            }
-        } else if validating {
-            field = field.child(loading_button(
-                ButtonLabel::Validating.text(copy.language),
-                theme,
-            ));
-        } else if can_validate {
-            let label = ButtonLabel::Continue.text(copy.language);
-            field = field.child(primary_button(
-                "btn-demo-token".to_owned(),
-                self.focus_for("btn-demo-token", cx),
-                self.focus_probe("btn-demo-token"),
-                label,
-                Some(assets::ICON_ARROW_RIGHT),
-                theme,
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.begin_demo_validation(window, cx);
-                }),
-            ));
-        } else {
-            field = field.child(disabled_button(
-                "btn-continue-unavailable",
-                ButtonLabel::Continue.text(copy.language),
-                Some(assets::ICON_ARROW_RIGHT),
-                theme,
-            ));
-        }
-
-        let field = if focused {
-            div()
-                .relative()
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(-4.))
-                        .right(px(-4.))
-                        .bottom(px(-4.))
-                        .left(px(-4.))
-                        .rounded(px(FIELD_RADIUS + 4.0))
-                        .with_animation(
-                            ElementId::Name(SharedString::from("key-input-halo")),
-                            Animation::new(Duration::from_millis(MOTION_FOCUS_MS))
-                                .with_easing(ease_out),
-                            move |this, delta| this.bg(theme.focus_halo().opacity(delta)),
-                        ),
-                )
-                .child(field)
-                .into_any_element()
-        } else {
-            field.into_any_element()
-        };
-
-        let storage_note = if key_entry {
-            self.session.key_entry_storage_notice(availability)
-        } else {
-            copy.key_storage_note().to_owned()
-        };
-
-        let mut content = div()
-            .id("screen-key")
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(self.page_header(copy, theme, Screen::Key, None))
-            .child(field)
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .text_color(color(helper_tone))
-                    .px(px(4.))
-                    .min_h(px(36.))
-                    .child(helper),
-            );
-
-        if key_entry {
-            match &state.key_state {
-                KeyState::Validating => {
-                    content = content.child(
-                        div()
-                            .id("key-validation-running")
-                            .debug_selector(|| "key-validation-running".to_owned())
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(4.))
-                            .text_size(px(12.))
-                            .text_color(color(theme.muted))
-                            .child(spinner_icon(16.0, theme.muted))
-                            .child(copy.key_validation_running()),
-                    );
-                }
-                KeyState::Invalid(issue) => {
-                    let error = self.session.key_entry_error_text(issue);
-                    content = content.child(error_panel(theme, copy, &error)).child(
-                        div()
-                            .px(px(4.))
-                            .text_size(px(12.))
-                            .text_color(color(theme.muted))
-                            .child(copy.key_not_copyable_note()),
-                    );
-                }
-                KeyState::Valid => {
-                    if let Some(catalog) = &state.catalog {
-                        content = content.child(
-                            div()
-                                .id("key-validation-success")
-                                .debug_selector(|| "key-validation-success".to_owned())
-                                .px(px(4.))
-                                .text_size(px(13.))
-                                .text_color(color(theme.success))
-                                .child(copy.key_validation_success(catalog.models.len())),
-                        );
-                        let mut rows = Vec::with_capacity(catalog.models.len());
-                        for model in &catalog.models {
-                            let mut row = div()
-                                .id(format!("key-model-{}", model.id))
-                                .debug_selector({
-                                    let id = model.id.clone();
-                                    move || format!("key-model-{id}")
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.))
-                                .px(px(18.))
-                                .py(px(9.))
-                                .text_size(px(13.))
-                                .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .truncate()
-                                        .font(mono())
-                                        .text_color(color(theme.text))
-                                        .child(model.id.clone()),
-                                );
-                            if model.display_name != model.id {
-                                row = row.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(12.))
-                                        .text_color(color(theme.muted))
-                                        .child(model.display_name.clone()),
-                                );
-                            }
-                            rows.push(row.into_any_element());
-                        }
-                        if !rows.is_empty() {
-                            content = content.child(
-                                list_card(theme)
-                                    .debug_selector(|| "key-model-list".to_owned())
-                                    .children(rows),
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if key_entry && key_accepts_edits {
-            let mut actions = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(12.))
-                .px(px(4.));
-            if availability == CredentialAvailability::Persistent {
-                actions = actions.child(link_button(
-                    "btn-load-key".to_owned(),
-                    self.focus_for("btn-load-key", cx),
-                    self.focus_probe("btn-load-key"),
-                    ButtonLabel::LoadSavedKey.text(copy.language),
-                    Some(assets::ICON_REFRESH),
-                    theme.muted,
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.start_key_load(cx);
-                    }),
-                ));
-            }
-            if KEY_PASTE_SUPPORTED {
-                actions = actions.child(link_button(
-                    "btn-paste-key".to_owned(),
-                    self.focus_for("btn-paste-key", cx),
-                    self.focus_probe("btn-paste-key"),
-                    ButtonLabel::PasteKey.text(copy.language),
-                    None,
-                    theme.muted,
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.paste_key_from_clipboard(window, cx);
-                    }),
-                ));
-            }
-            actions = actions.child(link_button(
-                "btn-clear-key".to_owned(),
-                self.focus_for("btn-clear-key", cx),
-                self.focus_probe("btn-clear-key"),
-                ButtonLabel::Clear.text(copy.language),
-                None,
-                theme.muted,
-                theme,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session.clear_key_draft();
-                    cx.notify();
-                }),
-            ));
-            content = content.child(actions);
-        }
-
-        content
-            .child(key_storage_note(theme, &storage_note))
-            .into_any_element()
-    }
-
-    fn screen_clients(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let installed = self.session.installed_clients();
-        let uninstalled_count = self.session.uninstalled_count();
-        let installed_is_empty = installed.is_empty();
-        let can_write = self.session.capabilities().configure;
-        let can_configure = can_write && self.session.selected_target_count() > 0;
-
-        let mut content = div()
-            .id("screen-clients")
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(self.page_header(copy, theme, Screen::Clients, None));
-
-        if self.session.masked_key().is_none() {
-            content = content.child(warning_note(
-                theme,
-                if self.session.capabilities().demo_token {
-                    copy.no_key_guidance()
-                } else if self.session.key_entry_enabled() {
-                    copy.key_entry_missing_guidance()
-                } else {
-                    copy.key_unavailable_guidance()
-                },
-            ));
-        }
-
-        if let Some(warning) = self.session.key_continue_unsaved_notice() {
-            content = content.child(
-                div()
-                    .debug_selector(|| "key-continue-unsaved-warning".to_owned())
-                    .child(warning_note(theme, warning)),
-            );
-        }
-
-        if installed_is_empty {
-            let detection = self.session.state.status.install_detection;
-            let (title, guidance) = if detection == super::contract::InstallDetection::Unsupported {
-                (
-                    copy.clients_no_detection_title(),
-                    copy.clients_no_detection_guidance(),
-                )
-            } else {
-                (copy.clients_empty_title(), copy.clients_empty_guidance())
-            };
-            content = content.child(guidance_panel(theme, title, guidance, theme.warn));
-        } else {
-            let mut rows: Vec<AnyElement> = Vec::new();
-            for (index, status) in installed.iter().enumerate() {
-                if index > 0 {
-                    rows.push(divider(theme));
-                }
-                rows.push(self.client_row(status, theme, cx));
-            }
-            content = content.child(list_card(theme).children(rows));
-        }
-
-        if uninstalled_count > 0 {
-            content = content.child(self.uninstalled_section(copy, theme, cx));
-        }
-
-        if self.session.state.status.install_detection == super::contract::InstallDetection::Partial
-        {
-            content = content.child(guidance_panel(
-                theme,
-                copy.clients_partial_title(),
-                copy.clients_partial_guidance(),
-                theme.warn,
-            ));
-        }
-
-        if self.session.has_wsl_scopes() {
-            content = content.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.))
-                    .px(px(4.))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .text_color(color(theme.muted))
-                    .child(icon(assets::ICON_INFO, 15.0, theme.muted))
-                    .child(copy.wsl_note(self.session.wsl_setup_selectable())),
-            );
-        }
-
-        let mut footer =
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(16.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(color(theme.muted))
-                        .child(copy.selection_summary(
-                            self.session.selected_target_count(),
-                            installed.len(),
-                        )),
-                )
-                .child(link_button(
-                    "btn-select-all".to_owned(),
-                    self.focus_for("btn-select-all", cx),
-                    self.focus_probe("btn-select-all"),
-                    ButtonLabel::SelectAll.text(copy.language),
-                    None,
-                    theme.muted,
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.select_all_installed();
-                        cx.notify();
-                    }),
-                ))
-                .child(link_button(
-                    "btn-clear-selection".to_owned(),
-                    self.focus_for("btn-clear-selection", cx),
-                    self.focus_probe("btn-clear-selection"),
-                    ButtonLabel::Clear.text(copy.language),
-                    None,
-                    theme.muted,
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.clear_selection();
-                        cx.notify();
-                    }),
-                ))
-                .child(link_button(
-                    "btn-refresh-clients".to_owned(),
-                    self.focus_for("btn-refresh-clients", cx),
-                    self.focus_probe("btn-refresh-clients"),
-                    ButtonLabel::Refresh.text(copy.language),
-                    Some(assets::ICON_REFRESH),
-                    theme.muted,
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.refresh_status();
-                        cx.notify();
-                    }),
-                ));
-
-        footer = footer.child(div().flex_1());
-        if can_configure {
-            footer = footer.child(primary_button(
-                "btn-configure".to_owned(),
-                self.focus_for("btn-configure", cx),
-                self.focus_probe("btn-configure"),
-                ButtonLabel::ConfigureSelected.text(copy.language),
-                Some(assets::ICON_ARROW_RIGHT),
-                theme,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    let _ = this.session.configure();
-                    cx.notify();
-                }),
-            ));
-        } else {
-            footer = footer.child(disabled_button(
-                "btn-configure-disabled",
-                ButtonLabel::ConfigureSelected.text(copy.language),
-                Some(assets::ICON_ARROW_RIGHT),
-                theme,
-            ));
-        }
-
-        content = content.child(footer);
-        if !can_configure {
-            content = content.child(
-                div()
-                    .debug_selector(|| "no-selection-guidance".to_owned())
-                    .px(px(4.))
-                    .text_size(px(13.))
-                    .line_height(px(19.))
-                    .text_color(color(if can_write { theme.muted } else { theme.warn }))
-                    .child(if can_write {
-                        copy.no_selection_guidance()
-                    } else {
-                        copy.configure_unavailable_guidance()
-                    }),
-            );
-        }
-
-        if let Some(notice) = &self.session.state.notice {
-            content = content.child(guidance_panel(
-                theme,
-                copy.text("提示", "Notice"),
-                notice,
-                theme.accent_text,
-            ));
-        }
-
-        content.into_any_element()
-    }
-
-    fn client_row(
-        &self,
-        status: &ClientStatus,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let copy = self.session.copy();
-        let client = status.client;
-        let selected = self.session.is_client_selected(client);
-        let method = self.session.client_method(status);
-        let manual = method == ConfigureMethod::Steps;
-        let client_selectable = self.session.client_has_setup_supported(client);
-        let row_id = format!("client-row-{}", client.as_str());
-        let row_focus = client_selectable.then(|| self.focus_for(&row_id, cx));
-        let row_probe = client_selectable.then(|| self.focus_probe(&row_id));
-        let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.session.toggle_client(client);
-            cx.notify();
-        });
-
-        let (badge_icon, badge_label, badge_tone) = if status.configured {
-            (
-                assets::ICON_CHECK_CIRCLE,
-                format!(
-                    "{} · {}",
-                    copy.configured_note(),
-                    copy.text("重新配置", "Reconfigure")
-                ),
-                theme.success,
-            )
-        } else {
-            (method_icon(method), method_label(copy, method), theme.muted)
-        };
-
-        let mut cells: Vec<AnyElement> = Vec::new();
-        if let Some(probe) = row_probe {
-            cells.push(probe);
-        } else {
-            cells.push(selection_spacer());
-        }
-        if client_selectable {
-            cells.push(checkbox(
-                selected,
-                theme,
-                &format!("client-{}-check", client.as_str()),
-            ));
-        }
-        cells.push(logo_square(
-            client,
-            32.0,
-            18.0,
-            theme.app_bg,
-            theme.line,
-            logo_tone(client, theme),
-        ));
-        cells.push(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .text_size(px(15.))
-                .font_weight(WEIGHT_MEDIUM)
-                .text_color(color(theme.text))
-                .truncate()
-                .child(copy.client_name(client))
-                .into_any_element(),
-        );
-        cells.push(method_badge(
-            badge_icon,
-            badge_label,
-            badge_tone,
-            format!("client-method-{}", client.as_str()),
-        ));
-        if manual && status.scopes.iter().any(Scope::is_native) {
-            cells.push(self.client_steps_button(client, &Scope::Native, copy, theme, cx));
-        }
-
-        let header_base = div()
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .min_w(px(0.))
-            .h(px(52.))
-            .px(px(18.));
-        let header = if let Some(focus) = row_focus {
-            let ring = focus_ring(theme);
-            header_base
-                .id(row_id)
-                .debug_selector({
-                    let value = format!("client-row-{}", client.as_str());
-                    move || value.clone()
-                })
-                .cursor_pointer()
-                .track_focus(&focus)
-                .tab_stop(true)
-                .focus_visible(move |style| style.shadow(ring.clone()))
-                .on_click(toggle)
-                .children(cells)
-        } else {
-            header_base
-                .id(format!("client-header-{}", client.as_str()))
-                .debug_selector({
-                    let value = format!("client-header-{}", client.as_str());
-                    move || value.clone()
-                })
-                .children(cells)
-        };
-        let mut row = div()
-            .flex()
-            .flex_col()
-            .min_w(px(0.))
-            .when(selected && client_selectable, |this| {
-                this.bg(color(theme.selected_row))
-            })
-            .when(client_selectable, |this| {
-                this.hover(move |style| style.bg(color(theme.active_bg)))
-            })
-            .child(header);
-
-        for scope in status
-            .scopes
-            .iter()
-            .filter(|scope| matches!(scope, Scope::Wsl { .. }))
-        {
-            let target = Target {
-                client,
-                scope: scope.clone(),
-            };
-            let scope_selected = self.session.is_scope_selected(&target);
-            let scope_method = self.session.scope_method(status, scope);
-            let scope_manual = scope_method == ConfigureMethod::Steps;
-            let scope_selectable = self.session.is_setup_supported(&target);
-            let scope_id = format!("scope-row-{}-{}", client.as_str(), scope_index(scope));
-            let scope_focus = scope_selectable.then(|| self.focus_for(&scope_id, cx));
-            let scope_probe = scope_selectable.then(|| self.focus_probe(&scope_id));
-            let toggle_scope = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.session.toggle_scope(target.clone());
-                cx.notify();
-            });
-
-            let mut scope_cells: Vec<AnyElement> = Vec::new();
-            if let Some(probe) = scope_probe {
-                scope_cells.push(probe);
-            } else {
-                scope_cells.push(selection_spacer());
-            }
-            if scope_selectable {
-                scope_cells.push(checkbox(
-                    scope_selected,
-                    theme,
-                    &format!("scope-{}-{}-check", client.as_str(), scope_index(scope)),
-                ));
-            }
-            scope_cells.push(
-                div()
-                    .text_size(px(13.))
-                    .text_color(color(theme.muted))
-                    .child(copy.scope_label(scope))
-                    .into_any_element(),
-            );
-            scope_cells.push(method_badge(
-                method_icon(scope_method),
-                method_label(copy, scope_method),
-                theme.muted,
-                format!("scope-method-{}-{}", client.as_str(), scope_index(scope)),
-            ));
-            if scope_manual {
-                scope_cells.push(self.client_steps_button(client, scope, copy, theme, cx));
-            }
-            scope_cells.push(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(color(theme.muted))
-                    .child(copy.scope_note(scope, scope_method))
-                    .into_any_element(),
-            );
-
-            let scope_base = div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .h(px(38.))
-                .pl(px(62.))
-                .pr(px(18.));
-            let scope_row = if let Some(focus) = scope_focus {
-                let ring = focus_ring(theme);
-                scope_base
-                    .id(scope_id)
-                    .debug_selector({
-                        let value = format!("scope-row-{}-{}", client.as_str(), scope_index(scope));
-                        move || value.clone()
-                    })
-                    .cursor_pointer()
-                    .track_focus(&focus)
-                    .tab_stop(true)
-                    .focus_visible(move |style| style.shadow(ring.clone()))
-                    .on_click(toggle_scope)
-                    .children(scope_cells)
-            } else {
-                let value = format!("scope-header-{}-{}", client.as_str(), scope_index(scope));
-                scope_base
-                    .id(value.clone())
-                    .debug_selector(move || value.clone())
-                    .children(scope_cells)
-            };
-            row = row.child(divider(theme)).child(scope_row);
-        }
-
-        if let Some(warning) = copy.client_warning(client) {
-            row = row.child(
-                div()
-                    .px(px(18.))
-                    .pb(px(10.))
-                    .pl(px(62.))
-                    .child(warning_inline(theme, warning)),
-            );
-        }
-
-        row.into_any_element()
-    }
-
-    /// The existing manual-steps action, mounted on a Cursor/Cline client or
-    /// WSL row. Its stable id matches the Results action for the same target.
-    fn client_steps_button(
-        &self,
-        client: ClientId,
-        scope: &Scope,
-        copy: Copy,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = format!("btn-view-steps-{}-{}", client.as_str(), scope_index(scope));
-        link_button(
-            id.clone(),
-            self.focus_for(&id, cx),
-            self.focus_probe(&id),
-            ButtonLabel::ViewSteps.text(copy.language),
-            Some(assets::ICON_ARROW_RIGHT),
-            theme.accent_text,
-            theme,
-            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.session.open_steps(client);
-                cx.notify();
-            }),
-        )
-    }
-
-    fn uninstalled_section(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let uninstalled = self.session.uninstalled_clients();
-        let count = uninstalled.len();
-
-        if self.session.state.show_uninstalled {
-            let mut rows: Vec<AnyElement> = Vec::new();
-            for (index, status) in uninstalled.iter().enumerate() {
-                if index > 0 {
-                    rows.push(divider(theme));
-                }
-                rows.push(self.uninstalled_row(status, copy, theme));
-            }
-            return div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(color(theme.muted))
-                                .child(copy.uninstalled_heading()),
-                        )
-                        .child(link_button(
-                            "btn-collapse-uninstalled".to_owned(),
-                            self.focus_for("btn-uninstalled-disclosure", cx),
-                            self.focus_probe("btn-uninstalled-disclosure"),
-                            ButtonLabel::Collapse.text(copy.language),
-                            None,
-                            theme.muted,
-                            theme,
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.session.toggle_uninstalled();
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(list_card(theme).children(rows))
-                .into_any_element();
-        }
-
-        let mut stack = div().flex().items_center();
-        for (index, status) in uninstalled.iter().take(7).enumerate() {
-            stack = stack.child(
-                div()
-                    .when(index > 0, |this| this.ml(px(-8.)))
-                    .child(logo_square(
-                        status.client,
-                        24.0,
-                        15.0,
-                        theme.app_bg,
-                        theme.line,
-                        theme.muted,
-                    )),
-            );
-        }
-
-        div()
-            .id("btn-expand-uninstalled")
-            .debug_selector(|| "btn-expand-uninstalled".to_owned())
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(4.))
-            .py(px(4.))
-            .cursor_pointer()
-            .track_focus(&self.focus_for("btn-uninstalled-disclosure", cx))
-            .tab_stop(true)
-            .focus_visible({
-                let ring = focus_ring(theme);
-                move |style| style.shadow(ring.clone())
-            })
-            .hover(move |style| style.bg(color(theme.selected_row)))
-            .rounded(px(8.))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.session.toggle_uninstalled();
-                cx.notify();
-            }))
-            .child(self.focus_probe("btn-uninstalled-disclosure"))
-            .child(stack)
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(color(theme.muted))
-                    .child(copy.uninstalled_summary(count)),
-            )
-            .child(icon(assets::ICON_CHEVRON_DOWN, 16.0, theme.muted))
-            .into_any_element()
-    }
-
-    fn uninstalled_row(&self, status: &ClientStatus, copy: Copy, theme: Theme) -> AnyElement {
-        div()
-            .id(format!("client-uninstalled-{}", status.client.as_str()))
-            .debug_selector(|| format!("uninstalled-row-{}", status.client.as_str()))
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .min_h(px(48.))
-            .min_w(px(0.))
-            .px(px(18.))
-            .py(px(8.))
-            .opacity(0.72)
-            .child(checkbox(
-                false,
-                theme,
-                &format!("uninstalled-{}-check", status.client.as_str()),
-            ))
-            .child(logo_square(
-                status.client,
-                32.0,
-                18.0,
-                theme.app_bg,
-                theme.line,
-                theme.muted,
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_size(px(15.))
-                    .font_weight(WEIGHT_MEDIUM)
-                    .text_color(color(theme.text))
-                    .truncate()
-                    .child(copy.client_name(status.client)),
-            )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(color(theme.muted))
-                    .child(copy.no_install_evidence()),
-            )
-            .into_any_element()
-    }
-
-    fn screen_results(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(report) = self.session.state.results.as_ref() else {
-            let mut panel = guidance_panel(
-                theme,
-                copy.results_empty_title(),
-                copy.results_empty_guidance(),
-                theme.accent_text,
-            );
-            if self.session.masked_key().is_none() {
-                panel = panel.child(
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(color(theme.warn))
-                        .child(if self.session.capabilities().demo_token {
-                            copy.no_key_guidance()
-                        } else if self.session.key_entry_enabled() {
-                            copy.key_entry_missing_guidance()
-                        } else {
-                            copy.key_unavailable_guidance()
-                        }),
-                );
-            }
-            return div()
-                .id("screen-results")
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(self.page_header(copy, theme, Screen::Results, None))
-                .child(panel)
-                .into_any_element();
-        };
-
-        let mut content = div()
-            .id("screen-results")
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(self.page_header(
-                copy,
-                theme,
-                Screen::Results,
-                Some(copy.results_summary(&report.stats())),
-            ));
-
-        if let Some(issue) = &report.issue {
-            let error = self.session.error_text(issue);
-            content = content.child(error_panel(theme, copy, &error));
-        }
-        if let Some(notice) = &self.session.state.notice {
-            content = content.child(
-                guidance_panel(
-                    theme,
-                    copy.text("提示", "Notice"),
-                    notice,
-                    theme.accent_text,
-                )
-                .debug_selector(|| "results-notice".to_owned()),
-            );
-        }
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let animate_rows = self.page_animation_enabled.get();
-        for (index, outcome) in report.outcomes.iter().enumerate() {
-            if index > 0 {
-                rows.push(divider(theme));
-            }
-            // Three Claude Code rows (this device, Ubuntu, Debian) share one
-            // name; show the scope only when the client appears more than once.
-            let show_scope = report
-                .outcomes
-                .iter()
-                .filter(|other| other.target.client == outcome.target.client)
-                .count()
-                > 1;
-            rows.push(self.result_row(outcome, index, animate_rows, show_scope, theme, cx));
-        }
-
-        if !rows.is_empty() {
-            content = content.child(list_card(theme).children(rows));
-        }
-
-        let mut footer = div().flex().flex_wrap().items_center().gap(px(16.));
-        if self.session.capabilities().undo {
-            footer = footer.child(link_button(
-                "btn-undo-all".to_owned(),
-                self.focus_for("btn-undo-all", cx),
-                self.focus_probe("btn-undo-all"),
-                ButtonLabel::UndoAll.text(copy.language),
-                Some(assets::ICON_UNDO),
-                theme.muted,
-                theme,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session.undo_all();
-                    cx.notify();
-                }),
-            ));
-        }
-        content = content.child(footer.child(div().flex_1()).child(primary_button(
-            "btn-back-to-clients".to_owned(),
-            self.focus_for("btn-back-to-clients", cx),
-            self.focus_probe("btn-back-to-clients"),
-            ButtonLabel::Done.text(copy.language),
-            Some(assets::ICON_ARROW_RIGHT),
-            theme,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.session.back_to_clients();
-                cx.notify();
-            }),
-        )));
-
-        content.into_any_element()
-    }
-
-    fn result_row(
-        &self,
-        outcome: &TargetOutcome,
-        row_index: usize,
-        animate: bool,
-        show_scope: bool,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let copy = self.session.copy();
-        let target = outcome.target.clone();
-        let (status_icon, status_tone) = result_status_visual(theme, outcome.status);
-        let scope = scope_index(&outcome.target.scope);
-        let client = outcome.target.client.as_str();
-        let scope_key = format!("{client}-{scope}");
-        let action_id = |name: &str| format!("btn-{name}-{scope_key}");
-        #[cfg(test)]
-        if show_scope {
-            self.rendered_result_scopes
-                .borrow_mut()
-                .push(copy.scope_label(&outcome.target.scope));
-        }
-
-        let mut actions = div().flex().items_center().gap(px(12.));
-        if outcome.status == OutcomeStatus::Failed {
-            let id = action_id("retry-target");
-            actions = actions.child(link_button(
-                id.clone(),
-                self.focus_for(&id, cx),
-                self.focus_probe(&id),
-                ButtonLabel::Retry.text(copy.language),
-                Some(assets::ICON_REFRESH),
-                theme.accent_text,
-                theme,
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.session.retry_target(target.clone());
-                    cx.notify();
-                }),
-            ));
-        }
-        if outcome.status == OutcomeStatus::NeedsRestart
-            && outcome.target.client.as_str() == "claude-desktop"
-        {
-            let client = outcome.target.client;
-            let id = action_id("restart-claude");
-            actions = actions.child(link_button(
-                id.clone(),
-                self.focus_for(&id, cx),
-                self.focus_probe(&id),
-                ButtonLabel::RestartClaudeDesktop.text(copy.language),
-                Some(assets::ICON_RESTART),
-                theme.accent_text,
-                theme,
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.session.request_restart(client);
-                    cx.notify();
-                }),
-            ));
-        }
-        if outcome.status == OutcomeStatus::AwaitingConfirmation
-            && outcome.target.client.as_str() == "cherry-studio"
-        {
-            let id = action_id("open-cherry");
-            actions = actions.child(link_button(
-                id.clone(),
-                self.focus_for(&id, cx),
-                self.focus_probe(&id),
-                ButtonLabel::OpenCherryStudio.text(copy.language),
-                Some(assets::ICON_EXTERNAL),
-                theme.accent_text,
-                theme,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session.request_cherry_confirmation();
-                    cx.notify();
-                }),
-            ));
-        }
-        if outcome.status == OutcomeStatus::ManualSteps
-            && matches!(outcome.target.client.as_str(), "cursor" | "cline")
-        {
-            let client = outcome.target.client;
-            let id = action_id("view-steps");
-            actions = actions.child(link_button(
-                id.clone(),
-                self.focus_for(&id, cx),
-                self.focus_probe(&id),
-                ButtonLabel::ViewSteps.text(copy.language),
-                Some(assets::ICON_ARROW_RIGHT),
-                theme.accent_text,
-                theme,
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.session.open_steps(client);
-                    cx.notify();
-                }),
-            ));
-        }
-        if outcome.can_undo && self.session.capabilities().undo {
-            let undo_target = outcome.target.clone();
-            let id = action_id("undo-target");
-            actions = actions.child(link_button(
-                id.clone(),
-                self.focus_for(&id, cx),
-                self.focus_probe(&id),
-                ButtonLabel::Undo.text(copy.language),
-                Some(assets::ICON_UNDO),
-                theme.muted,
-                theme,
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.session.undo_target(undo_target.clone());
-                    cx.notify();
-                }),
-            ));
-        }
-
-        let mut row = div()
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .min_h(px(64.))
-            .px(px(18.))
-            .py(px(12.))
-            .child(logo_square(
-                outcome.target.client,
-                32.0,
-                18.0,
-                theme.app_bg,
-                theme.line,
-                logo_tone(outcome.target.client, theme),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .text_size(px(15.))
-                            .font_weight(WEIGHT_MEDIUM)
-                            .text_color(color(theme.text))
-                            .child(copy.client_name(outcome.target.client))
-                            .when(show_scope, |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(WEIGHT_REGULAR)
-                                        .text_color(color(theme.muted))
-                                        .child(copy.scope_label(&outcome.target.scope)),
-                                )
-                            })
+                            // bounds, so a margin would leave the last points
+                            // permanently below the reachable bottom.
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .text_size(px(13.))
-                                    .font_weight(WEIGHT_MEDIUM)
-                                    .text_color(color(status_tone))
-                                    .child(icon(status_icon, 15.0, status_tone))
-                                    .child(copy.result_status(outcome.status)),
+                                    .w_full()
+                                    .px(px(32.))
+                                    .pt(px(CONTENT_TOP))
+                                    .pb(px(32.))
+                                    .child(content),
                             ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn sidebar(&self, page: Page, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let Look { copy, theme } = look;
+        let connected = self.session.connected();
+        let items = [
+            (Screen::Clients, assets::ICON_CLIENTS),
+            (Screen::Key, assets::ICON_KEY),
+            (Screen::Settings, assets::ICON_SETTINGS),
+        ];
+        let at = match page {
+            Page::Clients | Page::Steps => 0.,
+            Page::Connection | Page::Gate => 1.,
+            Page::Settings => 2.,
+        };
+        // One highlight slides between the rows.
+        let mut nav = div().flex().flex_col().gap(px(NAV_GAP)).child(
+            div()
+                .absolute()
+                .left_0()
+                .w_full()
+                .h(px(NAV_HEIGHT))
+                .rounded(px(8.))
+                .bg(color(theme.active_bg))
+                .with_spring(
+                    "nav-highlight",
+                    spring(px(at * (NAV_HEIGHT + NAV_GAP))),
+                    |this, top| this.top(top),
+                ),
+        );
+        for (index, (screen, path)) in items.into_iter().enumerate() {
+            let selected = index as f32 == at;
+            nav = nav.child(
+                self.tap(format!("nav-{}", screen.name()), cx)
+                    .surface(
+                        theme,
+                        8.,
+                        (!selected).then_some(theme.active_bg),
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_screen(screen, cx);
+                        }),
                     )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .line_height(px(19.))
-                            .text_color(color(theme.muted))
-                            .child(copy.result_next_step(outcome)),
-                    )
-                    .when_some(
-                        copy.client_warning(outcome.target.client),
-                        |this, warning| {
-                            let selector = format!(
-                                "result-warning-{}-{}",
-                                outcome.target.client.as_str(),
-                                scope_index(&outcome.target.scope)
-                            );
-                            this.child(
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(NAV_HEIGHT))
+                    .px(px(10.))
+                    .with_spring(
+                        SharedString::from(format!("nav-{}-tone", screen.name())),
+                        spring(selected),
+                        move |this, on| {
+                            let ink = mix(theme.muted, theme.text, on.0);
+                            this.child(icon(path, 16., ink).relative()).child(
                                 div()
-                                    .id(selector.clone())
-                                    .debug_selector(move || selector)
-                                    .pt(px(2.))
-                                    .child(warning_inline(theme, warning)),
+                                    .relative()
+                                    .text_color(ink)
+                                    .child(copy.screen_title(screen)),
                             )
                         },
                     ),
-            )
-            .child(actions);
-
-        row = row.when(outcome.status == OutcomeStatus::Failed, |this| {
-            this.bg(color(theme.selected_row))
-        });
-
-        if !animate {
-            return row.into_any_element();
+            );
         }
 
-        row.with_animation(
-            ElementId::Name(SharedString::from(format!(
-                "result-row-{row_index}-{scope_key}"
-            ))),
-            Animation::new(Duration::from_millis(MOTION_ROW_MS))
-                .with_easing(row_reveal_easing(row_index)),
-            |this, delta| this.opacity(delta).relative().top(px(6.0 * (1.0 - delta))),
+        arriving(
+            div()
+                .w(px(SIDEBAR_WIDTH))
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(20.))
+                .bg(color(theme.sidebar_bg))
+                .border_r_1()
+                .border_color(color(theme.line))
+                .px(px(12.))
+                .pt(px(SIDEBAR_TOP))
+                .pb(px(14.)),
+            "sidebar",
+            self.sidebar_moves.get(),
+            point(px(-12.), px(0.)),
+        )
+        .child(window_drag_strip(SIDEBAR_TOP))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(10.))
+                .text_size(px(16.))
+                .font_weight(WEIGHT_SEMIBOLD)
+                .child(brand_mark(20., theme))
+                .child("Alloto"),
+        )
+        .child(nav)
+        .child(div().flex_1())
+        .when_some(
+            self.demo_badge.then(|| copy.demo_data_badge()),
+            |this, badge| this.child(hint(badge, theme).px(px(10.))),
+        )
+        .child(
+            div()
+                .debug_selector(|| "connection-status".to_owned())
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .border_t_1()
+                .border_color(color(theme.line))
+                .px(px(10.))
+                .pt(px(12.))
+                .child(div().flex_none().size(px(6.)).rounded_full().with_spring(
+                    "connection-dot",
+                    spring(connected),
+                    move |dot, on| dot.bg(mix(theme.muted, theme.success, on.0)),
+                ))
+                .child(hint(
+                    copy.connection_status(connected, self.session.model_count()),
+                    theme,
+                )),
         )
         .into_any_element()
     }
+}
 
-    fn screen_steps(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let key = self.session.has_key();
-        let has_results = self.session.state.results.is_some();
-        let manual = self.session.manual_config();
-        let focus = self
-            .session
-            .state
-            .steps_focus
-            .unwrap_or_else(|| ClientId::from_static("cursor"));
-
-        let mut header = div().flex().flex_col().gap(px(12.));
-        let mut bars = div().flex().gap(px(4.));
-        for index in 1..=4 {
-            bars = bars.child(step_bar(index, 4, theme));
-        }
-        header = header
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(bars)
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(color(theme.muted))
-                            .child(copy.screen_kicker(Screen::Steps)),
-                    ),
-            )
-            .child(
-                div()
-                    .font(serif(WEIGHT_REGULAR))
-                    .text_size(px(36.))
-                    .line_height(px(43.))
-                    .text_color(color(theme.text))
-                    .child(format!(
-                        "{} {}",
-                        copy.text("手动配置", "Manual setup"),
-                        copy.client_name(focus)
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .line_height(px(24.))
-                    .text_color(color(theme.muted))
-                    .child(match copy.language {
-                        super::copy::Language::Chinese => format!(
-                            "{} 的配置 Alloto 不会替你写，照下面三步填一次。",
-                            copy.client_name(focus)
-                        ),
-                        super::copy::Language::English => format!(
-                            "Alloto does not write {}'s configuration; fill it in once using the three steps below.",
-                            copy.client_name(focus)
-                        ),
-                    }),
-            );
-
-        let mut content = div()
-            .id("screen-steps")
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(header);
-
-        if !key {
-            content = content
-                .child(warning_note(
-                    theme,
-                    if self.session.capabilities().demo_token {
-                        copy.steps_no_key()
-                    } else if self.session.key_entry_enabled() {
-                        copy.key_entry_missing_guidance()
-                    } else {
-                        copy.key_unavailable_guidance()
-                    },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(secondary_button(
-                            "btn-steps-back-clients".to_owned(),
-                            self.focus_for("btn-steps-back-clients", cx),
-                            self.focus_probe("btn-steps-back-clients"),
-                            ButtonLabel::BackToClients.text(copy.language),
-                            Some(assets::ICON_ARROW_LEFT),
-                            theme,
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.session.back_to_clients();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(primary_button(
-                            "btn-back-results".to_owned(),
-                            self.focus_for("btn-back-results", cx),
-                            self.focus_probe("btn-back-results"),
-                            ButtonLabel::FilledIn.text(copy.language),
-                            Some(assets::ICON_ARROW_RIGHT),
-                            theme,
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.session.back_to_results();
-                                cx.notify();
-                            }),
-                        )),
-                );
-            return content.into_any_element();
-        }
-
-        let manual_available = manual.is_ok();
-        let base_url = manual
-            .as_ref()
-            .map(|config| config.value(ManualField::BaseUrl).to_owned())
-            .unwrap_or_else(|_| "—".to_owned());
-        let model = manual
-            .as_ref()
-            .map(|config| config.value(ManualField::Model).to_owned())
-            .unwrap_or_else(|_| "—".to_owned());
-
-        let cursor_id = ClientId::from_static("cursor");
-        let cline_id = ClientId::from_static("cline");
-        let segment = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(SEGMENT_RADIUS))
-            .bg(color(theme.active_bg))
-            .self_start()
-            .child(self.step_segment(cursor_id, focus, theme, cx))
-            .child(self.step_segment(cline_id, focus, theme, cx));
-
-        let values = list_card(theme)
-            .child(self.manual_value_row(
-                copy.base_url_label(),
-                base_url,
-                ManualField::BaseUrl,
-                manual_available,
-                "btn-copy-base-url".to_owned(),
-                self.focus_for("btn-copy-base-url", cx),
-                self.focus_probe("btn-copy-base-url"),
-                None,
-                theme,
-                cx,
-            ))
-            .child(divider(theme))
-            .child(self.manual_value_row(
-                copy.model_label(),
-                model,
-                ManualField::Model,
-                manual_available,
-                "btn-copy-model".to_owned(),
-                self.focus_for("btn-copy-model", cx),
-                self.focus_probe("btn-copy-model"),
-                None,
-                theme,
-                cx,
-            ));
-
-        let steps: &[&'static str] = if focus.as_str() == "cline" {
-            &copy.cline_steps()
+/// A part of the window that comes in when `moves` is set, and is otherwise
+/// simply there. The wrapper stays in both cases, so what is inside keeps its
+/// state.
+fn arriving(
+    part: Div,
+    id: impl Into<SharedString>,
+    moves: bool,
+    from: Point<Pixels>,
+) -> AnimationElement<Div> {
+    part.with_animation(
+        ElementId::Name(id.into()),
+        Animation::new(Duration::from_millis(if moves {
+            motion::PAGE_MS
         } else {
-            &copy.cursor_steps()
-        };
-
-        let mut step_list = div().flex().flex_col().gap(px(10.)).mt(px(6.));
-        for (index, step) in steps.iter().enumerate() {
-            step_list = step_list.child(
-                div()
-                    .id(format!("steps-step-{}", index + 1))
-                    .debug_selector(move || format!("steps-step-{}", index + 1))
-                    .flex()
-                    .items_start()
-                    .gap(px(12.))
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .size(px(22.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(color(theme.input_line))
-                            .text_size(px(12.))
-                            .text_color(color(theme.muted))
-                            .child(format!("{}", index + 1)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .pt(px(1.))
-                            .text_size(px(14.))
-                            .line_height(px(22.))
-                            .text_color(color(theme.text))
-                            .child((*step).to_owned()),
-                    ),
-            );
-        }
-
-        if let Err(reason) = &manual {
-            let unavailable = copy.manual_copy_unavailable(*reason);
-            content = content.child(guidance_panel(
-                theme,
-                &unavailable.title,
-                &unavailable.guidance,
-                theme.warn,
-            ));
-        }
-
-        content = content.child(segment).child(values).child(step_list).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .mt(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(secondary_button(
-                            "btn-steps-back-clients".to_owned(),
-                            self.focus_for("btn-steps-back-clients", cx),
-                            self.focus_probe("btn-steps-back-clients"),
-                            ButtonLabel::BackToClients.text(copy.language),
-                            Some(assets::ICON_ARROW_LEFT),
-                            theme,
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.session.back_to_clients();
-                                cx.notify();
-                            }),
-                        ))
-                        .when(has_results, |this| {
-                            this.child(link_button(
-                                "btn-back-results-link".to_owned(),
-                                self.focus_for("btn-back-results-link", cx),
-                                self.focus_probe("btn-back-results-link"),
-                                ButtonLabel::BackToResults.text(copy.language),
-                                None,
-                                theme.muted,
-                                theme,
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.session.back_to_results();
-                                    cx.notify();
-                                }),
-                            ))
-                        }),
-                )
-                .child(primary_button(
-                    "btn-back-results".to_owned(),
-                    self.focus_for("btn-back-results", cx),
-                    self.focus_probe("btn-back-results"),
-                    ButtonLabel::FilledIn.text(copy.language),
-                    Some(assets::ICON_ARROW_RIGHT),
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.back_to_results();
-                        cx.notify();
-                    }),
-                )),
-        );
-
-        content.into_any_element()
-    }
-
-    fn step_segment(
-        &self,
-        client: ClientId,
-        focus: ClientId,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selected = client == focus;
-        let copy = self.session.copy();
-        let id = format!("steps-{}", client.as_str());
-        let focus_handle = self.focus_for(&id, cx);
-        let probe = self.focus_probe(&id);
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(30.))
-            .px(px(12.))
-            .rounded(px(8.))
-            .when(selected, |this| {
-                this.bg(color(theme.card)).shadow(vec![BoxShadow {
-                    color: color(theme.line).into(),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(2.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
-            })
-            .cursor_pointer()
-            .track_focus(&focus_handle)
-            .tab_stop(true)
-            .focus_visible({
-                let ring = focus_ring(theme);
-                move |style| style.shadow(ring.clone())
-            })
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.session.set_steps_focus(client);
-                cx.notify();
-            }))
-            .child(probe)
-            .child(logo_square(
-                client,
-                22.0,
-                15.0,
-                theme.app_bg,
-                theme.line,
-                logo_tone(client, theme),
-            ))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(WEIGHT_MEDIUM)
-                    .text_color(color(if selected { theme.text } else { theme.muted }))
-                    .child(copy.client_name(client)),
-            )
-            .into_any_element()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn manual_value_row(
-        &self,
-        label: &str,
-        display_value: String,
-        field: ManualField,
-        enabled: bool,
-        id: String,
-        focus: FocusHandle,
-        probe: AnyElement,
-        extra_icon: Option<&'static str>,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut button = div()
-            .id(id.clone())
-            .debug_selector({
-                let value = id.clone();
-                move || value.clone()
-            })
-            .size(px(32.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.));
-        if enabled {
-            let ring = focus_ring(theme);
-            button = button
-                .cursor_pointer()
-                .track_focus(&focus)
-                .tab_stop(true)
-                .focus_visible(move |style| style.shadow(ring.clone()))
-                .hover(move |style| style.bg(color(theme.selected_row)))
-                .active(move |style| style.opacity(0.97))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let _ = this.session.copy_manual_value(field, |value| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
-                    });
-                }));
-        } else {
-            button = button.opacity(0.45);
-        }
-        button = button
-            .child(icon(assets::ICON_COPY, 18.0, theme.muted))
-            .child(probe);
-
-        let mut row = div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .min_h(px(56.))
-            .min_w(px(0.))
-            .px(px(18.))
-            .py(px(10.))
-            .child(
-                div()
-                    .w(px(84.))
-                    .flex_none()
-                    .text_size(px(13.))
-                    .text_color(color(theme.muted))
-                    .child(label.to_owned()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .font(mono())
-                    .text_size(px(14.))
-                    .text_color(color(theme.text))
-                    .truncate()
-                    .child(display_value),
-            );
-        if let Some(path) = extra_icon {
-            row = row.child(icon(path, 18.0, theme.muted));
-        }
-        row.child(button).into_any_element()
-    }
-
-    fn screen_settings(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let state = &self.session.state;
-        let capabilities = self.session.capabilities();
-        let change_key = link_button(
-            "btn-change-key".to_owned(),
-            self.focus_for("btn-change-key", cx),
-            self.focus_probe("btn-change-key"),
-            ButtonLabel::ChangeKey.text(copy.language),
-            None,
-            theme.accent_text,
-            theme,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                // Asking to change the key withdraws the old pair immediately.
-                // Cancelling or leaving the key screen must not make the old
-                // values copyable again.
-                this.session.change_key();
-                cx.notify();
-            }),
-        );
-        let mut key_actions = div().flex().items_center().gap(px(12.)).child(change_key);
-        if self.session.can_remove_saved_key() {
-            key_actions = key_actions.child(link_button(
-                "btn-remove-key".to_owned(),
-                self.focus_for("btn-remove-key", cx),
-                self.focus_probe("btn-remove-key"),
-                ButtonLabel::RemoveKey.text(copy.language),
-                Some(assets::ICON_X_CIRCLE),
-                theme.danger,
-                theme,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.start_key_remove(cx);
-                }),
-            ));
-        }
-        let key_actions = key_actions.into_any_element();
-        let key_subtitle = self
-            .session
-            .masked_key()
-            .unwrap_or_else(|| copy.text("未填写", "Not set").to_owned());
-        let sync_toggle_available = self.session.sync_toggle_available();
-        let sync_trailing = if capabilities.sync_models {
-            let mut trailing = div().flex().items_center().gap(px(12.)).child(link_button(
-                "btn-sync-now".to_owned(),
-                self.focus_for("btn-sync-now", cx),
-                self.focus_probe("btn-sync-now"),
-                ButtonLabel::SyncNow.text(copy.language),
-                None,
-                theme.muted,
-                theme,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.start_sync(cx);
-                    cx.notify();
-                }),
-            ));
-            // A switch is interactive only when a durable store can retain the
-            // choice. Without one it is painted off and disabled, never as an
-            // in-memory "enabled" preference.
-            trailing = if sync_toggle_available {
-                trailing.child(switch(
-                    "toggle-sync-models".to_owned(),
-                    self.focus_for("toggle-sync-models", cx),
-                    self.focus_probe("toggle-sync-models"),
-                    self.session.sync_new_models_on(),
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.toggle_sync_new_models();
-                        cx.notify();
-                    }),
-                ))
-            } else {
-                trailing.child(switch_disabled("toggle-sync-models-disabled", false, theme))
-            };
-            Some(trailing.into_any_element())
-        } else {
-            Some(switch_disabled("toggle-sync-models-disabled", false, theme).into_any_element())
-        };
-        let sync_subtitle = if sync_toggle_available {
-            copy.settings_sync_last(state.settings.last_sync.as_deref())
-        } else if capabilities.sync_models {
-            copy.settings_sync_automatic_unavailable().to_owned()
-        } else {
-            copy.sync_unavailable_guidance().to_owned()
-        };
-        let sync_subtitle = div().child(sync_subtitle).when(
-            capabilities.sync_models && !sync_toggle_available,
-            |this| {
-                this.when_some(state.settings.last_sync.as_deref(), |this, last_sync| {
-                    this.child(
-                        div()
-                            .debug_selector(|| "settings-manual-sync-time".to_owned())
-                            .child(copy.settings_sync_last(Some(last_sync))),
-                    )
-                })
-            },
-        );
-        // Native Windows saves the key in Credential Manager. Without a loaded
-        // preference store a disabled remember switch would wrongly imply the
-        // key is not retained, so show the Windows storage heading and the
-        // disabled/unconfirmed copy because this state fails closed without an
-        // automatic load.
-        let remember_row = if self.session.native_windows_storage_note() {
-            settings_row(
-                theme,
-                assets::ICON_KEY,
-                copy.settings_native_windows_heading(),
-                settings_storage_note(theme, &self.session.windows_key_storage_notice()),
-                None,
-            )
-        } else {
-            // The remember-key choice is saved only when both a durable store
-            // is loaded and the platform can persist the key. Otherwise this
-            // build cannot make the promise, so the switch stays off and
-            // disabled.
-            let remember_available = self.session.remember_key_available();
-            let remember_trailing = if remember_available {
-                switch(
-                    "toggle-remember-key".to_owned(),
-                    self.focus_for("toggle-remember-key", cx),
-                    self.focus_probe("toggle-remember-key"),
-                    self.session.remember_key_on(),
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.toggle_remember_key();
-                        cx.notify();
-                    }),
-                )
-                .into_any_element()
-            } else {
-                switch_disabled("toggle-remember-key-disabled", false, theme).into_any_element()
-            };
-            let remember_subtitle = if remember_available {
-                if copy.is_windows() {
-                    settings_storage_note(theme, &self.session.windows_key_storage_notice())
-                } else {
-                    settings_storage_note(theme, copy.settings_remember_note())
-                }
-            } else {
-                settings_storage_note(theme, copy.settings_remember_unavailable())
-            };
-            settings_row(
-                theme,
-                assets::ICON_KEY,
-                copy.settings_remember_heading(),
-                remember_subtitle,
-                Some(remember_trailing),
-            )
-        };
-        let account = list_card(theme)
-            .child(settings_row(
-                theme,
-                assets::ICON_KEY,
-                copy.settings_key_heading(),
-                key_subtitle,
-                Some(key_actions),
-            ))
-            .child(divider(theme))
-            .child(remember_row)
-            .child(divider(theme))
-            .child(settings_row(
-                theme,
-                assets::ICON_BOX,
-                copy.settings_sync_heading(),
-                sync_subtitle,
-                sync_trailing,
-            ));
-
-        let auto_update_toggle_available = self.session.auto_update_toggle_available();
-        let update_supported = self.session.update_supported();
-        let update_restart_supported = self.session.update_restart_supported();
-        let update_restart_requested = self.session.update_restart_requested();
-        let update_busy =
-            self.session.update_pending() || state.settings.update == UpdateState::Restarting;
-        let update_locked = update_busy || update_restart_requested;
-        let update_trailing = if update_supported || update_locked {
-            let mut trailing = div().flex().items_center().gap(px(12.));
-            if update_busy {
-                trailing = trailing.child(loading_button(
-                    copy.text("处理中…", "Working…").to_owned(),
-                    theme,
-                ));
-            } else if update_restart_requested {
-                // The backend accepted the restart; nothing else may start in
-                // this run, and the label never claims the app is current.
-                trailing = trailing.child(loading_button(
-                    copy.update_restart_succeeded().to_owned(),
-                    theme,
-                ));
-            } else {
-                trailing = trailing.child(link_button(
-                    "btn-check-updates".to_owned(),
-                    self.focus_for("btn-check-updates", cx),
-                    self.focus_probe("btn-check-updates"),
-                    ButtonLabel::CheckForUpdates.text(copy.language),
-                    None,
-                    theme.muted,
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.start_update_check(cx);
-                    }),
-                ));
+            1
+        }))
+        .with_easing(motion::ease_out),
+        move |part, delta| {
+            if !moves {
+                return part;
             }
-            match &state.settings.update {
-                UpdateState::Available(_) if !update_locked => {
-                    trailing = trailing.child(secondary_button(
-                        "btn-download-update".to_owned(),
-                        self.focus_for("btn-download-update", cx),
-                        self.focus_probe("btn-download-update"),
-                        ButtonLabel::DownloadUpdate.text(copy.language),
-                        Some(assets::ICON_ARROW_RIGHT),
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.start_update_download(cx);
-                        }),
-                    ));
-                    // Leaving the selected release staged for later: clears the
-                    // offer without downloading, restarting, or writing anything.
-                    trailing = trailing.child(link_button(
-                        "btn-download-update-later".to_owned(),
-                        self.focus_for("btn-download-update-later", cx),
-                        self.focus_probe("btn-download-update-later"),
-                        ButtonLabel::UpdateLater.text(copy.language),
-                        None,
-                        theme.muted,
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.session.leave_update_for_later();
-                            cx.notify();
-                        }),
-                    ));
-                }
-                UpdateState::Staged(_) if !update_locked && update_restart_supported => {
-                    trailing = trailing.child(primary_button(
-                        "btn-restart-update".to_owned(),
-                        self.focus_for("btn-restart-update", cx),
-                        self.focus_probe("btn-restart-update"),
-                        ButtonLabel::RestartToUpdate.text(copy.language),
-                        Some(assets::ICON_REFRESH),
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.start_update_restart(cx);
-                        }),
-                    ));
-                }
-                UpdateState::Failed(_) if !update_locked => {
-                    trailing = trailing.child(link_button(
-                        "btn-retry-update".to_owned(),
-                        self.focus_for("btn-retry-update", cx),
-                        self.focus_probe("btn-retry-update"),
-                        ButtonLabel::Retry.text(copy.language),
-                        Some(assets::ICON_REFRESH),
-                        theme.accent_text,
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.start_update_retry(cx);
-                        }),
-                    ));
-                }
-                _ => {}
-            }
-            trailing = if auto_update_toggle_available {
-                trailing.child(switch(
-                    "toggle-auto-update".to_owned(),
-                    self.focus_for("toggle-auto-update", cx),
-                    self.focus_probe("toggle-auto-update"),
-                    self.session.auto_update_on(),
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.toggle_auto_update();
-                        cx.notify();
-                    }),
-                ))
-            } else {
-                trailing.child(switch_disabled("toggle-auto-update-disabled", false, theme))
-            };
-            Some(trailing.into_any_element())
-        } else {
-            Some(switch_disabled("toggle-auto-update-disabled", false, theme).into_any_element())
-        };
-        let update_subtitle = if update_supported || update_locked {
-            match &state.settings.update {
-                UpdateState::RestartRequested => self
-                    .session
-                    .update_handoff_version()
-                    .map(|version| copy.update_restart_requested_for(version))
-                    .unwrap_or_else(|| copy.update_state(&state.settings.update)),
-                UpdateState::Staged(_) if !update_restart_supported => {
-                    copy.update_staged_handoff_pending().to_owned()
-                }
-                _ => copy.update_state(&state.settings.update),
-            }
-        } else {
-            copy.update_unavailable_guidance().to_owned()
-        };
-        let updates = list_card(theme)
-            .child(settings_row(
-                theme,
-                assets::ICON_REFRESH,
-                copy.settings_update_heading(),
-                update_subtitle,
-                update_trailing,
-            ))
-            .when(!state.status.backups.is_empty(), |this| {
-                let count = state.status.backups.len();
-                let summary = match copy.language {
-                    super::copy::Language::Chinese => {
-                        format!("每次写入前自动备份，现有 {count} 份")
-                    }
-                    super::copy::Language::English => {
-                        format!("Backed up before every write; {count} available")
-                    }
-                };
-                let mut card = this.child(divider(theme)).child(settings_row(
-                    theme,
-                    assets::ICON_UNDO,
-                    copy.settings_backup_heading(),
-                    summary,
-                    None,
-                ));
-                for backup in &state.status.backups {
-                    let restore_id =
-                        format!("btn-restore-{}", sanitize(&backup.reference.mutation_id));
-                    let restore_backup = backup.clone();
-                    let restore_focus = self.focus_for(&restore_id, cx);
-                    let restore_probe = self.focus_probe(&restore_id);
-                    card = card.child(divider(theme)).child(settings_row(
-                        theme,
-                        assets::ICON_UNDO,
-                        copy.client_name(backup.reference.target.client).to_owned(),
-                        format!(
-                            "{} · {} · {}",
-                            copy.backup_scope_label(&backup.reference.target.scope),
-                            backup.created_at,
-                            backup.path
-                        ),
-                        Some(link_button(
-                            restore_id,
-                            restore_focus,
-                            restore_probe,
-                            ButtonLabel::Undo.text(copy.language),
-                            None,
-                            theme.accent_text,
-                            theme,
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.session.restore_backup(restore_backup.clone());
-                                cx.notify();
-                            }),
-                        )),
-                    ));
-                }
-                card
-            })
-            .when(state.status.backups.is_empty(), |this| {
-                this.child(divider(theme)).child(settings_row(
-                    theme,
-                    assets::ICON_UNDO,
-                    copy.settings_backup_heading(),
-                    copy.backup_empty().to_owned(),
-                    None,
-                ))
-            });
+            part.opacity(delta)
+                .relative()
+                .top(from.y * (1.0 - delta))
+                .left(from.x * (1.0 - delta))
+        },
+    )
+}
 
-        let mut language = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(SEGMENT_RADIUS))
-            .bg(color(theme.active_bg));
-        for setting in [
-            LanguageSetting::System,
-            LanguageSetting::English,
-            LanguageSetting::Chinese,
-        ] {
-            let active = state.language_setting == setting;
-            let id = format!("language-{}", language_setting_name(setting));
-            let focus = self.focus_for(&id, cx);
-            let probe = self.focus_probe(&id);
-            language = language.child(
-                div()
-                    .id(id)
-                    .h(px(28.))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.))
-                    .when(active, |this| {
-                        this.bg(color(theme.card)).shadow(vec![BoxShadow {
-                            color: color(theme.line).into(),
-                            offset: point(px(0.), px(1.)),
-                            blur_radius: px(2.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                    })
-                    .cursor_pointer()
-                    .track_focus(&focus)
-                    .tab_stop(true)
-                    .focus_visible({
-                        let ring = focus_ring(theme);
-                        move |style| style.shadow(ring.clone())
-                    })
-                    .text_size(px(13.))
-                    .font_weight(WEIGHT_MEDIUM)
-                    .text_color(color(if active { theme.text } else { theme.muted }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.session.set_language_setting(setting);
-                        cx.notify();
-                    }))
-                    .child(probe)
-                    .child(copy.language_setting_label(setting)),
-            );
-        }
-
-        let general = list_card(theme)
-            .child(settings_row(
-                theme,
-                assets::ICON_GLOBE,
-                copy.settings_language_heading(),
-                copy.language_current(state.language),
-                Some(language.into_any_element()),
-            ))
-            .child(divider(theme))
-            .child(
-                div()
-                    .debug_selector(|| "settings-about-row".to_owned())
-                    .child(settings_row(
-                        theme,
-                        assets::ICON_INFO,
-                        copy.settings_about_heading(),
-                        format!("{} {}", copy.text("版本", "Version"), copy.about_version()),
-                        None,
-                    )),
-            );
-
-        let mut content = div()
-            .id("screen-settings")
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(self.page_header(copy, theme, Screen::Settings, None))
-            .when_some(
-                self.session.settings_preferences_warning(),
-                |this, warning| {
-                    this.child(
-                        guidance_panel(theme, copy.text("提示", "Notice"), warning, theme.warn)
-                            .debug_selector(|| "settings-preferences-warning".to_owned()),
-                    )
-                },
-            )
-            .child(section_label(
-                theme,
-                copy.text("账号与模型", "Account and models"),
-            ))
-            .child(account)
-            .child(section_label(
-                theme,
-                copy.text("更新与备份", "Updates and backups"),
-            ))
-            .child(updates)
-            .when_some(state.status.issue.as_ref(), |this, issue| {
-                this.child(guidance_panel(
-                    theme,
-                    copy.text("备份状态", "Backup status"),
-                    &copy.error(issue).combined(),
-                    theme.warn,
-                ))
-            })
-            .when_some(self.session.settings_restore(), |this, feedback| {
-                this.child(guidance_panel(
-                    theme,
-                    copy.text("恢复结果", "Restore result"),
-                    feedback.message.as_str(),
-                    if feedback.restored {
-                        theme.accent_text
-                    } else {
-                        theme.warn
-                    },
-                ))
-            })
-            .child(section_label(theme, copy.text("通用", "General")))
-            .child(general);
-
-        if (capabilities.sync_models || self.session.update_supported())
-            && !self.session.preferences_available()
-        {
-            content = content.child(guidance_panel(
-                theme,
-                copy.text("提示", "Notice"),
-                copy.settings_preferences_unavailable(),
-                theme.warn,
-            ));
-        }
-        if let Some(notice) = self.session.settings_notice() {
-            content = content.child(guidance_panel(
-                theme,
-                copy.text("提示", "Notice"),
-                notice,
-                theme.accent_text,
-            ));
-        }
-
-        content.into_any_element()
+/// The title bar of the app window. macOS draws only its three buttons over
+/// the app's own background; Windows keeps the system title bar.
+pub fn titlebar(title: impl Into<SharedString>) -> TitlebarOptions {
+    TitlebarOptions {
+        title: Some(title.into()),
+        appears_transparent: TRANSPARENT_TITLE_BAR,
+        traffic_light_position: TRANSPARENT_TITLE_BAR.then(|| point(px(18.), px(18.))),
     }
 }
 
@@ -3419,8 +1078,12 @@ impl Render for AllotoApp {
                 }));
         }
         self.focus_tracking.begin_frame();
-        #[cfg(test)]
-        self.rendered_result_scopes.borrow_mut().clear();
+        if self.activation_subscription.is_none() {
+            // The person may have changed the setting while in another app.
+            self.activation_subscription =
+                Some(cx.observe_window_activation(window, |_, _, cx| motion::follow_system(cx)));
+            motion::follow_system(cx);
+        }
         if !self.startup_key_load_started {
             self.startup_key_load_started = true;
             self.start_startup_key_load(cx);
@@ -3433,7 +1096,12 @@ impl Render for AllotoApp {
         if self.menu_language.replace(Some(copy.language)) != Some(copy.language) {
             cx.set_menus(menu::menus(copy));
         }
-        let theme = Theme::from_appearance(window_appearance(window));
+        let look = Look {
+            copy,
+            theme: Theme::from_appearance(
+                self.fixed_appearance.unwrap_or_else(|| window.appearance()),
+            ),
+        };
         if window.focused(cx).is_none() {
             // The first thing to do is to enter a key, so its field is ready
             // for typing without a click. Other screens start at the root.
@@ -3445,775 +1113,21 @@ impl Render for AllotoApp {
                 };
             window.focus(&first, cx);
         }
-        let root = self.shell(copy, theme, window, cx);
+        let root = self.shell(look, window, cx);
         self.restore_focus_if_unmounted(window, cx);
+        // A control that left the page never reports that the pointer left it.
+        let mounted = &self.focus_tracking;
+        self.hovered.get_mut().retain(|key| mounted.is_mounted(key));
         root
     }
 }
 
-fn window_appearance(window: &Window) -> WindowAppearance {
-    window.appearance()
-}
-
-fn screen_icon(screen: Screen) -> &'static str {
-    match screen {
-        Screen::Key => assets::ICON_CONNECT,
-        Screen::Clients => assets::ICON_CLIENTS,
-        Screen::Results => assets::ICON_RESULTS,
-        Screen::Steps => assets::ICON_STEPS,
-        Screen::Settings => assets::ICON_SETTINGS,
-    }
-}
-
-fn screen_step(screen: Screen) -> usize {
-    match screen {
-        Screen::Key => 1,
-        Screen::Clients => 2,
-        Screen::Results => 3,
-        Screen::Steps | Screen::Settings => 4,
-    }
-}
-
-fn content_width(screen: Screen) -> f32 {
-    match screen {
-        Screen::Key => 560.0,
-        Screen::Clients => 620.0,
-        Screen::Results | Screen::Steps | Screen::Settings => 640.0,
-    }
-}
-
-fn content_top(screen: Screen) -> f32 {
-    match screen {
-        Screen::Key => 150.0,
-        Screen::Clients | Screen::Results => 48.0,
-        Screen::Steps | Screen::Settings => 40.0,
-    }
-}
-
-fn serif(weight: FontWeight) -> Font {
-    let mut font = gpui::font(assets::SERIF_FAMILY);
-    font.weight = weight;
-    font.fallbacks = Some(FontFallbacks::from_fonts(vec![
-        "Songti SC".to_owned(),
-        "STSong".to_owned(),
-        "SimSun".to_owned(),
-        "Noto Serif CJK SC".to_owned(),
-        "Georgia".to_owned(),
-        "Times New Roman".to_owned(),
-    ]));
-    font
-}
-
-fn mono() -> Font {
-    let mut font = gpui::font("Menlo");
-    font.fallbacks = Some(FontFallbacks::from_fonts(vec![
-        "Consolas".to_owned(),
-        "Courier New".to_owned(),
-    ]));
-    font
-}
-
-fn icon(path: &'static str, size: f32, tone: u32) -> AnyElement {
-    svg()
-        .path(path)
-        .size(px(size))
-        .text_color(color(tone))
-        .into_any_element()
-}
-
-fn spinner_icon(size: f32, tone: u32) -> AnyElement {
-    svg()
-        .path(assets::ICON_SPINNER)
-        .size(px(size))
-        .text_color(color(tone))
-        .with_timed_transformation(TimedTransformation::rotation(
-            Duration::from_millis(900),
-            Transformation::default(),
-        ))
-        .into_any_element()
-}
-
-/// The motion curve used everywhere: quint ease-out, no overshoot.
-fn ease_out(delta: f32) -> f32 {
-    1.0 - (1.0 - delta).powi(5)
-}
-
-/// Staggered result rows share one 220 ms timeline. Row `index` starts 40 ms
-/// after the previous one; the start is capped so an arbitrarily long result
-/// list still finishes inside the same 220 ms.
-fn row_reveal_easing(index: usize) -> impl Fn(f32) -> f32 {
-    let start = (index as f32 * MOTION_ROW_STAGGER_MS as f32 / MOTION_ROW_MS as f32).min(0.85);
-    move |delta| {
-        let local = ((delta - start) / (1.0 - start)).clamp(0.0, 1.0);
-        ease_out(local)
-    }
-}
-
-/// The check mark dips in and returns to its normal size, without overshooting.
-fn check_scale(delta: f32) -> f32 {
-    1.0 - 0.12 * (std::f32::consts::PI * delta).sin()
-}
-
-/// One 28 px step bar. The current step fills left-to-right over 240 ms by
-/// scaling a full-width SVG about its left edge; completed steps render solid.
-fn step_bar(index: usize, current: usize, theme: Theme) -> AnyElement {
-    let track = div()
-        .w(px(28.))
-        .h(px(3.))
-        .flex_none()
-        .rounded(px(2.))
-        .overflow_hidden()
-        .bg(color(if index < current {
-            theme.accent
-        } else {
-            theme.line
-        }));
-    if index != current {
-        return track.into_any_element();
-    }
-    let fill = svg()
-        .path(assets::ICON_PROGRESS)
-        .size(px(28.))
-        .text_color(color(theme.accent))
-        .with_animation(
-            ElementId::Name(SharedString::from(format!("step-fill-{current}-{index}"))),
-            Animation::new(Duration::from_millis(MOTION_STEP_MS)).with_easing(ease_out),
-            |this, delta| {
-                this.with_transformation(
-                    Transformation::scale(size(delta, 1.0))
-                        .with_translation(point(px(-14.0 * (1.0 - delta)), px(0.))),
-                )
-            },
-        )
-        .into_any_element();
-    track.child(fill).into_any_element()
-}
-
-fn inherited_icon(path: &'static str, size: f32) -> AnyElement {
-    svg().path(path).size(px(size)).into_any_element()
-}
-
-fn logo_tone(client: ClientId, theme: Theme) -> u32 {
-    if matches!(client.as_str(), "claude-code" | "claude-desktop") {
-        theme.accent
-    } else {
-        theme.text
-    }
-}
-
-fn placeholder(client: ClientId) -> &'static str {
-    match client.as_str() {
-        "cursor" => "Cu",
-        "cline" => "Cl",
-        "kilo-code" => "Ki",
-        "roo-code" => "Ro",
-        "cherry-studio" => "Ch",
-        "hermes-agent" => "He",
-        _ => "??",
-    }
-}
-
-fn logo_square(
-    client: ClientId,
-    size: f32,
-    icon_size: f32,
-    bg: u32,
-    border: u32,
-    tone: u32,
-) -> AnyElement {
-    let mut square = div()
-        .size(px(size))
-        .flex_none()
-        .rounded(px(LOGO_RADIUS))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(color(bg))
-        .border_1()
-        .border_color(color(border));
-
-    if let Some(path) = assets::logo_path(client.as_str()) {
-        square = square.child(svg().path(path).size(px(icon_size)).text_color(color(tone)));
-    } else {
-        square = square.child(
-            div()
-                .text_size(px(if size > 28.0 { 11.0 } else { 10.0 }))
-                .font_weight(WEIGHT_SEMIBOLD)
-                .text_color(color(tone))
-                .child(placeholder(client)),
-        );
-    }
-
-    square.into_any_element()
-}
-
-fn selection_spacer() -> AnyElement {
-    div().size(px(20.)).flex_none().into_any_element()
-}
-
-fn method_badge(icon_path: &'static str, label: String, tone: u32, selector: String) -> AnyElement {
-    div()
-        .debug_selector(move || selector.clone())
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .min_w(px(0.))
-        .text_size(px(13.))
-        .text_color(color(tone))
-        .child(icon(icon_path, 15.0, tone))
-        .child(div().min_w(px(0.)).truncate().child(label))
-        .into_any_element()
-}
-
-fn checkbox(checked: bool, theme: Theme, key: &str) -> AnyElement {
-    let mut box_ = div()
-        .debug_selector({
-            let value = key.to_owned();
-            move || value.clone()
-        })
-        .size(px(20.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .border(px(1.5))
-        .border_color(color(if checked {
-            theme.accent
-        } else {
-            theme.input_line
-        }))
-        .when(checked, |this| this.bg(color(theme.accent)));
-    if checked {
-        box_ = box_.child(
-            svg()
-                .path(assets::ICON_CHECK)
-                .size(px(14.))
-                .text_color(color(theme.accent_ink))
-                .with_animation(
-                    ElementId::Name(SharedString::from(format!("{key}-check-fill"))),
-                    Animation::new(Duration::from_millis(MOTION_CHECK_MS)).with_easing(ease_out),
-                    |this, delta| {
-                        let scale = check_scale(delta);
-                        this.with_transformation(Transformation::scale(size(scale, scale)))
-                    },
-                ),
-        );
-    }
-    box_.into_any_element()
-}
-
-fn divider(theme: Theme) -> AnyElement {
-    div()
-        .h(px(1.))
-        .w_full()
-        .bg(color(theme.line))
-        .into_any_element()
-}
-
-fn list_card(theme: Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .rounded(px(CARD_RADIUS))
-        .bg(color(theme.card))
-        .border_1()
-        .border_color(color(theme.line))
-        .overflow_hidden()
-        .shadow(card_shadow(theme))
-}
-
-fn card_shadow(theme: Theme) -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: color(if theme.dark { 0x000000 } else { 0x2B2A25 })
-            .opacity(if theme.dark { 0.20 } else { 0.05 })
-            .into(),
-        offset: point(px(0.), px(1.)),
-        blur_radius: px(2.),
-        spread_radius: px(0.),
-        inset: false,
-    }]
-}
-
-fn focus_ring(theme: Theme) -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: color(theme.app_bg).into(),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(2.),
-            inset: false,
-        },
-        BoxShadow {
-            color: color(theme.accent).into(),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(4.),
-            inset: false,
-        },
-    ]
-}
-
-fn primary_button(
-    id: String,
-    focus: FocusHandle,
-    probe: AnyElement,
-    label: String,
-    trailing_icon: Option<&'static str>,
-    theme: Theme,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let (ink, background) = theme.primary_button_colors(ButtonState::Default);
-    let (_, hover) = theme.primary_button_colors(ButtonState::Hover);
-    let (pressed_ink, pressed) = theme.primary_button_colors(ButtonState::Pressed);
-    let ring = focus_ring(theme);
-    let mut button = div()
-        .id(id.clone())
-        .debug_selector({
-            let value = id.clone();
-            move || value.clone()
-        })
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .h(px(40.))
-        .px(px(18.))
-        .rounded(px(BUTTON_RADIUS))
-        .bg(color(background))
-        .text_size(px(14.))
-        .font_weight(WEIGHT_MEDIUM)
-        .text_color(color(ink))
-        .cursor_pointer()
-        .track_focus(&focus)
-        .tab_stop(true)
-        .focus_visible(move |style| style.shadow(ring.clone()))
-        .hover(move |style| style.bg(color(hover)))
-        .active(move |style| {
-            style
-                .bg(color(pressed))
-                .text_color(color(pressed_ink))
-                .opacity(0.97)
-        })
-        .on_click(handler)
-        .child(label);
-    if let Some(path) = trailing_icon {
-        button = button.child(inherited_icon(path, 16.0));
-    }
-    button.child(probe).into_any_element()
-}
-
-/// The validating state of the primary button. It keeps the accent surface but
-/// is not a tab stop and has no click handler, because the demo-token flow is
-/// already in flight.
-fn loading_button(label: String, theme: Theme) -> AnyElement {
-    let (ink, background) = theme.primary_button_colors(ButtonState::Default);
-    div()
-        .debug_selector(|| "btn-continue-loading".to_owned())
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .h(px(40.))
-        .px(px(18.))
-        .rounded(px(BUTTON_RADIUS))
-        .bg(color(background))
-        .text_size(px(14.))
-        .font_weight(WEIGHT_MEDIUM)
-        .text_color(color(ink))
-        .opacity(0.7)
-        .cursor_default()
-        .child(spinner_icon(16.0, ink))
-        .child(label)
-        .into_any_element()
-}
-
-/// An unavailable primary action: same shape as the accent button but dimmed,
-/// with no focus handle and no click handler, so it is not a tab stop.
-fn disabled_button(
-    id: &'static str,
-    label: String,
-    trailing_icon: Option<&'static str>,
-    theme: Theme,
-) -> AnyElement {
-    let (ink, background) = theme.primary_button_colors(ButtonState::Default);
-    let mut button = div()
-        .debug_selector(move || id.to_owned())
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .h(px(40.))
-        .px(px(18.))
-        .rounded(px(BUTTON_RADIUS))
-        .bg(color(background))
-        .text_size(px(14.))
-        .font_weight(WEIGHT_MEDIUM)
-        .text_color(color(ink))
-        .opacity(0.45)
-        .cursor_default()
-        .child(label);
-    if let Some(path) = trailing_icon {
-        button = button.child(inherited_icon(path, 16.0));
-    }
-    button.into_any_element()
-}
-
-/// A switch whose setting cannot take effect in this build: same shape, no
-/// focus handle and no click handler.
-fn switch_disabled(id: &'static str, value: bool, theme: Theme) -> impl IntoElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .w(px(38.))
-        .h(px(22.))
-        .flex_none()
-        .rounded_full()
-        .bg(color(theme.line))
-        .flex()
-        .items_center()
-        .when(value, |this| this.justify_end())
-        .when(!value, |this| this.justify_start())
-        .p(px(2.))
-        .opacity(0.6)
-        .cursor_default()
-        .child(div().size(px(18.)).rounded_full().bg(color(theme.muted)))
-}
-
-fn secondary_button(
-    id: String,
-    focus: FocusHandle,
-    probe: AnyElement,
-    label: String,
-    leading_icon: Option<&'static str>,
-    theme: Theme,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let ring = focus_ring(theme);
-    let mut button = div()
-        .id(id.clone())
-        .debug_selector({
-            let value = id.clone();
-            move || value.clone()
-        })
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(7.))
-        .h(px(40.))
-        .px(px(14.))
-        .rounded(px(BUTTON_RADIUS))
-        .bg(color(theme.card))
-        .border_1()
-        .border_color(color(theme.input_line))
-        .text_size(px(14.))
-        .font_weight(WEIGHT_MEDIUM)
-        .text_color(color(theme.text))
-        .cursor_pointer()
-        .track_focus(&focus)
-        .tab_stop(true)
-        .focus_visible(move |style| style.shadow(ring.clone()))
-        .hover(move |style| style.bg(color(theme.selected_row)))
-        .active(move |style| style.bg(color(theme.active_bg)).opacity(0.97))
-        .on_click(handler);
-    if let Some(path) = leading_icon {
-        button = button.child(icon(path, 16.0, theme.muted));
-    }
-    button.child(label).child(probe).into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn link_button(
-    id: String,
-    focus: FocusHandle,
-    probe: AnyElement,
-    label: String,
-    leading_icon: Option<&'static str>,
-    tone: u32,
-    theme: Theme,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let ring = focus_ring(theme);
-    let mut button = div()
-        .id(id.clone())
-        .debug_selector({
-            let value = id.clone();
-            move || value.clone()
-        })
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(5.))
-        .h(px(30.))
-        .px(px(4.))
-        .rounded(px(6.))
-        .text_size(px(13.))
-        .font_weight(WEIGHT_MEDIUM)
-        .text_color(color(tone))
-        .cursor_pointer()
-        .track_focus(&focus)
-        .tab_stop(true)
-        .focus_visible(move |style| style.shadow(ring.clone()))
-        .hover(move |style| style.bg(color(theme.selected_row)))
-        .active(move |style| style.opacity(0.97))
-        .on_click(handler);
-    if let Some(path) = leading_icon {
-        button = button.child(icon(path, 15.0, tone));
-    }
-    button.child(label).child(probe).into_any_element()
-}
-
-/// Shared wrapped layout for the credential-storage notice on the Key screen.
-fn key_storage_note(theme: Theme, text: &str) -> AnyElement {
-    div()
-        .debug_selector(|| "key-storage-note".to_owned())
-        .flex()
-        .items_start()
-        .gap(px(6.))
-        .min_w(px(0.))
-        .px(px(4.))
-        .text_size(px(13.))
-        .line_height(px(18.))
-        .text_color(color(theme.muted))
-        .child(icon(assets::ICON_LOCK, 15.0, theme.muted))
-        .child(
-            div()
-                .debug_selector(|| "key-storage-note-text".to_owned())
-                .flex_1()
-                .min_w(px(0.))
-                .child(text.to_owned()),
-        )
-        .into_any_element()
-}
-
-/// Shared wrapped Settings subtitle for the key-storage notice so the long
-/// approved Windows copy stays inside the minimum content width.
-fn settings_storage_note(theme: Theme, text: &str) -> AnyElement {
-    div()
-        .debug_selector(|| "settings-key-note".to_owned())
-        .w_full()
-        .min_w(px(0.))
-        .text_size(px(13.))
-        .line_height(px(18.))
-        .text_color(color(theme.muted))
-        .child(text.to_owned())
-        .into_any_element()
-}
-
-fn warning_inline(theme: Theme, text: impl Into<String>) -> AnyElement {
-    div()
-        .flex()
-        .items_start()
-        .gap(px(6.))
-        .min_w(px(0.))
-        .text_size(px(12.))
-        .line_height(px(18.))
-        .text_color(color(theme.muted))
-        .child(icon(assets::ICON_WARNING, 15.0, theme.warn))
-        .child(div().flex_1().min_w(px(0.)).child(text.into()))
-        .into_any_element()
-}
-
-fn warning_note(theme: Theme, text: &str) -> AnyElement {
-    div()
-        .flex()
-        .items_start()
-        .gap(px(10.))
-        .p(px(12.))
-        .rounded(px(12.))
-        .bg(color(theme.card))
-        .border_1()
-        .border_color(color(theme.warn))
-        .text_size(px(13.))
-        .line_height(px(20.))
-        .text_color(color(theme.text))
-        .child(icon(assets::ICON_WARNING, 18.0, theme.warn))
-        .child(div().flex_1().min_w(px(0.)).child(text.to_owned()))
-        .into_any_element()
-}
-
-fn guidance_panel(theme: Theme, title: &str, body: &str, tone: u32) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .p(px(18.))
-        .rounded(px(CARD_RADIUS))
-        .bg(color(theme.card))
-        .border_1()
-        .border_color(color(tone))
-        .child(
-            div()
-                .text_size(px(15.))
-                .font_weight(WEIGHT_MEDIUM)
-                .text_color(color(tone))
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(13.))
-                .line_height(px(20.))
-                .text_color(color(theme.muted))
-                .child(body.to_owned()),
-        )
-}
-
-fn error_panel(theme: Theme, copy: Copy, error: &ErrorText) -> AnyElement {
-    let mut panel = guidance_panel(theme, &error.title, &error.guidance, theme.danger)
-        .debug_selector(|| format!("error-panel: {} — {}", error.title, error.guidance));
-    if let Some(original) = &error.original {
-        panel = panel.child(
-            div()
-                .text_size(px(12.))
-                .text_color(color(theme.muted))
-                .child(format!("{}: {original}", copy.text("原文", "Original"))),
-        );
-    }
-    panel.into_any_element()
-}
-
-fn section_label(theme: Theme, label: &str) -> AnyElement {
-    div()
-        .text_size(px(13.))
-        .font_weight(WEIGHT_MEDIUM)
-        .text_color(color(theme.muted))
-        .px(px(4.))
-        .pt(px(6.))
-        .child(label.to_owned())
-        .into_any_element()
-}
-
-fn settings_row(
-    theme: Theme,
-    icon_path: &'static str,
-    title: impl Into<String>,
-    subtitle: impl IntoElement,
-    trailing: Option<AnyElement>,
-) -> AnyElement {
-    let title = title.into();
-    div()
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .min_h(px(60.))
-        .px(px(18.))
-        .py(px(10.))
-        .child(icon(icon_path, 20.0, theme.muted))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(WEIGHT_MEDIUM)
-                        .text_color(color(theme.text))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .text_color(color(theme.muted))
-                        .child(subtitle),
-                ),
-        )
-        .when_some(trailing, |this, trailing| this.child(trailing))
-        .into_any_element()
-}
-
-/// Apply an explicitly requested clipboard payload to the private key draft.
-///
-/// A clipboard without readable text says so instead of doing nothing. Form,
-/// size and credential validation remain in the session, so a rejected paste
-/// never replaces the previous draft.
 fn apply_key_clipboard_bytes(session: &mut UiSession, bytes: Option<Zeroizing<Vec<u8>>>) {
     match bytes.as_deref().map(|bytes| std::str::from_utf8(bytes)) {
         Some(Ok(text)) => {
             let _ = session.paste_key_text(text);
         }
         _ => session.note_nothing_to_paste(),
-    }
-}
-
-fn switch(
-    id: String,
-    focus: FocusHandle,
-    probe: AnyElement,
-    value: bool,
-    theme: Theme,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let ring = focus_ring(theme);
-    div()
-        .id(id.clone())
-        .debug_selector({
-            let value = id.clone();
-            move || value.clone()
-        })
-        .w(px(38.))
-        .h(px(22.))
-        .flex_none()
-        .rounded_full()
-        .bg(color(if value { theme.accent } else { theme.line }))
-        .flex()
-        .items_center()
-        .when(value, |this| this.justify_end())
-        .when(!value, |this| this.justify_start())
-        .p(px(2.))
-        .cursor_pointer()
-        .track_focus(&focus)
-        .tab_stop(true)
-        .focus_visible(move |style| style.shadow(ring.clone()))
-        .on_click(handler)
-        .child(div().size(px(18.)).rounded_full().bg(color(if value {
-            theme.card
-        } else {
-            theme.muted
-        })))
-        .child(probe)
-        .into_any_element()
-}
-
-fn method_icon(method: ConfigureMethod) -> &'static str {
-    match method {
-        ConfigureMethod::Automatic => assets::ICON_BOLT,
-        ConfigureMethod::AutomaticRestart => assets::ICON_RESTART,
-        ConfigureMethod::Confirm => assets::ICON_INFO,
-        ConfigureMethod::Steps => assets::ICON_PENCIL,
-        ConfigureMethod::Unsupported => assets::ICON_INFO,
-    }
-}
-
-fn method_label(copy: Copy, method: ConfigureMethod) -> String {
-    copy.method_badge(method).to_owned()
-}
-
-fn result_status_visual(theme: Theme, status: OutcomeStatus) -> (&'static str, u32) {
-    match status {
-        OutcomeStatus::Configured => (assets::ICON_CHECK_CIRCLE, theme.success),
-        OutcomeStatus::NeedsRestart => (assets::ICON_WARNING, theme.warn),
-        OutcomeStatus::ManualSteps => (assets::ICON_PENCIL, theme.muted),
-        OutcomeStatus::AwaitingConfirmation => (assets::ICON_WARNING, theme.warn),
-        OutcomeStatus::Failed => (assets::ICON_X_CIRCLE, theme.danger),
-        OutcomeStatus::Undone => (assets::ICON_UNDO, theme.muted),
-        OutcomeStatus::Skipped => (assets::ICON_INFO, theme.muted),
-    }
-}
-
-fn scope_index(scope: &Scope) -> String {
-    match scope {
-        Scope::Native => "native".to_owned(),
-        Scope::Wsl { distro } => sanitize(distro),
     }
 }
 
@@ -4228,14 +1142,6 @@ fn sanitize(value: &str) -> String {
             }
         })
         .collect()
-}
-
-fn language_setting_name(setting: LanguageSetting) -> &'static str {
-    match setting {
-        LanguageSetting::System => "system",
-        LanguageSetting::English => "english",
-        LanguageSetting::Chinese => "chinese",
-    }
 }
 
 #[cfg(test)]
@@ -4259,59 +1165,9 @@ mod tests {
     }
 
     #[test]
-    fn motion_timings_match_the_approved_table() {
-        assert_eq!(MOTION_CHECK_MS, 160);
-        assert_eq!(MOTION_STEP_MS, 240);
-        assert_eq!(MOTION_PAGE_MS, 220);
-        assert_eq!(MOTION_ROW_MS, 220);
-        assert_eq!(MOTION_ROW_STAGGER_MS, 40);
-        assert_eq!(MOTION_FOCUS_MS, 120);
-    }
-
-    #[test]
-    fn ease_out_is_a_clean_deceleration_without_overshoot() {
-        assert_eq!(ease_out(0.0), 0.0);
-        assert_eq!(ease_out(1.0), 1.0);
-        let mut previous = 0.0;
-        for step in 0..=20 {
-            let value = ease_out(step as f32 / 20.0);
-            assert!((0.0..=1.0).contains(&value), "ease-out left 0..1: {value}");
-            assert!(value >= previous, "ease-out must not reverse");
-            previous = value;
-        }
-        assert!(ease_out(0.5) > 0.5, "ease-out should start quickly");
-    }
-
-    #[test]
-    fn checkbox_presses_in_without_overshooting() {
-        assert!((check_scale(0.0) - 1.0).abs() < 1e-6);
-        assert!((check_scale(1.0) - 1.0).abs() < 1e-6);
-        for step in 0..=20 {
-            let scale = check_scale(step as f32 / 20.0);
-            assert!(
-                (0.8..=1.0).contains(&scale),
-                "check scale left range: {scale}"
-            );
-        }
-        assert!(check_scale(0.5) < 0.9);
-    }
-
-    #[test]
-    fn every_result_row_finishes_inside_the_same_220ms_timeline() {
-        for index in 0..13 {
-            let easing = row_reveal_easing(index);
-            assert_eq!(easing(0.0), 0.0, "row {index} must start hidden");
-            assert_eq!(easing(1.0), 1.0, "row {index} must end visible");
-        }
-        // The second row waits for the first 40 ms slice before moving.
-        assert_eq!(row_reveal_easing(1)(0.1), 0.0);
-        assert!(row_reveal_easing(1)(0.3) > 0.0);
-    }
-
-    #[test]
     fn windows_clipboard_paste_uses_existing_validation_and_preserves_the_draft() {
         use crate::ui::copy::Language;
-        use crate::ui::credentials::SyntheticCredentials;
+        use crate::ui::credentials::{KeyEntryStatus, SyntheticCredentials};
         use crate::ui::mock::FakeCore;
         use alloto_credentials::KeyIssue;
 
