@@ -295,3 +295,65 @@ Windows 环境里手动触发无输入的 `desktop-windows-native-preflight`（�
 `$SMPROGRAMS\<文件夹>\Alloto.lnk`，所以本试验把原生（每用户和公共）开始菜单 Alloto
 目标列为写入前必须为空的前置条件。脚本会在发现已有 Alloto 安装/数据/开始菜单目标时
 拒绝，但这只是最后一道保护，不是隔离环境。
+
+## 已安装 Windows Key 启动见证试验（独立非门禁，#147 并行验证）
+
+`desktop-packaging-prototype.yml` 是 main 上已注册的手动 `workflow_dispatch`
+打包原型。该分支在同一个已注册 workflow 上增加一个仅在精确分支
+`desktop-verify/windows-installed-key-startup` 运行的 `windows-2022` job：
+从该分支派发时，原有打包矩阵被跳过，只运行已安装 Windows Key 启动见证；
+main 上的原有打包原型保持不变。没有新增输入、没有 secrets/environment、
+没有 artifact 上传或发布。
+
+- **两个 SHA 分离**：被派发并检出的干净提交是 *harness reviewed SHA*
+  （`GITHUB_SHA`）；产品安装包始终由钉死的 *exact product archive SHA*
+  `06e2ef2a7cd1471b9d6ea1e8247ae56325c0a6d08361bf062965cfa30b4c6447`
+  的 `git archive` 快照构建（`build_installed_key.py`），不修改该快照，
+  使用快照内真实 `scripts/release/package-windows.ps1` 与 `external_nsis.py`。
+- **fixture-only helper**：`crates/alloto-credentials/examples/windows_installed_key_fixture.rs`
+  是非默认 feature 的示例，只从 harness 提交编译，不进入产品包。它只接受
+  精确托管 lane、显式 opt-in 与正整数 run/attempt 标记，通过真实
+  `CredentialStore::native()` 操作实际产品目标 `ai.alloto.desktop/api-key`：
+  `preflight` 要求缺失，`seed` 先要求缺失再写入并回读校验合成 Key A，
+  `verify-a` 只报告精确等于 A，`delete-if-a` 只在当前值精确等于 A 时删除；
+  任何输出都不包含 Key 值。
+- **已证明的守卫安装与启动**：复用 `run_native_trial.py` /
+  `run_overlay_trial.py` 的托管前置条件、`/S /NS` 静默安装、注册表/已装
+  EXE 摘要与 PE 检查、精确 PID 可见窗口等待与按 PID 结束。所有启动都是
+  零参数普通窗口，不点击、不使用 probe、不传 `/R` 或 `/D=`。
+- **实际 LocalAppData 偏好**：只在一次性托管 profile 下创建
+  `<FOLDERID_LocalAppData>\AllotoData\desktop\preferences`（真实 flat v1
+  记录，`language = english`，`sync_new_models = false`、`auto_update = false`
+  两个安全开关，`remember_key` 分别为 on / 缺省 / off；不写 `LOCALAPPDATA`
+  环境变量）。锁控场景由 harness 以 share mode 0 独占打开该文件并验证普通
+  读被拒，使产品启动读取失败并回退空白。
+- **临时精确出站阻断**：在任何产品启动前，用 `New-NetFirewallRule` 为已装
+  `alloto-desktop.exe` 精确路径添加 Outbound Block 规则并核对 Program 路径，
+  所有启动结束后（含失败路径）删除并确认规则不存在。
+- **被动内存像素见证**：`installed_key_visual.py` 只在内存中分析捕获的
+  精确 PID 客户区 BGRA 位图（GDI `BitBlt`，不写 PNG、不上传图片）。它检查
+  Key 屏幕字段边框状态（loaded=success 边框 / blank=input_line 边框，含
+  抗锯齿混合）、值槽形状（固定 8 点 mask 对占位文字）和 helper 行是否有
+  绘制；任何桌面不可用、遮挡、隐私页、背景不符、区域不可见或模式不明确都
+  返回 `unproven`，永不通过。
+- **场景与裁决**：`absent_entry`（A 未写入）期望 blank；`remember_on`、
+  `remember_unset`（可读记录且 A 存在）期望 loaded；`explicit_off`、
+  `locked_prefs`（A 存在）期望 blank。每个场景启动前后用 helper 验证
+  A 状态和偏好摘要不变。结束后只删除精确 A、确认产品目标缺失、删除试验
+  创建的偏好文件并移除防火墙规则。`installed_key_contract.py` 独立重算
+  所有期望并给出 PASS/FAIL；`unproven` 永远 FAIL。
+
+派发命令（由有权限的人执行；本分支不推送、不派发）：
+
+```sh
+gh workflow run desktop-packaging-prototype.yml \
+  --repo alloto-ai/alloto-desktop \
+  --ref desktop-verify/windows-installed-key-startup
+```
+
+**只声称什么**：该次托管 `windows-2022` 运行中，精确产品归档构建并守卫安装
+的普通窗口，在合成 Key A 存在于实际产品凭据项时，启动后像素见证显示遮罩
+loaded 状态（`remember_key = true` 或可读记录缺省），并在显式 off、独占锁
+偏好与缺项对照下显示空白占位；防火墙规则临时阻断精确程序出站。**不声称**：
+人工视觉复核、OCR、无障碍树文本、键鼠交互、Settings 点击、macOS/ARM64、
+签名/发布/上传、或任何生产联系；防火墙规则之外没有网络证明。

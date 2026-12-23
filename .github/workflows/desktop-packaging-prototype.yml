@@ -18,6 +18,19 @@
 #
 # The future release workflow will be tag-only and will reuse the same configs;
 # it is intentionally not created in this slice.
+#
+# Manual verification-branch job (same registered workflow and dispatch-only
+# trigger, still contents: read and no uploads): when dispatched from the exact
+# branch desktop-verify/windows-installed-key-startup, the packaging matrix is
+# skipped and only the windows-2022 installed-key startup witness job runs. It
+# builds the package from the pinned exact product archive commit (separate from
+# the reviewed harness dispatch commit), installs it with the proven guarded
+# silent installer, seeds synthetic key A through the fixture-only credentials
+# helper at the actual product entry, seeds the actual LocalAppData preferences
+# record in the disposable hosted profile, temporarily blocks outbound egress
+# for the exact installed executable, launches ordinary zero-argument windows,
+# and records typed in-memory pixel-witness verdicts only (no PNG, no image or
+# key-value upload). The normal packaging prototype on main is unchanged.
 
 name: desktop-packaging-prototype
 
@@ -39,6 +52,8 @@ concurrency:
 jobs:
   package:
     name: package (${{ matrix.target }})
+    # The verification branch runs only its dedicated witness job below.
+    if: github.ref != 'refs/heads/desktop-verify/windows-installed-key-startup'
     strategy:
       fail-fast: false
       matrix:
@@ -229,4 +244,226 @@ jobs:
             "no artifact upload, no Release, no R2/DNS step, and no publication.",
             "See packaging/README.md for the future tag-only release design."
           )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+  windows-installed-key-startup:
+    name: installed Windows key startup witness (windows-2022)
+    # Only the exact verification branch runs this job; main keeps the packaging
+    # prototype above and skips this one.
+    if: github.ref == 'refs/heads/desktop-verify/windows-installed-key-startup'
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Guard exact registered workflow, repository, verification branch, and dispatched SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_WORKFLOW:-}" = "desktop-packaging-prototype" ] ||
+            fail "unexpected workflow name: ${GITHUB_WORKFLOW:-unset}"
+          [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-packaging-prototype.yml@refs/heads/desktop-verify/windows-installed-key-startup" ] ||
+            fail "workflow ref is not the exact verification branch workflow"
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository: ${GITHUB_REPOSITORY:-unset}"
+          [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] ||
+            fail "this trial requires a manual workflow_dispatch"
+          [ "${GITHUB_REF:-}" = "refs/heads/desktop-verify/windows-installed-key-startup" ] ||
+            fail "this trial must be dispatched from the exact verification branch"
+          case "${GITHUB_SHA:-}" in
+            '' | *[!0-9a-f]*) fail "dispatch SHA must be a full lowercase commit" ;;
+          esac
+          [ "${#GITHUB_SHA}" -eq 64 ] ||
+            fail "dispatch SHA must be 64 lowercase hex characters"
+          echo "guard=passed harness_reviewed_sha=$GITHUB_SHA"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The immutable dispatched commit is the reviewed harness SHA.
+          ref: ${{ github.sha }}
+          # The pinned product archive commit is an ancestor and must be present.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Bind the reviewed harness SHA and the exact product archive SHA
+        id: bind-dispatch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/upgrade/windows-native/installed_key_contract.py `
+            --bind-dispatch `
+            --reviewed-sha "$env:GITHUB_SHA" `
+            --github-summary "$env:GITHUB_STEP_SUMMARY"
+          if ($LASTEXITCODE -ne 0) {
+            throw "the reviewed harness SHA, runner identity, clean HEAD, or exact product archive binding failed"
+          }
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) {
+            throw "rust-toolchain.toml has no pinned channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$($match.Groups[1].Value)" -Encoding ascii
+
+      - name: Setup Rust (native rustup)
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "pinned Rust toolchain channel is empty"
+          }
+          rustup toolchain install $channel --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) {
+            throw "rustup toolchain install failed for $channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "pinned Rust toolchain $channel is not usable"
+          }
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-installed-key-startup
+          save-if: false
+
+      - name: Run offline helper and contract tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B -m unittest discover -s scripts/release/upgrade/windows-native/tests -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) {
+            throw "offline helper/contract tests failed"
+          }
+
+      - name: Static packaging config contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/check-packaging-config.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "packaging config contract failed"
+          }
+
+      - name: Prefer image NSIS, else pinned Chocolatey NSIS
+        shell: pwsh
+        env:
+          CHOCO_NSIS_VERSION: '3.10.0'
+        run: |
+          $ErrorActionPreference = "Stop"
+          $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            choco install nsis --version=$env:CHOCO_NSIS_VERSION -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "pinned Chocolatey NSIS fallback failed"
+            }
+          }
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            throw "no selected makensis at $makensis"
+          }
+          $version = & $makensis /VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "selected makensis /VERSION failed"
+          }
+          $lines = @(
+            "",
+            "### Windows installed-key startup: trial-only NSIS compiler",
+            "",
+            "- preferred order: image NSIS, else pinned Chocolatey ``nsis`` $env:CHOCO_NSIS_VERSION",
+            "- selected compiler: $makensis ($version)",
+            "- the product package is built by the archived guarded package-windows.ps1 and rebuilt from the rendered pinned template by the archived external_nsis.py",
+            ""
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Install pinned cargo-packager
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo install cargo-packager --version '=0.11.8' --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo install cargo-packager failed"
+          }
+
+      - name: Build the exact product archive package and the fixture-only helper
+        id: build
+        shell: pwsh
+        env:
+          INSTALLED_KEY_WORK: ${{ runner.temp }}\alloto-installed-key-build
+          INSTALLED_KEY_MANIFEST: ${{ runner.temp }}\alloto-installed-key\build\manifest.json
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/upgrade/windows-native/build_installed_key.py `
+            --reviewed-sha "$env:GITHUB_SHA" `
+            --work "$env:INSTALLED_KEY_WORK" `
+            --output "$env:INSTALLED_KEY_MANIFEST" `
+            --github-summary "$env:GITHUB_STEP_SUMMARY"
+          if ($LASTEXITCODE -ne 0) {
+            throw "exact product archive build refused or failed"
+          }
+
+      - name: Run the installed-key startup witness trial
+        id: trial
+        shell: pwsh
+        env:
+          INSTALLED_KEY_MANIFEST: ${{ runner.temp }}\alloto-installed-key\build\manifest.json
+          INSTALLED_KEY_OBSERVATION: ${{ runner.temp }}\alloto-installed-key\observation\observation.json
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/upgrade/windows-native/run_installed_key_trial.py `
+            --reviewed-sha "$env:GITHUB_SHA" `
+            --manifest "$env:INSTALLED_KEY_MANIFEST" `
+            --observation "$env:INSTALLED_KEY_OBSERVATION"
+          if ($LASTEXITCODE -ne 0) {
+            throw "installed-key startup trial did not complete"
+          }
+
+      - name: Evaluate the observed startup witness and controls
+        id: verdict
+        if: always() && steps.bind-dispatch.outcome == 'success'
+        shell: pwsh
+        env:
+          INSTALLED_KEY_OBSERVATION: ${{ runner.temp }}\alloto-installed-key\observation\observation.json
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/upgrade/windows-native/installed_key_contract.py `
+            --reviewed-sha "$env:GITHUB_SHA" `
+            --observation "$env:INSTALLED_KEY_OBSERVATION" `
+            --github-summary "$env:GITHUB_STEP_SUMMARY"
+          if ($LASTEXITCODE -ne 0) {
+            throw "installed-key startup verdict failed"
+          }
+
+      - name: Record capability limits and non-claims
+        if: always()
+        shell: pwsh
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          TRIAL_OUTCOME: ${{ steps.trial.outcome }}
+          VERDICT_OUTCOME: ${{ steps.verdict.outcome }}
+        run: |
+          $lines = @("", "### Windows installed-key startup witness capability record", "")
+          if ($env:BUILD_OUTCOME -eq "success" -and $env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
+            $lines += "Observed on this fresh hosted windows-2022 runner for the reviewed harness commit $env:GITHUB_SHA and the exact pinned product archive commit 06e2ef2a7cd1471b9d6ea1e8247ae56325c0a6d08361bf062965cfa30b4c6447: the exact product archive was built with the guarded package-windows.ps1 and the witnessed external makensis; the package was installed silently with /S /NS; synthetic key A was seeded through the fixture-only credentials helper at the actual product entry only after a missing preflight and deleted only when exactly A; the actual LocalAppData preferences record used the two safe switches off; each ordinary zero-argument installed window's exact-PID visible client area was classified in memory only (no PNG or image upload), showing the masked loaded state for readable remember on/unset and blank controls for explicit off, exclusively locked preferences, and an absent entry."
+            $lines += "Not claimed: human visual review, OCR, accessibility-tree text, keyboard or mouse interaction, Settings clicks, macOS or ARM64 behavior, signed or released packages, network behavior beyond the temporary exact-program outbound firewall block, or any production contact. An unavailable desktop, occlusion, privacy obstruction, or ambiguous pixel pattern is unproven and never passes."
+          } else {
+            $lines += "No installed-key startup witness result is claimed: the build, trial, or independent verdict did not pass. Helpers or packaging may also have passed without proving an installed startup load."
+          }
+          $lines += "This workflow is manual, runs only on a fresh hosted Windows runner, uses no secrets, uploads nothing, and does not change the required merge gate."
+          $lines += ""
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
