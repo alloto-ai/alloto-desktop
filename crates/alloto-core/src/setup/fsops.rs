@@ -698,6 +698,16 @@ impl StagedFile {
         self.parent.chain()
     }
 
+    /// A stage is an Alloto object: its rename proof never accepts the
+    /// existing-configuration privileged-owner exception.
+    fn rename_proof(&self) -> SecurityProof {
+        if self.private {
+            SecurityProof::OwnerOnly
+        } else {
+            SecurityProof::OwnerControlled
+        }
+    }
+
     pub fn written_identity(&self) -> Result<FileIdentity, Issue> {
         self.file_identity.ok_or_else(|| {
             Issue::code(ErrorCode::RecoveryRequired).at_path(self.temp.display().to_string())
@@ -1172,7 +1182,7 @@ fn commit_staged_in(staged: &StagedFile, path: &Path, private_parent: bool) -> R
         &staged.name,
         &staged.parent,
         to_name,
-        Some((staged.object, staged.private)),
+        Some((staged.object, staged.rename_proof())),
     ) {
         return Err(discard_staged(staged, issue));
     }
@@ -1243,7 +1253,7 @@ pub fn commit_staged_identity_only(staged: &StagedFile, path: &Path) -> Result<(
         &staged.name,
         &staged.parent,
         to_name,
-        Some((staged.object, staged.private)),
+        Some((staged.object, staged.rename_proof())),
     ) {
         return Err(discard_staged(staged, issue));
     }
@@ -1546,7 +1556,7 @@ impl PinnedParent {
         from: &std::ffi::OsStr,
         to_parent: &PinnedParent,
         to: &std::ffi::OsStr,
-        expected: Option<(ObjectIdentity, bool)>,
+        expected: Option<(ObjectIdentity, SecurityProof)>,
     ) -> Result<(), Issue> {
         let _ = expected;
         rustix::fs::renameat_with(
@@ -1564,7 +1574,7 @@ impl PinnedParent {
         from: &std::ffi::OsStr,
         to_parent: &PinnedParent,
         to: &std::ffi::OsStr,
-        expected: Option<(ObjectIdentity, bool)>,
+        expected: Option<(ObjectIdentity, SecurityProof)>,
     ) -> Result<(), Issue> {
         let _ = expected;
         rustix::fs::renameat(&self.dir, from, &to_parent.dir, to)
@@ -1638,7 +1648,7 @@ impl PinnedParent {
         _from: &std::ffi::OsStr,
         _to_parent: &PinnedParent,
         _to: &std::ffi::OsStr,
-        _expected: Option<(ObjectIdentity, bool)>,
+        _expected: Option<(ObjectIdentity, SecurityProof)>,
     ) -> Result<(), Issue> {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
@@ -1648,7 +1658,7 @@ impl PinnedParent {
         _from: &std::ffi::OsStr,
         _to_parent: &PinnedParent,
         _to: &std::ffi::OsStr,
-        _expected: Option<(ObjectIdentity, bool)>,
+        _expected: Option<(ObjectIdentity, SecurityProof)>,
     ) -> Result<(), Issue> {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
@@ -1745,7 +1755,10 @@ pub fn identity_matches(path: &Path, expected: FileIdentity) -> Result<bool, Iss
 /// existing file and its directory, neither grants group or other write access,
 /// neither carries a setuid, setgid or sticky bit, and neither has an effective
 /// native ACL. Ordinary `0600`/`0644` files in owned `0700`/`0755` directories
-/// are supported and their exact modes are preserved. The file is opened
+/// are supported and their exact modes are preserved. On Windows, an existing
+/// configuration file and folder may also be owned by the exact
+/// BUILTIN\Administrators or LocalSystem SID that an elevated official tool
+/// creates; the DACL allow/deny checks are unchanged. The file is opened
 /// without following a final link so its metadata and ACL come from the same
 /// pinned inode; no bytes are read and no mode is changed. A missing file, a
 /// link in the path, another owner, a writable or special directory, an
@@ -1824,7 +1837,7 @@ fn verify_retention_eligible_in(
         if legacy {
             parent.verify_private()
         } else {
-            parent.verify_owned()
+            parent.verify_owned_config()
         }
         .map_err(|_| retention_refused(&path))
     }
@@ -1979,6 +1992,18 @@ fn retention_refused(path: &Path) -> Issue {
     Issue::new(ErrorCode::UnsafePath, RETENTION_UNPROVEN).at_path(path.display().to_string())
 }
 
+/// Ownership proof required for an existing directory or rename source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecurityProof {
+    /// Protected single-ACE DACL owned by the current user only.
+    OwnerOnly,
+    /// Owner-controlled DACL owned by the current user only.
+    OwnerControlled,
+    /// Owner-controlled DACL for an existing user configuration file or folder;
+    /// exact BUILTIN\Administrators and LocalSystem owners are also accepted.
+    ExistingConfig,
+}
+
 #[derive(Clone, Copy)]
 pub enum Retention {
     LegacySibling,
@@ -1996,12 +2021,15 @@ impl Retention {
     }
 }
 
-fn retention_owner_only(retention: Retention) -> bool {
+fn retention_proof(retention: Retention) -> SecurityProof {
     // A legacy sibling requires the file itself to be owner-only. A retained
     // private source or destination is protected by its private directory; its
     // file only needs the owner-controlled proof that the retention policy
     // applies, because an opaque credential keeps its original file ACL.
-    matches!(retention, Retention::LegacySibling)
+    match retention {
+        Retention::LegacySibling => SecurityProof::OwnerOnly,
+        Retention::PrivateSource | Retention::PrivateDestination => SecurityProof::ExistingConfig,
+    }
 }
 
 fn rename_retained(
@@ -2021,7 +2049,13 @@ fn rename_retained(
             }
             verify_retention_eligible_in(parent, from, true)?;
         }
-        Retention::PrivateSource => parent.verify_private()?,
+        Retention::PrivateSource => {
+            parent.verify_private()?;
+            #[cfg(windows)]
+            {
+                target.verify_owned_config()?;
+            }
+        }
         Retention::PrivateDestination => target.verify_private()?,
     }
     // On Windows the rename handle is reopened relative to the pinned parent.
@@ -2031,7 +2065,7 @@ fn rename_retained(
         from,
         target,
         to,
-        expected.map(|identity| (identity, retention_owner_only(retention))),
+        expected.map(|identity| (identity, retention_proof(retention))),
     )
 }
 
@@ -2783,7 +2817,7 @@ pub fn replace_locked_state(
         &staged.name,
         &staged.parent,
         name,
-        Some((staged.object, staged.private)),
+        Some((staged.object, staged.rename_proof())),
     ) {
         return Err(discard_staged(&staged, issue));
     }
@@ -3076,9 +3110,13 @@ fn move_opaque_impl(
         #[cfg(windows)]
         let moved = {
             match retention {
-                Retention::LegacySibling | Retention::PrivateSource => parent.verify_private()?,
+                Retention::LegacySibling => parent.verify_private()?,
+                Retention::PrivateSource => {
+                    parent.verify_private()?;
+                    target.verify_owned_config()?;
+                }
                 Retention::PrivateDestination => {
-                    parent.verify_owned()?;
+                    parent.verify_owned_config()?;
                     target.verify_private()?;
                 }
             }
@@ -3087,7 +3125,7 @@ fn move_opaque_impl(
                 &target,
                 to_name,
                 expected,
-                retention_owner_only(retention),
+                retention_proof(retention),
             )
         };
         moved.map_err(|mut issue| {
@@ -4975,6 +5013,127 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_private_source_restores_require_the_owned_live_folder() {
+        let dir = super::super::execute::test_tempdir();
+        let prepare_rollback = |name: &str, bytes: &[u8]| {
+            let rollback = dir.path().join(name);
+            ensure_private_dirs(&rollback).unwrap();
+            verify_private_directory(&rollback).unwrap();
+            let backup = rollback.join("forward-0");
+            let staged = stage_bytes(&backup, bytes, true).unwrap();
+            commit_staged(&staged, &backup).unwrap();
+            let chain = capture_directory_chain(&rollback).unwrap();
+            (backup, chain)
+        };
+
+        // An existing live folder owned by the current user with a read-only
+        // foreign ACE still accepts both private-source restores.
+        let live = dir.path().join("client");
+        drop(private_win32::create_retention_directory_fixture(
+            &live, false,
+        ));
+        let live_chain = capture_directory_chain(&live).unwrap();
+        let target = live.join("settings.json");
+        let (backup, rollback_chain) = prepare_rollback("state", b"before");
+        let backup_identity = object_identity(&backup).unwrap();
+        move_verified_between(
+            &backup,
+            &rollback_chain,
+            &target,
+            &live_chain,
+            backup_identity,
+            hash_bytes(b"before"),
+            Some(0o600),
+            Retention::PrivateSource,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"before");
+        assert!(!backup.exists());
+
+        let auth_target = live.join("auth.json");
+        let (auth_backup, auth_chain) = prepare_rollback("state-auth", b"official");
+        let expected = identity(&auth_backup).unwrap();
+        restore_opaque_between(
+            &auth_target,
+            &live_chain,
+            &auth_backup,
+            &auth_chain,
+            expected,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&auth_target).unwrap(), b"official");
+        assert!(!auth_backup.exists());
+
+        // A foreign writable ACE on the live folder refuses before either
+        // restore rename changes anything.
+        let writable = dir.path().join("writable-client");
+        drop(private_win32::create_retention_directory_fixture(
+            &writable, true,
+        ));
+        let writable_chain = capture_directory_chain(&writable).unwrap();
+        let refused_target = writable.join("settings.json");
+        let (refused_backup, refused_chain) = prepare_rollback("state-refused", b"before");
+        let refused_identity = object_identity(&refused_backup).unwrap();
+        let error = move_verified_between(
+            &refused_backup,
+            &refused_chain,
+            &refused_target,
+            &writable_chain,
+            refused_identity,
+            hash_bytes(b"before"),
+            Some(0o600),
+            Retention::PrivateSource,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(std::fs::read(&refused_backup).unwrap(), b"before");
+        assert!(!refused_target.exists());
+
+        let refused_auth = writable.join("auth.json");
+        let (refused_auth_backup, refused_auth_chain) =
+            prepare_rollback("state-auth-refused", b"official");
+        let expected = identity(&refused_auth_backup).unwrap();
+        let error = restore_opaque_between(
+            &refused_auth,
+            &writable_chain,
+            &refused_auth_backup,
+            &refused_auth_chain,
+            expected,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(std::fs::read(&refused_auth_backup).unwrap(), b"official");
+        assert!(!refused_auth.exists());
+
+        // The retained private backup source still requires its strict
+        // owner-only DACL even when the live folder is approved.
+        let nonprivate = dir.path().join("nonprivate-rollback");
+        drop(private_win32::create_retention_directory_fixture(
+            &nonprivate,
+            false,
+        ));
+        let nonprivate_chain = capture_directory_chain(&nonprivate).unwrap();
+        let nonprivate_backup = nonprivate.join("forward-0");
+        drop(private_win32::create_retention_fixture(
+            &nonprivate_backup,
+            false,
+        ));
+        let expected = identity(&nonprivate_backup).unwrap();
+        let error = restore_opaque_between(
+            &live.join("never.json"),
+            &live_chain,
+            &nonprivate_backup,
+            &nonprivate_chain,
+            expected,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert!(nonprivate_backup.exists());
+        assert!(!live.join("never.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_lock_and_journal_files_are_created_through_the_private_parent() {
         let dir = super::super::execute::test_tempdir();
         let state = dir.path().join("state");
@@ -5062,6 +5221,58 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_retention_checks_existing_folder_and_file_dacls() {
+        let dir = super::super::execute::test_tempdir();
+        let live = dir.path().join("client");
+        drop(private_win32::create_retention_directory_fixture(
+            &live, false,
+        ));
+        let parent = PinnedParent::open(&live).unwrap();
+        parent.verify_owned().unwrap();
+        parent.verify_owned_config().unwrap();
+        assert_eq!(
+            parent.verify_private().unwrap_err().code,
+            ErrorCode::UnsafePath
+        );
+        let path = live.join("settings.json");
+        private_win32::create_retention_fixture(&path, false)
+            .write_all(b"inert fixture payload")
+            .unwrap();
+        ensure_retention_eligible(&path).unwrap();
+        let error = ensure_legacy_retention_eligible(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(error.message, RETENTION_UNPROVEN);
+
+        // A foreign writable ACE on the existing folder still refuses even
+        // though the file is retainable and owned by the current user.
+        let writable_dir = dir.path().join("writable-client");
+        drop(private_win32::create_retention_directory_fixture(
+            &writable_dir,
+            true,
+        ));
+        let inside = writable_dir.join("settings.json");
+        private_win32::create_retention_fixture(&inside, false)
+            .write_all(b"inert fixture payload")
+            .unwrap();
+        assert_eq!(
+            ensure_retention_eligible(&inside).unwrap_err().code,
+            ErrorCode::UnsafePath
+        );
+
+        // The same refusal applies to a foreign writable ACE on the file.
+        let writable_file = live.join("writable-fixture");
+        drop(private_win32::create_retention_fixture(
+            &writable_file,
+            true,
+        ));
+        assert_eq!(
+            ensure_retention_eligible(&writable_file).unwrap_err().code,
+            ErrorCode::UnsafePath
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_opaque_rename_requires_the_expected_version_on_the_move_handle() {
         use std::ffi::OsStr;
 
@@ -5080,7 +5291,7 @@ mod tests {
         };
         assert_eq!(
             parent
-                .rename_opaque_to(from, &parent, to, stale, true)
+                .rename_opaque_to(from, &parent, to, stale, SecurityProof::OwnerOnly)
                 .unwrap_err()
                 .code,
             ErrorCode::Conflict
@@ -5090,7 +5301,7 @@ mod tests {
         let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         assert_eq!(
             parent
-                .rename_opaque_to(from, &parent, to, expected, true)
+                .rename_opaque_to(from, &parent, to, expected, SecurityProof::OwnerOnly)
                 .unwrap_err()
                 .code,
             ErrorCode::FileBusy
@@ -5099,7 +5310,7 @@ mod tests {
         assert!(!state.join(to).exists());
         drop(writer);
         parent
-            .rename_opaque_to(from, &parent, to, expected, true)
+            .rename_opaque_to(from, &parent, to, expected, SecurityProof::OwnerOnly)
             .unwrap();
         assert_eq!(identity(&state.join(to)).unwrap(), expected);
         assert!(!path.exists());

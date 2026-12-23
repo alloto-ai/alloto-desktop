@@ -11,7 +11,11 @@
 //! New stages and the private rollback directory carry a protected, single-ACE
 //! DACL for the current user. Every proof reads the owner and DACL from the
 //! same handle used for the operation, and refuses inherited or writable ACEs
-//! that would let another principal change the object.
+//! that would let another principal change the object. Owner-controlled
+//! proofs for a user's existing configuration file or folder also accept the
+//! exact BUILTIN\Administrators and LocalSystem owners that an elevated
+//! official tool creates; owner-only private Alloto objects and hosted roots
+//! stay bound to the current token user.
 
 use std::ffi::{OsStr, c_void};
 use std::fs::File;
@@ -47,8 +51,8 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
     GetSecurityDescriptorControl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
-    TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinCreatorOwnerSid,
-    WinLocalSystemSid,
+    TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
+    WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
@@ -68,7 +72,9 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
-use super::{CapturedRead, DirectoryIdentity, ErrorCode, FileIdentity, Issue, ObjectIdentity};
+use super::{
+    CapturedRead, DirectoryIdentity, ErrorCode, FileIdentity, Issue, ObjectIdentity, SecurityProof,
+};
 
 // Directory handles are never opened with DELETE or MAXIMUM_ALLOWED.
 // `FILE_RENAME_INFORMATION` documents the rename root as `traverse |
@@ -479,27 +485,36 @@ fn security_info(file: &File) -> Option<SecurityInfo> {
     })
 }
 
+fn matches_well_known_sid(sid: PSID, kind: WELL_KNOWN_SID_TYPE) -> bool {
+    // A SID is 4-byte aligned; keep the stack buffer aligned for ARM64.
+    let mut buffer = [0u32; SECURITY_MAX_SID_SIZE.div_ceil(4) as usize];
+    let mut length = SECURITY_MAX_SID_SIZE;
+    let created =
+        unsafe { CreateWellKnownSid(kind, null_mut(), buffer.as_mut_ptr().cast(), &mut length) };
+    created != 0 && unsafe { EqualSid(sid, buffer.as_mut_ptr().cast()) } != 0
+}
+
 fn is_privileged(sid: PSID) -> bool {
     // SYSTEM and Administrators can already change any object. CREATOR OWNER
-    // and OWNER RIGHTS are evaluated against the owner, which was already
-    // proven to be the current user above.
-    for kind in [
+    // and OWNER RIGHTS are evaluated against the owner, which is the current
+    // user or an accepted privileged owner above.
+    [
         WinLocalSystemSid,
         WinBuiltinAdministratorsSid,
         WinCreatorOwnerSid,
         WinCreatorOwnerRightsSid,
-    ] {
-        // A SID is 4-byte aligned; keep the stack buffer aligned for ARM64.
-        let mut buffer = [0u32; SECURITY_MAX_SID_SIZE.div_ceil(4) as usize];
-        let mut length = SECURITY_MAX_SID_SIZE;
-        let created = unsafe {
-            CreateWellKnownSid(kind, null_mut(), buffer.as_mut_ptr().cast(), &mut length)
-        };
-        if created != 0 && unsafe { EqualSid(sid, buffer.as_mut_ptr().cast()) } != 0 {
-            return true;
-        }
-    }
-    false
+    ]
+    .into_iter()
+    .any(|kind| matches_well_known_sid(sid, kind))
+}
+
+/// Exact owners accepted in addition to the current token user for an existing
+/// user configuration file or folder. CREATOR OWNER and OWNER RIGHTS are not
+/// accepted as owners here.
+fn is_privileged_owner(owner: PSID) -> bool {
+    [WinBuiltinAdministratorsSid, WinLocalSystemSid]
+        .into_iter()
+        .any(|kind| matches_well_known_sid(owner, kind))
 }
 
 fn ace_sid(ace: *mut c_void) -> PSID {
@@ -540,8 +555,14 @@ fn is_owner_only(security: &SecurityInfo, user: &UserSid) -> bool {
         && unsafe { EqualSid(ace_sid(ace), user.sid()) != 0 }
 }
 
-fn is_owner_controlled(security: &SecurityInfo, user: &UserSid) -> bool {
-    if !owner_is_current(security.owner, user) || security.dacl.is_null() {
+fn is_owner_controlled(
+    security: &SecurityInfo,
+    user: &UserSid,
+    allow_privileged_owner: bool,
+) -> bool {
+    let owner_ok = owner_is_current(security.owner, user)
+        || (allow_privileged_owner && is_privileged_owner(security.owner));
+    if !owner_ok || security.dacl.is_null() {
         return false;
     }
     let dacl = unsafe { &*security.dacl };
@@ -577,7 +598,7 @@ fn is_owner_controlled(security: &SecurityInfo, user: &UserSid) -> bool {
     true
 }
 
-fn verify_handle_security(file: &File, path: &Path, owner_only: bool) -> Result<(), Issue> {
+fn verify_handle_security(file: &File, path: &Path, proof: SecurityProof) -> Result<(), Issue> {
     let info = handle_info(file).map_err(|issue| issue.at_path(path.display().to_string()))?;
     file_attributes_ok(&info, path)?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
@@ -586,10 +607,10 @@ fn verify_handle_security(file: &File, path: &Path, owner_only: bool) -> Result<
     if !single_link(&info) {
         return Err(security_denied(path));
     }
-    verify_security(file, path, owner_only)
+    verify_security(file, path, proof)
 }
 
-fn verify_security(file: &File, path: &Path, owner_only: bool) -> Result<(), Issue> {
+fn verify_security(file: &File, path: &Path, proof: SecurityProof) -> Result<(), Issue> {
     let info = handle_info(file).map_err(|issue| issue.at_path(path.display().to_string()))?;
     file_attributes_ok(&info, path)?;
     if !volume_has_persistent_acls(file) {
@@ -599,10 +620,10 @@ fn verify_security(file: &File, path: &Path, owner_only: bool) -> Result<(), Iss
     let Some(security) = security_info(file) else {
         return Err(security_denied(path));
     };
-    let ok = if owner_only {
-        is_owner_only(&security, &user)
-    } else {
-        is_owner_controlled(&security, &user)
+    let ok = match proof {
+        SecurityProof::OwnerOnly => is_owner_only(&security, &user),
+        SecurityProof::OwnerControlled => is_owner_controlled(&security, &user, false),
+        SecurityProof::ExistingConfig => is_owner_controlled(&security, &user, true),
     };
     if ok {
         Ok(())
@@ -613,11 +634,16 @@ fn verify_security(file: &File, path: &Path, owner_only: bool) -> Result<(), Iss
 
 /// The same private proof used for a newly created or retained stage.
 pub(super) fn verify_private_file(file: &File, path: &Path) -> Result<(), Issue> {
-    verify_handle_security(file, path, true)
+    verify_handle_security(file, path, SecurityProof::OwnerOnly)
 }
 
 pub(super) fn retention_eligible(file: &File, path: &Path, private: bool) -> Result<(), Issue> {
-    verify_handle_security(file, path, private)
+    let proof = if private {
+        SecurityProof::OwnerOnly
+    } else {
+        SecurityProof::ExistingConfig
+    };
+    verify_handle_security(file, path, proof)
 }
 
 pub(super) fn read_private_version(
@@ -704,7 +730,7 @@ pub(super) fn create_private_directory(path: &Path) -> Result<(), Issue> {
             status_issue(path, status)
         }
     })?;
-    verify_security(&directory, path, true)
+    verify_security(&directory, path, SecurityProof::OwnerOnly)
 }
 
 fn mark_delete(file: &File, path: &Path) -> Result<(), Issue> {
@@ -954,11 +980,19 @@ impl PinnedParent {
     }
 
     pub(super) fn verify_private(&self) -> Result<(), Issue> {
-        verify_security(&self.dir, &self.path, true)
+        verify_security(&self.dir, &self.path, SecurityProof::OwnerOnly)
     }
 
+    /// Strict owner-controlled proof for the hosted root: the current token
+    /// user must own it, with no privileged-owner exception.
+    #[cfg(any(feature = "test-endpoint", test))]
     pub(super) fn verify_owned(&self) -> Result<(), Issue> {
-        verify_security(&self.dir, &self.path, false)
+        verify_security(&self.dir, &self.path, SecurityProof::OwnerControlled)
+    }
+
+    /// Owner-controlled proof for an existing user configuration folder.
+    pub(super) fn verify_owned_config(&self) -> Result<(), Issue> {
+        verify_security(&self.dir, &self.path, SecurityProof::ExistingConfig)
     }
 
     pub(super) fn create(&self, name: &OsStr, _mode: u32) -> Result<(File, ObjectIdentity), Issue> {
@@ -1173,9 +1207,9 @@ impl PinnedParent {
         &self,
         file: &File,
         path: &Path,
-        expected: Option<(ObjectIdentity, bool)>,
+        expected: Option<(ObjectIdentity, SecurityProof)>,
     ) -> Result<(), Issue> {
-        if let Some((expected, owner_only)) = expected {
+        if let Some((expected, proof)) = expected {
             let current = object_identity_from_handle(file, path)?;
             if current != expected {
                 return Err(Issue::new(
@@ -1184,7 +1218,7 @@ impl PinnedParent {
                 )
                 .at_path(path.display().to_string()));
             }
-            verify_handle_security(file, path, owner_only)?;
+            verify_handle_security(file, path, proof)?;
         }
         Ok(())
     }
@@ -1194,7 +1228,7 @@ impl PinnedParent {
         from: &OsStr,
         to_parent: &PinnedParent,
         to: &OsStr,
-        expected: Option<(ObjectIdentity, bool)>,
+        expected: Option<(ObjectIdentity, SecurityProof)>,
     ) -> Result<(), Issue> {
         let (file, path) = self.open_delete(from)?;
         self.verify_rename_source(&file, &path, expected)?;
@@ -1207,7 +1241,7 @@ impl PinnedParent {
         to_parent: &Self,
         to: &OsStr,
         expected: FileIdentity,
-        owner_only: bool,
+        proof: SecurityProof,
     ) -> Result<(), Issue> {
         let path = self.path.join(from);
         let changed = || {
@@ -1234,7 +1268,7 @@ impl PinnedParent {
         if identity_from_handle(&file, &path)? != expected {
             return Err(changed());
         }
-        verify_handle_security(&file, &path, owner_only)?;
+        verify_handle_security(&file, &path, proof)?;
         rename_handle(&file, &path, to_parent, to, false)?;
         let target = to_parent.path.join(to);
         if identity_from_handle(&file, &target)? != expected {
@@ -1291,7 +1325,7 @@ impl PinnedParent {
         from: &OsStr,
         to_parent: &PinnedParent,
         to: &OsStr,
-        expected: Option<(ObjectIdentity, bool)>,
+        expected: Option<(ObjectIdentity, SecurityProof)>,
     ) -> Result<(), Issue> {
         let (file, path) = self.open_delete(from)?;
         self.verify_rename_source(&file, &path, expected)?;
@@ -1325,8 +1359,181 @@ pub(super) fn create_retention_fixture(path: &Path, writable_by_others: bool) ->
 }
 
 #[cfg(test)]
+pub(super) fn create_retention_directory_fixture(path: &Path, writable_by_others: bool) -> File {
+    let parent = PinnedParent::open(path.parent().unwrap()).unwrap();
+    let extra_ace = if writable_by_others {
+        "(A;;FW;;;WD)"
+    } else {
+        "(A;;FR;;;WD)"
+    };
+    let security = descriptor(&current_user_sid().unwrap(), false, extra_ace).unwrap();
+    nt_create(
+        &parent.dir,
+        path.file_name().unwrap(),
+        path,
+        DIR_CREATED_ACCESS,
+        FILE_ATTRIBUTE_NORMAL,
+        DIR_OPTIONS,
+        FILE_CREATE,
+        security.0.cast(),
+        SHARE_ALL,
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, WinBuiltinGuestsSid,
+        WinBuiltinUsersSid, WinWorldSid,
+    };
+
+    fn well_known_sid(
+        kind: WELL_KNOWN_SID_TYPE,
+    ) -> [u32; SECURITY_MAX_SID_SIZE.div_ceil(4) as usize] {
+        let mut buffer = [0u32; SECURITY_MAX_SID_SIZE.div_ceil(4) as usize];
+        let mut length = SECURITY_MAX_SID_SIZE;
+        assert_ne!(
+            unsafe {
+                CreateWellKnownSid(kind, null_mut(), buffer.as_mut_ptr().cast(), &mut length)
+            },
+            0,
+            "well-known SID {kind} must be created"
+        );
+        buffer
+    }
+
+    fn sid_string(sid: PSID) -> String {
+        let mut string = null_mut();
+        assert_ne!(unsafe { ConvertSidToStringSidW(sid, &mut string) }, 0);
+        let _owned = Local(string.cast());
+        let len = (0..)
+            .find(|&index| unsafe { *string.add(index) } == 0)
+            .unwrap();
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(string, len) })
+    }
+
+    fn synthetic_security(sddl: &str) -> SecurityInfo {
+        let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = Local(null_mut());
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor.0,
+                    null_mut(),
+                )
+            },
+            0,
+            "{sddl}"
+        );
+        let mut owner = null_mut();
+        let mut defaulted = 0;
+        assert_ne!(
+            unsafe { GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) },
+            0,
+            "{sddl}"
+        );
+        let mut present = 0;
+        let mut dacl = null_mut();
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
+            },
+            0,
+            "{sddl}"
+        );
+        let mut control = 0;
+        let mut revision = 0;
+        assert_ne!(
+            unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) },
+            0,
+            "{sddl}"
+        );
+        assert!(!owner.is_null() && present != 0, "{sddl}");
+        SecurityInfo {
+            _descriptor: descriptor,
+            owner,
+            dacl,
+            control,
+        }
+    }
+
+    #[test]
+    fn owner_controlled_accepts_exact_administrators_and_local_system_owners() {
+        let user = current_user_sid().unwrap();
+        let current = sid_string(user.sid());
+        let current_security = synthetic_security(&format!("O:{current}D:P(A;;FA;;;{current})"));
+        assert!(is_owner_only(&current_security, &user));
+        assert!(is_owner_controlled(&current_security, &user, false));
+        assert!(is_owner_controlled(&current_security, &user, true));
+
+        for sddl in ["O:BAD:P(A;;FA;;;BA)", "O:SYD:P(A;;FA;;;SY)"] {
+            let security = synthetic_security(sddl);
+            assert!(is_owner_controlled(&security, &user, true), "{sddl}");
+            // On an ordinary token these privileged owners are refused by the
+            // strict proof and never satisfy the owner-only proof.
+            let current = owner_is_current(security.owner, &user);
+            assert_eq!(
+                is_owner_controlled(&security, &user, false),
+                current,
+                "{sddl}"
+            );
+            assert_eq!(is_owner_only(&security, &user), current, "{sddl}");
+        }
+    }
+
+    #[test]
+    fn owner_controlled_refuses_foreign_owners_and_writable_foreign_aces() {
+        let user = current_user_sid().unwrap();
+        for sddl in [
+            "O:BUD:P(A;;FA;;;BU)",
+            "O:BGD:P(A;;FA;;;BG)",
+            "O:WDD:P(A;;FA;;;WD)",
+            "O:COD:P(A;;FA;;;CO)",
+            "O:OWD:P(A;;FA;;;OW)",
+        ] {
+            let security = synthetic_security(sddl);
+            assert!(!is_owner_controlled(&security, &user, true), "{sddl}");
+        }
+        for sddl in [
+            "O:BAD:P(A;;FA;;;BA)(A;;FW;;;WD)",
+            "O:BAD:P(A;;FA;;;BA)(A;;FW;;;BU)",
+            "O:SYD:P(A;;FA;;;SY)(A;;FW;;;WD)",
+        ] {
+            let security = synthetic_security(sddl);
+            assert!(!is_owner_controlled(&security, &user, true), "{sddl}");
+        }
+        for sddl in [
+            "O:BAD:P(A;;FA;;;BA)(A;;FR;;;WD)",
+            "O:SYD:P(A;;FA;;;SY)(A;;FR;;;BU)",
+        ] {
+            let security = synthetic_security(sddl);
+            assert!(is_owner_controlled(&security, &user, true), "{sddl}");
+        }
+    }
+
+    #[test]
+    fn privileged_owner_matches_only_exact_administrators_and_local_system_sids() {
+        for (kind, expected) in [
+            (WinBuiltinAdministratorsSid, true),
+            (WinLocalSystemSid, true),
+            (WinBuiltinUsersSid, false),
+            (WinBuiltinGuestsSid, false),
+            (WinWorldSid, false),
+            (WinCreatorOwnerSid, false),
+            (WinCreatorOwnerRightsSid, false),
+        ] {
+            let mut sid = well_known_sid(kind);
+            assert_eq!(
+                is_privileged_owner(sid.as_mut_ptr().cast()),
+                expected,
+                "SID {kind}"
+            );
+        }
+    }
 
     #[test]
     fn rejects_non_local_path_spellings() {
