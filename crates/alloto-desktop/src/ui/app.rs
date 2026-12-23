@@ -43,7 +43,7 @@ use super::model::{
 };
 use super::motion;
 use super::theme::{Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
-use widgets::{Look, brand_mark, hint, icon, mix, sans, spring, window_drag_strip};
+use widgets::{Button, Look, brand_mark, card, hint, icon, mix, sans, spring, window_drag_strip};
 
 /// Smallest ordinary-window size covered by the headless layout harness.
 /// Shared with the production `WindowOptions` so the enforced minimum matches
@@ -61,6 +61,7 @@ const NAV_GAP: f32 = 2.0;
 // Paste is available only where the native clipboard can be inspected and
 // decoded without GPUI's lossy text projection; typing still works everywhere.
 const KEY_PASTE_SUPPORTED: bool = cfg!(any(test, target_os = "macos", target_os = "windows"));
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -529,11 +530,13 @@ impl AllotoApp {
                 .detach();
             }
             other => {
+                let restarting = matches!(other, UpdateJob::Restart(_));
                 let task = cx.background_spawn(async move { other.execute() });
                 cx.spawn(async move |this, cx| {
                     let outcome = task.await;
                     let _ = this.update(cx, |this, cx| {
                         if this.session.apply_update_outcome(outcome) {
+                            this.continue_update(restarting, cx);
                             cx.notify();
                         }
                     });
@@ -544,10 +547,39 @@ impl AllotoApp {
         cx.notify();
     }
 
-    fn start_automatic_update_check(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = self.session.begin_automatic_update_check() {
-            self.start_update_job(UpdateJob::Check(job), cx);
+    /// What follows a check or a restart without another click.
+    fn continue_update(&mut self, restarting: bool, cx: &mut Context<Self>) {
+        match self.session.state.settings.update {
+            UpdateState::Available(_) if self.session.auto_update_on() => {
+                self.start_update_download(cx);
+            }
+            // The new version is in place and already opening.
+            UpdateState::RestartRequested => cx.quit(),
+            // The sidebar has no room for the reason; the settings page does.
+            UpdateState::Failed(_) if restarting => self.open_screen(Screen::Settings, cx),
+            _ => {}
         }
+    }
+
+    /// Check right after launch, then a few times a day while the app stays
+    /// open. The session refuses whenever the switch is off.
+    fn start_automatic_updates(&mut self, cx: &mut Context<Self>) {
+        if !self.session.update_supported() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            while this
+                .update(cx, |this, cx| {
+                    if let Some(job) = this.session.begin_automatic_update_check() {
+                        this.start_update_job(UpdateJob::Check(job), cx);
+                    }
+                })
+                .is_ok()
+            {
+                cx.background_executor().timer(UPDATE_CHECK_INTERVAL).await;
+            }
+        })
+        .detach();
     }
 
     fn start_update_check(&mut self, cx: &mut Context<Self>) {
@@ -974,6 +1006,7 @@ impl AllotoApp {
             self.demo_badge.then(|| copy.demo_data_badge()),
             |this, badge| this.child(hint(badge, theme).px(px(10.))),
         )
+        .children(self.update_card(look, cx))
         .child(
             div()
                 .debug_selector(|| "connection-status".to_owned())
@@ -995,6 +1028,36 @@ impl AllotoApp {
                 )),
         )
         .into_any_element()
+    }
+
+    /// Outside the settings page an update is mentioned only once a restart is
+    /// all that is left to do: here, and in the corner of the key page.
+    fn update_card(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let UpdateState::Staged(version) = &self.session.state.settings.update else {
+            return None;
+        };
+        Some(
+            card(look.theme)
+                .debug_selector(|| "update-ready".to_owned())
+                .rounded(px(10.))
+                .p(px(12.))
+                .gap(px(10.))
+                .child(hint(look.copy.update_ready(version), look.theme))
+                .children(self.update_button(look, cx))
+                .into_any_element(),
+        )
+    }
+
+    fn update_button(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        matches!(self.session.state.settings.update, UpdateState::Staged(_)).then(|| {
+            self.button(
+                Button::outline("btn-update-ready", look.label(ButtonLabel::RestartToUpdate)),
+                look,
+                cx,
+                |this, _, cx| this.start_update_restart(cx),
+            )
+            .into_any_element()
+        })
     }
 }
 
@@ -1065,10 +1128,7 @@ impl Render for AllotoApp {
         if !self.startup_key_load_started {
             self.startup_key_load_started = true;
             self.start_startup_key_load(cx);
-            // The one automatic update check after launch. The session allows
-            // it only with a supported backend and a saved opt-in; the
-            // ordinary launch has neither, so nothing starts there.
-            self.start_automatic_update_check(cx);
+            self.start_automatic_updates(cx);
         }
         let copy = self.session.copy();
         if self.menu_language.replace(Some(copy.language)) != Some(copy.language) {

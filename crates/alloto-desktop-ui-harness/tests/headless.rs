@@ -94,6 +94,7 @@ impl CoreApi for ServiceCore {
 // reaches a socket, a file, or a process.
 #[derive(Default)]
 struct HeadlessUpdateBackend {
+    up_to_date: bool,
     check_calls: AtomicUsize,
     download_calls: AtomicUsize,
     restart_calls: AtomicUsize,
@@ -110,6 +111,9 @@ impl UpdateBackend for HeadlessUpdateBackend {
 
     fn check(&self) -> Result<UpdateCheck, Issue> {
         self.check_calls.fetch_add(1, Ordering::SeqCst);
+        if self.up_to_date {
+            return Ok(UpdateCheck::UpToDate);
+        }
         Ok(UpdateCheck::Available(AvailableUpdate {
             version: "9.9.9".to_owned(),
         }))
@@ -3071,7 +3075,12 @@ async fn settings_buttons_reach_the_service_and_show_only_its_results(cx: &mut T
         Box::new(FakeCore::with_stats(Scenario::Full, stats.clone())),
         Language::Chinese,
     )
-    .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::default()))
+    .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::with_value(
+        ui::preferences::SettingsPreferences {
+            sync_new_models: false,
+            auto_update: false,
+        },
+    )))
     .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
     session.use_demo_token().expect("the preview key is valid");
     session.set_screen(Screen::Key);
@@ -3191,22 +3200,112 @@ async fn startup_update_check_needs_a_supported_backend_and_a_saved_opt_in(
         .with_update_backend(Arc::clone(&on_backend) as Arc<dyn UpdateBackend>);
     let window = cx.add_window(|_, _| AllotoApp::new(on));
     drain_background(cx, &window);
+    for _ in 0..2 {
+        cx.background_executor
+            .advance_clock(StdDuration::from_millis(16));
+        drain_background(cx, &window);
+    }
+
+    // The new version is fetched too, and then waits for the person.
+    draw(&window, cx);
     window
         .read_with(cx, |app, _| {
             assert_eq!(on_backend.check_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(on_backend.download_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(on_backend.restart_calls.load(Ordering::SeqCst), 0);
             assert_eq!(
                 app.session().state.settings.update,
-                UpdateState::Available("9.9.9".to_owned())
+                UpdateState::Staged("9.9.9".to_owned())
             );
         })
         .expect("window read");
+
+    // The next checks of the day leave it alone.
+    cx.background_executor
+        .advance_clock(StdDuration::from_secs(24 * 60 * 60));
+    drain_background(cx, &window);
+    assert_eq!(on_backend.check_calls.load(Ordering::SeqCst), 1);
+
+    // Someone who never connected a key can still update, and so can everyone
+    // else, from any page.
+    for connected in [false, true] {
+        window
+            .update(cx, |app, _, cx| {
+                assert_eq!(app.session().connected(), connected);
+                cx.notify();
+            })
+            .expect("window update");
+        draw(&window, cx);
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.is_focus_mounted("btn-update-ready"))
+            })
+            .expect("window read");
+        window
+            .update(cx, |app, _, cx| {
+                app.session_mut().use_demo_token().expect("the preview key");
+                cx.notify();
+            })
+            .expect("window update");
+    }
+    draw(&window, cx);
+    window
+        .update(cx, |app, window, cx| {
+            let handle = app
+                .focus_handle_for("btn-update-ready")
+                .expect("the restart button is on the page");
+            window.focus(&handle, cx);
+        })
+        .expect("window update");
+    press(cx, &window, "enter");
+    drain_background(cx, &window);
+    assert_eq!(on_backend.restart_calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+async fn an_open_app_keeps_checking_for_updates(cx: &mut TestAppContext) {
+    let backend = Arc::new(HeadlessUpdateBackend {
+        up_to_date: true,
+        ..Default::default()
+    });
+    let session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::with_value(
+            ui::preferences::SettingsPreferences {
+                sync_new_models: false,
+                auto_update: true,
+            },
+        )))
+        .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    drain_background(cx, &window);
+    for checks in 1..4 {
+        assert_eq!(backend.check_calls.load(Ordering::SeqCst), checks);
+        cx.background_executor
+            .advance_clock(StdDuration::from_secs(6 * 60 * 60));
+        drain_background(cx, &window);
+    }
+
+    // Turning the switch off stops them.
+    window
+        .update(cx, |app, _, _| app.session_mut().toggle_auto_update())
+        .expect("window update");
+    let checks = backend.check_calls.load(Ordering::SeqCst);
+    cx.background_executor
+        .advance_clock(StdDuration::from_secs(24 * 60 * 60));
+    drain_background(cx, &window);
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), checks);
 }
 
 #[gpui::test]
 async fn update_controls_dispatch_only_the_explicit_step(cx: &mut TestAppContext) {
     let backend = Arc::new(HeadlessUpdateBackend::default());
     let session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
-        .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::default()))
+        .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::with_value(
+            ui::preferences::SettingsPreferences {
+                sync_new_models: false,
+                auto_update: false,
+            },
+        )))
         .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     window
@@ -3252,6 +3351,15 @@ async fn update_controls_dispatch_only_the_explicit_step(cx: &mut TestAppContext
     // UI thread while the session was still Downloading.
     activate(cx, "btn-download-update");
     drain_background(cx, &window);
+    // The first look can come before the worker's first report.
+    if window
+        .read_with(cx, |app, _| app.update_progress_notifications() == 0)
+        .expect("window read")
+    {
+        cx.background_executor
+            .advance_clock(StdDuration::from_millis(16));
+        drain_background(cx, &window);
+    }
     window
         .read_with(cx, |app, _| {
             assert_eq!(backend.download_calls.load(Ordering::SeqCst), 1);

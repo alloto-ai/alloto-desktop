@@ -103,7 +103,11 @@ impl AllotoApp {
             .when(self.session.auto_update_toggle_available(), |this| {
                 this.child(
                     row(theme, false, 60.)
-                        .child(row_text(copy.settings_auto_update(), None, theme))
+                        .child(row_text(
+                            copy.settings_auto_update(),
+                            Some(copy.settings_auto_update_note()),
+                            theme,
+                        ))
                         .child(switch_face(
                             self.tap("toggle-auto-update", cx).surface(
                                 theme,
@@ -156,7 +160,7 @@ impl AllotoApp {
                     |this, _, cx| this.start_update_download(cx),
                 ));
             }
-            UpdateState::Staged(_) if !locked && session.update_restart_supported() => {
+            UpdateState::Staged(_) if !locked => {
                 actions.push(self.button(
                     Button::outline(
                         "btn-restart-update",

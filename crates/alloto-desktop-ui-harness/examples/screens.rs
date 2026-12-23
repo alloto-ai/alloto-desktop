@@ -21,7 +21,10 @@ use std::time::Duration;
 
 use gpui::{AppContext as _, HeadlessAppContext, WindowAppearance, px, size};
 use ui::contract::{ApiKey, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Report};
-use ui::contract::{Selection, Target};
+use ui::contract::{
+    AvailableUpdate, Selection, StagedUpdate, Target, UpdateAvailability, UpdateBackend,
+    UpdateCheck, UpdateProgress,
+};
 use ui::copy::Language;
 use ui::credentials::SyntheticCredentials;
 use ui::mock::{FakeCore, fake_catalog, preview_session};
@@ -89,6 +92,44 @@ impl CoreApi for PictureCore {
     }
 }
 
+/// Updates as an installed app has them: current, or with a newer version.
+struct PictureUpdates {
+    newer: bool,
+}
+
+impl UpdateBackend for PictureUpdates {
+    fn availability(&self) -> UpdateAvailability {
+        UpdateAvailability::Supported
+    }
+
+    fn automatic_checks_supported(&self) -> bool {
+        true
+    }
+
+    fn check(&self) -> Result<UpdateCheck, Issue> {
+        if !self.newer {
+            return Ok(UpdateCheck::UpToDate);
+        }
+        Ok(UpdateCheck::Available(AvailableUpdate {
+            version: "0.2.0".to_owned(),
+        }))
+    }
+
+    fn download(
+        &self,
+        update: &AvailableUpdate,
+        _: &mut dyn FnMut(UpdateProgress),
+    ) -> Result<StagedUpdate, Issue> {
+        Ok(StagedUpdate {
+            version: update.version.clone(),
+        })
+    }
+
+    fn restart(&self, _: &StagedUpdate) -> Result<(), Issue> {
+        Ok(())
+    }
+}
+
 /// What to do to a fresh session before taking its picture.
 #[derive(Clone, Copy)]
 enum Shot {
@@ -103,6 +144,8 @@ enum Shot {
     PartlyWritten,
     /// The client list with the clients that are not offered.
     Others,
+    /// A page of a connected session with a new version ready.
+    Update(Screen),
 }
 
 /// A session as the app starts with it.
@@ -122,7 +165,10 @@ fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
         Language::Chinese,
     )
     .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
-    .with_preferences(Arc::new(SyntheticPreferences::default()));
+    .with_preferences(Arc::new(SyntheticPreferences::default()))
+    .with_update_backend(Arc::new(PictureUpdates {
+        newer: matches!(shot, Shot::Update(_)),
+    }));
     session.set_language_setting(language);
     session
 }
@@ -144,7 +190,7 @@ fn prepare(session: &mut UiSession, shot: Shot) {
         session.apply_key_outcome(gpui::block_on(save.execute()));
     }
     match shot {
-        Shot::Page(screen) => session.set_screen(screen),
+        Shot::Page(screen) | Shot::Update(screen) => session.set_screen(screen),
         Shot::Written | Shot::PartlyWritten => {
             session.set_screen(Screen::Clients);
             let _ = session.configure();
@@ -181,6 +227,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("steps", Shot::Page(Screen::Steps)),
         ("connection", Shot::Page(Screen::Key)),
         ("settings", Shot::Page(Screen::Settings)),
+        ("update-clients", Shot::Update(Screen::Clients)),
+        ("update-settings", Shot::Update(Screen::Settings)),
     ];
     let ordinary = (1080.0, 700.0, "");
     let smallest = (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, "-small");
