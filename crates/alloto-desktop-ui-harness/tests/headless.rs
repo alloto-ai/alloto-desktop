@@ -4092,6 +4092,32 @@ async fn opening_a_page_moves_it_into_place_unless_motion_is_reduced(cx: &mut Te
     }
 }
 
+/// The first page and the sidebar both have a Settings control. The pointer is
+/// still over the first one when the second appears somewhere else.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn the_sidebar_does_not_inherit_the_pointer_from_the_first_page(cx: &mut TestAppContext) {
+    let session = preview_session(Scenario::Full, Screen::Key, LanguageSetting::Chinese);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    settle(cx, &window);
+
+    let hovered = |cx: &mut TestAppContext| {
+        window
+            .read_with(cx, |app, _| app.hovered_for_test("nav-settings"))
+            .expect("window read")
+    };
+    let button = painted(cx, &window, "nav-settings");
+    let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+    visual.simulate_mouse_move(button.center(), None, gpui::Modifiers::none());
+    assert!(hovered(cx), "the pointer is over the button");
+
+    click(cx, &window, "nav-settings");
+    settle(cx, &window);
+    assert!(!painted(cx, &window, "nav-settings").contains(&button.center()));
+    assert!(!hovered(cx), "nothing is under the pointer any more");
+}
+
 /// The disclosure grows to its own height and closes to nothing.
 #[cfg(target_os = "macos")]
 #[gpui::test]
