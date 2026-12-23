@@ -43,7 +43,9 @@ use super::model::{
 };
 use super::motion;
 use super::theme::{Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
-use widgets::{Button, Look, brand_mark, card, hint, icon, mix, sans, spring, window_drag_strip};
+use widgets::{
+    Button, Look, brand_mark, card, hint, icon, mix, sans, spinner, spring, window_drag_strip,
+};
 
 /// Smallest ordinary-window size covered by the headless layout harness.
 /// Shared with the production `WindowOptions` so the enforced minimum matches
@@ -1035,8 +1037,11 @@ impl AllotoApp {
     /// Outside the settings page an update is mentioned only once a restart is
     /// all that is left to do: here, and in the corner of the key page.
     fn update_card(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let UpdateState::Staged(version) = &self.session.state.settings.update else {
-            return None;
+        let state = &self.session.state.settings.update;
+        let text = match state {
+            UpdateState::Staged(version) => look.copy.update_ready(version),
+            UpdateState::Restarting | UpdateState::RestartRequested => self.session.update_text(),
+            _ => return None,
         };
         Some(
             card(look.theme)
@@ -1044,22 +1049,23 @@ impl AllotoApp {
                 .rounded(px(10.))
                 .p(px(12.))
                 .gap(px(10.))
-                .child(hint(look.copy.update_ready(version), look.theme))
+                .child(hint(text, look.theme))
                 .children(self.update_button(look, cx))
                 .into_any_element(),
         )
     }
 
     fn update_button(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
-        matches!(self.session.state.settings.update, UpdateState::Staged(_)).then(|| {
-            self.button(
+        match self.session.state.settings.update {
+            UpdateState::Staged(_) => Some(self.button(
                 Button::outline("btn-update-ready", look.label(ButtonLabel::RestartToUpdate)),
                 look,
                 cx,
                 |this, _, cx| this.start_update_restart(cx),
-            )
-            .into_any_element()
-        })
+            )),
+            UpdateState::Restarting => Some(spinner(16., color(look.theme.muted))),
+            _ => None,
+        }
     }
 }
 
