@@ -101,6 +101,82 @@ fn host(tree: &TempTree, platform: Platform) -> LocalHost {
         path_dirs: vec![tree.root.join("home/.local/bin")],
         extension_roots: vec![tree.root.join("home/.vscode/extensions")],
         trusted_roots: vec![tree.root.join("home"), tree.root.join("Applications")],
+        home: None,
+    }
+}
+
+/// What an app opened from Finder or the Dock sees: the system `PATH` only.
+/// Folders outside the fixture are dropped, so this machine's own Homebrew
+/// cannot decide a test.
+fn opened_from_finder(tree: &TempTree) -> LocalHost {
+    let mut host = LocalHost::for_user(
+        Platform::current(),
+        Some(tree.root.join("home")),
+        ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .map(PathBuf::from)
+            .to_vec(),
+    );
+    host.path_dirs
+        .retain(|directory| directory.starts_with(&tree.root));
+    host.app_roots.clear();
+    host
+}
+
+#[test]
+fn a_client_outside_the_system_path_is_found_in_its_usual_folder() {
+    let folders: &[&str] = if cfg!(windows) {
+        &[".local/bin"]
+    } else {
+        &[".local/bin", ".npm-global/bin", ".bun/bin", ".volta/bin"]
+    };
+    for folder in folders {
+        let tree = TempTree::new("usual-folder");
+        tree.command(&format!("home/{folder}"), "claude");
+        let report = status_with(Platform::current(), &opened_from_finder(&tree));
+        assert!(report.error.is_none(), "{folder}");
+        assert_eq!(
+            installed(&report, "claude-code", SCOPE_NATIVE),
+            Some(true),
+            "{folder}"
+        );
+        assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(false));
+    }
+}
+
+#[test]
+fn homebrew_is_searched_whatever_the_path_says() {
+    for platform in [Platform::MacOs, Platform::Linux] {
+        let host = LocalHost::for_user(platform, None, Vec::new());
+        for folder in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            assert!(host.path_dirs.contains(&PathBuf::from(folder)), "{folder}");
+        }
+    }
+    assert!(
+        LocalHost::for_user(Platform::Windows, None, Vec::new())
+            .path_dirs
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_file_from_the_first_run_is_evidence_but_an_empty_folder_is_not() {
+    for (file, found, missing) in [
+        (".claude.json", "claude-code", "codex"),
+        (".codex/auth.json", "codex", "claude-code"),
+        (".codex/config.toml", "codex", "claude-code"),
+    ] {
+        let tree = TempTree::new("first-run");
+        // Skill managers create these folders without either client.
+        tree.dir("home/.claude/skills");
+        tree.dir("home/.codex/skills");
+        let before = status_with(Platform::current(), &opened_from_finder(&tree));
+        assert_eq!(installed(&before, found, SCOPE_NATIVE), Some(false));
+
+        tree.file(&format!("home/{file}"));
+        let after = status_with(Platform::current(), &opened_from_finder(&tree));
+        assert!(after.error.is_none(), "{file}");
+        assert_eq!(installed(&after, found, SCOPE_NATIVE), Some(true), "{file}");
+        assert_eq!(installed(&after, missing, SCOPE_NATIVE), Some(false));
     }
 }
 

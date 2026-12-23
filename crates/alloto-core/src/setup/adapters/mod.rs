@@ -166,15 +166,15 @@ pub fn default_action(_client: &ClientId) -> Option<NextAction> {
 }
 
 /// Read-only install evidence: the client's own directory, the default
-/// directory when an override is in use, or its command on `PATH`. No client is
-/// started and no file is opened.
+/// directory when an override is in use, or its command on `PATH` or in one of
+/// the usual install folders. No client is started and no file is opened.
 pub fn installed(context: &TargetContext) -> bool {
     install_markers(context)
         .iter()
         .any(|path| std::fs::symlink_metadata(path).is_ok())
         || commands(context.client.as_str())
             .iter()
-            .any(|command| command_on_path(command))
+            .any(|command| command_found(context, command))
 }
 
 fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
@@ -203,11 +203,9 @@ fn commands(client: &str) -> &'static [&'static str] {
     }
 }
 
-fn command_on_path(command: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    #[cfg_attr(not(windows), allow(unused_mut))]
+fn command_found(context: &TargetContext, command: &str) -> bool {
+    let path = std::env::var_os("PATH");
+    #[cfg_attr(not(windows), allow(unused_mut, clippy::useless_vec))]
     let mut names = vec![command.to_owned()];
     #[cfg(windows)]
     {
@@ -216,14 +214,13 @@ fn command_on_path(command: &str) -> bool {
             names.push(format!("{command}{extension}"));
         }
     }
-    for directory in std::env::split_paths(&path) {
-        for name in &names {
-            if directory.join(name).is_file() {
-                return true;
-            }
-        }
-    }
-    false
+    path.iter()
+        .flat_map(std::env::split_paths)
+        .chain(crate::install::usual_command_dirs(
+            crate::install::Platform::current(),
+            Some(&context.home),
+        ))
+        .any(|directory| names.iter().any(|name| directory.join(name).is_file()))
 }
 
 /// Build the plan for one client.
