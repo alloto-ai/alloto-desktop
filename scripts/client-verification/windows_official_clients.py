@@ -54,6 +54,8 @@ VENDOR_ARCHES = {"x64": "x86_64", "arm64": "aarch64"}
 PE_MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
 
 DIAGNOSTIC_LIMIT = 4096
+ACL_DIAGNOSTIC_VALUE_LIMIT = 512
+ACL_DIAGNOSTIC_ENTRY_LIMIT = 16
 CLIENT_TIMEOUT_SECONDS = 180
 
 # Only names a native Windows client or the test build needs. No ambient
@@ -801,6 +803,205 @@ def emit_launch_failure(client_id: str, label: str, error: BaseException) -> Non
     )
 
 
+_WINDOWS_ACL_SCRIPT = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$ErrorActionPreference = 'Stop'; "
+    "$acl = Get-Acl -LiteralPath $env:ALLOTO_ACL_TARGET; "
+    "$owner = $null; "
+    "try { $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } "
+    "catch { $owner = $null }; "
+    "$entries = @($acl.Access | ForEach-Object { "
+    "[pscustomobject]@{ "
+    "'identity' = $_.IdentityReference.Value; "
+    "'rights' = $_.FileSystemRights.ToString(); "
+    "'access' = $_.AccessControlType.ToString(); "
+    "'inherited' = $_.IsInherited; "
+    "'inheritance' = $_.InheritanceFlags.ToString(); "
+    "'propagation' = $_.PropagationFlags.ToString() "
+    "} }); "
+    "[pscustomobject]@{ "
+    "'owner_sid' = $owner; "
+    "'sddl' = $acl.Sddl; "
+    "'protected' = $acl.AreAccessRulesProtected; "
+    "'canonical' = $acl.AreAccessRulesCanonical; "
+    "'entries' = $entries "
+    "} | ConvertTo-Json -Compress -Depth 4"
+)
+
+
+def _safe_acl_value(value: Any, limit: int = ACL_DIAGNOSTIC_VALUE_LIMIT) -> str:
+    if value is None:
+        text = "unavailable"
+    elif isinstance(value, bool):
+        text = "true" if value else "false"
+    else:
+        text = str(value) or "unavailable"
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
+    return neutralize_command_delimiters(cleaned)
+
+
+def _windows_acl_targets(
+    root: HostedRoot, client_id: str
+) -> tuple[tuple[str, Path], ...]:
+    targets: list[tuple[str, Path]] = [("root", root.root)]
+    if client_id == "codex":
+        config = root.home / ".codex" / "config.toml"
+        targets.append(("codex-config-toml", config))
+        targets.append(("codex-config-parent", config.parent))
+    return tuple(targets)
+
+
+def _windows_powershell() -> str:
+    system_root = _env_lookup(os.environ, "SystemRoot") or r"C:\Windows"
+    powershell = os.path.join(
+        system_root,
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+    if not os.path.exists(powershell):
+        powershell = shutil.which("powershell") or "powershell"
+    return powershell
+
+
+def _windows_acl_environment(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for name in SYSTEM_ENV:
+        value = _env_lookup(os.environ, name)
+        if value is not None:
+            env[name] = value
+    system_root = _env_lookup(os.environ, "SystemRoot") or r"C:\Windows"
+    env["PSModulePath"] = os.path.join(
+        system_root,
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "Modules",
+    )
+    env["ALLOTO_ACL_TARGET"] = str(path)
+    return env
+
+
+def _emit_windows_acl_target(label: str, path: Path) -> None:
+    prefix = f"[windows-fixture-acl] target={label}"
+    safe_path = _safe_acl_value(path)
+    try:
+        completed = subprocess.run(
+            [
+                _windows_powershell(),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                _WINDOWS_ACL_SCRIPT,
+            ],
+            env=_windows_acl_environment(path),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        print(
+            f"{prefix} path={safe_path} acl_read_failed "
+            f"error={_safe_acl_value(error.__class__.__name__)}",
+            flush=True,
+        )
+        return
+    if completed.returncode != 0:
+        print(
+            f"{prefix} path={safe_path} acl_read_failed exit={completed.returncode}",
+            flush=True,
+        )
+        for stream, data in (("stderr", completed.stderr), ("stdout", completed.stdout)):
+            if data:
+                print(f"{prefix} {stream}", flush=True)
+                print(safe_output_lines(data, None), flush=True)
+        return
+    try:
+        data = json.loads(completed.stdout.decode("utf-8-sig", "backslashreplace"))
+    except (UnicodeError, ValueError):
+        print(f"{prefix} path={safe_path} acl_parse_failed", flush=True)
+        print(safe_output_lines(completed.stdout, None), flush=True)
+        return
+    if not isinstance(data, dict):
+        print(f"{prefix} path={safe_path} acl_parse_failed", flush=True)
+        return
+    owner = data.get("owner_sid")
+    sddl = data.get("sddl")
+    if (not isinstance(owner, str) or not owner) and isinstance(sddl, str):
+        match = re.match(r"O:([^G]+)", sddl)
+        if match:
+            owner = match.group(1)
+    entries = data.get("entries")
+    if isinstance(entries, dict):
+        entries = [entries]
+    elif not isinstance(entries, list):
+        entries = []
+    lines = [
+        f"{prefix} path={safe_path}",
+        (
+            f"{prefix} owner_sid={_safe_acl_value(owner)} "
+            f"protected={_safe_acl_value(data.get('protected'))} "
+            f"canonical={_safe_acl_value(data.get('canonical'))}"
+        ),
+        f"{prefix} sddl={_safe_acl_value(sddl)}",
+    ]
+    for index, entry in enumerate(entries[:ACL_DIAGNOSTIC_ENTRY_LIMIT]):
+        if not isinstance(entry, dict):
+            continue
+        lines.append(
+            f"{prefix} entry={index} "
+            f"identity={_safe_acl_value(entry.get('identity'))} "
+            f"rights={_safe_acl_value(entry.get('rights'))} "
+            f"access={_safe_acl_value(entry.get('access'))} "
+            f"inherited={_safe_acl_value(entry.get('inherited'))} "
+            f"inheritance={_safe_acl_value(entry.get('inheritance'))} "
+            f"propagation={_safe_acl_value(entry.get('propagation'))}"
+        )
+    if len(entries) > ACL_DIAGNOSTIC_ENTRY_LIMIT:
+        lines.append(
+            f"{prefix} entries_truncated={len(entries) - ACL_DIAGNOSTIC_ENTRY_LIMIT}"
+        )
+    used = 0
+    for line in lines:
+        size = len(line.encode("utf-8")) + 1
+        if used + size > DIAGNOSTIC_LIMIT:
+            print(f"{prefix} truncated=true", flush=True)
+            break
+        print(line, flush=True)
+        used += size
+
+
+def emit_windows_fixture_acl_diagnostic(
+    root: HostedRoot, client_id: str, arch: str
+) -> None:
+    """Print hosted x64 fixture owner/ACL evidence without changing setup."""
+
+    if os.name != "nt" or arch != "x64":
+        return
+    try:
+        token_sid = _windows_user_sid()
+    except Exception as error:
+        token_sid = f"unavailable({error.__class__.__name__})"
+    print(
+        f"[windows-fixture-acl] client={client_id} arch={arch} "
+        f"token_sid={_safe_acl_value(token_sid)}",
+        flush=True,
+    )
+    for label, path in _windows_acl_targets(root, client_id):
+        try:
+            _emit_windows_acl_target(label, path)
+        except Exception as error:
+            print(
+                f"[windows-fixture-acl] target={label} path={_safe_acl_value(path)} "
+                f"diagnostic_failed error={_safe_acl_value(error.__class__.__name__)}",
+                flush=True,
+            )
+
+
 def _write_private(path: Path, data: bytes) -> None:
     path.write_bytes(data)
     if os.name != "nt":
@@ -938,6 +1139,14 @@ def accept(
     empty_mcp = proof / "empty-mcp.json"
     _write_private(empty_mcp, empty_mcp_bytes())
     originals = write_fixtures(root, client_id)
+    try:
+        emit_windows_fixture_acl_diagnostic(root, client_id, arch)
+    except Exception as error:
+        print(
+            f"[windows-fixture-acl] diagnostic_failed error="
+            f"{_safe_acl_value(error.__class__.__name__)}",
+            flush=True,
+        )
     ledger = proof / "proof.steps"
     summary: list[str] = []
     verified: dict[int, str] = {}
