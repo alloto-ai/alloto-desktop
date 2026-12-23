@@ -790,6 +790,9 @@ impl UiSession {
                 pending.advance = false;
             }
         }
+        if screen == Screen::Settings && self.state.screen != screen && !self.preferences_loaded {
+            self.refresh_preferences();
+        }
         self.key_continue_unsaved = false;
         self.state.screen = screen;
         self.state.notice = None;
@@ -1218,7 +1221,11 @@ impl UiSession {
         if self.key_entry_availability() != Some(CredentialAvailability::Persistent) {
             return;
         }
-        let Some(api) = self.preferences.as_ref().map(std::sync::Arc::clone) else {
+        self.refresh_preferences();
+    }
+
+    fn refresh_preferences(&mut self) {
+        let Some(api) = self.preferences.as_ref() else {
             return;
         };
         match api.load_full() {

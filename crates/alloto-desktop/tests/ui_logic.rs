@@ -3821,11 +3821,11 @@ fn windows_explicit_delete_is_not_resurrected_on_the_next_start() {
 fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
     for unreadable_store in [false, true] {
         let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+        let preferences = Arc::new(SyntheticPreferences::default());
         let mut session = key_entry_session(api.clone()).with_platform(CopyPlatform::Windows);
         if unreadable_store {
-            let preferences = Arc::new(SyntheticPreferences::default());
             preferences.fail_next_load();
-            session = session.with_preferences(preferences);
+            session = session.with_preferences(preferences.clone());
             assert!(session.preferences_available());
             assert!(
                 !session.remember_key_available(),
@@ -3880,6 +3880,9 @@ fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
             );
         }
 
+        if unreadable_store {
+            preferences.fail_next_load();
+        }
         session.set_screen(Screen::Settings);
         let lines = session.text_snapshot();
         assert!(
@@ -5074,6 +5077,53 @@ fn continue_rereads_shared_durable_preference_on_and_read_failure_fails_closed()
         assert_eq!(session.state.key_state, KeyState::Valid);
         assert!(session.key_entry_current_verified());
         assert_eq!(preferences.current_remember_key(), None);
+    }
+}
+
+#[test]
+fn settings_entry_retries_unloaded_preferences_after_continue() {
+    for (durable_on, still_unreadable) in [(true, false), (false, false), (true, true)] {
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        preferences.save_remember_key(!durable_on).unwrap();
+        let mut session = key_entry_session(api.clone()).with_preferences(preferences.clone());
+        assert_eq!(session.remember_key_on(), !durable_on);
+
+        preferences.fail_next_load();
+        session.paste_key_text("synthetic-continue-draft").unwrap();
+        let probe = session.begin_key_continue().expect("Continue validates");
+        assert!(session.apply_key_test(probe.execute()));
+        assert_eq!(session.state.screen, Screen::Clients);
+        assert!(session.take_key_continue_save_job().is_none());
+        assert!(!session.remember_key_available());
+
+        // The durable choice can differ from the session's last readable value.
+        preferences.save_remember_key(durable_on).unwrap();
+        if still_unreadable {
+            preferences.fail_next_load();
+        }
+        let before = preferences.calls().len();
+        session.set_screen(Screen::Steps);
+        assert!(!session.remember_key_available());
+        session.set_screen(Screen::Settings);
+        assert_eq!(session.remember_key_available(), !still_unreadable);
+        assert_eq!(session.remember_key_on(), durable_on && !still_unreadable);
+        session.set_screen(Screen::Settings);
+        assert_eq!(session.remember_key_available(), !still_unreadable);
+        assert_eq!(&preferences.calls()[before..], &["load"]);
+        assert_eq!(preferences.current_remember_key(), Some(durable_on));
+        assert!(api.calls().is_empty());
+
+        if !still_unreadable {
+            if durable_on {
+                session.toggle_remember_key();
+                assert_eq!(preferences.current_remember_key(), Some(false));
+            }
+            session.set_screen(Screen::Key);
+            assert_eq!(session.continue_from_verified_key(), ContinueStep::Advanced);
+            assert!(session.take_key_continue_save_job().is_none());
+            assert!(api.calls().is_empty());
+        }
     }
 }
 
