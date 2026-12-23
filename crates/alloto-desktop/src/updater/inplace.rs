@@ -961,7 +961,8 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
     };
     let new_executable = layout.installed_app.join(APP_EXECUTABLE);
     let new_env = child_environment(&record, true);
-    let ready_deadline = Instant::now() + READY_TIMEOUT;
+    let ready_started = Instant::now();
+    let ready_deadline = ready_started + READY_TIMEOUT;
     if layout.check_exclusion(true).is_err() {
         return Ok(mark_recovery(&mut record, &txn_root, "identity"));
     }
@@ -1027,7 +1028,22 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         outcome => {
             record.failure = Some(
                 match outcome {
-                    ReadyOutcome::Timeout => "window-timeout",
+                    ReadyOutcome::Timeout => {
+                        // Bounded to u64 milliseconds so the fixture-only mark has
+                        // a fixed numeric width. Elapsed is measured from the same
+                        // Instant that produced `ready_deadline`, so reaching this
+                        // outcome proves the full READY_TIMEOUT elapsed.
+                        #[cfg(feature = "inplace-update-test")]
+                        {
+                            let elapsed_ms =
+                                u64::try_from(ready_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            mark(&format!(
+                                "ALLOTO_INPLACE_READY_TIMEOUT txn={} child_pid={} elapsed_ms={elapsed_ms}",
+                                record.txn, child_pid
+                            ));
+                        }
+                        "window-timeout"
+                    }
                     ReadyOutcome::ChildExited => "child-exited",
                     ReadyOutcome::InvalidAck => "invalid-ack",
                     ReadyOutcome::Ready | ReadyOutcome::Uncertain => unreachable!(),

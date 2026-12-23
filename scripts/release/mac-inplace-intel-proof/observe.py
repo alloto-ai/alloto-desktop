@@ -33,16 +33,19 @@ Cases:
   installed new executable is live and owns one window at the same path, the
   original old process is gone, and the state holds stable.
 * ``no-ready``: the candidate new process must be externally observed launched
-  with unambiguous zero-window probes, stay alive through the helper's 30 s
-  readiness timeout, and exit; the durable record must record the terminal
-  ``rolled-back`` phase with failure ``window-timeout`` (never ``child-exited``);
-  the old bundle must be restored on disk within a separate monotonic 30 s
-  restore bound after candidate exit; a distinct relaunched old process bound
-  to the restored hashed file must be live and windowed within a separate
-  monotonic 5 s relaunch bound; the ``ALLOTO_INPLACE_ROLLED_BACK`` marker and
-  the complete phase evidence must be present and the state must hold stable.
-  The exact durable helper identity must be gone naturally after the terminal
-  state in both positive cases, before the observer signals any process.
+  with unambiguous zero-window probes and exit; the durable record must record
+  the terminal ``rolled-back`` phase with failure ``window-timeout`` (never
+  ``child-exited``) and the helper's test-feature ``ALLOTO_INPLACE_READY_TIMEOUT``
+  mark for the exact transaction/child must report at least 30000 elapsed
+  milliseconds measured from the same monotonic ``Instant`` that formed its
+  30 s deadline; the old bundle must be restored on disk within a separate
+  monotonic 30 s restore bound after candidate exit; a distinct relaunched old
+  process bound to the restored hashed file must be live and windowed within a
+  separate monotonic 5 s relaunch bound; the ``ALLOTO_INPLACE_ROLLED_BACK``
+  marker and the complete phase evidence must be present and the state must
+  hold stable. The exact durable helper identity must be gone naturally after
+  the terminal state in both positive cases, before the observer signals any
+  process.
 * ``tampered``: the exact signed catalog is served but the artifact body is
   altered by one byte; both the catalog and the altered artifact must be
   delivered as complete GET bodies (not HEAD or a disconnect), the product log
@@ -91,6 +94,7 @@ from contract import (  # noqa: E402
     MARKER_INPLACE_ERROR,
     MARKER_INTEGRITY_REJECTED,
     MARKER_NO_READY,
+    MARKER_READY_TIMEOUT,
     MARKER_RECOVERY_REQUIRED,
     MARKER_REFUSED,
     MARKER_RESTART_ARMED,
@@ -127,7 +131,11 @@ READY_TIMEOUT = 150.0
 NO_READY_TIMEOUT = 180.0
 NO_READY_RESTORE_BUDGET = 30.0
 NO_READY_RELAUNCH_SLACK = 5.0
-NO_READY_TIMEOUT_TOLERANCE = 1.0
+READY_TIMEOUT_MIN_ELAPSED_MS = HELPER_READY_TIMEOUT_SECONDS * 1000
+READY_TIMEOUT_MAX_ELAPSED_MS = 2**64 - 1
+READY_TIMEOUT_MARKER_RE = re.compile(
+    r"txn=([0-9]+-[0-9]+) child_pid=([1-9][0-9]*) elapsed_ms=([0-9]{1,20})"
+)
 TAMPER_ARTIFACT_DEADLINE = 30.0
 TAMPER_REJECTION_DEADLINE = 30.0
 STABLE_HOLD = 1.0
@@ -900,6 +908,7 @@ def parse_markers(lines: list[str]) -> dict:
         "rolled_back": 0,
         "recovery_required": [],
         "inplace_error": [],
+        "ready_timeouts": [],
     }
     for line in lines:
         if line.startswith(MARKER_CHECK + " available version="):
@@ -930,7 +939,40 @@ def parse_markers(lines: list[str]) -> dict:
             parsed["recovery_required"].append(line[len(MARKER_RECOVERY_REQUIRED + " "):])
         elif line.startswith(MARKER_INPLACE_ERROR + " "):
             parsed["inplace_error"].append(line[len(MARKER_INPLACE_ERROR + " "):])
+        elif line == MARKER_READY_TIMEOUT or line.startswith(MARKER_READY_TIMEOUT + " "):
+            parsed["ready_timeouts"].append(
+                line.removeprefix(MARKER_READY_TIMEOUT).removeprefix(" ")
+            )
     return parsed
+
+
+def ready_timeout_evidence(
+    markers: dict, record: dict | None, candidate: dict | None
+) -> dict | None:
+    """Bind the helper's test-feature monotonic deadline mark to this transaction/child.
+
+    The helper emits it at ``ReadyOutcome::Timeout`` with elapsed milliseconds
+    measured from the same ``Instant`` that formed its 30 s deadline. It is not
+    a sampled liveness estimate.
+    """
+    entries = markers.get("ready_timeouts", [])
+    if len(entries) != 1 or record is None or candidate is None:
+        return None
+    match = READY_TIMEOUT_MARKER_RE.fullmatch(entries[0])
+    if match is None:
+        return None
+    txn, child_text, elapsed_text = match.groups()
+    elapsed_ms = int(elapsed_text)
+    child_pid = int(child_text)
+    if (
+        elapsed_ms < READY_TIMEOUT_MIN_ELAPSED_MS
+        or elapsed_ms > READY_TIMEOUT_MAX_ELAPSED_MS
+        or txn != record["txn"]
+        or child_pid != record["child_pid"]
+        or child_pid != candidate["identity"]["pid"]
+    ):
+        return None
+    return {"txn": txn, "child_pid": child_pid, "elapsed_ms": elapsed_ms}
 
 
 def failure_markers(parsed: dict) -> list[str]:
@@ -973,6 +1015,7 @@ def grouped_failure_marks(parsed: dict) -> str:
         ("window_ready", MARKER_WINDOW_READY),
         ("committed", MARKER_COMMITTED),
         ("rolled_back", MARKER_ROLLED_BACK),
+        ("ready_timeouts", MARKER_READY_TIMEOUT),
     ) if parsed[key])
     return ", ".join(sorted(marks))
 
@@ -992,6 +1035,7 @@ def tamper_handoff(
         or parsed["rolled_back"]
         or parsed["window_ready"]
         or parsed["no_ready"]
+        or parsed["ready_timeouts"]
         or failure_markers(parsed)
     )
 
@@ -1383,6 +1427,7 @@ def baseline(args: argparse.Namespace) -> int:
                     markers["window_ready"],
                     markers["committed"],
                     markers["rolled_back"],
+                    markers["ready_timeouts"],
                 )
             ):
                 raise ObserveError("the inert baseline emitted fixture case markers; it is not inert")
@@ -1799,9 +1844,15 @@ def run_case(args: argparse.Namespace) -> int:
                     if fatal_markers:
                         failure_reason = f"product failure markers appeared during the ready case: {fatal_markers}"
                         break
-                    if markers["refused"] or markers["integrity_rejected_stages"] or markers["no_ready"] or markers["rolled_back"]:
+                    if (
+                        markers["refused"]
+                        or markers["integrity_rejected_stages"]
+                        or markers["no_ready"]
+                        or markers["rolled_back"]
+                        or markers["ready_timeouts"]
+                    ):
                         failure_reason = (
-                            "refusal, integrity, no-ready, or rollback markers appeared during the ready case: "
+                            "refusal, integrity, no-ready, rollback, or timeout markers appeared during the ready case: "
                             f"{grouped_failure_marks(markers)}"
                         )
                         break
@@ -1833,6 +1884,7 @@ def run_case(args: argparse.Namespace) -> int:
                         and new_version in markers["restart_armed_versions"]
                         and markers["window_ready"] >= 1
                         and markers["committed"] >= 1
+                        and not markers["ready_timeouts"]
                     )
                     state_ok = False
                     state_child_key = None
@@ -1980,13 +2032,11 @@ def run_case(args: argparse.Namespace) -> int:
                         if candidate is None or candidate_exit_elapsed is None:
                             failure_reason = "the candidate process was never externally observed launched and exiting"
                             break
-                        assert candidate_last_alive is not None
-                        candidate_span = candidate_last_alive - candidate["first_alive_elapsed"]
-                        verdict["timings"]["candidate_alive_lower_bound"] = round(candidate_span, 3)
-                        if candidate_span < HELPER_READY_TIMEOUT_SECONDS - NO_READY_TIMEOUT_TOLERANCE:
+                        if ready_timeout_evidence(markers, record, candidate) is None:
                             failure_reason = (
-                                f"only {candidate_span:.1f} s of candidate liveness was confirmed; this does not prove the "
-                                f"{HELPER_READY_TIMEOUT_SECONDS} s helper timeout"
+                                "the durable window-timeout lacks exactly one test-feature helper "
+                                "monotonic deadline marker for this exact transaction and child with "
+                                f"at least {READY_TIMEOUT_MIN_ELAPSED_MS} ms elapsed"
                             )
                             break
                     markers_ok = (
@@ -2250,6 +2300,7 @@ def run_case(args: argparse.Namespace) -> int:
             and not final_markers["integrity_rejected_stages"]
             and not final_markers["no_ready"]
             and not final_markers["rolled_back"]
+            and not final_markers["ready_timeouts"]
             and not failure_markers(final_markers)
         )
         state_ok = False
@@ -2313,18 +2364,13 @@ def run_case(args: argparse.Namespace) -> int:
         final_original_alive = any(
             record["alive"] and record_key(record) == original_key for record in final_records
         )
-        candidate_span = (
-            None
-            if candidate is None or candidate_last_alive is None
-            else candidate_last_alive - candidate["first_alive_elapsed"]
-        )
+        timeout_record = final_state_records[0] if len(final_state_records) == 1 else None
+        timeout_marker = ready_timeout_evidence(final_markers, timeout_record, candidate)
         timeout_proven = bool(
-            final_state_records
-            and len(final_state_records) == 1
-            and final_state_records[0]["phase"] == "rolled-back"
-            and final_state_records[0]["failure"] == "window-timeout"
-            and candidate_span is not None
-            and candidate_span >= HELPER_READY_TIMEOUT_SECONDS - NO_READY_TIMEOUT_TOLERANCE
+            timeout_record is not None
+            and timeout_record["phase"] == "rolled-back"
+            and timeout_record["failure"] == "window-timeout"
+            and timeout_marker is not None
         )
         markers_ok = (
             new_version in final_markers["check_available_versions"]
@@ -2354,6 +2400,7 @@ def run_case(args: argparse.Namespace) -> int:
                 "candidate_launch_confirmed": candidate is not None,
                 "candidate_exit_confirmed": candidate_exit_elapsed is not None,
                 "candidate_zero_window_observed": candidate is not None and not new_ready_seen,
+                "helper_timeout_elapsed_marker": timeout_marker is not None,
                 "helper_timeout_window_timeout": timeout_proven,
                 "phase_spawned_observed": spawned_seen,
                 "old_bundle_restored": restored_bundle_elapsed is not None,

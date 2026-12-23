@@ -88,6 +88,7 @@ MARKER_COMMITTED = "ALLOTO_INPLACE_COMMITTED"
 MARKER_ROLLED_BACK = "ALLOTO_INPLACE_ROLLED_BACK"
 MARKER_RECOVERY_REQUIRED = "ALLOTO_INPLACE_RECOVERY_REQUIRED"
 MARKER_INPLACE_ERROR = "ALLOTO_INPLACE_ERROR"
+MARKER_READY_TIMEOUT = "ALLOTO_INPLACE_READY_TIMEOUT"
 
 # Check compiled evidence in its owning binary. The helper cannot prove the
 # app's feature-only confinement; the app does not emit helper results.
@@ -113,6 +114,7 @@ HELPER_COMPILED_MARKERS = (
     MARKER_ROLLED_BACK,
     MARKER_RECOVERY_REQUIRED,
     MARKER_INPLACE_ERROR,
+    MARKER_READY_TIMEOUT,
 )
 
 
@@ -246,6 +248,7 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
         MARKER_ROLLED_BACK,
         MARKER_RECOVERY_REQUIRED,
         MARKER_INPLACE_ERROR,
+        MARKER_READY_TIMEOUT,
         "struct TrialRecord",
     ):
         need("updater/inplace.rs", updater_inplace, token)

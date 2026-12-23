@@ -82,12 +82,12 @@ The recognized source contract is:
 The old and new **app** binaries must carry the feature-only `ALLOTO_UPDATE_TEST_*`
 marks (including the typed artifact-integrity event) and window-readiness marks.
 The corresponding **helper** binaries are checked separately for the
-`ALLOTO_INPLACE_{COMMITTED,ROLLED_BACK,RECOVERY_REQUIRED,ERROR}` marks, not for
-app-only marks. The record schema is not a compiled-byte guard: the helper only
-compares it against `TXN_SCHEMA`, so the literal need not remain one contiguous
-string in the helper binary; it is bound from source and from the real
-`state.json` record instead. The checks are repeated on the installed pair
-before launch.
+`ALLOTO_INPLACE_{COMMITTED,ROLLED_BACK,RECOVERY_REQUIRED,ERROR,READY_TIMEOUT}`
+marks, not for app-only marks. The record schema is not a compiled-byte guard:
+the helper only compares it against `TXN_SCHEMA`, so the literal need not
+remain one contiguous string in the helper binary; it is bound from source and
+from the real `state.json` record instead. The checks are repeated on the
+installed pair before launch.
 
 ### Explicitly inert confined baseline mode
 
@@ -251,6 +251,7 @@ and the other intermediate phases live only in `state.json`):
 | `ALLOTO_INPLACE_COMMITTED` | helper committed the swap and child ready |
 | `ALLOTO_UPDATE_TEST_NO_READY` | no-ready child started and paints no window |
 | `ALLOTO_INPLACE_ROLLED_BACK` | helper restored old and relaunched it |
+| `ALLOTO_INPLACE_READY_TIMEOUT txn=<txn> child_pid=<pid> elapsed_ms=<ms>` | test-feature-only helper mark at `ReadyOutcome::Timeout`: bounded monotonic elapsed milliseconds from the same `Instant` that formed the 30 s readiness deadline, tied to the exact transaction/child |
 | `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download` | product rejected the altered artifact |
 | `ALLOTO_UPDATE_TEST_REFUSED stage=download reason=Conflict` | matching tampered refusal |
 | `ALLOTO_INPLACE_RECOVERY_REQUIRED reason=...` / `ALLOTO_INPLACE_ERROR reason=...` / `ALLOTO_UPDATE_WINDOW_READY_FAILED` | failure markers; fail closed in every case |
@@ -281,16 +282,20 @@ Complete success requires all of:
 
 * the candidate's running path and mapped executable vnode/digest match the
   currently installed new executable. Successful zero-window probes are
-  distinct from multiple windows or failed probes. Durable `window-timeout`
-  and a lower bound of at least 29 s between confirmed live observations
-  corroborate the 30 s timeout; the first dead observation is not counted as
-  time alive,
+  distinct from multiple windows or failed probes. The candidate must be
+  externally observed live with no window and then exactly exited; the first
+  dead observation is not counted as time alive,
 * the durable record is the single transaction, terminal phase `rolled-back`,
   `failure == "window-timeout"` (strict; `child-exited` fails closed with a
   reason because a candidate exiting after ~2 s does not prove the 30 s helper
   timeout), `old_pid/start` equal to the original old process, and
   `child_pid/start` equal to the externally observed candidate; observed phase
-  history includes `spawned`,
+  history includes `spawned`. Exactly one test-feature helper
+  `ALLOTO_INPLACE_READY_TIMEOUT txn=<txn> child_pid=<pid> elapsed_ms=<ms>` mark
+  must bind that same transaction and candidate PID with `elapsed_ms >= 30000`;
+  the helper emits it at `ReadyOutcome::Timeout` from the same monotonic
+  `Instant` that set `READY_TIMEOUT` (bounded to `u64` milliseconds). Sampled
+  observer liveness is not accepted as timeout proof,
 * markers: check available, staged, restart armed (naming the new version),
   `ALLOTO_UPDATE_TEST_NO_READY`, and `ALLOTO_INPLACE_ROLLED_BACK`; no
   window-ready/committed/refused/integrity/recovery/error marker,
