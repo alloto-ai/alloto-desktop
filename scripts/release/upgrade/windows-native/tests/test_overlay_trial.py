@@ -477,22 +477,16 @@ class WindowsOverlayBackendTests(unittest.TestCase):
 
 
 class HelperOutputTests(unittest.TestCase):
-    def test_accepts_secret_free_status_tokens_and_json(self) -> None:
+    def test_accepts_only_exact_helper_stdout_per_command(self) -> None:
         cases = (
-            ("preflight", "MISSING", "missing"),
-            ("preflight", "PREFLIGHT_MISSING", "missing"),
-            ("preflight", '{"command":"preflight","outcome":"missing"}', "missing"),
-            ("seed", "SEEDED_A", "seeded"),
-            ("read-old", "READ_OLD_MATCH", "match"),
-            ("seed", "SEEDED", "seeded"),
-            ("seed", "STORED", "seeded"),
-            ("read-old", "MATCH", "match"),
-            ("read-old", '{"status":"FOUND","ok":true}', "match"),
-            ("replace", "REPLACED", "replaced"),
-            ("remove", "REMOVED", "removed"),
-            ("remove", "MISSING", "removed"),
-            ("cleanup", "CLEAN", "clean"),
-            ("cleanup", '{"ok":true}', "clean"),
+            ("preflight", "preflight=missing\n", "missing"),
+            ("preflight", "preflight=missing\r\n", "missing"),
+            ("seed", "seed=stored-and-verified\n", "seeded"),
+            ("read-old", "read-old=match\n", "match"),
+            ("replace", "replace=stored-b-and-verified\n", "replaced"),
+            ("remove", "remove=removed-and-missing\n", "removed"),
+            ("cleanup", "cleanup=already-missing\n", "clean"),
+            ("cleanup", "cleanup=removed-and-missing\n", "clean"),
         )
         for command, output, expected in cases:
             with self.subTest(command=command, output=output):
@@ -503,11 +497,25 @@ class HelperOutputTests(unittest.TestCase):
             ("preflight", "PRESENT"),
             ("preflight", "OK"),
             ("preflight", ""),
+            ("preflight", "preflight=present\n"),
+            ("preflight", "preflight=missing\nextra\n"),
+            ("preflight", '{"command":"preflight","outcome":"missing"}'),
+            ("preflight", "PREFLIGHT_MISSING"),
             ("seed", "MISSING"),
+            ("seed", "SEEDED_A"),
+            ("seed", "STORED"),
+            ("seed", "seed=verify-mismatch\n"),
             ("read-old", "MISMATCH"),
+            ("read-old", "READ_OLD_MATCH"),
             ("replace", "UNKNOWN"),
+            ("replace", "ok"),
+            ("replace", "replace=verify-b-mismatch\n"),
             ("remove", "PRESENT"),
+            ("remove", "MISSING"),
+            ("remove", "remove=expected-b-missing\n"),
             ("cleanup", "ERROR"),
+            ("cleanup", "cleanup=unknown-entry\n"),
+            ("cleanup", '{"ok":true}'),
             ("unknown", "MISSING"),
         ):
             with self.subTest(command=command, output=output):

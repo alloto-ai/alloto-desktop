@@ -236,8 +236,9 @@ preferences provider、仅合成文件存活”的声明都保持不变。workfl
    `cargo build --locked -p alloto-credentials --example windows_overlay_credential_probe --target <native target>`
    （x64 `x86_64-pc-windows-msvc` / ARM64 `aarch64-pc-windows-msvc`），产物必须是
    `target/<triple>/debug/examples/windows_overlay_credential_probe.exe` 且 PE 架构匹配。helper
-   自己 guard 精确 workflow/repo/branch/native runner，且不打印任何 A/B 明文；本仓库不实现该
-   Rust helper。runner 只接受无明文的规范状态输出，并记录固定目标
+   （`crates/alloto-credentials/examples/windows_overlay_credential_probe.rs`）自己 guard 精确
+   workflow/repo/branch/native runner，且不打印任何 A/B 明文。runner 只接受该 helper 每个命令
+   精确的规范 stdout 状态行（exit 0），任何未知、矛盾或近似输出都拒绝，并记录固定目标
    `ai.alloto.desktop/api-key` 的命令顺序：
    `preflight`（在任何 mutation 前证明 exact item missing）→ `seed`（合成 A）→ 旧版普通启动后
    `read-old`（overlay 前）→ 同路径新版覆盖后 `read-old`（overlay 后）→ 新版普通启动后

@@ -58,7 +58,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import secrets
 import shutil
 import subprocess
@@ -85,67 +84,37 @@ class TrialRefused(RuntimeError):
     """A precondition failed; nothing may be changed on this host."""
 
 
-_HELPER_EXPECTED_OUTCOME = {
-    "preflight": "missing",
-    "seed": "seeded",
-    "read-old": "match",
-    "replace": "replaced",
-    "remove": "removed",
-    "cleanup": "clean",
+# Exact stdout lines emitted by the runner-only Rust example
+# crates/alloto-credentials/examples/windows_overlay_credential_probe.rs on
+# exit 0. The helper writes failures to stderr with a nonzero exit, so any
+# other stdout (another command's status, aliases, JSON, extra lines, or
+# unknown text) is refused rather than guessed.
+_HELPER_STDOUT_OUTCOMES = {
+    "preflight": {"preflight=missing": "missing"},
+    "seed": {"seed=stored-and-verified": "seeded"},
+    "read-old": {"read-old=match": "match"},
+    "replace": {"replace=stored-b-and-verified": "replaced"},
+    "remove": {"remove=removed-and-missing": "removed"},
+    "cleanup": {
+        "cleanup=already-missing": "clean",
+        "cleanup=removed-and-missing": "clean",
+    },
 }
-_HELPER_OUTCOME_ALIASES = {
-    "missing": {"missing", "absent", "not_found", "notfound", "none", "not_present"},
-    "seeded": {"seeded", "stored", "created", "written", "present", "match", "matched", "found", "ok", "verified"},
-    "match": {"match", "matched", "found", "present", "read_ok", "old_match", "same", "equal", "ok", "verified"},
-    "replaced": {"replaced", "updated", "rotated", "match", "matched", "ok", "verified"},
-    "removed": {"removed", "deleted", "missing", "absent", "not_found", "notfound", "ok", "verified"},
-    "clean": {"clean", "cleaned", "absent", "missing", "removed", "not_found", "notfound", "ok", "verified"},
-}
-
-
-def _normalize_outcome(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", str(value).strip().lower()).strip("_")
 
 
 def canonical_helper_outcome(command: str, output: str) -> str | None:
-    """Map the helper's secret-free status output to one canonical outcome.
+    """Map the helper's exact secret-free stdout line to one canonical outcome.
 
-    The runner-only helper prints a status token or a small JSON object; it
-    never prints A/B plaintext. Unknown or contradictory output is refused
-    rather than guessed.
+    The runner-only helper never prints A/B plaintext. Unknown, contradictory,
+    or merely similar output is refused rather than guessed.
     """
-    expected = _HELPER_EXPECTED_OUTCOME.get(command)
+    expected = _HELPER_STDOUT_OUTCOMES.get(command)
     if expected is None or not isinstance(output, str):
         return None
-    allowed = _HELPER_OUTCOME_ALIASES[expected]
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    candidates = [output.strip(), *(lines[-1:])]
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(parsed, dict):
-            continue
-        if "command" in parsed and _normalize_outcome(parsed.get("command")) != _normalize_outcome(command):
-            continue
-        for key in ("outcome", "status", "state", "result"):
-            if key in parsed and _normalize_outcome(parsed.get(key)) in allowed:
-                return expected
-        if parsed.get("ok") is True and command != "preflight":
-            return expected
-        if any(parsed.get(alias) is True for alias in allowed):
-            return expected
-    tokens: set[str] = set()
-    for token in re.findall(r"[A-Za-z0-9_]+", output):
-        normalized = _normalize_outcome(token)
-        tokens.add(normalized)
-        tokens.update(part for part in normalized.split("_") if part)
-    if tokens & allowed:
-        return expected
-    if command != "preflight" and "ok" in tokens:
-        return expected
-    return None
+    lines = output.splitlines()
+    if len(lines) != 1:
+        return None
+    return expected.get(lines[0])
 
 
 def helper_provenance(
