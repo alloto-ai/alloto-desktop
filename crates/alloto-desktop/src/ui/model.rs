@@ -1182,6 +1182,7 @@ impl UiSession {
 
     fn advance_or_save_verified_key(&mut self) -> ContinueStep {
         if self.key_entry_has_draft() {
+            self.refresh_continue_key_preference();
             match self.automatic_key_policy() {
                 AutomaticKeyPolicy::Allowed => match self.begin_continue_save() {
                     ContinueSaveStart::Started(job) => {
@@ -1206,6 +1207,29 @@ impl UiSession {
         }
         self.advance_after_verified_key();
         ContinueStep::Advanced
+    }
+
+    /// Re-read the durable remember-key choice immediately before Continue's
+    /// automatic save decision. Another instance may have written an explicit
+    /// off after this session's startup read; an unreadable or unbound record
+    /// fails closed for the automatic write. The existing post-check race is
+    /// accepted; no new lock or policy is introduced.
+    fn refresh_continue_key_preference(&mut self) {
+        if self.key_entry_availability() != Some(CredentialAvailability::Persistent) {
+            return;
+        }
+        let Some(api) = self.preferences.as_ref().map(std::sync::Arc::clone) else {
+            return;
+        };
+        match api.load_full() {
+            Ok(saved) => {
+                self.apply_loaded_preferences(saved);
+                self.preferences_loaded = true;
+            }
+            Err(_) => {
+                self.preferences_loaded = false;
+            }
+        }
     }
 
     /// Start the existing Save Key path for a verified draft during Continue.
@@ -1418,18 +1442,17 @@ impl UiSession {
         });
         if let Some(pending) = continue_save {
             let saved = matches!(self.key_entry_status(), Some(KeyEntryStatus::Saved));
-            if saved {
-                self.adopt_continue_save_evidence(pending.validated_revision);
-            } else {
-                self.withdraw_validation_evidence();
-                self.state.key_state = KeyState::Missing;
-            }
+            self.adopt_continue_save_evidence(pending.validated_revision, saved);
             if pending.advance && self.state.screen == Screen::Key {
                 if saved {
                     self.advance_after_verified_key();
                 } else {
                     self.advance_after_continue_save_failure();
                 }
+            } else if !saved && self.state.screen == Screen::Clients {
+                // The user chose Clients manually while the save was pending;
+                // keep that screen and still surface the matching failure.
+                self.key_continue_unsaved = true;
             }
             return true;
         }
@@ -1447,33 +1470,41 @@ impl UiSession {
     }
 
     /// Carry the accepted Test evidence of the exact validated draft over to
-    /// the saved active key, so Continue enters Clients with a usable Key.
-    /// Any mismatch fails closed and drops the evidence.
-    fn adopt_continue_save_evidence(&mut self, validated_revision: u64) {
-        let entry_ready = self
-            .key_entry
-            .as_ref()
-            .is_some_and(|entry| entry.has_active() && !entry.has_draft());
+    /// the saved active key (or the retained draft after a failed save), so
+    /// Clients can still configure with that exact Key now. Any replacement,
+    /// edit, or mismatch fails closed and drops the evidence.
+    fn adopt_continue_save_evidence(&mut self, validated_revision: u64, saved: bool) {
+        let entry_ready = self.key_entry.as_ref().is_some_and(|entry| {
+            if saved {
+                entry.has_active() && !entry.has_draft()
+            } else {
+                entry.has_draft()
+            }
+        });
         let evidence_ready = self.state.key_state == KeyState::Valid
             && self
                 .manual
                 .as_ref()
                 .is_some_and(|evidence| evidence.revision == validated_revision);
-        if !entry_ready || !evidence_ready {
-            self.withdraw_validation_evidence();
-            self.state.key_state = KeyState::Missing;
-            return;
-        }
         let Some(current) = self.key_entry_revision() else {
             self.withdraw_validation_evidence();
             self.state.key_state = KeyState::Missing;
             return;
         };
+        if !entry_ready || !evidence_ready {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
+            return;
+        }
         if let Some(evidence) = self.manual.as_mut() {
             evidence.revision = current;
         }
         if let Some(entry) = self.key_entry.as_mut() {
-            entry.mark_current_validated();
+            if saved {
+                entry.mark_current_validated();
+            } else {
+                entry.mark_current_draft_validated();
+            }
         }
     }
 

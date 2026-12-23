@@ -2500,14 +2500,17 @@ async fn ordinary_key_continue_save_failure_enters_clients_with_visible_warning(
                 Screen::Clients,
                 "a save failure still enters Clients"
             );
-            assert_eq!(app.session().state.key_state, KeyState::Missing);
+            assert_eq!(app.session().state.key_state, KeyState::Valid);
             assert!(matches!(
                 app.session().key_entry_status(),
                 Some(KeyEntryStatus::Unsaved(CredentialError::AccessDenied))
             ));
             assert!(app.session().key_entry_has_draft());
             assert!(!app.session().key_entry_has_active());
-            assert!(!app.session().key_entry_current_verified());
+            assert!(
+                app.session().key_entry_current_verified(),
+                "the exact verified draft stays current after the failed save"
+            );
             assert_eq!(api.calls(), ["read_noninteractive", "store"]);
             assert!(!api.stored_is_some());
             let warning = app
@@ -2532,7 +2535,31 @@ async fn ordinary_key_continue_save_failure_enters_clients_with_visible_warning(
         &window,
         "key-continue-unsaved-warning"
     ));
-    assert!(configured.borrow().is_empty());
+
+    // The visible Configure action still succeeds now with the exact verified
+    // draft even though the Key was not saved for next time.
+    let target = Target::native(ui::ClientId::from_static("claude-code"));
+    settle(cx, &window);
+    assert!(has_debug_bounds(cx, &window, "btn-configure"));
+    click(cx, &window, "btn-configure");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Results);
+            let report = app.session().state.results.as_ref().expect("results");
+            assert_eq!(
+                report.outcome_for(&target).map(|outcome| outcome.status),
+                Some(OutcomeStatus::Configured)
+            );
+            assert!(
+                !app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
+            );
+        })
+        .expect("window read");
+    assert_eq!(*configured.borrow(), vec![target]);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let requests = handle.join().expect("loopback server");
     assert_eq!(requests.len(), 1);
@@ -2592,7 +2619,17 @@ async fn ordinary_key_continue_explicit_off_skips_auto_save_and_keeps_explicit_s
         &window,
         "key-continue-unsaved-warning"
     ));
-    assert_eq!(preferences.calls(), preference_calls);
+    let after_continue = preferences.calls();
+    assert_eq!(
+        &after_continue[..preference_calls.len()],
+        &preference_calls[..]
+    );
+    assert!(
+        after_continue[preference_calls.len()..]
+            .iter()
+            .all(|call| *call == "load"),
+        "Continue only re-reads the durable preference: {after_continue:?}"
+    );
 
     // Explicit Save remains available by the existing rules.
     click(cx, &window, "nav-key");
@@ -2611,7 +2648,7 @@ async fn ordinary_key_continue_explicit_off_skips_auto_save_and_keeps_explicit_s
             assert!(api.stored_matches(HARNESS_LOOPBACK_KEY));
         })
         .expect("window read");
-    assert_eq!(preferences.calls(), preference_calls);
+    assert_eq!(preferences.calls(), after_continue);
     assert_eq!(preferences.current_remember_key(), Some(false));
     assert!(configured.borrow().is_empty());
     assert_eq!(count.load(Ordering::SeqCst), 1);

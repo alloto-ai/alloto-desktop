@@ -538,6 +538,15 @@ impl KeyEntry {
         }
     }
 
+    /// Adopt the exact retained draft as validated after a failed Continue
+    /// save of that same verified draft. Editing still clears this evidence;
+    /// an explicit Save failure still drops it.
+    pub(crate) fn mark_current_draft_validated(&mut self) {
+        if self.has_draft() && !self.is_writing() && !self.validation_in_flight {
+            self.validated_revision = Some(self.generation);
+        }
+    }
+
     /// The only rendering of a non-empty draft or active secret.
     pub fn mask(&self) -> Option<&'static str> {
         (self.has_draft() || self.has_active()).then_some(KEY_MASK)
