@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Build the Windows two-version overlay pair in separate scratch (item 6).
 
-The pinned old commit and the checked-out new commit are snapshotted into two
-separate directories below the runner temp root. Version strings are injected
-only into the disposable snapshot copies (old 0.1.0, new 0.1.1, matching the V
-matrix pair) in the workspace manifest/lock and both ``Packager.toml`` files,
-because the unchanged guarded Windows packager validates both configs against
-the workspace version. Each side is then packaged with the unchanged guarded
+Historical mode snapshots the pinned old commit and the checked-out new commit
+into two separate directories below the runner temp root. Branch experiment
+mode (``--mode preferences-key-overlay``) snapshots the same pinned reviewed
+main source commit twice instead. Version strings are injected only into the
+disposable snapshot copies (old 0.1.0, new 0.1.1) in the workspace manifest,
+workspace-inherited lock entries/dependency refs and both ``Packager.toml``
+files; the independent excluded ``alloto-updater`` workspace is never stamped.
+Each side is then packaged with the unchanged guarded
 ``scripts/release/package-windows.ps1`` and rebuilt with the selected image or
 pinned Chocolatey ``makensis`` through ``external_nsis.py``.
 
@@ -37,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -181,49 +184,160 @@ def _replace_top_level_version(text: str, version: str) -> tuple[str, bool]:
     return text, False
 
 
-def _patch_lock_packages(text: str, old_version: str, new_version: str) -> tuple[str, int]:
-    import re
+def workspace_inherited_packages(source: Path) -> list[str]:
+    """Return workspace members that inherit ``version.workspace = true``.
 
+    ``alloto-updater`` is deliberately an independent workspace (root
+    ``exclude``) with its own explicit version and lockfile; it must never be
+    stamped with the desktop workspace's version. Reading the member manifests
+    makes that distinction structural instead of guessing by name or version.
+    """
+    cargo_toml = source / "Cargo.toml"
+    manifest = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    workspace = manifest.get("workspace")
+    if not isinstance(workspace, dict):
+        raise BuildRefused(f"Cargo.toml has no [workspace] table: {cargo_toml}")
+    members = workspace.get("members")
+    excluded = workspace.get("exclude", [])
+    if not isinstance(members, list) or not isinstance(excluded, list):
+        raise BuildRefused(f"Cargo.toml workspace members/exclude are not lists: {cargo_toml}")
+    excluded_set = {str(item).replace("\\", "/").rstrip("/") for item in excluded}
+    names: list[str] = []
+    for raw_member in members:
+        if not isinstance(raw_member, str) or not raw_member:
+            raise BuildRefused(f"Cargo.toml has an invalid workspace member: {raw_member!r}")
+        member = raw_member.replace("\\", "/").rstrip("/")
+        if any(token in member for token in "*?["):
+            raise BuildRefused(
+                f"workspace member glob {member!r} is not supported by the trial stamping helper"
+            )
+        if member in excluded_set:
+            continue
+        member_manifest_path = source / member / "Cargo.toml"
+        try:
+            member_manifest = tomllib.loads(member_manifest_path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise BuildRefused(f"cannot read workspace member manifest {member_manifest_path}: {exc}") from exc
+        package = member_manifest.get("package")
+        if not isinstance(package, dict):
+            continue
+        version = package.get("version")
+        if not (isinstance(version, dict) and version.get("workspace") is True):
+            continue
+        name = package.get("name")
+        if not isinstance(name, str) or not name:
+            raise BuildRefused(f"workspace member {member} has no package name")
+        if name in names:
+            raise BuildRefused(f"duplicate workspace-inherited package name {name!r}")
+        names.append(name)
+    if not names:
+        raise BuildRefused(f"Cargo.toml has no workspace-inherited member packages: {cargo_toml}")
+    return names
+
+
+def _patch_lock_packages(
+    text: str,
+    old_version: str,
+    new_version: str,
+    inherited_names: set[str],
+) -> tuple[str, int, int, list[dict[str, str]]]:
+    """Stamp only workspace-inherited lock entries and their dependency refs.
+
+    Returns (patched text, package version lines changed, dependency refs
+    changed, untouched independent local packages). Source-backed packages and
+    excluded/independent local packages (notably ``alloto-updater``) are never
+    rewritten, including references to them.
+    """
     blocks = re.split(r"(?m)(?=^\[\[package\]\]\s*$)", text)
-    changed = 0
+    changed_packages = 0
+    changed_refs = 0
+    independent: list[dict[str, str]] = []
     result: list[str] = []
     for block in blocks:
-        if not block.startswith("[[package]]") or re.search(r"(?m)^source\s*=", block):
+        if not block.startswith("[[package]]"):
             result.append(block)
             continue
+        name_match = re.search(r'(?m)^name\s*=\s*"([^"]+)"\s*$', block)
         version_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', block)
-        if version_match is None or version_match.group(1) != old_version:
-            result.append(block)
-            continue
-        block, count = re.subn(
-            r'(?m)^(version\s*=\s*)"[^"]+"\s*$', rf'\g<1>"{new_version}"', block, count=1
-        )
-        changed += count
+        name = name_match.group(1) if name_match else None
+        version = version_match.group(1) if version_match else None
+        sourced = re.search(r"(?m)^source\s*=", block) is not None
+        if name and version and not sourced and name not in inherited_names:
+            independent.append({"name": name, "version": version})
+        if not sourced and name in inherited_names and version == old_version:
+            block, count = re.subn(
+                r'(?m)^(version[ \t]*=[ \t]*)"[^"]+"[ \t]*$',
+                rf'\g<1>"{new_version}"',
+                block,
+                count=1,
+            )
+            changed_packages += count
+        # Dependency references are qualified only when more than one version
+        # exists, but patch them in every package block so a reference to an
+        # inherited workspace package always follows the stamped version. A
+        # reference to the independent alloto-updater is never in this set.
+        for dep_name in sorted(inherited_names):
+            pattern = (
+                rf'(?m)^([ \t]*)"{re.escape(dep_name)} {re.escape(old_version)}"'
+                rf'(,?[ \t]*)$'
+            )
+            block, refs = re.subn(pattern, rf'\g<1>"{dep_name} {new_version}"\g<2>', block)
+            changed_refs += refs
         result.append(block)
-    return "".join(result), changed
+    return "".join(result), changed_packages, changed_refs, sorted(independent, key=lambda item: item["name"])
 
 
 def inject_version(source: Path, version: str) -> dict[str, Any]:
-    import re
-
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version):
         raise BuildRefused(f"injected version is not semver: {version!r}")
     cargo_toml = source / "Cargo.toml"
     original = cargo_toml.read_text(encoding="utf-8")
     old_version = tomllib.loads(original)["workspace"]["package"]["version"]
+    inherited_names = workspace_inherited_packages(source)
     patched, replaced = _replace_section_version(original, "workspace.package", version)
     if not replaced:
         raise BuildRefused(f"Cargo.toml has no [workspace.package] version: {cargo_toml}")
     cargo_toml.write_text(patched, encoding="utf-8")
 
     lock_path = source / "Cargo.lock"
-    lock, count = _patch_lock_packages(
-        lock_path.read_text(encoding="utf-8"), old_version, version
+    lock_before = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    local_before = {
+        package["name"]: package["version"]
+        for package in lock_before.get("package", [])
+        if "source" not in package and package.get("name") not in inherited_names
+    }
+    lock, count, refs, independent = _patch_lock_packages(
+        lock_path.read_text(encoding="utf-8"), old_version, version, set(inherited_names)
     )
     if count == 0:
         raise BuildRefused(
-            f"Cargo.lock has no local package at the tracked workspace version {old_version}"
+            f"Cargo.lock has no workspace-inherited package at the tracked workspace "
+            f"version {old_version}"
         )
+    if count != len(inherited_names):
+        raise BuildRefused(
+            f"Cargo.lock matched {count} workspace-inherited package entries, expected "
+            f"{len(inherited_names)} for {sorted(inherited_names)} at {old_version}"
+        )
+    lock_after = tomllib.loads(lock)
+    after_by_name = {
+        package["name"]: package
+        for package in lock_after.get("package", [])
+        if "source" not in package
+    }
+    for name in inherited_names:
+        entry = after_by_name.get(name)
+        if entry is None or entry.get("version") != version:
+            raise BuildRefused(
+                f"Cargo.lock workspace-inherited package {name!r} is not stamped {version!r}"
+            )
+    for name, expected in local_before.items():
+        entry = after_by_name.get(name)
+        if entry is None or entry.get("version") != expected:
+            raise BuildRefused(
+                f"Cargo.lock independent local package {name!r} changed from {expected!r}; "
+                "excluded workspaces such as alloto-updater must keep their own version"
+            )
     lock_path.write_text(lock, encoding="utf-8")
 
     for relative in ("packaging/windows/Packager.toml", "packaging/macos/Packager.toml"):
@@ -240,6 +354,9 @@ def inject_version(source: Path, version: str) -> dict[str, Any]:
         "tracked_base_version": old_version,
         "injected_version": version,
         "lock_packages_patched": count,
+        "lock_dependency_refs_patched": refs,
+        "workspace_inherited_packages": sorted(inherited_names),
+        "independent_lock_packages": independent,
         "patched": [
             "Cargo.toml",
             "Cargo.lock",
@@ -361,6 +478,15 @@ def move_packager_cache_aside(work: Path, label: str) -> Path | None:
     return destination
 
 
+def source_refs_for_mode(mode: str, reviewed_sha: str) -> tuple[str, str]:
+    """Return (old_source_ref, new_source_ref) for the selected overlay mode."""
+    if mode == overlay.MODE_PREFERENCES_KEY:
+        return overlay.PREFERENCES_KEY_SOURCE_REF, overlay.PREFERENCES_KEY_SOURCE_REF
+    if mode == overlay.MODE_HISTORICAL:
+        return overlay.OLD_REF, reviewed_sha
+    raise BuildRefused(f"overlay mode must be one of {overlay.MODES}, got {mode!r}")
+
+
 def build_pair(
     repo: Path,
     target: str,
@@ -370,12 +496,13 @@ def build_pair(
     reviewed_sha: str,
     old_version: str = overlay.OLD_VERSION,
     new_version: str = overlay.NEW_VERSION,
+    mode: str = overlay.MODE_HISTORICAL,
 ) -> dict[str, Any]:
     runner_errors = trial.hosted_runner_errors()
     if runner_errors:
         raise BuildRefused("; ".join(runner_errors))
     binding = overlay.dispatch_binding_errors(
-        reviewed_sha, os.environ, head=overlay.git_head(repo)
+        reviewed_sha, os.environ, head=overlay.git_head(repo), mode=mode
     )
     if binding:
         raise BuildRefused("; ".join(binding))
@@ -383,6 +510,14 @@ def build_pair(
         raise BuildRefused(f"target must be one of {TARGETS}, got {target!r}")
     if old_version == new_version:
         raise BuildRefused("the two versions must differ")
+    if mode == overlay.MODE_PREFERENCES_KEY and (
+        old_version != overlay.OLD_VERSION or new_version != overlay.NEW_VERSION
+    ):
+        raise BuildRefused(
+            f"the branch experiment versions are fixed at {overlay.OLD_VERSION} and "
+            f"{overlay.NEW_VERSION}"
+        )
+    old_ref, new_ref = source_refs_for_mode(mode, reviewed_sha)
     root = Path(os.path.realpath(work))
     if root.exists() and any(root.iterdir()):
         raise BuildRefused(f"work root must be new or empty: {root}")
@@ -392,9 +527,9 @@ def build_pair(
     logs = root / "logs"
     logs.mkdir(mode=0o700, exist_ok=True)
 
-    old = build_side(repo, overlay.OLD_REF, old_version, target, root, logs, "old")
+    old = build_side(repo, old_ref, old_version, target, root, logs, "old")
     moved = move_packager_cache_aside(root, "old")
-    new = build_side(repo, reviewed_sha, new_version, target, root, logs, "new")
+    new = build_side(repo, new_ref, new_version, target, root, logs, "new")
 
     probe = trial.WindowsBackend().packager_probe()
     probe_errors = contract.packager_probe_errors(probe)
@@ -417,8 +552,16 @@ def build_pair(
             "No real client/user config, credential, or production endpoint was read.",
         ],
     }
+    if mode == overlay.MODE_PREFERENCES_KEY:
+        manifest["mode"] = overlay.MODE_PREFERENCES_KEY
+        manifest["source_ref"] = overlay.PREFERENCES_KEY_SOURCE_REF
     errors = overlay.build_errors(
-        manifest, target, old_version, new_version, reviewed_sha=reviewed_sha
+        manifest,
+        target,
+        old_version,
+        new_version,
+        reviewed_sha=reviewed_sha,
+        mode=mode,
     )
     if errors:
         raise BuildRefused("; ".join(errors))
@@ -439,6 +582,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--work", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--reviewed-sha", required=True)
+    parser.add_argument(
+        "--mode",
+        choices=overlay.MODES,
+        default=overlay.MODE_HISTORICAL,
+    )
     parser.add_argument("--github-summary", type=Path)
     parser.add_argument("--old-version", default=overlay.OLD_VERSION)
     parser.add_argument("--new-version", default=overlay.NEW_VERSION)
@@ -463,6 +611,7 @@ def main(argv: list[str]) -> int:
             reviewed_sha=args.reviewed_sha,
             old_version=args.old_version,
             new_version=args.new_version,
+            mode=args.mode,
         )
     except (BuildRefused, trial.TrialRefused, contract.ContractError, OSError) as exc:
         print(f"BLOCKED  {exc}", file=sys.stderr)
@@ -470,8 +619,9 @@ def main(argv: list[str]) -> int:
     old = manifest["old"]
     new = manifest["new"]
     print(
-        f"ok    old {old['version']} @ {old['ref']} installer sha256 "
-        f"{old['installer']['sha256']} ({old['staged_binary']['pe_machine']})"
+        f"ok    mode {manifest.get('mode', overlay.MODE_HISTORICAL)}; old {old['version']} @ "
+        f"{old['ref']} installer sha256 {old['installer']['sha256']} "
+        f"({old['staged_binary']['pe_machine']})"
     )
     print(
         f"ok    new {new['version']} @ {new['ref']} installer sha256 "

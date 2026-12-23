@@ -57,6 +57,10 @@ class WorkflowContractTests(unittest.TestCase):
             '"${GITHUB_EVENT_NAME:-}" = "workflow_dispatch"',
             'case "${GITHUB_REF:-}" in',
             'refs/heads/main | refs/heads/desktop-retention/round6-windows-overlay',
+            'refs/heads/desktop-retention/windows-preferences-key-overlay',
+            '"${GITHUB_WORKFLOW:-}" = "desktop-windows-native-install-layout"',
+            'desktop-windows-native-install-layout.yml@refs/heads/desktop-retention/windows-preferences-key-overlay',
+            '"${OVERLAY_MODE:-}" = "preferences-key-overlay"',
             '"$REVIEWED_SHA" = "${GITHUB_SHA:-}"',
         ):
             self.assertIn(required, guard)
@@ -65,9 +69,11 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("ref: ${{ github.sha }}", checkout)
         self.assertIn("uses: actions/setup-python@", python_setup)
         self.assertIn("--bind-dispatch", binding)
+        self.assertIn('--mode "$env:OVERLAY_MODE"', binding)
         self.assertIn("--github-summary \"$env:GITHUB_STEP_SUMMARY\"", self.text)
         self.assertIn("$($manifest.old.ref)", self.text)
         self.assertIn("$($manifest.new.ref)", self.text)
+        self.assertIn("OVERLAY_MODE: ${{ github.ref == 'refs/heads/desktop-retention/windows-preferences-key-overlay' && 'preferences-key-overlay' || 'historical' }}", self.text)
 
     def test_read_only_standard_hosted_windows_runners(self) -> None:
         self.assertIn("permissions:\n  contents: read", self.text)
@@ -89,15 +95,30 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", self.text)
 
     def test_no_secrets_environment_upload_or_publication(self) -> None:
-        for forbidden in (
-            "${{ secrets",
-            "actions/upload-artifact",
-            "environment:",
-            "gh release",
-            "r2 ",
-            "upload-artifact",
-        ):
+        for forbidden in ("${{ secrets", "environment:", "gh release", "r2 ", "npm publish", "cargo publish"):
             self.assertNotIn(forbidden, self.text)
+        upload_lines = [
+            line.strip()
+            for line in self.text.splitlines()
+            if "uses: actions/upload-artifact@" in line
+        ]
+        self.assertEqual(len(upload_lines), 1, upload_lines)
+        self.assertRegex(
+            upload_lines[0],
+            r"^uses: actions/upload-artifact@[0-9a-f]{40}( # v4\.6\.2)?$",
+        )
+        upload_step = self.text.split(
+            "      - name: Upload the single new-window PNG", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertIn(
+            "if: env.OVERLAY_MODE == 'preferences-key-overlay' && steps.verdict.outcome == 'success'",
+            upload_step,
+        )
+        self.assertIn("new-window.png", upload_step)
+        self.assertIn("evidence.json", upload_step)
+        self.assertIn("if-no-files-found: error", upload_step)
+        for forbidden_in_upload in ("observation.json", "manifest.json", ".log", "*.png"):
+            self.assertNotIn(forbidden_in_upload, upload_step)
 
     def test_actions_are_pinned_to_commit_shas(self) -> None:
         for line in self.text.splitlines():
@@ -200,6 +221,103 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("target: windows-arm64", self.text)
         self.assertIn("os: windows-2022", self.text)
         self.assertIn("os: windows-11-arm", self.text)
+
+    def test_branch_experiment_is_isolated_to_the_exact_same_repo_branch(self) -> None:
+        self.assertIn(
+            "OVERLAY_MODE: ${{ github.ref == 'refs/heads/desktop-retention/windows-preferences-key-overlay' && 'preferences-key-overlay' || 'historical' }}",
+            self.text,
+        )
+        self.assertIn(
+            'refs/heads/main | refs/heads/desktop-retention/round6-windows-overlay) ;;',
+            self.text,
+        )
+        self.assertIn(
+            'refs/heads/desktop-retention/windows-preferences-key-overlay)\n'
+            '              [ "${GITHUB_WORKFLOW:-}" = "desktop-windows-native-install-layout" ] ||\n'
+            '                fail "the branch experiment must run the exact registered workflow"\n'
+            '              [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-windows-native-install-layout.yml@refs/heads/desktop-retention/windows-preferences-key-overlay" ] ||\n'
+            '                fail "the branch experiment must run the exact same-repo branch workflow"\n'
+            '              [ "${OVERLAY_MODE:-}" = "preferences-key-overlay" ] ||\n'
+            '                fail "the isolated branch must select preferences-key-overlay mode"',
+            self.text,
+        )
+        self.assertNotIn("workflow_call:", self.text)
+        self.assertNotIn("pull_request:", self.text)
+
+    def test_branch_helper_build_uses_exact_trial_checkout(self) -> None:
+        command = (
+            "cargo build --locked -p alloto-credentials --example "
+            'windows_overlay_credential_probe --target "${{ matrix.rust_target }}"'
+        )
+        self.assertEqual(self.text.count(command), 1)
+        self.assertIn("rust_target: x86_64-pc-windows-msvc", self.text)
+        self.assertIn("rust_target: aarch64-pc-windows-msvc", self.text)
+        helper_step = self.text.split(
+            "      - name: Build the runner-only credential helper", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertIn("if: env.OVERLAY_MODE == 'preferences-key-overlay'", helper_step)
+        self.assertIn("--locked", helper_step)
+        self.assertIn("--target", helper_step)
+        self.assertIn("windows_overlay_credential_probe.exe", helper_step)
+        build = "scripts/release/upgrade/windows-native/build_overlay_pair.py"
+        trial = "scripts/release/upgrade/windows-native/run_overlay_trial.py"
+        self.assertLess(self.text.index(build), self.text.index("      - name: Build the runner-only credential helper"))
+        self.assertLess(self.text.index("      - name: Build the runner-only credential helper"), self.text.index(trial))
+        self.assertIn("HELPER_EXE: ${{ github.workspace }}\\target\\${{ matrix.rust_target }}\\debug\\examples\\windows_overlay_credential_probe.exe", self.text)
+        self.assertIn("EVIDENCE_DIR: ${{ runner.temp }}\\alloto-windows-overlay\\evidence\\${{ matrix.target }}", self.text)
+
+    def test_branch_trial_and_verdict_pass_mode_helper_and_evidence(self) -> None:
+        trial_step = self.text.split(
+            "      - name: Run the native install/launch/overlay trial", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertIn('"--mode", "$env:OVERLAY_MODE"', trial_step)
+        self.assertIn('"--helper", "$env:HELPER_EXE", "--evidence-dir", "$env:EVIDENCE_DIR"', trial_step)
+        self.assertIn('if ($env:OVERLAY_MODE -eq "preferences-key-overlay")', trial_step)
+        verdict_step = self.text.split(
+            "      - name: Evaluate the observed overlay, digests and synthetic file", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertIn('"--mode", "$env:OVERLAY_MODE"', verdict_step)
+        self.assertIn('"--evidence-dir", "$env:EVIDENCE_DIR"', verdict_step)
+        self.assertIn("if: always() && steps.bind-dispatch.outcome == 'success'", verdict_step)
+
+    def test_historical_mode_stays_unchanged_and_uploads_nothing(self) -> None:
+        self.assertIn(
+            'if [ "${GITHUB_REF:-}" != "refs/heads/desktop-retention/windows-preferences-key-overlay" ]; then',
+            self.text,
+        )
+        self.assertIn(
+            '[ "${OVERLAY_MODE:-}" = "historical" ] ||\n'
+            '              fail "historical dispatch must keep historical mode"',
+            self.text,
+        )
+        historical = self.text.split("          } else {\n            $lines = @(\"\", \"### Windows native two-version overlay capability record\"", 1)[1]
+        for expected in (
+            "Neither build has an ordinary Windows preferences provider.",
+            "Only synthetic file survival is reported; app-level Windows settings retention is not claimed.",
+            "uploads nothing",
+        ):
+            self.assertIn(expected, historical)
+        upload_step = self.text.split(
+            "      - name: Upload the single new-window PNG", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertIn("env.OVERLAY_MODE == 'preferences-key-overlay'", upload_step)
+        self.assertNotIn("always()", upload_step)
+
+    def test_branch_capability_record_keeps_language_and_ui_key_claims_pending(self) -> None:
+        branch = self.text.split(
+            'if ($env:OVERLAY_MODE -eq "preferences-key-overlay") {\n            $lines = @("", "### Windows preferences/key overlay branch experiment capability record"',
+            1,
+        )[1].split("\n          } else {\n", 1)[0]
+        for expected in (
+            "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408",
+            "language is NOT marked from launch, file hash, or digest alone",
+            "No OCR/Vision, click, Settings UI edit, or UI Key recovery/read/write is claimed",
+            "The PNG is retained for later human visual review",
+            "Only ${{ matrix.target }} is reported by this job",
+            "never pushes or changes main",
+        ):
+            self.assertIn(expected, branch)
+        self.assertIn("No Windows preferences/key overlay branch result is claimed for ${{ matrix.target }}", branch)
 
     def test_read_only_preflight_is_a_separate_input_free_lane(self) -> None:
         self.assertNotIn("preflight_windows.py", self.text)

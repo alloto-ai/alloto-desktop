@@ -35,30 +35,41 @@ scripts/release/upgrade/windows-native/
   external_nsis.py        Windows 专用（仅托管试验）：用镜像/钉死 Chocolatey 的 makensis 重新编译
                           cargo-packager 已渲染的钉死模板（`!addplugindir` 引入独立插件），
                           隔离 cargo-packager 自己的构建，写出外部编译器证据
-  build_overlay_pair.py   Windows 专用（仅托管试验）：按显式 reviewed dispatch SHA 把钉死的旧
-                          commit 与该 SHA 的新 commit 各自快照到独立 scratch，注入 0.1.0/0.1.1
-                          （workspace 清单/lock 与 Windows、macOS 两份 Packager.toml，因为未改动的
-                          package-windows.ps1 两份都校验），跑 package-windows.ps1，再用
-                          external_nsis.py 重建；旧侧完成后移走 `.cargo-packager` 缓存，让新侧
-                          使用全新缓存；写出两版本 manifest，并把观测到的插件 SHA-256 写进该
-                          架构的 summary/log
+  build_overlay_pair.py   Windows 专用（仅托管试验）：历史模式按显式 reviewed dispatch SHA 把
+                          钉死的旧 commit 与该 SHA 的新 commit 各自快照；隔离分支实验模式则把同一
+                          钉死 main 源 commit（5a3f4639…，含 #134）快照两次。仅在一次性快照内注入
+                          0.1.0/0.1.1：只改 workspace 继承版本成员（alloto-core / alloto-credentials /
+                          alloto-desktop）的 lock 条目与依赖引用，以及 Windows、macOS 两份
+                          Packager.toml；独立 excluded workspace alloto-updater 的版本、lock 条目和
+                          引用都不改。跑未改动的 package-windows.ps1，再用 external_nsis.py 重建；
+                          旧侧完成后移走 `.cargo-packager` 缓存，让新侧使用全新缓存；写出 manifest
+                          和观测插件摘要
   run_overlay_trial.py    Windows 专用：装旧版、读注册版本/路径和已装 EXE 摘要、零参数启动
                           普通可见窗口并按精确 PID 结束、在计划的原生数据布局放合成 settings
                           文件、同路径覆盖新版、再启动新版普通可见窗口；任何 alloto-desktop.exe
                           进程已存在或进程列表不可读时拒绝安装，覆盖前还要求旧 PID 确认已结束；
-                          从不启动 probe、从不传 /R 或 /D=、从不杀任意进程
+                          从不启动 probe、从不传 /R 或 /D=、从不杀任意进程。分支实验模式额外：
+                          仅当实际 preferences 不存在时以独占创建写入真实 v1 schema；旧版安装后
+                          调用 runner-only `windows_overlay_credential_probe` 完成固定目标的
+                          preflight→seed→read-old（overlay 前后各一次）→replace→remove→cleanup；
+                          仅对新版普通启动捕获一张经实时 PID/HWND 验证的 CopyFromScreen 裁剪 PNG，
+                          停止精确 PID 后复核 digest 不变，并写出无秘密的 evidence.json
   overlay_contract.py     纯 Python 两版本 overlay 契约与裁决：显式 reviewed SHA 必须等于
-                          GITHUB_SHA、本仓库、可信 main 或本批准并行分支以及检出 HEAD；钉死
-                          旧 ref、两版 digest、PE 架构、注册版本/路径、已装 EXE 摘要、普通可见
-                          窗口、合成 settings 文件存活；插件 SHA-256 只作为观测写入，
-                          不是通过闸门
+                          GITHUB_SHA、本仓库、可信 ref 以及检出 HEAD；历史模式保留原 main/
+                          历史分支与钉死旧 ref；分支实验模式只接受精确隔离分支和精确 workflow
+                          身份，并要求同一钉死 main 源、实际 v1 preferences 精确 digest、固定目标
+                          helper 生命周期、唯一新版 PID/HWND 裁剪 PNG 与 pending human review；
+                          证据目录会重新哈希 PNG 并比对 allowlist metadata；语言不从启动/hash/
+                          digest 单独标记，UI Key recovery/read/write 不声称
   tests/                  上述帮助脚本周边的离线回归和 workflow 静态契约
 .github/workflows/desktop-windows-native-preflight.yml
                           手动、无输入、只读、仅 windows-2022 的原生主机预检 lane（默认手动预检）
 .github/workflows/desktop-windows-native-install-layout.yml
-                          只能手动触发、只读权限、无上传/发布；现在在 windows-2022 x64 与
-                          windows-11-arm ARM64 上分别跑两版本 overlay（旧装/普通可见启动/
-                          合成 settings/同路径新版覆盖/新版普通可见启动/摘要裁决）
+                          只能手动触发、只读权限；历史 main/历史分支模式保持原两版本 overlay、
+                          无上传；精确隔离分支 `desktop-retention/windows-preferences-key-overlay`
+                          运行分支实验（真实 v1 preferences、固定目标 credential 生命周期、新版
+                          唯一 PID/HWND PNG + sanitized metadata，仅 verdict 通过后上传 pinned
+                          artifact；不 push、不改 main）
 ```
 
 ## 事实来源：钉死的 NSIS 模板
@@ -196,6 +207,59 @@ settings 持久化：两版都没有普通 Windows preferences provider，合成
 也**不声称**自动更新、更新器交接、回滚、中断恢复、卸载清理、跨架构/OS 最低版本升级、
 签名、上传或发布。
 
+## Windows preferences/key 分支实验（`preferences-key-overlay`；仅隔离分支）
+
+`desktop-windows-native-install-layout.yml` 增加一个**仅限精确隔离分支**的实验模式；main 与历史
+`desktop-retention/round6-windows-overlay` 仍走上面的历史两版本 overlay，行为、无上传和“无
+preferences provider、仅合成文件存活”的声明都保持不变。workflow 没有新增 `mode` 输入：
+`OVERLAY_MODE` 只由 `github.ref` 是否为
+`refs/heads/desktop-retention/windows-preferences-key-overlay` 决定；guard、`overlay_contract.py`
+和 helper 都再次要求同一仓库、精确 workflow 名/ref、`workflow_dispatch`、`GITHUB_SHA = reviewed_sha =
+检出 HEAD`。不 push、不改 main；只有该分支实验在独立 verdict 通过后上传证据 artifact。
+
+1. **同一钉死 main 源快照两次**：`build_overlay_pair.py --mode preferences-key-overlay` 把已复核
+   main `5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408`（包含 #134）分别
+   `git archive` 到独立 scratch，旧侧 0.1.0、新侧 0.1.1。版本只注入 workspace 中声明
+   `version.workspace = true` 的成员（`alloto-core`、`alloto-credentials`、`alloto-desktop`）的
+   lock 条目/依赖引用、根 `Cargo.toml` 与 Windows/macOS 两份 `Packager.toml`。**独立 excluded
+   workspace `alloto-updater` 的显式版本、lock 条目和依赖引用一律不改**（不能按“四个本地包”
+   一刀切）。`package-windows.ps1`、`external_nsis.py`、`.cargo-packager` 缓存隔离和 `/S /NS`
+   流程保持未改。
+2. **真实 UTF-8 flat v1 preferences seed**：在原生 `FOLDERID_LocalAppData` 下的
+   `AllotoData\desktop\preferences` 仅当文件不存在时以独占方式创建，内容精确为
+   `version = 1`、`language = chinese`、`sync_new_models = false`、`auto_update = false`、
+   `remember_key = false`、`selected_model =`（空）、`target_scope = native`，无 BOM、无
+   `synthetic_trial` 扩展。沿用现有全部 runner 围栏（数据/安装目录、注册表、开始菜单、reparse、
+   运行中进程检查），每一步记录精确字节数和 SHA-256，最后再记录 `final_sha256`；任何变化即失败。
+3. **固定目标 synthetic credential 生命周期**：旧版安装成功后，由 exact trial checkout 检出构建的
+   runner-only Rust example 执行
+   `cargo build --locked -p alloto-credentials --example windows_overlay_credential_probe --target <native target>`
+   （x64 `x86_64-pc-windows-msvc` / ARM64 `aarch64-pc-windows-msvc`），产物必须是
+   `target/<triple>/debug/examples/windows_overlay_credential_probe.exe` 且 PE 架构匹配。helper
+   自己 guard 精确 workflow/repo/branch/native runner，且不打印任何 A/B 明文；本仓库不实现该
+   Rust helper。runner 只接受无明文的规范状态输出，并记录固定目标
+   `ai.alloto.desktop/api-key` 的命令顺序：
+   `preflight`（在任何 mutation 前证明 exact item missing）→ `seed`（合成 A）→ 旧版普通启动后
+   `read-old`（overlay 前）→ 同路径新版覆盖后 `read-old`（overlay 后）→ 新版普通启动后
+   `replace`（A→B 并验证）→ `remove`（B→missing 并验证）→ `cleanup`（仅安全清理 exact fixture）。
+   失败路径在已经 seed 后也会尝试 cleanup；preflight 失败则不碰 credential。
+4. **新版唯一 PID/HWND 裁剪 PNG**：仅新版已安装 `alloto-desktop.exe` 以零参数普通启动时，在停止
+   精确 PID 之前，对已由 `EnumWindows`/`GetWindowThreadProcessId`/`IsWindowVisible` 验证的 PID
+   所拥有 HWND，用现有 `System.Windows.Forms`/`System.Drawing` `CopyFromScreen` 全屏捕获后裁剪，
+   保存唯一 `new-window.png`；PowerShell 捕获前后再次验证窗口 live/visible/PID/title/非最小化。
+   Python 在精确 PID 停止后重新计算 PNG SHA-256，必须与捕获时一致。只产生这一张 PNG（旧启动
+   禁止捕获）；`evidence.json` 是 allowlist 元数据（target/arch/版本/digest、preferences
+   digest、credential 规范状态、PID/HWND/rect/PNG digest），不含 helper stdout/stderr、原始环境、
+   注册表转储或任何凭据明文。
+5. **独立裁决与人工复核边界**：`overlay_contract.py --mode preferences-key-overlay` 校验两版
+   digest、PE、注册表/路径、已装 EXE、真实 v1 seed digest、helper 生命周期顺序、唯一 PNG 的
+   PID/HWND 绑定和 `evidence.json`；workflow verdict 步骤传入 `--evidence-dir`，重新哈希 PNG 并
+   比对 allowlist metadata。每个架构 job 独立报告，`fail-fast: false`。PNG 仅上传为
+   `alloto-windows-preferences-key-overlay-<target>` artifact（pinned `upload-artifact`，仅 verdict
+   成功后）；**语言仍为 `pending human visual review`，绝不由启动、文件 hash 或 PNG digest 单独
+   标记**。没有点击、Settings UI 编辑、应用 test seam、OCR/Vision、UI Key recovery/read/write、
+   真实凭据、自动更新、回滚、卸载、签名、发布或生产请求的声称。
+
 ## 旧单版本安装布局试验步骤（保留 helper 与离线契约）
 
 以下四步静默安装布局仍由 `run_native_trial.py`/`layout_contract.py` 和离线测试保留，
@@ -267,6 +331,12 @@ settings 持久化：两版都没有普通 Windows preferences provider，合成
 - 没有签名、公证、上传、发布或生产请求；没有证明 SmartScreen/Gatekeeper 行为。
 - 没有修改 #46/#49/#17 的任何文件；本试验通过只读地复用现有打包入口和当前配置工作。
 
+**分支实验（`preferences-key-overlay`）的 PASS 只额外说明：** 同一已复核 main 源的两版安装包、
+真实 v1 preferences seed 的精确 before/after digest 不变、固定目标 synthetic credential 的
+preflight/seed/read-old（overlay 前后）/replace/remove/cleanup 顺序通过、以及新版唯一 PID/HWND
+裁剪 PNG 与 allowlist evidence metadata 的 digest 一致。它**不**说明窗口语言已由自动检查确认
+（人工目视复核仍 pending），也不说明 UI Key recovery/read/write 或 Settings UI 操作。
+
 ## 本地/托管运行
 
 离线测试（任意宿主，不安装、不联网）：
@@ -287,8 +357,12 @@ Windows 环境里手动触发无输入的 `desktop-windows-native-preflight`（�
 
 **两版本 overlay 现在可在一次性托管 Windows 环境里手动触发；仍不要在真实在用账户上运行。**
 该 lane 只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准 `windows-2022` /
-`windows-11-arm`、`contents: read`，无 secrets/environment/artifact 上传或发布。旧配置的
-`windows-2022` 自定义 `/D=` 步骤只保留在离线 helper/契约中。
+`windows-11-arm`、`contents: read`，无 secrets/environment/发布；历史 main/历史分支模式仍
+不上传任何 artifact。只有从精确隔离分支
+`desktop-retention/windows-preferences-key-overlay` 手动 dispatch（`reviewed_sha` 必须是该分支
+精确 reviewed HEAD = `GITHUB_SHA`）且独立 verdict 通过时，才上传每目标唯一的新版窗口 PNG 与
+`evidence.json` 供之后人工目视复核；不 push、不改 main。旧配置的 `windows-2022` 自定义 `/D=`
+步骤只保留在离线 helper/契约中。
 
 不要在真实在用的账户上运行：默认安装会写入 HKCU 安装键，并会写开始菜单快捷方式。
 `/NS` 只抑制静默模式额外创建的桌面/开始菜单快捷方式；钉死模板的 GUI 分支仍会写

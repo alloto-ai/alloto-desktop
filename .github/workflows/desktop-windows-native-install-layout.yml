@@ -1,44 +1,61 @@
 # Manual, hosted-only Windows two-version overlay validation (item 6).
 #
-# This is the same manual Windows lane that previously proved the default and
-# custom per-user NSIS install layout. It now answers the next question on a
-# fresh disposable runner, independently for each target:
+# This is the same registered manual Windows lane. It has two isolated modes:
+#
+#   * historical/default mode (main or the historical approved branch):
+#     unchanged two-version overlay: pinned old commit 0.1.0 plus the reviewed
+#     dispatch commit 0.1.1, synthetic extension settings file survival only,
+#     no artifact upload, and neither build is claimed to have a preferences
+#     provider.
+#   * branch experiment mode (exactly
+#     refs/heads/desktop-retention/windows-preferences-key-overlay): both
+#     installer snapshots come from the same pinned reviewed main archive source
+#     5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408 (which
+#     contains #134), stamped 0.1.0 and 0.1.1 only inside the disposable
+#     snapshots (workspace-inherited packages and both Packager.toml files;
+#     independent excluded alloto-updater keeps its own version). The trial
+#     harness and the runner-only windows_overlay_credential_probe example are
+#     built from the exact reviewed branch HEAD, never from the main archive.
+#     The branch mode seeds the actual UTF-8 flat v1 preferences schema
+#     (language = chinese, safe flags false, empty selected model, native scope),
+#     runs the fixed-target synthetic credential lifecycle (preflight missing,
+#     seed, read-old before and after the overlay, replace, remove, cleanup),
+#     captures exactly one live verified PID-owned HWND cropped PNG via
+#     CopyFromScreen for the new ordinary zero-argument launch, and uploads
+#     only that PNG plus sanitized evidence metadata for later human visual
+#     review. Language is never marked from launch/hash/digest alone, and UI
+#     Key recovery/read/write is not claimed.
+#
+# Both modes use fresh disposable hosted runners, independently for each target:
 #
 #   windows-2022  -> windows-x64
 #   windows-11-arm -> windows-arm64
 #
-#   * build two real, distinct reviewed versions in separate scratch: the pinned
-#     old commit (0.1.0) and the explicitly reviewed dispatch commit injected with
-#     0.1.1, each with the unchanged guarded scripts/release/package-windows.ps1
-#     (both Packager.toml files are version-stamped in the snapshot because that
-#     validator reads both) and then the selected image (else pinned Chocolatey
-#     nsis 3.10.0) makensis via external_nsis.py;
-#   * install the old NSIS package silently, record the registered version and
-#     path and the installed executable digest, and launch the installed
-#     alloto-desktop.exe with zero arguments as the ordinary visible window,
-#     not the probe; prove the exact pid's visible window and terminate it;
-#   * seed a clearly synthetic settings file at the planned native layout
-#     <FOLDERID_LocalAppData>\AllotoData\desktop\preferences in the disposable
-#     user, then apply the new NSIS package over the same path and prove the
-#     registered version/path and installed executable digest are the new ones;
-#   * launch the new ordinary visible window and stop it by exact pid;
-#   * report the exact installer, staged/installed executable, and synthetic
-#     settings digests at every step.
-#
-# Neither build has an ordinary Windows preferences provider. The trial reports
-# only synthetic file survival, never app-level Windows settings retention.
+#   * build two real reviewed versions in separate scratch with the unchanged
+#     guarded scripts/release/package-windows.ps1 and the selected image (else
+#     pinned Chocolatey nsis 3.10.0) makensis via external_nsis.py;
+#   * install the old NSIS package silently (/S /NS), record the registered
+#     version/path, installed executable digest and PE architecture, and launch
+#     the installed alloto-desktop.exe with zero arguments as the ordinary
+#     visible window (not the probe); prove the exact PID's visible window and
+#     terminate only that launched PID;
+#   * apply the new NSIS package over the same path and prove the registered
+#     version/path and installed executable digest are the new ones;
+#   * launch the new ordinary visible window and stop it by exact PID.
 #
 # Guarantees enforced here:
 #   * workflow_dispatch only; no tag, push, pull_request, schedule, or
 #     workflow_run trigger. The single required input is the full reviewed commit
-#     SHA, compared with GITHUB_SHA, this repository, trusted main or the one
-#     approved parallel branch, and the checked-out HEAD; no arbitrary ref or URL,
+#     SHA, compared with GITHUB_SHA, this repository, the exact trusted ref, and
+#     the checked-out HEAD; no arbitrary ref or URL,
 #   * standard free hosted windows-2022 / windows-11-arm only; no xlarge/paid
 #     image and no self-hosted runner,
 #   * permissions: contents: read, no secrets, no environment, no write token,
-#   * no artifact upload, Release, R2/DNS/registry step, signing,
-#     notarization, publishing, or any network write beyond dependency/tool
-#     installation; evidence stays in the job summary,
+#   * no Release, R2/DNS/registry step, signing, notarization, publishing, or
+#     any network write beyond dependency/tool installation. Historical mode
+#     uploads nothing; branch mode uploads only the single new-window PNG and
+#     sanitized evidence.json per target with the pinned upload-artifact action,
+#     and only after the independent verdict passes,
 #   * the install/launch/trial refuses outside the approved disposable hosted
 #     lane: GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted and a non-empty
 #     RUNNER_TEMP are required before any account state is read or any install
@@ -70,8 +87,9 @@
 #
 # Not claimed even on a green run: automatic update or updater handoff,
 # rollback, interrupted recovery, uninstaller cleanup or appdata deletion,
-# Windows app-level settings retention, cross-architecture/OS-minimum upgrade,
-# Windows 11 ARM64 beyond this native target, or code signing.
+# UI language verification (human screenshot review is pending), Settings UI
+# editing/clicking, UI Key recovery/read/write, cross-architecture/OS-minimum
+# upgrade, Windows 11 ARM64 beyond this native target, or code signing.
 
 name: desktop-windows-native-install-layout
 
@@ -100,14 +118,20 @@ concurrency:
 jobs:
   windows-native-overlay:
     name: native two-version overlay (${{ matrix.target }} on ${{ matrix.os }})
+    env:
+      # Main/historical dispatch keeps the unchanged historical overlay. Only
+      # the exact isolated experiment branch runs the preferences/key overlay.
+      OVERLAY_MODE: ${{ github.ref == 'refs/heads/desktop-retention/windows-preferences-key-overlay' && 'preferences-key-overlay' || 'historical' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-2022
             target: windows-x64
+            rust_target: x86_64-pc-windows-msvc
           - os: windows-11-arm
             target: windows-arm64
+            rust_target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     steps:
@@ -124,8 +148,20 @@ jobs:
             fail "a manual workflow_dispatch is required"
           case "${GITHUB_REF:-}" in
             refs/heads/main | refs/heads/desktop-retention/round6-windows-overlay) ;;
+            refs/heads/desktop-retention/windows-preferences-key-overlay)
+              [ "${GITHUB_WORKFLOW:-}" = "desktop-windows-native-install-layout" ] ||
+                fail "the branch experiment must run the exact registered workflow"
+              [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-windows-native-install-layout.yml@refs/heads/desktop-retention/windows-preferences-key-overlay" ] ||
+                fail "the branch experiment must run the exact same-repo branch workflow"
+              [ "${OVERLAY_MODE:-}" = "preferences-key-overlay" ] ||
+                fail "the isolated branch must select preferences-key-overlay mode"
+              ;;
             *) fail "dispatch ref must be main or the approved overlay branch" ;;
           esac
+          if [ "${GITHUB_REF:-}" != "refs/heads/desktop-retention/windows-preferences-key-overlay" ]; then
+            [ "${OVERLAY_MODE:-}" = "historical" ] ||
+              fail "historical dispatch must keep historical mode"
+          fi
           [ -n "${REVIEWED_SHA:-}" ] && [ "$REVIEWED_SHA" = "${GITHUB_SHA:-}" ] ||
             fail "reviewed_sha must equal the dispatch GITHUB_SHA"
 
@@ -134,7 +170,7 @@ jobs:
         with:
           # Use the immutable event commit already matched to the reviewed SHA.
           ref: ${{ github.sha }}
-          # The pinned old reviewed commit and origin/main must be present.
+          # The pinned old/main source commits must be present for git archive.
           fetch-depth: 0
           persist-credentials: false
 
@@ -152,6 +188,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           python -B scripts/release/upgrade/windows-native/overlay_contract.py `
             --bind-dispatch `
+            --mode "$env:OVERLAY_MODE" `
             --reviewed-sha "$env:REVIEWED_SHA"
           if ($LASTEXITCODE -ne 0) {
             throw "the reviewed dispatch SHA, runner identity, or checked-out HEAD did not match"
@@ -160,6 +197,7 @@ jobs:
             "",
             "### Reviewed dispatch binding",
             "",
+            "- overlay mode: $env:OVERLAY_MODE",
             "- reviewed commit: $env:REVIEWED_SHA",
             "- repository: $env:GITHUB_REPOSITORY on $env:GITHUB_REF",
             "- the checked-out HEAD must be that exact commit before any build or install",
@@ -285,6 +323,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           python -B scripts/release/upgrade/windows-native/build_overlay_pair.py `
             --target "${{ matrix.target }}" `
+            --mode "$env:OVERLAY_MODE" `
             --work "$env:OVERLAY_WORK" `
             --output "$env:OVERLAY_MANIFEST" `
             --reviewed-sha "$env:REVIEWED_SHA" `
@@ -293,13 +332,35 @@ jobs:
             throw "two-version build refused or failed"
           }
           $manifest = Get-Content -LiteralPath $env:OVERLAY_MANIFEST -Raw | ConvertFrom-Json
+          $sourceLine = ""
+          if ($env:OVERLAY_MODE -eq "preferences-key-overlay") {
+            $sourceLine = "- pinned reviewed main archive source (both sides): $($manifest.source_ref)`n"
+          }
           $report = "### Windows two-version build: ${{ matrix.target }}`n`n" +
+            "- overlay mode: $env:OVERLAY_MODE`n" +
+            $sourceLine +
             "- reviewed dispatch SHA: $env:REVIEWED_SHA`n" +
             "- old $($manifest.old.version) @ $($manifest.old.ref): installer sha256 $($manifest.old.installer.sha256)`n" +
             "- new $($manifest.new.version) @ $($manifest.new.ref): installer sha256 $($manifest.new.installer.sha256)`n" +
             "- manifest: ``$env:OVERLAY_MANIFEST```n" +
             "- nothing was installed or launched by this step`n"
           $report | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Build the runner-only credential helper from the exact checked-out trial commit
+        if: env.OVERLAY_MODE == 'preferences-key-overlay'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # This builds from the checked-out reviewed branch HEAD, never from the
+          # pinned main archive snapshots used for the two installers.
+          cargo build --locked -p alloto-credentials --example windows_overlay_credential_probe --target "${{ matrix.rust_target }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "runner-only Windows credential helper build failed"
+          }
+          $helper = Join-Path $env:GITHUB_WORKSPACE "target\${{ matrix.rust_target }}\debug\examples\windows_overlay_credential_probe.exe"
+          if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+            throw "runner-only Windows credential helper is missing at $helper"
+          }
 
       - name: Run the native install/launch/overlay trial
         id: trial
@@ -308,13 +369,23 @@ jobs:
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
           OVERLAY_MANIFEST: ${{ runner.temp }}\alloto-windows-overlay\build\manifest.json
           OBSERVATION: ${{ runner.temp }}\alloto-windows-overlay\observation\observation.json
+          HELPER_EXE: ${{ github.workspace }}\target\${{ matrix.rust_target }}\debug\examples\windows_overlay_credential_probe.exe
+          EVIDENCE_DIR: ${{ runner.temp }}\alloto-windows-overlay\evidence\${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
-          python -B scripts/release/upgrade/windows-native/run_overlay_trial.py `
-            --target "${{ matrix.target }}" `
-            --manifest "$env:OVERLAY_MANIFEST" `
-            --observation "$env:OBSERVATION" `
-            --reviewed-sha "$env:REVIEWED_SHA"
+          $overlayArgs = @(
+            "-B",
+            "scripts/release/upgrade/windows-native/run_overlay_trial.py",
+            "--target", "${{ matrix.target }}",
+            "--manifest", "$env:OVERLAY_MANIFEST",
+            "--observation", "$env:OBSERVATION",
+            "--reviewed-sha", "$env:REVIEWED_SHA",
+            "--mode", "$env:OVERLAY_MODE"
+          )
+          if ($env:OVERLAY_MODE -eq "preferences-key-overlay") {
+            $overlayArgs += @("--helper", "$env:HELPER_EXE", "--evidence-dir", "$env:EVIDENCE_DIR")
+          }
+          python @overlayArgs
           if ($LASTEXITCODE -ne 0) {
             throw "native two-version overlay trial did not complete"
           }
@@ -326,15 +397,56 @@ jobs:
         env:
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
           OBSERVATION: ${{ runner.temp }}\alloto-windows-overlay\observation\observation.json
+          EVIDENCE_DIR: ${{ runner.temp }}\alloto-windows-overlay\evidence\${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
-          python -B scripts/release/upgrade/windows-native/overlay_contract.py `
-            --reviewed-sha "$env:REVIEWED_SHA" `
-            --observation "$env:OBSERVATION" `
-            --github-summary "$env:GITHUB_STEP_SUMMARY"
+          $verdictArgs = @(
+            "-B",
+            "scripts/release/upgrade/windows-native/overlay_contract.py",
+            "--mode", "$env:OVERLAY_MODE",
+            "--reviewed-sha", "$env:REVIEWED_SHA",
+            "--observation", "$env:OBSERVATION",
+            "--github-summary", "$env:GITHUB_STEP_SUMMARY"
+          )
+          if ($env:OVERLAY_MODE -eq "preferences-key-overlay") {
+            $verdictArgs += @("--evidence-dir", "$env:EVIDENCE_DIR")
+          }
+          python @verdictArgs
           if ($LASTEXITCODE -ne 0) {
             throw "native overlay verdict failed"
           }
+
+      - name: Upload the single new-window PNG and sanitized evidence metadata
+        id: upload-evidence
+        if: env.OVERLAY_MODE == 'preferences-key-overlay' && steps.verdict.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-windows-preferences-key-overlay-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/alloto-windows-overlay/evidence/${{ matrix.target }}/new-window.png
+            ${{ runner.temp }}/alloto-windows-overlay/evidence/${{ matrix.target }}/evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish the evidence artifact link in the workflow summary
+        if: env.OVERLAY_MODE == 'preferences-key-overlay' && steps.upload-evidence.outcome == 'success'
+        shell: pwsh
+        env:
+          ARTIFACT_URL: ${{ steps.upload-evidence.outputs.artifact-url }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:ARTIFACT_URL)) {
+            throw "evidence artifact URL is missing after a successful upload"
+          }
+          $lines = @(
+            "",
+            "### Windows preferences/key overlay evidence: ${{ matrix.target }}",
+            "",
+            "- [Download the single cropped new-window PNG and sanitized metadata]($env:ARTIFACT_URL)",
+            "- Human visual review of the PNG is pending; language is not marked from launch, file hash, or PNG digest alone.",
+            ""
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Record capability limits and non-claims
         if: always()
@@ -345,15 +457,29 @@ jobs:
           TRIAL_OUTCOME: ${{ steps.trial.outcome }}
           VERDICT_OUTCOME: ${{ steps.verdict.outcome }}
         run: |
-          $lines = @("", "### Windows native two-version overlay capability record", "")
-          if ($env:BUILD_OUTCOME -eq "success" -and $env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
-            $lines += "Observed on this fresh hosted ${{ matrix.os }} runner for reviewed commit $env:REVIEWED_SHA: two distinct reviewed installer digests built in separate scratch with the pinned cargo-packager and the selected image/Chocolatey makensis rebuild; old install, exact registered version/path and installed executable digest; a real zero-argument ordinary visible window for the exact launched pid; a synthetic settings file at the planned native layout; the new same-path overlay with the new registered version/path and executable digest; the new ordinary visible window; and unchanged synthetic settings digests."
-            $lines += "Neither build has an ordinary Windows preferences provider. Only synthetic file survival is reported; app-level Windows settings retention is not claimed."
-            $lines += "Compiler selection is trial-only: the installer installed here was compiled by the witnessed external makensis with !addplugindir, never by cargo-packager's private downloaded compiler. Plugin digests are published for observation only, not a reviewed pin."
-            $lines += "Not claimed: automatic update, updater handoff, rollback, interrupted recovery, uninstaller cleanup, cross-architecture or OS-minimum upgrade, signing, upload, release, or any real user data."
+          if ($env:OVERLAY_MODE -eq "preferences-key-overlay") {
+            $lines = @("", "### Windows preferences/key overlay branch experiment capability record", "")
+            if ($env:BUILD_OUTCOME -eq "success" -and $env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
+              $lines += "Observed independently for ${{ matrix.target }} on this fresh hosted ${{ matrix.os }} runner: two installers built from the same pinned reviewed main archive source 5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408 and stamped 0.1.0/0.1.1 in the disposable snapshots only; old install, exact registered version/path and installed executable digest/PE; actual UTF-8 flat v1 preferences seeded with language = chinese and safe flags, exact before/after SHA-256 unchanged; synthetic fixed-target credential preflight missing, seed, read-old before and after the same-path overlay, replace, remove and exact-fixture cleanup through the runner-only helper built from the exact checked-out trial commit; new ordinary zero-argument window with one live PID-owned HWND cropped PNG and unchanged digest."
+              $lines += "Only ${{ matrix.target }} is reported by this job. The PNG is retained for later human visual review; language is NOT marked from launch, file hash, or digest alone. No OCR/Vision, click, Settings UI edit, or UI Key recovery/read/write is claimed; the credential helper exercises only the fixed target with a synthetic fixture."
+              $lines += "Not claimed: automatic update, updater handoff, rollback, interrupted recovery, uninstaller cleanup, cross-architecture or OS-minimum upgrade, signing, release, or any real user data. Compiler selection remains trial-only (witnessed external makensis; plugin digests observed, not a reviewed pin)."
+            } else {
+              $lines += "No Windows preferences/key overlay branch result is claimed for ${{ matrix.target }}: the build, trial, or independent verdict did not pass. The absence of a result is not a pass for either architecture."
+            }
+            $lines += "This branch experiment is manual, runs only on a fresh hosted Windows runner, uses no secrets, uploads only the single PNG plus sanitized evidence metadata after a passing verdict, and never pushes or changes main."
+            $lines += ""
+            $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           } else {
-            $lines += "No Windows two-version overlay result is claimed: the build, trial, or independent verdict did not pass. Helpers or packaging may also have passed without proving an installed overlay."
+            $lines = @("", "### Windows native two-version overlay capability record", "")
+            if ($env:BUILD_OUTCOME -eq "success" -and $env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
+              $lines += "Observed on this fresh hosted ${{ matrix.os }} runner for reviewed commit $env:REVIEWED_SHA: two distinct reviewed installer digests built in separate scratch with the pinned cargo-packager and the selected image/Chocolatey makensis rebuild; old install, exact registered version/path and installed executable digest; a real zero-argument ordinary visible window for the exact launched pid; a synthetic settings file at the planned native layout; the new same-path overlay with the new registered version/path and executable digest; the new ordinary visible window; and unchanged synthetic settings digests."
+              $lines += "Neither build has an ordinary Windows preferences provider. Only synthetic file survival is reported; app-level Windows settings retention is not claimed."
+              $lines += "Compiler selection is trial-only: the installer installed here was compiled by the witnessed external makensis with !addplugindir, never by cargo-packager's private downloaded compiler. Plugin digests are published for observation only, not a reviewed pin."
+              $lines += "Not claimed: automatic update, updater handoff, rollback, interrupted recovery, uninstaller cleanup, cross-architecture or OS-minimum upgrade, signing, upload, release, or any real user data."
+            } else {
+              $lines += "No Windows two-version overlay result is claimed: the build, trial, or independent verdict did not pass. Helpers or packaging may also have passed without proving an installed overlay."
+            }
+            $lines += "This workflow is manual, runs only on a fresh hosted Windows runner, uses no secrets, uploads nothing, and does not change the required merge gate."
+            $lines += ""
+            $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
-          $lines += "This workflow is manual, runs only on a fresh hosted Windows runner, uses no secrets, uploads nothing, and does not change the required merge gate."
-          $lines += ""
-          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

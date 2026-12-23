@@ -45,6 +45,22 @@ OLD_STAGED_SHA = "3" * 64
 NEW_STAGED_SHA = "4" * 64
 SETTINGS_PAYLOAD = overlay.settings_payload("0" * 32)
 SETTINGS_SHA = hashlib.sha256(SETTINGS_PAYLOAD).hexdigest()
+ACTUAL_PAYLOAD = overlay.actual_preferences_payload()
+ACTUAL_SHA = hashlib.sha256(ACTUAL_PAYLOAD).hexdigest()
+PNG_BYTES = b"\x89PNG\r\n\x1a\nsynthetic-crop-fixture"
+PNG_SHA = hashlib.sha256(PNG_BYTES).hexdigest()
+BRANCH_ENV = {
+    "GITHUB_ACTIONS": "true",
+    "GITHUB_REPOSITORY": overlay.TRUSTED_REPOSITORY,
+    "GITHUB_REF": overlay.PREFERENCES_KEY_REF,
+    "GITHUB_SHA": REVIEWED_SHA,
+    "GITHUB_WORKFLOW": overlay.WORKFLOW_NAME,
+    "GITHUB_WORKFLOW_REF": overlay.expected_workflow_ref(overlay.PREFERENCES_KEY_REF),
+    "GITHUB_EVENT_NAME": "workflow_dispatch",
+    "RUNNER_ENVIRONMENT": "github-hosted",
+    "RUNNER_OS": "Windows",
+    "RUNNER_ARCH": "X64",
+}
 
 
 def make_external_build(version: str, installer_sha: str, arch: str = "x64") -> dict:
@@ -271,6 +287,105 @@ def make_observation(
     }
 
 
+def actual_settings_snapshot() -> dict:
+    return {"exists": True, "sha256": ACTUAL_SHA, "bytes": len(ACTUAL_PAYLOAD)}
+
+
+def make_capture(arch: str = "x64", pid: int = 200, hwnd: int = 4242) -> dict:
+    return {
+        "captured": True,
+        "filename": overlay.WINDOW_CAPTURE_FILENAME,
+        "png_sha256": PNG_SHA,
+        "png_bytes": len(PNG_BYTES),
+        "post_stop_sha256": PNG_SHA,
+        "width": 800,
+        "height": 600,
+        "rect": {"left": 100, "top": 100, "right": 900, "bottom": 700, "width": 800, "height": 600},
+        "window_rect": {"left": 100, "top": 100, "right": 900, "bottom": 700, "width": 800, "height": 600},
+        "virtual_screen": {"left": 0, "top": 0, "right": 1920, "bottom": 1080, "width": 1920, "height": 1080},
+        "fully_onscreen": True,
+        "hwnd": hwnd,
+        "pid": pid,
+        "title": overlay.ORDINARY_WINDOW_TITLE,
+        "visible": True,
+        "owned_by_pid": True,
+        "live": True,
+        "captured_before_stop": True,
+        "mechanism": overlay.WINDOW_CAPTURE_MECHANISM,
+        "cropped_to_hwnd": True,
+        "human_visual_review": overlay.HUMAN_REVIEW_PENDING,
+        "language_claim": overlay.LANGUAGE_CLAIM_PENDING,
+    }
+
+
+def make_credential(arch: str = "x64", target: str = "windows-x64") -> dict:
+    commands = []
+    for index, expected in enumerate(overlay.CREDENTIAL_COMMANDS):
+        item = {
+            **expected,
+            "exit_code": 0,
+            "started_unix": 100.0 + index * 10,
+            "finished_unix": 101.0 + index * 10,
+        }
+        if expected["name"] == "cleanup":
+            item["exact_fixture_only"] = True
+        commands.append(item)
+    return {
+        "fixture": "synthetic-windows-overlay",
+        "target": overlay.CREDENTIAL_FIXED_TARGET,
+        "preflight_before_mutation": True,
+        "helper": {
+            "example": overlay.CREDENTIAL_HELPER_EXAMPLE,
+            "filename": overlay.CREDENTIAL_HELPER_FILENAME,
+            "path": rf"C:\repo\target\{overlay.RUST_TARGETS[target]}\debug\examples\{overlay.CREDENTIAL_HELPER_FILENAME}",
+            "sha256": "b" * 64,
+            "pe_machine": arch,
+            "source_sha": REVIEWED_SHA,
+        },
+        "guard": {
+            "actions": "true",
+            "workflow": overlay.WORKFLOW_NAME,
+            "workflow_ref": overlay.expected_workflow_ref(overlay.PREFERENCES_KEY_REF),
+            "repository": overlay.TRUSTED_REPOSITORY,
+            "ref": overlay.PREFERENCES_KEY_REF,
+            "sha": REVIEWED_SHA,
+            "runner_environment": "github-hosted",
+            "runner_os": "Windows",
+            "runner_arch": overlay.RUNNER_ARCH[target],
+        },
+        "commands": commands,
+    }
+
+
+def make_branch_manifest(arch: str = "x64", target: str = "windows-x64") -> dict:
+    manifest = make_manifest(arch, target)
+    manifest["mode"] = overlay.MODE_PREFERENCES_KEY
+    manifest["source_ref"] = overlay.PREFERENCES_KEY_SOURCE_REF
+    for side in ("old", "new"):
+        manifest[side]["ref"] = overlay.PREFERENCES_KEY_SOURCE_REF
+    return manifest
+
+
+def make_branch_observation(arch: str = "x64", target: str = "windows-x64") -> dict:
+    observation = make_observation(arch, target)
+    observation["mode"] = overlay.MODE_PREFERENCES_KEY
+    observation["build"] = make_branch_manifest(arch, target)
+    observation["settings"].update(
+        {
+            "initial_sha256": ACTUAL_SHA,
+            "initial_bytes": len(ACTUAL_PAYLOAD),
+            "payload_kind": overlay.ACTUAL_PREFERENCES_KIND,
+            "existed_before": False,
+            "final_sha256": ACTUAL_SHA,
+        }
+    )
+    for step in observation["steps"]:
+        step["settings"] = actual_settings_snapshot()
+    observation["steps"][3]["launch"]["window_capture"] = make_capture(arch)
+    observation["credential"] = make_credential(arch, target)
+    return observation
+
+
 class PeArchitectureTests(unittest.TestCase):
     def test_parses_x64_and_arm64_headers_without_loading_the_image(self) -> None:
         for machine, expected in ((0x8664, "x64"), (0xAA64, "arm64")):
@@ -289,6 +404,21 @@ class PeArchitectureTests(unittest.TestCase):
             self.assertIn(line, payload.splitlines())
         self.assertIn("synthetic_trial = true", payload)
         self.assertNotIn("#", payload)
+
+    def test_branch_seed_is_the_exact_actual_v1_utf8_record(self) -> None:
+        expected = (
+            "version = 1\n"
+            "language = chinese\n"
+            "sync_new_models = false\n"
+            "auto_update = false\n"
+            "remember_key = false\n"
+            "selected_model =\n"
+            "target_scope = native\n"
+        ).encode("utf-8")
+        self.assertEqual(overlay.settings_payload("a" * 32, overlay.MODE_PREFERENCES_KEY), expected)
+        self.assertEqual(overlay.actual_preferences_payload(), expected)
+        self.assertNotIn(b"synthetic_trial", expected)
+        self.assertFalse(expected.startswith(b"\xef\xbb\xbf"))
 
 
 class BuildManifestTests(unittest.TestCase):
@@ -346,6 +476,61 @@ class BuildManifestTests(unittest.TestCase):
                 manifest["reviewed_sha"] = recorded
                 errors = overlay.build_errors(manifest, "windows-x64", reviewed_sha=REVIEWED_SHA)
                 self.assertTrue(any("reviewed dispatch SHA" in error for error in errors), errors)
+
+
+class BranchBuildManifestTests(unittest.TestCase):
+    def test_branch_manifest_requires_the_pinned_source_twice(self) -> None:
+        manifest = make_branch_manifest()
+        self.assertEqual(
+            overlay.build_errors(
+                manifest,
+                "windows-x64",
+                reviewed_sha=REVIEWED_SHA,
+                mode=overlay.MODE_PREFERENCES_KEY,
+            ),
+            [],
+        )
+
+    def test_branch_manifest_rejects_wrong_source_ref_or_mode(self) -> None:
+        for mutate, needle in (
+            (lambda m: m["old"].__setitem__("ref", overlay.OLD_REF), "pinned reviewed main source"),
+            (lambda m: m["new"].__setitem__("ref", "d" * 64), "pinned reviewed main source"),
+            (lambda m: m.pop("mode"), "build.mode"),
+            (lambda m: m.__setitem__("source_ref", "0" * 64), "build.source_ref"),
+        ):
+            with self.subTest(needle=needle):
+                manifest = make_branch_manifest()
+                mutate(manifest)
+                errors = overlay.build_errors(
+                    manifest,
+                    "windows-x64",
+                    reviewed_sha=REVIEWED_SHA,
+                    mode=overlay.MODE_PREFERENCES_KEY,
+                )
+                self.assertTrue(any(needle in error for error in errors), errors)
+
+    def test_mode_mismatch_is_refused_both_ways(self) -> None:
+        historical = make_manifest()
+        self.assertTrue(
+            any(
+                "build.mode" in error
+                for error in overlay.build_errors(
+                    historical,
+                    "windows-x64",
+                    reviewed_sha=REVIEWED_SHA,
+                    mode=overlay.MODE_PREFERENCES_KEY,
+                )
+            )
+        )
+        branch = make_branch_manifest()
+        self.assertTrue(
+            any(
+                "historical/default" in error
+                for error in overlay.build_errors(
+                    branch, "windows-x64", reviewed_sha=REVIEWED_SHA
+                )
+            )
+        )
 
 
 class PluginDigestTests(unittest.TestCase):
@@ -409,6 +594,46 @@ class DispatchBindingTests(unittest.TestCase):
     def test_rejects_a_checked_out_head_that_is_not_the_reviewed_sha(self) -> None:
         errors = overlay.dispatch_binding_errors(REVIEWED_SHA, TRUSTED_ENV, head="0" * 64)
         self.assertTrue(any("HEAD" in error for error in errors), errors)
+
+
+class BranchDispatchBindingTests(unittest.TestCase):
+    def test_accepts_only_the_exact_isolated_branch_workflow_identity(self) -> None:
+        self.assertEqual(
+            overlay.dispatch_binding_errors(
+                REVIEWED_SHA,
+                BRANCH_ENV,
+                head=REVIEWED_SHA,
+                mode=overlay.MODE_PREFERENCES_KEY,
+            ),
+            [],
+        )
+
+    def test_rejects_main_other_ref_and_workflow_identity(self) -> None:
+        cases = {
+            "GITHUB_REF": {"GITHUB_REF": "refs/heads/main"},
+            "GITHUB_WORKFLOW": {"GITHUB_WORKFLOW": "other-workflow"},
+            "GITHUB_WORKFLOW_REF": {
+                "GITHUB_WORKFLOW_REF": overlay.expected_workflow_ref("refs/heads/main")
+            },
+            "GITHUB_EVENT_NAME": {"GITHUB_EVENT_NAME": "push"},
+            "GITHUB_REPOSITORY": {"GITHUB_REPOSITORY": "someone/fork"},
+            "GITHUB_SHA": {"GITHUB_SHA": "0" * 64},
+        }
+        for field, override in cases.items():
+            with self.subTest(field=field):
+                errors = overlay.dispatch_binding_errors(
+                    REVIEWED_SHA,
+                    {**BRANCH_ENV, **override},
+                    head=REVIEWED_SHA,
+                    mode=overlay.MODE_PREFERENCES_KEY,
+                )
+                self.assertTrue(any(field in error for error in errors), errors)
+
+    def test_historical_mode_cannot_run_on_the_experiment_branch(self) -> None:
+        errors = overlay.dispatch_binding_errors(
+            REVIEWED_SHA, BRANCH_ENV, head=REVIEWED_SHA, mode=overlay.MODE_HISTORICAL
+        )
+        self.assertTrue(any("GITHUB_REF" in error for error in errors), errors)
 
 
 class VerdictTests(unittest.TestCase):
@@ -536,6 +761,255 @@ class VerdictTests(unittest.TestCase):
         self.assert_rejected(mutate, "trial aborted")
 
 
+class BranchVerdictTests(unittest.TestCase):
+    def errors(self, mutate) -> tuple[list[str], list[str], list[str]]:
+        observation = make_branch_observation()
+        mutate(observation)
+        return overlay.evaluate(
+            observation,
+            CONFIG,
+            reviewed_sha=REVIEWED_SHA,
+            mode=overlay.MODE_PREFERENCES_KEY,
+        )
+
+    def assert_rejected(self, mutate, needle: str) -> None:
+        errors, _facts, _notes = self.errors(mutate)
+        self.assertTrue(any(needle in error for error in errors), errors)
+
+    def test_complete_branch_observation_passes_with_pending_human_review(self) -> None:
+        errors, facts, notes = overlay.evaluate(
+            make_branch_observation(),
+            CONFIG,
+            reviewed_sha=REVIEWED_SHA,
+            mode=overlay.MODE_PREFERENCES_KEY,
+        )
+        self.assertEqual(errors, [])
+        self.assertTrue(any("actual-v1" in fact for fact in facts), facts)
+        self.assertTrue(any("human visual review pending" in fact for fact in facts), facts)
+        self.assertTrue(any("no UI Key recovery" in note for note in notes), notes)
+        summary = overlay.render_summary(
+            "windows-x64", facts, notes, errors, overlay.MODE_PREFERENCES_KEY
+        )
+        self.assertIn("branch experiment", summary)
+        self.assertIn("Language remains pending human visual review", summary)
+        self.assertIn("UI Key recovery/read/write is not claimed", summary)
+
+    def test_arm64_branch_observation_passes(self) -> None:
+        errors, _facts, _notes = overlay.evaluate(
+            make_branch_observation("arm64", "windows-arm64"),
+            CONFIG,
+            reviewed_sha=REVIEWED_SHA,
+            mode=overlay.MODE_PREFERENCES_KEY,
+        )
+        self.assertEqual(errors, [])
+
+    def test_branch_mode_requires_the_exact_actual_preferences_seed(self) -> None:
+        def legacy_payload(observation):
+            observation["settings"]["initial_sha256"] = SETTINGS_SHA
+            observation["settings"]["initial_bytes"] = len(SETTINGS_PAYLOAD)
+            observation["settings"]["final_sha256"] = SETTINGS_SHA
+
+        self.assert_rejected(legacy_payload, "actual-v1 payload digest")
+        self.assert_rejected(
+            lambda o: o["settings"].__setitem__("payload_kind", "synthetic-legacy"),
+            "payload_kind",
+        )
+        self.assert_rejected(
+            lambda o: o["settings"].__setitem__("existed_before", True),
+            "created only when absent",
+        )
+        self.assert_rejected(
+            lambda o: o["settings"].__setitem__("final_sha256", "9" * 64),
+            "final_sha256",
+        )
+
+    def test_branch_settings_digest_must_survive_every_step(self) -> None:
+        self.assert_rejected(
+            lambda o: o["steps"][2]["settings"].__setitem__("sha256", "9" * 64),
+            "settings digest changed",
+        )
+        self.assert_rejected(
+            lambda o: o["steps"][3]["settings"].__setitem__("exists", False),
+            "settings file is missing",
+        )
+
+    def test_branch_requires_one_new_launch_capture_and_forbids_old_capture(self) -> None:
+        self.assert_rejected(
+            lambda o: o["steps"][3]["launch"].pop("window_capture"),
+            "new-window PNG was not captured",
+        )
+        self.assert_rejected(
+            lambda o: o["steps"][1]["launch"].__setitem__("window_capture", make_capture(pid=100)),
+            "old launch must not produce a second image",
+        )
+        self.assert_rejected(
+            lambda o: o["steps"][3]["launch"]["window_capture"].__setitem__("hwnd", 1),
+            "window capture hwnd",
+        )
+        self.assert_rejected(
+            lambda o: o["steps"][3]["launch"]["window_capture"].__setitem__("pid", 999),
+            "window capture pid",
+        )
+        self.assert_rejected(
+            lambda o: o["steps"][3]["launch"]["window_capture"].__setitem__(
+                "post_stop_sha256", "9" * 64
+            ),
+            "captured PNG digest changed",
+        )
+        self.assert_rejected(
+            lambda o: o["steps"][3]["launch"]["window_capture"].__setitem__(
+                "human_visual_review", "proven"
+            ),
+            "human_visual_review",
+        )
+        self.assert_rejected(
+            lambda o: o["steps"][3]["launch"]["window_capture"].__setitem__(
+                "language_claim", "chinese-verified"
+            ),
+            "language_claim",
+        )
+        self.assert_rejected(
+            lambda o: o["steps"][3]["launch"]["window_capture"].__setitem__(
+                "mechanism", "BitBlt"
+            ),
+            "CopyFromScreen",
+        )
+
+    def test_branch_credential_lifecycle_must_be_exact_and_ordered(self) -> None:
+        self.assert_rejected(lambda o: o.pop("credential"), "credential")
+        self.assert_rejected(
+            lambda o: o["credential"].__setitem__("preflight_before_mutation", False),
+            "preflight_before_mutation",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["commands"][0].__setitem__("outcome", "present"),
+            "credential.preflight.outcome",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["commands"].pop(3),
+            "exactly 7 helper invocations",
+        )
+        def swap(o):
+            o["credential"]["commands"][2], o["credential"]["commands"][3] = (
+                o["credential"]["commands"][3],
+                o["credential"]["commands"][2],
+            )
+
+        self.assert_rejected(swap, "credential.read_old_before_overlay.phase")
+        self.assert_rejected(
+            lambda o: o["credential"]["commands"][2].__setitem__("outcome", "missing"),
+            "credential.read_old_before_overlay.outcome",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["commands"][3].__setitem__("outcome", "missing"),
+            "credential.read_old_after_overlay.outcome",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["commands"][4].__setitem__("outcome", "match"),
+            "credential.replace.outcome",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["commands"][5].__setitem__("outcome", "present"),
+            "credential.remove.outcome",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["commands"][6].__setitem__("exact_fixture_only", False),
+            "exact_fixture_only",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["commands"][4].__setitem__("exit_code", 1),
+            "credential.replace: helper exit code",
+        )
+
+    def test_branch_credential_helper_and_guard_must_match_exact_trial(self) -> None:
+        self.assert_rejected(
+            lambda o: o["credential"]["helper"].__setitem__("pe_machine", "arm64"),
+            "helper.pe_machine",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["helper"].__setitem__("source_sha", "0" * 64),
+            "helper.source_sha",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["helper"].__setitem__("path", r"C:\elsewhere\probe.exe"),
+            "credential.helper.path",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["guard"].__setitem__("runner_arch", "ARM64"),
+            "credential.guard.runner_arch",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["guard"].__setitem__("ref", "refs/heads/main"),
+            "credential.guard.ref",
+        )
+        self.assert_rejected(
+            lambda o: o["credential"]["guard"].__setitem__("workflow", "other"),
+            "credential.guard.workflow",
+        )
+
+    def test_branch_and_historical_observations_do_not_cross_modes(self) -> None:
+        historical = make_observation()
+        errors, _facts, _notes = overlay.evaluate(
+            historical,
+            CONFIG,
+            reviewed_sha=REVIEWED_SHA,
+            mode=overlay.MODE_PREFERENCES_KEY,
+        )
+        self.assertTrue(any("observation.mode" in error for error in errors), errors)
+        branch = make_branch_observation()
+        errors, _facts, _notes = overlay.evaluate(
+            branch, CONFIG, reviewed_sha=REVIEWED_SHA
+        )
+        self.assertTrue(any("observation.mode" in error for error in errors), errors)
+
+
+class EvidenceTests(unittest.TestCase):
+    def write_evidence(self, root: Path, observation: dict) -> Path:
+        directory = root / "evidence"
+        directory.mkdir()
+        (directory / overlay.WINDOW_CAPTURE_FILENAME).write_bytes(PNG_BYTES)
+        (directory / overlay.EVIDENCE_FILENAME).write_text(
+            json.dumps(overlay.build_evidence_metadata(observation), indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        return directory
+
+    def test_metadata_is_allowlisted_and_verifies_exact_png_digest(self) -> None:
+        observation = make_branch_observation()
+        metadata = overlay.build_evidence_metadata(observation)
+        self.assertEqual(metadata["window"]["png_sha256"], PNG_SHA)
+        self.assertEqual(metadata["window"]["human_visual_review"], overlay.HUMAN_REVIEW_PENDING)
+        self.assertEqual(metadata["window"]["language_claim"], overlay.LANGUAGE_CLAIM_PENDING)
+        self.assertEqual(metadata["preferences"]["payload_kind"], overlay.ACTUAL_PREFERENCES_KIND)
+        serialized = json.dumps(metadata)
+        for forbidden in ("stdout", "stderr", "synthetic-key", "api_key"):
+            self.assertNotIn(forbidden, serialized)
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = self.write_evidence(Path(directory), observation)
+            self.assertEqual(overlay.verify_evidence_dir(evidence, observation), [])
+
+    def test_rejects_changed_digest_extra_png_or_extra_metadata_fields(self) -> None:
+        observation = make_branch_observation()
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = self.write_evidence(Path(directory), observation)
+            (evidence / overlay.WINDOW_CAPTURE_FILENAME).write_bytes(b"changed")
+            errors = overlay.verify_evidence_dir(evidence, observation)
+            self.assertTrue(any("digest" in error for error in errors), errors)
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = self.write_evidence(Path(directory), observation)
+            (evidence / "second.png").write_bytes(PNG_BYTES)
+            errors = overlay.verify_evidence_dir(evidence, observation)
+            self.assertTrue(any("exactly one PNG" in error for error in errors), errors)
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = self.write_evidence(Path(directory), observation)
+            metadata_path = evidence / overlay.EVIDENCE_FILENAME
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["unexpected"] = "not allowed"
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            errors = overlay.verify_evidence_dir(evidence, observation)
+            self.assertTrue(any("allowlisted" in error for error in errors), errors)
+
+
 class CliTests(unittest.TestCase):
     def run_verdict(self, *arguments: str, env: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -602,6 +1076,86 @@ class CliTests(unittest.TestCase):
             "--reviewed-sha",
             REVIEWED_SHA,
             env={"GITHUB_REF": "refs/heads/unreviewed-feature"},
+        )
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("GITHUB_REF", rejected.stderr)
+
+    def test_branch_verdict_requires_and_rehashes_the_evidence_dir(self) -> None:
+        observation = make_branch_observation()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            observation_path = root / "observation.json"
+            observation_path.write_text(json.dumps(observation), encoding="utf-8")
+            evidence = root / "evidence"
+            evidence.mkdir()
+            png = evidence / overlay.WINDOW_CAPTURE_FILENAME
+            png.write_bytes(PNG_BYTES)
+            metadata = evidence / overlay.EVIDENCE_FILENAME
+            metadata.write_text(
+                json.dumps(overlay.build_evidence_metadata(observation), indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+            summary = root / "summary.md"
+            result = self.run_verdict(
+                "--mode",
+                overlay.MODE_PREFERENCES_KEY,
+                "--reviewed-sha",
+                REVIEWED_SHA,
+                "--observation",
+                str(observation_path),
+                "--evidence-dir",
+                str(evidence),
+                "--github-summary",
+                str(summary),
+                env=BRANCH_ENV,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Verdict: PASS", summary.read_text(encoding="utf-8"))
+            self.assertIn("Language remains pending human visual review", result.stdout)
+            missing_dir = self.run_verdict(
+                "--mode",
+                overlay.MODE_PREFERENCES_KEY,
+                "--reviewed-sha",
+                REVIEWED_SHA,
+                "--observation",
+                str(observation_path),
+                env=BRANCH_ENV,
+            )
+            self.assertEqual(missing_dir.returncode, 1)
+            self.assertIn("--evidence-dir", missing_dir.stdout + missing_dir.stderr)
+            png.write_bytes(b"changed")
+            changed = self.run_verdict(
+                "--mode",
+                overlay.MODE_PREFERENCES_KEY,
+                "--reviewed-sha",
+                REVIEWED_SHA,
+                "--observation",
+                str(observation_path),
+                "--evidence-dir",
+                str(evidence),
+                env=BRANCH_ENV,
+            )
+            self.assertEqual(changed.returncode, 1)
+            self.assertIn("digest", changed.stdout)
+
+    def test_branch_bind_dispatch_accepts_only_the_exact_branch(self) -> None:
+        result = self.run_verdict(
+            "--mode",
+            overlay.MODE_PREFERENCES_KEY,
+            "--bind-dispatch",
+            "--reviewed-sha",
+            REVIEWED_SHA,
+            env=BRANCH_ENV,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mode=preferences-key-overlay", result.stdout)
+        rejected = self.run_verdict(
+            "--mode",
+            overlay.MODE_PREFERENCES_KEY,
+            "--bind-dispatch",
+            "--reviewed-sha",
+            REVIEWED_SHA,
+            env={**BRANCH_ENV, "GITHUB_REF": "refs/heads/main"},
         )
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("GITHUB_REF", rejected.stderr)

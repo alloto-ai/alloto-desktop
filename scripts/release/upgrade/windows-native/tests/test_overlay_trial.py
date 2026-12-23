@@ -27,6 +27,7 @@ import layout_contract as contract  # noqa: E402
 import overlay_contract as overlay  # noqa: E402
 import run_overlay_trial as trial  # noqa: E402
 from test_overlay_contract import (  # noqa: E402
+    BRANCH_ENV,
     CONFIG,
     DEFAULT_ROOT,
     KNOWN,
@@ -63,9 +64,12 @@ class FakeOverlayBackend:
         matching: list[dict] | None = None,
         matching_after_launch: list[dict] | None = None,
         process_enumeration_failed: bool = False,
+        capture_fails: bool = False,
+        settings_exists: bool = False,
     ) -> None:
         self.manifest = manifest
         self.data_parent_exists = data_parent_exists
+        self.settings_exists = settings_exists
         self.default_root_exists = default_root_exists
         self.saved_key_exists = saved_key_exists
         self.uninstall_key_exists = uninstall_key_exists
@@ -86,6 +90,8 @@ class FakeOverlayBackend:
         self.settings_bytes: bytes | None = None
         self.started: list[tuple[str, str]] = []
         self.stopped: list[int] = []
+        self.capture_fails = capture_fails
+        self.capture_calls: list[tuple[int, int, str, str]] = []
         self.next_pid = 1000
         self.clock = 1.0
 
@@ -114,6 +120,8 @@ class FakeOverlayBackend:
         if self.data_parent_exists and path == KNOWN + r"\AllotoData":
             return True
         if self.default_root_exists and path == DEFAULT_ROOT:
+            return True
+        if self.settings_exists and path == KNOWN + r"\AllotoData\desktop\preferences":
             return True
         return False
 
@@ -196,6 +204,9 @@ class FakeOverlayBackend:
         return self.manifest["arch"]
 
     def file_sha256(self, path: str) -> str | None:
+        candidate = Path(path)
+        if candidate.is_file():
+            return _sha(candidate.read_bytes())
         if self.current_side is None:
             return None
         return self.manifest[self.current_side]["staged_binary"]["sha256"]
@@ -229,6 +240,57 @@ class FakeOverlayBackend:
             "pid": pid,
             "title": self.window_title,
             "visible": True,
+        }
+
+    def capture_window(self, hwnd: int, pid: int, title: str, output_path: str) -> dict:
+        self.capture_calls.append((hwnd, pid, title, output_path))
+        if self.capture_fails:
+            raise trial.TrialRefused("simulated capture failure")
+        data = b"\x89PNG\r\n\x1a\nfake-cropped-window"
+        Path(output_path).write_bytes(data)
+        return {
+            "captured": True,
+            "filename": Path(output_path).name,
+            "png_sha256": _sha(data),
+            "png_bytes": len(data),
+            "width": 800,
+            "height": 600,
+            "rect": {
+                "left": 100,
+                "top": 100,
+                "right": 900,
+                "bottom": 700,
+                "width": 800,
+                "height": 600,
+            },
+            "window_rect": {
+                "left": 100,
+                "top": 100,
+                "right": 900,
+                "bottom": 700,
+                "width": 800,
+                "height": 600,
+            },
+            "virtual_screen": {
+                "left": 0,
+                "top": 0,
+                "right": 1920,
+                "bottom": 1080,
+                "width": 1920,
+                "height": 1080,
+            },
+            "fully_onscreen": True,
+            "hwnd": hwnd,
+            "pid": pid,
+            "title": title,
+            "visible": True,
+            "owned_by_pid": True,
+            "live": True,
+            "captured_before_stop": True,
+            "mechanism": overlay.WINDOW_CAPTURE_MECHANISM,
+            "cropped_to_hwnd": True,
+            "human_visual_review": overlay.HUMAN_REVIEW_PENDING,
+            "language_claim": overlay.LANGUAGE_CLAIM_PENDING,
         }
 
     def stop_ordinary(self, pid: int) -> dict:
@@ -303,6 +365,60 @@ def make_real_manifest(root: Path, arch: str = "x64", target: str = "windows-x64
     return manifest
 
 
+def make_branch_real_manifest(root: Path, arch: str = "x64", target: str = "windows-x64") -> dict:
+    manifest = make_real_manifest(root, arch, target)
+    manifest["mode"] = overlay.MODE_PREFERENCES_KEY
+    manifest["source_ref"] = overlay.PREFERENCES_KEY_SOURCE_REF
+    for side in ("old", "new"):
+        manifest[side]["ref"] = overlay.PREFERENCES_KEY_SOURCE_REF
+    path = root / "scratch" / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest
+
+
+def fake_helper_runner(fail_command: str | None = None):
+    outcomes = {
+        "preflight": "missing",
+        "seed": "seeded",
+        "read-old": "match",
+        "replace": "replaced",
+        "remove": "removed",
+        "cleanup": "clean",
+    }
+    clock = [100.0]
+
+    def run(helper_path, command, *, timeout=120):
+        started = clock[0]
+        clock[0] += 2.0
+        if command == fail_command:
+            return {
+                "command": command,
+                "exit_code": 1,
+                "outcome": None,
+                "started_unix": started,
+                "finished_unix": started + 1.0,
+            }
+        return {
+            "command": command,
+            "exit_code": 0,
+            "outcome": outcomes[command],
+            "started_unix": started,
+            "finished_unix": started + 1.0,
+        }
+
+    return run
+
+
+FAKE_HELPER = {
+    "example": overlay.CREDENTIAL_HELPER_EXAMPLE,
+    "filename": overlay.CREDENTIAL_HELPER_FILENAME,
+    "path": r"C:\repo\target\x86_64-pc-windows-msvc\debug\examples\windows_overlay_credential_probe.exe",
+    "sha256": "b" * 64,
+    "pe_machine": "x64",
+    "source_sha": REVIEWED_SHA,
+}
+
+
 class WindowsOverlayBackendTests(unittest.TestCase):
     def test_reads_the_installed_executable_digest(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -358,6 +474,72 @@ class WindowsOverlayBackendTests(unittest.TestCase):
                 kernel32.CloseHandle.assert_called_once_with(1)
                 load.assert_called_once_with("kernel32", use_last_error=True)
                 self.assertEqual(actual, expected)
+
+
+class HelperOutputTests(unittest.TestCase):
+    def test_accepts_secret_free_status_tokens_and_json(self) -> None:
+        cases = (
+            ("preflight", "MISSING", "missing"),
+            ("preflight", "PREFLIGHT_MISSING", "missing"),
+            ("preflight", '{"command":"preflight","outcome":"missing"}', "missing"),
+            ("seed", "SEEDED_A", "seeded"),
+            ("read-old", "READ_OLD_MATCH", "match"),
+            ("seed", "SEEDED", "seeded"),
+            ("seed", "STORED", "seeded"),
+            ("read-old", "MATCH", "match"),
+            ("read-old", '{"status":"FOUND","ok":true}', "match"),
+            ("replace", "REPLACED", "replaced"),
+            ("remove", "REMOVED", "removed"),
+            ("remove", "MISSING", "removed"),
+            ("cleanup", "CLEAN", "clean"),
+            ("cleanup", '{"ok":true}', "clean"),
+        )
+        for command, output, expected in cases:
+            with self.subTest(command=command, output=output):
+                self.assertEqual(trial.canonical_helper_outcome(command, output), expected)
+
+    def test_refuses_unknown_or_contradictory_helper_output(self) -> None:
+        for command, output in (
+            ("preflight", "PRESENT"),
+            ("preflight", "OK"),
+            ("preflight", ""),
+            ("seed", "MISSING"),
+            ("read-old", "MISMATCH"),
+            ("replace", "UNKNOWN"),
+            ("remove", "PRESENT"),
+            ("cleanup", "ERROR"),
+            ("unknown", "MISSING"),
+        ):
+            with self.subTest(command=command, output=output):
+                self.assertIsNone(trial.canonical_helper_outcome(command, output))
+
+
+class HelperProvenanceTests(unittest.TestCase):
+    def test_binds_helper_to_exact_trial_target_path_pe_and_head(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = (
+                root
+                / "target"
+                / overlay.RUST_TARGETS["windows-x64"]
+                / "debug"
+                / "examples"
+                / overlay.CREDENTIAL_HELPER_FILENAME
+            )
+            helper.parent.mkdir(parents=True)
+            helper.write_bytes(_pe_bytes("x64"))
+            with patch.object(overlay, "git_head", return_value=REVIEWED_SHA):
+                info = trial.helper_provenance(
+                    root, helper, "windows-x64", REVIEWED_SHA
+                )
+            self.assertEqual(info["pe_machine"], "x64")
+            self.assertEqual(info["source_sha"], REVIEWED_SHA)
+            self.assertEqual(info["filename"], overlay.CREDENTIAL_HELPER_FILENAME)
+            with patch.object(overlay, "git_head", return_value=REVIEWED_SHA):
+                with self.assertRaises(trial.TrialRefused):
+                    trial.helper_provenance(root, root / "elsewhere.exe", "windows-x64", REVIEWED_SHA)
+                with self.assertRaises(trial.TrialRefused):
+                    trial.helper_provenance(root, helper, "windows-arm64", REVIEWED_SHA)
 
 
 class HostedGuardTests(unittest.TestCase):
@@ -417,6 +599,46 @@ class OverlayRunTests(unittest.TestCase):
             backend,
             reviewed_sha=REVIEWED_SHA,
         )
+
+    def run_branch_fake(
+        self,
+        backend: FakeOverlayBackend,
+        *,
+        helper_runner=None,
+        helper_info=None,
+        evidence_dir: Path | None = None,
+        observation_path: Path | None = None,
+        manifest_path: Path | None = None,
+    ) -> tuple[dict, list[str]]:
+        evidence = evidence_dir or (self.directory / "evidence-branch")
+        observation = observation_path or (self.directory / "fresh-branch" / "observation.json")
+        manifest = manifest_path or self.manifest_path
+        runner = helper_runner or fake_helper_runner()
+        with (
+            patch.dict(os.environ, BRANCH_ENV, clear=False),
+            patch.object(trial, "helper_provenance", return_value=helper_info or FAKE_HELPER),
+            patch.object(trial, "_run_helper_command", side_effect=runner),
+        ):
+            return trial.run_overlay(
+                REPO_ROOT,
+                "windows-x64",
+                manifest,
+                observation,
+                backend,
+                reviewed_sha=REVIEWED_SHA,
+                mode=overlay.MODE_PREFERENCES_KEY,
+                helper_path=Path(
+                    r"C:\repo\target\x86_64-pc-windows-msvc\debug\examples\windows_overlay_credential_probe.exe"
+                ),
+                evidence_dir=evidence,
+            )
+
+    def make_branch_manifest_path(self, name: str = "branch") -> Path:
+        root = self.directory / name
+        root.mkdir()
+        manifest = make_branch_real_manifest(root)
+        self.branch_manifest = manifest
+        return root / "scratch" / "manifest.json"
 
     def test_complete_overlay_passes_the_contract(self) -> None:
         backend = FakeOverlayBackend(self.manifest)
@@ -597,6 +819,132 @@ class OverlayRunTests(unittest.TestCase):
         self.assertIn('["/S", "/NS"]', source)
         self.assertNotIn('"/R"', source)
         self.assertNotIn('"/D=', source)
+        for required in (
+            "CopyFromScreen",
+            "IsWindowVisible",
+            "GetWindowThreadProcessId",
+            "GetWindowRect",
+            "Assert-LiveWindow",
+            "CREDENTIAL_HELPER_EXAMPLE",
+            "canonical_helper_outcome",
+            "ACTUAL_PREFERENCES_KIND",
+            "WINDOW_CAPTURE_FILENAME",
+        ):
+            self.assertIn(required, source)
+        for forbidden in ("SendInput", "mouse_event", "keybd_event", "Vision", "OCR", "test-endpoint"):
+            self.assertNotIn(forbidden, source)
+
+    def test_branch_complete_overlay_passes_contract_and_writes_evidence(self) -> None:
+        manifest_path = self.make_branch_manifest_path()
+        backend = FakeOverlayBackend(self.branch_manifest)
+        observation, run_errors = self.run_branch_fake(
+            backend, manifest_path=manifest_path
+        )
+        self.assertEqual(run_errors, [])
+        self.assertEqual([step["name"] for step in observation["steps"]], list(overlay.STEP_ORDER))
+        self.assertEqual(
+            backend.install_calls,
+            [("old_install", ["/S", "/NS"]), ("new_overlay", ["/S", "/NS"])],
+        )
+        self.assertEqual(observation["mode"], overlay.MODE_PREFERENCES_KEY)
+        self.assertEqual(observation["settings"]["payload_kind"], overlay.ACTUAL_PREFERENCES_KIND)
+        self.assertEqual(observation["settings"]["existed_before"], False)
+        self.assertEqual(
+            observation["settings"]["initial_sha256"],
+            observation["settings"]["final_sha256"],
+        )
+        self.assertEqual(
+            [item["name"] for item in observation["credential"]["commands"]],
+            [item["name"] for item in overlay.CREDENTIAL_COMMANDS],
+        )
+        self.assertTrue(observation["credential"]["preflight_before_mutation"])
+        self.assertEqual(len(backend.capture_calls), 1)
+        self.assertNotIn("window_capture", observation["steps"][1]["launch"])
+        capture = observation["steps"][3]["launch"]["window_capture"]
+        self.assertEqual(capture["pid"], observation["steps"][3]["launch"]["pid"])
+        self.assertEqual(capture["hwnd"], observation["steps"][3]["launch"]["visible_window"]["hwnd"])
+        self.assertEqual(capture["human_visual_review"], overlay.HUMAN_REVIEW_PENDING)
+        self.assertEqual(capture["language_claim"], overlay.LANGUAGE_CLAIM_PENDING)
+        self.assertEqual(capture["post_stop_sha256"], capture["png_sha256"])
+        errors, facts, notes = overlay.evaluate(
+            observation,
+            CONFIG,
+            reviewed_sha=REVIEWED_SHA,
+            mode=overlay.MODE_PREFERENCES_KEY,
+        )
+        self.assertEqual(errors, [])
+        self.assertTrue(any("actual-v1" in fact for fact in facts), facts)
+        self.assertTrue(any("no UI Key recovery" in note for note in notes), notes)
+        evidence = self.directory / "evidence-branch"
+        self.assertEqual(sorted(path.name for path in evidence.iterdir()), sorted([overlay.WINDOW_CAPTURE_FILENAME, overlay.EVIDENCE_FILENAME]))
+        self.assertEqual(overlay.verify_evidence_dir(evidence, observation), [])
+        metadata = json.loads((evidence / overlay.EVIDENCE_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(metadata["window"]["png_sha256"], capture["png_sha256"])
+        self.assertEqual(metadata["window"]["human_visual_review"], overlay.HUMAN_REVIEW_PENDING)
+        self.assertEqual(metadata["window"]["language_claim"], overlay.LANGUAGE_CLAIM_PENDING)
+
+    def test_branch_preflight_failure_aborts_before_seed_or_cleanup(self) -> None:
+        manifest_path = self.make_branch_manifest_path("branch-preflight")
+        backend = FakeOverlayBackend(self.branch_manifest)
+        observation, run_errors = self.run_branch_fake(
+            backend,
+            helper_runner=fake_helper_runner(fail_command="preflight"),
+            manifest_path=manifest_path,
+        )
+        self.assertTrue(any("credential preflight" in error for error in run_errors), run_errors)
+        self.assertEqual([step["name"] for step in observation["steps"]], ["old_install"])
+        self.assertEqual(
+            [item["name"] for item in observation["credential"]["commands"]], ["preflight"]
+        )
+        self.assertFalse(observation["credential"]["preflight_before_mutation"])
+        self.assertEqual(backend.started, [])
+        self.assertEqual(backend.capture_calls, [])
+        self.assertFalse((self.directory / "evidence-branch" / overlay.EVIDENCE_FILENAME).exists())
+
+    def test_branch_refuses_an_existing_preferences_file_without_overwriting(self) -> None:
+        manifest_path = self.make_branch_manifest_path("branch-existing")
+        backend = FakeOverlayBackend(self.branch_manifest, settings_exists=True)
+        with self.assertRaisesRegex(trial.TrialRefused, "already exists"):
+            self.run_branch_fake(backend, manifest_path=manifest_path)
+        self.assertEqual(backend.install_calls, [])
+        self.assertEqual(backend.started, [])
+        self.assertIsNone(backend.settings_bytes)
+
+    def test_branch_capture_failure_stops_exact_pid_and_cleans_fixture(self) -> None:
+        manifest_path = self.make_branch_manifest_path("branch-capture")
+        backend = FakeOverlayBackend(self.branch_manifest, capture_fails=True)
+        observation, run_errors = self.run_branch_fake(
+            backend, manifest_path=manifest_path
+        )
+        self.assertTrue(any("window capture failed" in error for error in run_errors), run_errors)
+        self.assertEqual(len(backend.capture_calls), 1)
+        self.assertEqual(len(backend.stopped), 2)
+        self.assertEqual(observation["steps"][3]["name"], "new_launch")
+        self.assertNotIn("window_capture", observation["steps"][3]["launch"])
+        self.assertEqual(observation["credential"]["commands"][-1]["name"], "cleanup")
+        self.assertEqual(observation["credential"]["commands"][-1]["outcome"], "clean")
+        self.assertFalse((self.directory / "evidence-branch" / overlay.EVIDENCE_FILENAME).exists())
+        errors, _facts, _notes = overlay.evaluate(
+            observation,
+            CONFIG,
+            reviewed_sha=REVIEWED_SHA,
+            mode=overlay.MODE_PREFERENCES_KEY,
+        )
+        self.assertTrue(errors)
+
+    def test_branch_requires_helper_and_evidence_dir_before_account_state(self) -> None:
+        manifest_path = self.make_branch_manifest_path("branch-helper")
+        with patch.dict(os.environ, BRANCH_ENV, clear=False):
+            with self.assertRaisesRegex(trial.TrialRefused, "--helper"):
+                trial.run_overlay(
+                    REPO_ROOT,
+                    "windows-x64",
+                    manifest_path,
+                    self.directory / "fresh-branch" / "observation.json",
+                    FakeOverlayBackend(self.branch_manifest),
+                    reviewed_sha=REVIEWED_SHA,
+                    mode=overlay.MODE_PREFERENCES_KEY,
+                )
 
 
 if __name__ == "__main__":
