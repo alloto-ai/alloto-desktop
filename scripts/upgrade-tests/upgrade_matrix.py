@@ -326,9 +326,10 @@ def _is_relative_path(value: str) -> bool:
 
 
 def _hosted_run_source_binding(run_url: str | None) -> dict[str, str] | None:
-    if not isinstance(run_url, str):
+    if not isinstance(run_url, str) or not HOSTED_RUN_URL.fullmatch(run_url):
         return None
-    base = re.sub(r"/attempts/[1-9]\d*$", "", run_url)
+    owner, repo, _, _, run_id = run_url.split("/")[3:8]
+    base = f"https://github.com/{owner.lower()}/{repo.lower()}/actions/runs/{run_id}"
     return HOSTED_RUN_SOURCE_BINDINGS.get(base)
 
 

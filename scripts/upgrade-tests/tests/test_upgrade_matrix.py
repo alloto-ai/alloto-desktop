@@ -477,15 +477,21 @@ class MatrixValidationTests(unittest.TestCase):
                 errors = um.validate_evidence(imported, self.matrix)
                 self.assertTrue(any("51223260749" in error for error in errors), errors)
 
-        matrix = copy.deepcopy(self.matrix)
-        cell = matrix["cells"][cell_index(matrix, "windows-x64", "manual-overlay")]
-        for check in cell["checks"].values():
-            check["evidence"]["run_url"] = HOSTED_51223260749_URL + "/attempts/2"
-            check["evidence"]["source"] = {
-                k: v for k, v in check["evidence"]["source"].items() if k != "harness_ref"
-            }
-        errors = um.validate_matrix(matrix)
-        self.assertTrue(any("51223260749" in error for error in errors), errors)
+        mixed_case_url = HOSTED_51223260749_URL.replace("alloto-ai/alloto-desktop", "Alloto-AI/Alloto-Desktop")
+        for run_url in (HOSTED_51223260749_URL + "/attempts/2", mixed_case_url, mixed_case_url + "/attempts/2"):
+            with self.subTest(run_url=run_url):
+                matrix = copy.deepcopy(self.matrix)
+                cell = matrix["cells"][cell_index(matrix, "windows-x64", "manual-overlay")]
+                for check in cell["checks"].values():
+                    check["evidence"]["run_url"] = run_url
+                self.assertEqual(um.validate_matrix(matrix), [])
+
+                for check in cell["checks"].values():
+                    source = check["evidence"]["source"]
+                    source["ref"] = source.pop("harness_ref")
+                errors = "\n".join(um.validate_matrix(matrix))
+                for field in ("ref", "harness_ref"):
+                    self.assertRegex(errors, rf"\.source\.{field} must be .* for bound hosted run 51223260749")
 
     def test_passed_reauth_key_is_distinct_and_rendered(self) -> None:
         matrix = copy.deepcopy(self.matrix)
