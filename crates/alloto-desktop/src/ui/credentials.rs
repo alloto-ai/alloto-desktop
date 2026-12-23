@@ -529,6 +529,15 @@ impl KeyEntry {
         !self.validation_in_flight && self.validated_revision == Some(self.generation)
     }
 
+    /// Adopt the exact active key as validated after a successful Continue
+    /// save of the same verified draft. The caller binds this to the save
+    /// revision; an explicit Save still drops its Test evidence.
+    pub(crate) fn mark_current_validated(&mut self) {
+        if self.active.is_some() && !self.has_draft() && !self.validation_in_flight {
+            self.validated_revision = Some(self.generation);
+        }
+    }
+
     /// The only rendering of a non-empty draft or active secret.
     pub fn mask(&self) -> Option<&'static str> {
         (self.has_draft() || self.has_active()).then_some(KEY_MASK)

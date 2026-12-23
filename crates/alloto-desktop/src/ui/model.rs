@@ -436,6 +436,51 @@ struct PendingContinue {
     selection_touched: bool,
 }
 
+/// Intent for the one save started by Continue after the current Key was
+/// verified. It is consumed only for that exact save revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingContinueSave {
+    /// The save revision reported by the credential lifecycle.
+    revision: u64,
+    /// The validated revision whose accepted Test evidence may be adopted by
+    /// the successful save of that exact key.
+    validated_revision: u64,
+    /// Advance to Clients on completion unless the user left the Key screen.
+    advance: bool,
+}
+
+/// What Continue did for an already verified current Key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinueStep {
+    /// Moved to Clients without a credential write.
+    Advanced,
+    /// Started the automatic Save Key step; take and run its job.
+    Saving,
+    /// Stayed on Connection; the notice explains the blocking policy.
+    Blocked,
+}
+
+/// Result of trying to start the automatic Save Key step for Continue.
+enum ContinueSaveStart {
+    Started(CredentialJob),
+    NothingToSave,
+    Failed,
+    Blocked,
+}
+
+/// How the loaded remember-key preference treats automatic key handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutomaticKeyPolicy {
+    /// A loaded preference allows automatic startup load and automatic save.
+    Allowed,
+    /// The user explicitly turned remembering off; no automatic load or save.
+    DisabledByUser,
+    /// The preference choice cannot be confirmed, so automatic work fails closed.
+    Unconfirmed,
+    /// The credential store cannot persist keys, so nothing runs automatically.
+    Unsupported,
+}
+
 pub struct UiSession {
     pub state: UiState,
     /// Compiled platform in production; tests may inject the other platform
@@ -445,6 +490,9 @@ pub struct UiSession {
     key_entry: Option<KeyEntry>,
     validator: Option<std::sync::Arc<dyn super::contract::KeyValidator>>,
     pending_continue: Option<PendingContinue>,
+    pending_continue_save: Option<PendingContinueSave>,
+    pending_continue_save_job: Option<CredentialJob>,
+    key_continue_unsaved: bool,
     evidence_request: u64,
     preferences: Option<std::sync::Arc<dyn PreferenceApi>>,
     /// True only after a durable read succeeded. A failed read keeps the store
@@ -493,9 +541,9 @@ pub struct UiSession {
 /// loaded preference store can provide the remember switch (for example the
 /// LocalAppData known-folder lookup or the record read failed), a disabled
 /// switch would wrongly imply the key is not retained. Settings then shows the
-/// Windows storage heading and the exact storage copy, with the automatic-load
-/// exception appended because that unloaded state fails closed. A bound, loaded
-/// store shows the normal remember switch with the same copy.
+/// Windows storage heading and the disabled/unconfirmed storage copy because
+/// that unloaded state fails closed. A bound, loaded store shows the normal
+/// remember switch with the same copy.
 fn native_windows_storage_note(
     windows: bool,
     remember_available: bool,
@@ -504,14 +552,43 @@ fn native_windows_storage_note(
     windows && !remember_available && availability == Some(CredentialAvailability::Persistent)
 }
 
-/// Whether the one automatic startup read may start.
+/// Classify the automatic key-load/save policy from the loaded preference.
 ///
 /// Both platforms fail closed when the preference choice cannot be loaded: an
 /// unreadable, corrupt, or unbound preference store cannot prove that a saved
-/// opt-out is absent, so no startup credential read runs. A readable store
+/// opt-out is absent, so no automatic credential work runs. A readable store
 /// that genuinely has no remember-key field keeps the Windows default on; an
-/// explicit Windows off still prevents the read. macOS keeps its strict
-/// Keychain policy: the read needs a loaded preference record with remember on.
+/// explicit Windows off still prevents it. macOS keeps its strict Keychain
+/// policy: automatic work needs a loaded preference record with remember on.
+fn automatic_key_policy(
+    windows: bool,
+    availability: Option<CredentialAvailability>,
+    preferences_loaded: bool,
+    remember_key_recorded: bool,
+    remember_key: bool,
+) -> AutomaticKeyPolicy {
+    if availability != Some(CredentialAvailability::Persistent) {
+        return AutomaticKeyPolicy::Unsupported;
+    }
+    if !preferences_loaded {
+        return AutomaticKeyPolicy::Unconfirmed;
+    }
+    if windows {
+        if remember_key_recorded && !remember_key {
+            AutomaticKeyPolicy::DisabledByUser
+        } else {
+            AutomaticKeyPolicy::Allowed
+        }
+    } else if remember_key {
+        AutomaticKeyPolicy::Allowed
+    } else if remember_key_recorded {
+        AutomaticKeyPolicy::DisabledByUser
+    } else {
+        AutomaticKeyPolicy::Unconfirmed
+    }
+}
+
+/// Whether the one automatic startup read may start.
 fn startup_key_load_allowed(
     windows: bool,
     availability: Option<CredentialAvailability>,
@@ -519,14 +596,13 @@ fn startup_key_load_allowed(
     remember_key_recorded: bool,
     remember_key: bool,
 ) -> bool {
-    if availability != Some(CredentialAvailability::Persistent) || !preferences_loaded {
-        return false;
-    }
-    if windows {
-        !remember_key_recorded || remember_key
-    } else {
-        remember_key
-    }
+    automatic_key_policy(
+        windows,
+        availability,
+        preferences_loaded,
+        remember_key_recorded,
+        remember_key,
+    ) == AutomaticKeyPolicy::Allowed
 }
 
 impl UiSession {
@@ -571,6 +647,9 @@ impl UiSession {
             key_entry: None,
             validator,
             pending_continue: None,
+            pending_continue_save: None,
+            pending_continue_save_job: None,
+            key_continue_unsaved: false,
             evidence_request: 0,
             preferences: None,
             preferences_loaded: false,
@@ -701,14 +780,17 @@ impl UiSession {
     }
 
     pub fn set_screen(&mut self, screen: Screen) {
-        if self.state.screen == Screen::Key
-            && screen != Screen::Key
-            && let Some(pending) = self.pending_continue.as_mut()
-        {
+        if self.state.screen == Screen::Key && screen != Screen::Key {
             // Leaving Connection cancels only the automatic advance. The
-            // in-flight validation and its eventual evidence stay intact.
-            pending.advance = false;
+            // in-flight validation or save and its eventual result stay intact.
+            if let Some(pending) = self.pending_continue.as_mut() {
+                pending.advance = false;
+            }
+            if let Some(pending) = self.pending_continue_save.as_mut() {
+                pending.advance = false;
+            }
         }
+        self.key_continue_unsaved = false;
         self.state.screen = screen;
         self.state.notice = None;
     }
@@ -793,6 +875,9 @@ impl UiSession {
             entry.invalidate_validation();
         }
         self.pending_continue = None;
+        self.pending_continue_save = None;
+        self.pending_continue_save_job = None;
+        self.key_continue_unsaved = false;
         self.withdraw_validation_evidence();
         self.state.key_input.clear();
         self.state.key_state = KeyState::Missing;
@@ -1051,15 +1136,106 @@ impl UiSession {
                 .is_some_and(KeyEntry::current_is_validated)
     }
 
-    /// Advance from Connection to Clients only for a verified current Key.
-    /// A stale, failed, or unverified Key stays on Connection.
-    pub fn advance_from_verified_key(&mut self) -> bool {
+    /// Continue for an already verified current Key. When automatic saving is
+    /// allowed and a verified draft exists, this starts the existing Save Key
+    /// path and returns [`ContinueStep::Saving`]; its completion enters
+    /// Clients. Otherwise it enters Clients directly, or stays on Connection
+    /// when a write gate reports the blocker.
+    pub fn continue_from_verified_key(&mut self) -> ContinueStep {
         if self.state.screen != Screen::Key || !self.key_entry_current_verified() {
-            return false;
+            return ContinueStep::Blocked;
         }
+        self.advance_or_save_verified_key()
+    }
+
+    /// Compatibility entry point for Continue from an already verified Key:
+    /// returns whether it acted (advanced or started the automatic save), and
+    /// stays false for a stale, failed, or unverified Key.
+    pub fn advance_from_verified_key(&mut self) -> bool {
+        self.continue_from_verified_key() != ContinueStep::Blocked
+    }
+
+    /// Take the save job started by Continue, if any. The caller runs it off
+    /// the UI thread and applies its outcome through [`Self::apply_key_outcome`].
+    pub fn take_key_continue_save_job(&mut self) -> Option<CredentialJob> {
+        self.pending_continue_save_job.take()
+    }
+
+    /// The localized warning shown on Clients when Continue could not store
+    /// the verified Key. It never contains key material.
+    pub fn key_continue_unsaved_notice(&self) -> Option<&'static str> {
+        self.key_continue_unsaved
+            .then(|| self.copy().key_continue_unsaved_warning())
+    }
+
+    fn advance_after_verified_key(&mut self) {
+        self.key_continue_unsaved = false;
         self.state.screen = Screen::Clients;
         self.state.notice = None;
-        true
+    }
+
+    fn advance_after_continue_save_failure(&mut self) {
+        self.state.screen = Screen::Clients;
+        self.state.notice = None;
+        self.key_continue_unsaved = true;
+    }
+
+    fn advance_or_save_verified_key(&mut self) -> ContinueStep {
+        if self.key_entry_has_draft() {
+            match self.automatic_key_policy() {
+                AutomaticKeyPolicy::Allowed => match self.begin_continue_save() {
+                    ContinueSaveStart::Started(job) => {
+                        self.pending_continue_save_job = Some(job);
+                        return ContinueStep::Saving;
+                    }
+                    ContinueSaveStart::Blocked => return ContinueStep::Blocked,
+                    ContinueSaveStart::NothingToSave => {}
+                    ContinueSaveStart::Failed => {
+                        self.advance_after_continue_save_failure();
+                        return ContinueStep::Advanced;
+                    }
+                },
+                AutomaticKeyPolicy::Unconfirmed => {
+                    // The preference cannot prove automatic saving is allowed,
+                    // so fail closed and tell the user the Key was not stored.
+                    self.advance_after_continue_save_failure();
+                    return ContinueStep::Advanced;
+                }
+                AutomaticKeyPolicy::DisabledByUser | AutomaticKeyPolicy::Unsupported => {}
+            }
+        }
+        self.advance_after_verified_key();
+        ContinueStep::Advanced
+    }
+
+    /// Start the existing Save Key path for a verified draft during Continue.
+    fn begin_continue_save(&mut self) -> ContinueSaveStart {
+        if !self.key_entry_has_draft() {
+            return ContinueSaveStart::NothingToSave;
+        }
+        if self.refuse_restart_write() {
+            return ContinueSaveStart::Blocked;
+        }
+        if !self.key_entry_can_save() {
+            return ContinueSaveStart::Blocked;
+        }
+        let Some(entry) = self.key_entry.as_mut() else {
+            return ContinueSaveStart::Blocked;
+        };
+        let validated_revision = entry.revision();
+        let Some(job) = entry.begin_save() else {
+            return ContinueSaveStart::Failed;
+        };
+        let CredentialJob::Save { generation, .. } = &job else {
+            return ContinueSaveStart::Failed;
+        };
+        self.pending_continue = None;
+        self.pending_continue_save = Some(PendingContinueSave {
+            revision: *generation,
+            validated_revision,
+            advance: true,
+        });
+        ContinueSaveStart::Started(job)
     }
 
     pub fn key_entry_mask(&self) -> Option<&'static str> {
@@ -1075,6 +1251,8 @@ impl UiSession {
     fn sync_key_entry_revision(&mut self, before: Option<u64>) {
         if before != self.key_entry_revision() {
             self.pending_continue = None;
+            self.pending_continue_save = None;
+            self.pending_continue_save_job = None;
             self.withdraw_validation_evidence();
             self.state.key_state = KeyState::Missing;
         }
@@ -1121,9 +1299,9 @@ impl UiSession {
         job
     }
 
-    /// Whether the one automatic startup read is permitted for this session.
-    fn automatic_key_load_allowed(&self) -> bool {
-        startup_key_load_allowed(
+    /// How this session's loaded preference treats automatic key handling.
+    fn automatic_key_policy(&self) -> AutomaticKeyPolicy {
+        automatic_key_policy(
             self.platform == CopyPlatform::Windows,
             self.key_entry_availability(),
             self.preferences_loaded,
@@ -1132,16 +1310,21 @@ impl UiSession {
         )
     }
 
+    /// Whether the one automatic startup read is permitted for this session.
+    fn automatic_key_load_allowed(&self) -> bool {
+        self.automatic_key_policy() == AutomaticKeyPolicy::Allowed
+    }
+
     /// The Windows Credential Manager storage notice for this session. The
-    /// exact approved text is kept; the localized automatic-load exception is
-    /// appended only when that load is off or cannot be confirmed.
+    /// exact enabled text is used only when automatic loading is allowed; off
+    /// or unconfirmed states use the exact disabled/unconfirmed help.
     pub fn windows_key_storage_notice(&self) -> String {
         self.copy()
             .windows_key_storage_notice(self.automatic_key_load_allowed())
     }
 
     /// Storage notice for the explicit Key screen, including the Windows
-    /// automatic-load exception when it applies. Non-Windows platforms and
+    /// disabled/unconfirmed help when it applies. Non-Windows platforms and
     /// non-persistent stores keep the existing copy unchanged.
     pub fn key_entry_storage_notice(&self, availability: CredentialAvailability) -> String {
         let copy = self.copy();
@@ -1210,27 +1393,88 @@ impl UiSession {
     /// Apply a background result. Returns false when a newer request or edit
     /// made it stale. Any accepted save/load/remove result also clears evidence
     /// that belonged to an earlier Test, because the key-entry revision moved.
+    /// A save started by Continue instead adopts that same Key's evidence on
+    /// success and enters Clients (or enters Clients with the unsaved warning
+    /// on failure) only for its exact revision.
     pub fn apply_key_outcome(&mut self, outcome: CredentialOutcome) -> bool {
         let removed = matches!(&outcome, CredentialOutcome::Remove { .. });
+        let save_generation = match &outcome {
+            CredentialOutcome::Save { generation, .. } => Some(*generation),
+            _ => None,
+        };
         let quiet_startup = self.platform == CopyPlatform::Windows;
         let applied = self
             .key_entry
             .as_mut()
             .is_some_and(|entry| entry.apply_with_quiet_startup(outcome, quiet_startup));
-        if applied {
-            self.pending_continue = None;
+        if !applied {
+            return false;
+        }
+        self.pending_continue_save_job = None;
+        self.pending_continue = None;
+        let continue_save = self.pending_continue_save.take().filter(|pending| {
+            save_generation == Some(pending.revision)
+                && self.key_entry_revision() == Some(pending.revision)
+        });
+        if let Some(pending) = continue_save {
+            let saved = matches!(self.key_entry_status(), Some(KeyEntryStatus::Saved));
+            if saved {
+                self.adopt_continue_save_evidence(pending.validated_revision);
+            } else {
+                self.withdraw_validation_evidence();
+                self.state.key_state = KeyState::Missing;
+            }
+            if pending.advance && self.state.screen == Screen::Key {
+                if saved {
+                    self.advance_after_verified_key();
+                } else {
+                    self.advance_after_continue_save_failure();
+                }
+            }
+            return true;
+        }
+        self.withdraw_validation_evidence();
+        self.state.key_state = KeyState::Missing;
+        if removed {
+            let notice = if matches!(self.key_entry_status(), Some(KeyEntryStatus::Missing)) {
+                self.copy().settings_key_removed()
+            } else {
+                self.copy().settings_key_remove_failed()
+            };
+            self.state.settings.notice = Some(notice.to_owned());
+        }
+        true
+    }
+
+    /// Carry the accepted Test evidence of the exact validated draft over to
+    /// the saved active key, so Continue enters Clients with a usable Key.
+    /// Any mismatch fails closed and drops the evidence.
+    fn adopt_continue_save_evidence(&mut self, validated_revision: u64) {
+        let entry_ready = self
+            .key_entry
+            .as_ref()
+            .is_some_and(|entry| entry.has_active() && !entry.has_draft());
+        let evidence_ready = self.state.key_state == KeyState::Valid
+            && self
+                .manual
+                .as_ref()
+                .is_some_and(|evidence| evidence.revision == validated_revision);
+        if !entry_ready || !evidence_ready {
             self.withdraw_validation_evidence();
             self.state.key_state = KeyState::Missing;
-            if removed {
-                let notice = if matches!(self.key_entry_status(), Some(KeyEntryStatus::Missing)) {
-                    self.copy().settings_key_removed()
-                } else {
-                    self.copy().settings_key_remove_failed()
-                };
-                self.state.settings.notice = Some(notice.to_owned());
-            }
+            return;
         }
-        applied
+        let Some(current) = self.key_entry_revision() else {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
+            return;
+        };
+        if let Some(evidence) = self.manual.as_mut() {
+            evidence.revision = current;
+        }
+        if let Some(entry) = self.key_entry.as_mut() {
+            entry.mark_current_validated();
+        }
     }
 
     /// Withdraw the current Test result and everything copyable from it. The
@@ -1244,6 +1488,7 @@ impl UiSession {
     fn begin_key_test_request(&mut self) -> Option<KeyValidationJob> {
         let validator = self.validator.clone()?;
         let job = self.key_entry.as_mut()?.begin_test(validator)?;
+        self.key_continue_unsaved = false;
         self.withdraw_validation_evidence();
         self.state.key_state = KeyState::Validating;
         self.state.notice = None;
@@ -1313,8 +1558,7 @@ impl UiSession {
             && self.state.key_state == KeyState::Valid
             && self.state.screen == Screen::Key
         {
-            self.state.screen = Screen::Clients;
-            self.state.notice = None;
+            self.advance_or_save_verified_key();
         }
         true
     }
@@ -2682,10 +2926,9 @@ impl UiSession {
 
     /// True when this native Windows build saves the key for the current
     /// Windows account but has no loaded preference store to show the remember
-    /// switch. Settings then shows the Windows storage heading and approved
-    /// copy (plus the automatic-load exception, since this state fails closed)
-    /// instead of a disabled switch whose wording would contradict the saved
-    /// key.
+    /// switch. Settings then shows the Windows storage heading and the
+    /// disabled/unconfirmed copy (since this state fails closed) instead of a
+    /// disabled switch whose wording would contradict the saved key.
     pub fn native_windows_storage_note(&self) -> bool {
         native_windows_storage_note(
             self.platform == CopyPlatform::Windows,
@@ -2954,6 +3197,9 @@ impl UiSession {
                 if self.key_entry_enabled() && self.masked_key().is_none() {
                     lines.push(copy.key_entry_missing_guidance().to_owned());
                 }
+                if let Some(warning) = self.key_continue_unsaved_notice() {
+                    lines.push(warning.to_owned());
+                }
                 if !capabilities.configure {
                     lines.push(copy.configure_unavailable_guidance().to_owned());
                 }
@@ -3165,7 +3411,10 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CredentialAvailability, native_windows_storage_note, startup_key_load_allowed};
+    use super::{
+        AutomaticKeyPolicy, CredentialAvailability, automatic_key_policy,
+        native_windows_storage_note, startup_key_load_allowed,
+    };
 
     #[test]
     fn native_windows_storage_note_only_replaces_the_disabled_switch_on_its_own_path() {
@@ -3253,6 +3502,54 @@ mod tests {
                 true
             ));
             assert!(!startup_key_load_allowed(windows, None, true, false, true));
+        }
+    }
+
+    #[test]
+    fn automatic_key_policy_keeps_enabled_explicit_off_and_unknown_distinct() {
+        let persistent = Some(CredentialAvailability::Persistent);
+        // A readable unset record keeps the Windows default on.
+        assert_eq!(
+            automatic_key_policy(true, persistent, true, false, false),
+            AutomaticKeyPolicy::Allowed
+        );
+        assert_eq!(
+            automatic_key_policy(false, persistent, true, false, true),
+            AutomaticKeyPolicy::Allowed
+        );
+        // Explicit off is distinct from an unconfirmed choice on both platforms.
+        assert_eq!(
+            automatic_key_policy(true, persistent, true, true, false),
+            AutomaticKeyPolicy::DisabledByUser
+        );
+        assert_eq!(
+            automatic_key_policy(false, persistent, true, true, false),
+            AutomaticKeyPolicy::DisabledByUser
+        );
+        assert_eq!(
+            automatic_key_policy(true, persistent, false, false, true),
+            AutomaticKeyPolicy::Unconfirmed
+        );
+        assert_eq!(
+            automatic_key_policy(false, persistent, false, false, false),
+            AutomaticKeyPolicy::Unconfirmed
+        );
+        assert_eq!(
+            automatic_key_policy(false, persistent, true, false, false),
+            AutomaticKeyPolicy::Unconfirmed
+        );
+        // Non-persistent builds have nothing to load or save automatically.
+        for availability in [
+            Some(CredentialAvailability::SessionOnly),
+            Some(CredentialAvailability::Unavailable),
+            None,
+        ] {
+            for windows in [false, true] {
+                assert_eq!(
+                    automatic_key_policy(windows, availability, true, false, true),
+                    AutomaticKeyPolicy::Unsupported
+                );
+            }
         }
     }
 }

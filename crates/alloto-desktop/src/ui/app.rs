@@ -402,13 +402,18 @@ impl AllotoApp {
     }
 
     /// Continue uses the same explicit Test when the current Key is not yet
-    /// verified. A verified Key advances immediately; a failed or stale result
-    /// stays on Connection.
+    /// verified. A verified Key runs the automatic Save Key step when the
+    /// policy allows it, then enters Clients; a failed or stale result stays
+    /// on Connection.
     fn start_key_continue(&mut self, cx: &mut Context<Self>) {
         if self.session.state.screen != Screen::Key || !self.session.key_entry_can_continue() {
             return;
         }
-        if self.session.advance_from_verified_key() {
+        if self.session.key_entry_current_verified() {
+            self.session.continue_from_verified_key();
+            if let Some(job) = self.session.take_key_continue_save_job() {
+                self.run_key_job(job, cx);
+            }
             cx.notify();
             return;
         }
@@ -429,6 +434,9 @@ impl AllotoApp {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.session.apply_key_test(outcome);
+                if let Some(job) = this.session.take_key_continue_save_job() {
+                    this.run_key_job(job, cx);
+                }
                 cx.notify();
             });
         })
@@ -1544,6 +1552,14 @@ impl AllotoApp {
                     copy.key_unavailable_guidance()
                 },
             ));
+        }
+
+        if let Some(warning) = self.session.key_continue_unsaved_notice() {
+            content = content.child(
+                div()
+                    .debug_selector(|| "key-continue-unsaved-warning".to_owned())
+                    .child(warning_note(theme, warning)),
+            );
         }
 
         if installed_is_empty {
@@ -2924,9 +2940,9 @@ impl AllotoApp {
         );
         // Native Windows saves the key in Credential Manager. Without a loaded
         // preference store a disabled remember switch would wrongly imply the
-        // key is not retained, so show the Windows storage heading and approved
-        // copy instead; the session appends the exception because this state
-        // fails closed without an automatic load.
+        // key is not retained, so show the Windows storage heading and the
+        // disabled/unconfirmed copy because this state fails closed without an
+        // automatic load.
         let remember_row = if self.session.native_windows_storage_note() {
             settings_row(
                 theme,
