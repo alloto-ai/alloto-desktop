@@ -130,8 +130,11 @@ Packaging and the release workflow are unchanged.
   statuses are errors, never success. Public Windows documentation does not
   establish non-elevated directory-entry durability, so durable Windows-host
   writes fail closed with `Unsupported` until a hosted native proof is
-  recorded. A bare name uses the working directory at the start of the
-  operation. Other hosts without this backend return an unsupported I/O error
+  recorded. The persisted check flows preflight this write capability before
+  any catalog request, so an unsupported Windows host exits with
+  `Unsupported` before any fetch, staging, or handoff. A bare name uses the
+  working directory at the start of the operation. Other hosts without this
+  backend return an unsupported I/O error
   rather than claim durable acceptance. The callback API remains available for
   callers with an independently proven durable store.
 - A guarded handoff type, `VerifiedUpdate`, is the only input the install-trial
@@ -176,6 +179,31 @@ Packaging and the release workflow are unchanged.
   target is explicitly unavailable; mismatches, mixed keys, and
   wrong-domain/wrong-key signatures are refused. The V1 catalog schema is
   unchanged and never accepts an unsigned `installedExeSha256` field.
+- A dormant, app-owned Windows NSIS install/restart lifecycle model
+  (`windows_lifecycle`) fixes the exact guarded sequence without executing
+  anything. It pins the per-user install location (`%LOCALAPPDATA%\Alloto`),
+  installed executable, architecture, and version; requires the accepted
+  catalog generation, one pinned key, the bound installer, and the exact old
+  process identity; and pins a private handoff outside the install directory
+  with the differently named `alloto-update-helper.exe`. The app exits cleanly
+  only after the exact helper reports ready while holding serialization, seeing
+  no competing process, and waiting on an owned OS handle to the old app; only
+  then may the installer run with absolute `CreateProcessW` and fixed `/S /NS`
+  (no shell, `runas`, or general command interface). Verified installer and
+  post-install executable handles stay pinned against replacement; installer
+  exit code 0 and the signed NEW target-version digest read from the exact
+  same path are both required before starting the new ordinary process.
+  Disabled builds, 404, and tamper never prepare or launch the lifecycle;
+  partial install or unknown identity returns clear manual official reinstall
+  guidance that preserves settings and the saved Key and claims no automatic
+  rollback or unrelated mutation. `windows_lifecycle_availability` reports
+  the real build state and is explicitly unavailable here: production trust is
+  absent, Windows directory-entry durability is unproven, and the helper is not
+  packaged. The native Windows primitives (owned/verified process handles,
+  one-per-session mutex, pinned no-replace file handles, absolute
+  `CreateProcessW`) cross-compile for Windows but are not wired to the
+  application; native private staging, helper launch/readiness transport, app
+  wiring, and the hosted native install/relaunch proof remain the next gap.
 - Update trust is available only from the crate's build-time production public
   key constant. This trial ships none, so `trusted_update_key` reports updates
   as unavailable. There is no runtime override from an environment variable,
@@ -446,11 +474,14 @@ Known limitations of this trial slice:
   locks. These APIs do not authenticate arbitrary edits by another writer to
   that private storage. Paths returned in staging outcomes are diagnostic, not
   handles to verified files. There is no automatic pruning or real application
-  activation, and no Windows startup/rollback transaction or installer helper
-  handoff. Windows hosts implement handle-relative no-reparse I/O, NTFS
+  activation, and no Windows startup/rollback transaction or live installer
+  helper handoff. Windows hosts implement handle-relative no-reparse I/O, NTFS
   pinning, and owner-only DACLs, but durable Windows-host writes fail closed
   with `Unsupported` until the hosted native directory-durability proof is
-  recorded, and Windows targets remain explicit handoff-only.
+  recorded, and Windows targets remain explicit handoff-only. The dormant
+  `windows_lifecycle` model and cross-compiled native primitives are not wired
+  to the app and are explicitly unavailable; no helper binary, private native
+  staging, or live install/relaunch is claimed.
 - The durable state store expects one application writer per data directory. A
   crashed writer's lock is released by the operating system when its handle
   closes; the lock file itself may remain as an empty file. Cross-process
@@ -789,8 +820,25 @@ Coverage includes:
 - Windows host state/staging (Windows-only tests): durable state recording,
   private root creation, and trial staging fail closed with `Unsupported`
   before side effects until non-elevated directory-entry durability has a
-  hosted native proof; symlinked-parent refusal remains; scoped path spelling
-  and unsupported-flush-status unit tests compile and run on Windows hosts;
+  hosted native proof; the persisted check and progress variants refuse an
+  unsupported Windows store before any catalog request, staging, or handoff;
+  symlinked-parent refusal remains; scoped path spelling and
+  unsupported-flush-status unit tests compile and run on Windows hosts;
+- dormant Windows NSIS lifecycle model (pure/mock tests on every host): the
+  build reports explicit unavailability; disabled, 404, and tampered entries
+  never prepare or launch; pinned install location, executable, architecture,
+  and version are required; the private handoff stays outside the install
+  directory with a differently named helper; the app exits cleanly only after
+  exact helper readiness with held serialization, no competing process, and an
+  owned old-app handle; the helper requires pinned installer and new-EXE
+  handles, waits only on the owned old-app handle, runs `/S /NS` only after
+  that handle is signaled, requires exit code 0, and requires the signed NEW
+  EXE digest from the exact same path before starting the ordinary process;
+  partial install or unknown identity returns manual official reinstall
+  guidance preserving settings/Key with no automatic-rollback or unrelated
+  mutation claim; Windows-only native primitives compile under the Windows
+  target and are never exercised against real processes, installers, or an
+  account;
 - trust availability: this trial reports updates unavailable with no production
   key, from a nullary build-time-only entry point.
 

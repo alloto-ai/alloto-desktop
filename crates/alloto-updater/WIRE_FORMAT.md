@@ -521,19 +521,37 @@ path. Proving the exact current executable path and version **before** running
 the installer is a separate helper-stage obligation that this descriptor does
 not represent.
 
-Handoff to the later app-owned helper stage (not implemented in this slice):
+Handoff to the app-owned helper stage is modelled by the dormant
+`windows_lifecycle` module and is not live in this slice:
 
-- the helper separately proves the exact pre-install current executable path
-  and version before running the installer;
-- the app hands process handles, never a shell command string; no shell, no
-  elevation, no UAC prompt, and no `cmd`/PowerShell wrapper;
-- NSIS runs with `/S /NS` against the exact verified installer bytes;
-- the post-install executable is checked through an open handle against the
-  expected new target-version digest before success is claimed;
-- relaunch is verified on the exact same installed path after the helper
-  reports success;
-- any ambiguity (digest, path, helper result, or relaunch) falls back to the
-  manual download/install path and never claims automatic success.
+- the model pins the per-user install location (`%LOCALAPPDATA%\Alloto`),
+  installed executable, architecture, and version, and requires the accepted
+  catalog generation, one pinned key, the bound installer, and the exact old
+  process identity;
+- the private handoff stays outside the installer-owned directory and uses the
+  differently named `alloto-update-helper.exe`; the app hands structured
+  identity/evidence, never a shell command string; no shell, elevation, UAC
+  prompt, `runas`, `cmd`, or PowerShell wrapper;
+- the app exits cleanly only after the exact helper is ready while holding the
+  serialization/competing-process check and waiting on an owned OS handle to
+  the old application;
+- NSIS runs with absolute `CreateProcessW` and the fixed non-elevating
+  current-user `/S /NS` switches only after that owned handle is signaled;
+- verified installer and post-install executable handles stay pinned against
+  replacement; installer exit code 0 and the expected new target-version
+  executable digest read from the exact same path are required before the new
+  ordinary process starts;
+- disabled builds, 404, and tamper never prepare or launch the lifecycle;
+- partial install or unknown identity returns clear manual official reinstall
+  guidance that preserves settings and the saved Key, claims no automatic
+  rollback, and does not modify unrelated files.
+
+`windows_lifecycle_availability` reports the real build state: production trust
+is absent, Windows directory-entry durability is unproven
+(`DIRECTORY_DURABILITY_PROVEN=false`), and no helper is packaged, so the
+lifecycle is explicitly unavailable. Native Windows primitives cross-compile
+but private staging, helper launch/readiness transport, app wiring, and a
+hosted native install/relaunch proof remain unimplemented.
 
 Descriptor signing, distribution, and publication are not part of this slice;
 missing production trust remains `trusted_update_key` unavailable.

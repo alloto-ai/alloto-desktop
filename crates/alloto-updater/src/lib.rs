@@ -54,14 +54,25 @@
 //!   changing the V1 catalog schema, and offers a post-install exact-byte or
 //!   open-handle check that refuses old bytes. Missing descriptors or
 //!   non-Windows targets are unavailable, never an unbound install path;
+//! * a dormant app-owned Windows NSIS install/restart lifecycle model
+//!   ([`windows_lifecycle_availability`]): pinned per-user install identity,
+//!   private handoff with a differently named helper, exact-helper readiness
+//!   before clean app exit, owned old-app process handle wait with
+//!   serialization/competing checks, absolute non-elevating current-user
+//!   `CreateProcessW` `/S /NS`, pinned verified handles, installer exit 0 plus
+//!   same-path signed new-EXE digest before ordinary relaunch, and manual
+//!   official reinstall guidance for partial/unknown identity. It is
+//!   explicitly unavailable in this build (no production trust, unproven
+//!   Windows durability, no packaged helper) and is not wired to the app;
 //! * build-time-only trust availability; this trial ships no production public
 //!   key, so updates report unavailable and there is no runtime override.
 //!
-//! It deliberately does not contain installer invocation, privilege elevation,
-//! automatic update checks, release activation, catalog generation, key
-//! generation, release packaging, or CI wiring. The install trial never runs an
-//! installer or activates a release. V1 has no expiry field and the client makes
-//! no expiry promise. See `README.md` and `WIRE_FORMAT.md` in this crate.
+//! It deliberately does not contain live installer invocation, privilege
+//! elevation, automatic update checks, release activation, catalog generation,
+//! key generation, release packaging, or CI wiring. The install trial never runs
+//! an installer or activates a release, and the dormant Windows lifecycle model
+//! is explicitly unavailable and unwired. V1 has no expiry field and the client
+//! makes no expiry promise. See `README.md` and `WIRE_FORMAT.md` in this crate.
 //!
 //! # Trust
 //!
@@ -110,6 +121,7 @@ mod transport;
 mod trust;
 mod version;
 mod windows_binding;
+mod windows_lifecycle;
 mod wire;
 
 #[cfg(test)]
@@ -159,4 +171,18 @@ pub use windows_binding::{
     WINDOWS_BINDING_ENVELOPE_SCHEMA, WINDOWS_BINDING_SCHEMA, WINDOWS_BINDING_SIGNING_CONTEXT,
     WindowsBindingOutcome, WindowsBindingUnavailable, WindowsUpdateBinding, bind_windows_update,
     verify_windows_update_binding,
+};
+pub use windows_lifecycle::{
+    ManualReinstallGuidance, ManualReinstallReason, WINDOWS_INSTALL_DIRECTORY_NAME,
+    WINDOWS_INSTALLED_EXECUTABLE_NAME, WINDOWS_NSIS_SILENT_ARGS,
+    WINDOWS_PRIVATE_HANDOFF_COMPONENTS, WINDOWS_UPDATE_HELPER_NAME, WindowsAppAction,
+    WindowsAppHandoff, WindowsAppHandoffState, WindowsHandoffLayout, WindowsHelperArming,
+    WindowsHelperLifecycle, WindowsHelperPhase, WindowsHelperPlan, WindowsHelperReadyEvidence,
+    WindowsHelperStep, WindowsInstallFacts, WindowsInstallPin, WindowsInstalledExecutableEvidence,
+    WindowsInstallerEvidence, WindowsInstallerExit, WindowsLifecycleEntry,
+    WindowsLifecycleEnvironment, WindowsLifecycleInputs, WindowsLifecycleNotStarted,
+    WindowsLifecycleOutcome, WindowsLifecycleRefusal, WindowsLifecycleRequest,
+    WindowsLifecycleStart, WindowsLifecycleUnavailable, WindowsOldAppExitObservation,
+    WindowsOldAppHandleEvidence, WindowsProcessIdentity, WindowsStartedProcessEvidence,
+    prepare_windows_lifecycle, windows_lifecycle_availability,
 };

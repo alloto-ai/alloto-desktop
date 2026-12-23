@@ -214,6 +214,11 @@ impl WindowsUpdateBinding {
         self.installed_exe_sha256
     }
 
+    /// The exact pinned key identity that authenticated this binding.
+    pub(crate) fn key_identity(&self) -> KeyIdentity {
+        self.key_identity
+    }
+
     /// Bind this authenticated descriptor to an already verified update.
     ///
     /// The plan, its exact verified bytes, and the pinned verifier identity
@@ -342,6 +347,11 @@ impl VerifiedWindowsUpdate {
 
     pub fn update(&self) -> &VerifiedUpdate {
         &self.update
+    }
+
+    /// The exact pinned key identity that authenticated the underlying update.
+    pub(crate) fn key_identity(&self) -> KeyIdentity {
+        self.update.key_identity()
     }
 
     pub fn into_update(self) -> VerifiedUpdate {

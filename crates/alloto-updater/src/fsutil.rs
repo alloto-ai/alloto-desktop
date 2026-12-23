@@ -39,6 +39,43 @@ pub(crate) enum PrivateRoot {
 #[cfg(target_os = "macos")]
 mod macos;
 
+/// Whether durable updater writes are supported on this host.
+///
+/// Unix scoped storage supports them. Windows scoped storage implements the
+/// handle-relative write path but gates durable writes fail-closed until
+/// non-elevated directory-entry durability has a hosted native proof. Other
+/// hosts do not implement scoped storage at all.
+pub(crate) fn ensure_durable_state_writes_supported() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        windows::ensure_directory_durability_supported()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable updater storage is unavailable on this host",
+        ))
+    }
+}
+
+/// Whether this build can prove durable Windows directory-entry writes.
+/// Always `false` until the separate hosted native durability proof exists.
+pub(crate) const fn directory_durability_proven() -> bool {
+    #[cfg(windows)]
+    {
+        windows::directory_durability_proven()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(not(any(target_os = "macos", windows)))]
 impl ScopedDir {
     pub(crate) fn open_private(_: &Path, _: PrivateRoot) -> io::Result<Self> {

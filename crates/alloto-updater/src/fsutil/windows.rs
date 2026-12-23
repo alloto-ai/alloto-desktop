@@ -482,7 +482,11 @@ fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-fn ensure_directory_durability_supported() -> io::Result<()> {
+pub(super) const fn directory_durability_proven() -> bool {
+    DIRECTORY_DURABILITY_PROVEN
+}
+
+pub(super) fn ensure_directory_durability_supported() -> io::Result<()> {
     if DIRECTORY_DURABILITY_PROVEN {
         Ok(())
     } else {
