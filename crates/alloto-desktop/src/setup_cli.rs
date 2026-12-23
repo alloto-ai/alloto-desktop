@@ -29,9 +29,7 @@
 //! The validated root is passed to the Core instead of being discarded. Every
 //! client, store, and recovery path on the acceptance route comes from that
 //! root's synthetic home and Core state, so a Windows acceptance process never
-//! falls back to a Known Folder or the real profile. Windows setup writes remain
-//! gated by the separately validated storage backend; until it is implemented
-//! the proof fails closed and no ordinary Windows write is enabled.
+//! falls back to a Known Folder or the real profile.
 //!
 //! `--key-stdin` reads a non-interactive pipe or file only. A terminal is
 //! rejected before the first byte is read or any request is made, so a typed
@@ -134,7 +132,8 @@ fn perform(command: &Command, backend: &dyn SetupBackend) -> Report {
             if let Err(issue) = require_noninteractive(io::stdin().is_terminal()) {
                 return Report::failed("configure", issue);
             }
-            configure_with(request, &mut DirectStdin, backend)
+            let mut input = direct_stdin();
+            configure_with(request, &mut input, backend)
         }
         Command::Undo(request) => undo_with(request, backend),
     }
@@ -291,8 +290,15 @@ fn configure_with(
 }
 
 /// A stateless reader so constructing it before target preflight does no I/O.
+#[cfg(not(windows))]
 struct DirectStdin;
 
+#[cfg(not(windows))]
+fn direct_stdin() -> impl Read {
+    DirectStdin
+}
+
+#[cfg(not(windows))]
 impl Read for DirectStdin {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -316,21 +322,66 @@ impl Read for DirectStdin {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            // A Windows acceptance process reads the same non-interactive pipe.
-            // The production Windows route never reaches this reader because the
-            // platform authority answers first; without the explicit test
-            // feature it stays unsupported.
-            #[cfg(feature = "test-endpoint")]
-            {
-                io::stdin().read(buffer)
-            }
-            #[cfg(not(feature = "test-endpoint"))]
-            {
-                let _ = buffer;
-                Err(io::ErrorKind::Unsupported.into())
-            }
+            // Other platforms keep their existing non-interactive standard
+            // input behavior; `require_noninteractive` already refused a
+            // terminal before this reader.
+            io::stdin().read(buffer)
         }
     }
+}
+
+/// A direct source constructed only when the first read is requested, after
+/// terminal and target preflights have passed. The source is opened once and
+/// reused for the rest of the bounded read.
+#[cfg(any(windows, test))]
+struct DeferredReader<F, R> {
+    open: F,
+    source: Option<R>,
+}
+
+#[cfg(any(windows, test))]
+impl<F, R> DeferredReader<F, R>
+where
+    F: FnMut() -> io::Result<R>,
+    R: Read,
+{
+    fn new(open: F) -> Self {
+        Self { open, source: None }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<F, R> Read for DeferredReader<F, R>
+where
+    F: FnMut() -> io::Result<R>,
+    R: Read,
+{
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let source = match &mut self.source {
+            Some(source) => source,
+            None => {
+                let opened = (self.open)()?;
+                self.source.insert(opened)
+            }
+        };
+        source.read(buffer)
+    }
+}
+
+/// Windows reads from a private duplicate of the standard-input handle instead
+/// of `io::Stdin`, whose shared read-ahead buffer could retain key bytes. The
+/// handle is duplicated only on the first read, converted to `std::fs::File`,
+/// and read directly into the caller's bounded `Zeroizing` slice. A duplication
+/// or read error is returned to the bounded reader; there is no fallback.
+#[cfg(windows)]
+fn direct_stdin() -> impl Read {
+    use std::os::windows::io::AsHandle;
+
+    DeferredReader::new(|| {
+        let stdin = io::stdin();
+        let handle = stdin.as_handle().try_clone_to_owned()?;
+        Ok(std::fs::File::from(handle))
+    })
 }
 
 /// Validate the request against the shared pure support policy, then read the
@@ -863,6 +914,49 @@ mod tests {
         assert_eq!(error.code, ErrorCode::PermissionDenied);
         assert!(!error.message.contains("sk-partial"));
         assert!(!format!("{error:?}").contains("sk-partial"));
+    }
+
+    #[test]
+    fn a_deferred_direct_reader_opens_only_on_first_read_and_reads_into_the_caller_buffer() {
+        let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&opens);
+        let mut input = super::DeferredReader::new(move || {
+            counted.set(counted.get() + 1);
+            Ok::<_, io::Error>(io::Cursor::new(b"sk-test\n".to_vec()))
+        });
+
+        assert_eq!(
+            opens.get(),
+            0,
+            "construction must not access standard input before preflight"
+        );
+        let mut first = [0u8; 3];
+        assert_eq!(input.read(&mut first).expect("first read"), 3);
+        assert_eq!(&first, b"sk-");
+        let mut rest = [0u8; 16];
+        let count = input.read(&mut rest).expect("second read");
+        assert_eq!(&rest[..count], b"test\n");
+        assert_eq!(opens.get(), 1, "the direct source opens once and is reused");
+    }
+
+    #[test]
+    fn a_deferred_open_failure_keeps_the_redacted_read_error() {
+        let secret = "fixture-secret-material";
+        let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&opens);
+        let mut input = super::DeferredReader::new(move || -> io::Result<io::Cursor<Vec<u8>>> {
+            counted.set(counted.get() + 1);
+            Err(io::Error::other(format!("synthetic open failure {secret}")))
+        });
+
+        let error = read_key_from(&mut input).expect_err("open failure is reported");
+        assert_eq!(opens.get(), 1, "there is no fallback to a second source");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(
+            error.message,
+            "The API key could not be read from standard input."
+        );
+        assert!(!format!("{error:?}").contains(secret));
     }
 
     #[test]
