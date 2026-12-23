@@ -182,6 +182,22 @@ def _require_private_file(path: Path) -> None:
         _require(path.stat().st_mode & 0o077 == 0, "config_not_owner_only")
 
 
+_WINDOWS_SID = re.compile(r"S-1-\d+(?:-\d+)+")
+
+# One exact descriptor on one fresh DirectorySecurity replaces the owner and
+# the whole DACL. Unlike icacls /grant:r, it cannot retain a foreign explicit
+# ACE such as the Administrators group entry seen on the hosted runner.
+_WINDOWS_PRIVATE_ACL_SCRIPT = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$ErrorActionPreference = 'Stop'; "
+    "$sections = [System.Security.AccessControl.AccessControlSections]::Owner "
+    "-bor [System.Security.AccessControl.AccessControlSections]::Access; "
+    "$acl = New-Object System.Security.AccessControl.DirectorySecurity; "
+    "$acl.SetSecurityDescriptorSddlForm($env:ALLOTO_ACL_SDDL, $sections); "
+    "Set-Acl -LiteralPath $env:ALLOTO_ACL_TARGET -AclObject $acl"
+)
+
+
 def _windows_user_sid() -> str:
     """Return the current Windows user SID for the fixture DACL."""
 
@@ -202,55 +218,54 @@ def _windows_user_sid() -> str:
     if completed.returncode == 0:
         for field in completed.stdout.replace("\r", "").split(","):
             value = field.strip().strip('"')
-            if value.startswith("S-1-"):
+            if _WINDOWS_SID.fullmatch(value):
                 return value
     raise AcceptanceError("windows_user_sid_unavailable")
 
 
-def _private_windows_directory(path: Path) -> None:
-    """Bind the owner and protected owner-only DACL the hosted fixture requires.
+def _windows_private_sddl(sid: str) -> str:
+    """Return the exact owner + protected single-ACE DACL for a token SID."""
 
-    This is fixture setup, not a new isolation layer: it only binds the exact
-    current token user SID and owner-only inheritable DACL on the disposable
-    directories the product guard will re-prove. It is a no-op on non-Windows
-    hosts.
+    _require(
+        isinstance(sid, str) and _WINDOWS_SID.fullmatch(sid) is not None,
+        "windows_user_sid_unavailable",
+    )
+    return f"O:{sid}D:PAI(A;OICI;FA;;;{sid})"
+
+
+def _private_windows_directory(path: Path) -> None:
+    """Set the exact owner and protected owner-only DACL for one fixture dir.
+
+    This is fixture setup, not a new isolation layer: it replaces the owner and
+    the entire DACL on a freshly generated disposable directory with one exact
+    security descriptor (current token user SID as owner, protected DACL with
+    only that SID's inheritable FullControl ACE) so the product guard can
+    re-prove it. It is a no-op on non-Windows hosts.
     """
 
     if os.name != "nt":
         return
     sid = _windows_user_sid()
-    icacls = os.path.join(
-        _env_lookup(os.environ, "SystemRoot") or r"C:\Windows",
-        "System32",
-        "icacls.exe",
-    )
-    if not os.path.exists(icacls):
-        icacls = shutil.which("icacls") or "icacls"
-    for arguments, failure in (
-        (
-            [
-                icacls,
-                str(path),
-                "/inheritance:r",
-                "/grant:r",
-                f"*{sid}:(OI)(CI)F",
-            ],
-            "windows_private_acl_failed",
-        ),
-        (
-            [icacls, str(path), "/setowner", f"*{sid}"],
-            "windows_private_owner_failed",
-        ),
-    ):
+    sddl = _windows_private_sddl(sid)
+    try:
         completed = subprocess.run(
-            arguments,
+            [
+                _windows_powershell(),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                _WINDOWS_PRIVATE_ACL_SCRIPT,
+            ],
+            env=_windows_acl_environment(path, sddl=sddl),
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
             check=False,
         )
-        if completed.returncode != 0:
-            raise AcceptanceError(failure)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise AcceptanceError("windows_private_acl_failed") from error
+    if completed.returncode != 0:
+        raise AcceptanceError("windows_private_acl_failed")
 
 
 def smoke_suffix() -> str:
@@ -846,7 +861,11 @@ def _windows_acl_targets(
     root: HostedRoot, client_id: str
 ) -> tuple[tuple[str, Path], ...]:
     targets: list[tuple[str, Path]] = [("root", root.root)]
-    if client_id == "codex":
+    if client_id == "claude-code":
+        settings = root.home / ".claude" / "settings.json"
+        targets.append(("claude-settings-json", settings))
+        targets.append(("claude-settings-parent", settings.parent))
+    elif client_id == "codex":
         config = root.home / ".codex" / "config.toml"
         targets.append(("codex-config-toml", config))
         targets.append(("codex-config-parent", config.parent))
@@ -867,7 +886,9 @@ def _windows_powershell() -> str:
     return powershell
 
 
-def _windows_acl_environment(path: Path) -> dict[str, str]:
+def _windows_acl_environment(
+    path: Path, *, sddl: str | None = None
+) -> dict[str, str]:
     env: dict[str, str] = {}
     for name in SYSTEM_ENV:
         value = _env_lookup(os.environ, name)
@@ -882,6 +903,8 @@ def _windows_acl_environment(path: Path) -> dict[str, str]:
         "Modules",
     )
     env["ALLOTO_ACL_TARGET"] = str(path)
+    if sddl is not None:
+        env["ALLOTO_ACL_SDDL"] = sddl
     return env
 
 

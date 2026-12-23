@@ -346,9 +346,12 @@ The sibling Windows hosted route now fixes the contract this adapter follows:
   `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are unset completely.
 - `$R`, `$R\home`, and `$R\tmp` use protected owner-only DACLs; `home\AppData`,
   `home\AppData\Local`, and `home\AppData\Roaming` are owned with no
-  group/other writes. `HostedRoot` binds these generated directories to the
-  exact current token user SID and sets the protected owner-only DACLs with the
-  existing checked `icacls` fixture steps; the product guard re-proves them.
+  group/other writes. `HostedRoot` binds each freshly generated fixture
+  directory to the exact current token user SID and replaces its DACL with the
+  single protected inheritable owner-only ACE using one `Set-Acl -LiteralPath`
+  operation over the exact `O:<sid>D:PAI(A;OICI;FA;;;<sid>)` descriptor; the
+  product guard re-proves them. Seeded client config directories are left
+  untouched.
   The Core state is `home\AppData\Local\Alloto\desktop`; the product writes
   `~/.claude` and `~/.codex` under the synthetic home.
 - The guard requires the real hosted markers `GITHUB_ACTIONS=true`,
