@@ -174,6 +174,7 @@ pub struct SyntheticPreferences {
     language: Mutex<LanguageSetting>,
     remember: Mutex<Option<bool>>,
     fail_load: Mutex<bool>,
+    fail_every_load: Mutex<bool>,
     fail_save: Mutex<bool>,
     fail_save_uncertain: Mutex<bool>,
     calls: Mutex<Vec<&'static str>>,
@@ -190,6 +191,15 @@ impl SyntheticPreferences {
     /// Make the next load fail without changing the stored value.
     pub fn fail_next_load(&self) {
         *self.fail_load.lock().expect("synthetic load failure") = true;
+    }
+
+    /// Make every load, including retries, fail without changing the stored
+    /// value.
+    pub fn fail_every_load(&self) {
+        *self
+            .fail_every_load
+            .lock()
+            .expect("synthetic repeated load failure") = true;
     }
 
     /// Make the next save fail without changing the stored value.
@@ -248,7 +258,13 @@ impl SyntheticPreferences {
 impl PreferenceApi for SyntheticPreferences {
     fn load(&self) -> Result<SettingsPreferences, PreferenceError> {
         self.calls.lock().expect("synthetic calls").push("load");
-        if std::mem::take(&mut *self.fail_load.lock().expect("synthetic load failure")) {
+        let fail_once =
+            std::mem::take(&mut *self.fail_load.lock().expect("synthetic load failure"));
+        let fail_always = *self
+            .fail_every_load
+            .lock()
+            .expect("synthetic repeated load failure");
+        if fail_once || fail_always {
             return Err(PreferenceError::ReadFailed);
         }
         Ok(self.current())

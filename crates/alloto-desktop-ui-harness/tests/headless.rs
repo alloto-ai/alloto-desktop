@@ -40,7 +40,7 @@ use ui::credentials::{
 };
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
-use ui::preferences::PreferenceApi;
+use ui::preferences::{PreferenceApi, SyntheticPreferences};
 use ui::{AllotoApp, Capabilities, ErrorCode, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 
 /// A test core with a service address. It delegates the rest to the fixed
@@ -1930,7 +1930,9 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
         configured.clone(),
     );
     let api = Arc::new(SyntheticCredentials::persistent(None));
-    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
         HARNESS_LOOPBACK_KEY.to_owned(),
     ));
@@ -1972,7 +1974,8 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
     assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
     assert!(!has_debug_bounds(cx, &window, "btn-continue-key-disabled"));
 
-    // First use: Continue runs the existing Test once and advances on success.
+    // First use: Continue runs the existing Test once, then the existing Save
+    // Key path, and only then enters Clients.
     click(cx, &window, "btn-continue-key");
     drain_background(cx, &window);
     window
@@ -1981,13 +1984,21 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
             assert_eq!(app.session().state.key_state, KeyState::Valid);
             assert!(app.session().key_entry_current_verified());
             assert!(
-                app.session().key_entry_has_draft(),
-                "validation does not save or clear the draft"
+                !app.session().key_entry_has_draft(),
+                "Continue auto-save clears the verified draft"
             );
-            assert!(
-                api.calls().is_empty(),
-                "validation must not touch the store"
+            assert!(app.session().key_entry_has_active());
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Saved)
             );
+            assert_eq!(
+                api.calls(),
+                ["read_noninteractive", "store"],
+                "the ordinary startup read precedes Continue's save"
+            );
+            assert!(api.stored_matches(HARNESS_LOOPBACK_KEY));
+            assert!(app.session().key_continue_unsaved_notice().is_none());
             assert!(
                 !app.session()
                     .text_snapshot()
@@ -1996,6 +2007,11 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
             );
         })
         .expect("window read");
+    assert!(!has_debug_bounds(
+        cx,
+        &window,
+        "key-continue-unsaved-warning"
+    ));
     assert_eq!(count.load(Ordering::SeqCst), 1);
 
     // Client selection uses the visible row/checkbox action.
@@ -2074,7 +2090,9 @@ async fn ordinary_key_continue_failure_stays_on_connection_with_redacted_reason(
         configured.clone(),
     );
     let api = Arc::new(SyntheticCredentials::persistent(None));
-    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
         HARNESS_LOOPBACK_KEY.to_owned(),
     ));
@@ -2133,6 +2151,12 @@ async fn ordinary_key_continue_failure_stays_on_connection_with_redacted_reason(
         .expect("window read");
     assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
     assert!(configured.borrow().is_empty());
+    assert_eq!(
+        api.calls(),
+        ["read_noninteractive"],
+        "an auth failure never reaches the credential store"
+    );
+    assert!(!api.stored_is_some());
     let requests = handle.join().expect("loopback server");
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(requests.len(), 1);
@@ -2152,7 +2176,9 @@ async fn ordinary_verified_key_continue_advances_without_a_second_probe(cx: &mut
         configured.clone(),
     );
     let api = Arc::new(SyntheticCredentials::persistent(None));
-    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
         HARNESS_LOOPBACK_KEY.to_owned(),
     ));
@@ -2165,7 +2191,8 @@ async fn ordinary_verified_key_continue_advances_without_a_second_probe(cx: &mut
 
     click(cx, &window, "btn-paste-key");
     draw(&window, cx);
-    // The explicit Test verifies the current Key and stays on Connection.
+    // The explicit Test verifies the current Key, stays on Connection, and
+    // remains test-only: no credential write happens yet.
     click(cx, &window, "btn-test-key");
     drain_background(cx, &window);
     window
@@ -2174,24 +2201,38 @@ async fn ordinary_verified_key_continue_advances_without_a_second_probe(cx: &mut
             assert_eq!(app.session().state.key_state, KeyState::Valid);
             assert!(app.session().key_entry_current_verified());
             assert!(app.session().key_entry_can_continue());
+            assert_eq!(
+                api.calls(),
+                ["read_noninteractive"],
+                "Test Key never writes"
+            );
         })
         .expect("window read");
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(has_debug_bounds(cx, &window, "btn-continue-key"));
 
-    // Continue advances without another probe.
+    // Continue auto-saves the already verified draft without another probe,
+    // then enters Clients.
     click(cx, &window, "btn-continue-key");
-    draw(&window, cx);
+    drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
             assert!(app.session().key_entry_current_verified());
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Saved)
+            );
+            assert!(!app.session().key_entry_has_draft());
+            assert_eq!(api.calls(), ["read_noninteractive", "store"]);
+            assert!(api.stored_matches(HARNESS_LOOPBACK_KEY));
+            assert!(app.session().key_continue_unsaved_notice().is_none());
         })
         .expect("window read");
     assert_eq!(count.load(Ordering::SeqCst), 1);
 
-    // Returning to Connection and pressing Continue again still reuses the
-    // verified current Key.
+    // Returning to Connection and pressing Continue again reuses the verified
+    // saved Key with no second probe and no second save.
     click(cx, &window, "nav-key");
     draw(&window, cx);
     window
@@ -2207,6 +2248,11 @@ async fn ordinary_verified_key_continue_advances_without_a_second_probe(cx: &mut
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
+            assert_eq!(
+                api.calls(),
+                ["read_noninteractive", "store"],
+                "no duplicate auto-save"
+            );
         })
         .expect("window read");
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -2231,7 +2277,9 @@ async fn ordinary_continue_departure_and_return_does_not_advance_on_delayed_succ
         configured.clone(),
     );
     let api = Arc::new(SyntheticCredentials::persistent(None));
-    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
         HARNESS_LOOPBACK_KEY.to_owned(),
     ));
@@ -2286,6 +2334,12 @@ async fn ordinary_continue_departure_and_return_does_not_advance_on_delayed_succ
             assert!(app.session().key_entry_current_verified());
             assert!(app.session().has_key(), "valid evidence must be retained");
             assert!(app.session().state.catalog.is_some());
+            assert!(app.session().key_entry_has_draft());
+            assert_eq!(
+                api.calls(),
+                ["read_noninteractive"],
+                "a cancelled Continue advance must not auto-save"
+            );
             assert!(
                 !app.session()
                     .text_snapshot()
@@ -2313,7 +2367,9 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
         configured.clone(),
     );
     let api = Arc::new(SyntheticCredentials::persistent(None));
-    let session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
         HARNESS_LOOPBACK_KEY.to_owned(),
     ));
@@ -2368,6 +2424,12 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
                 !app.session()
                     .is_client_selected(ui::ClientId::from_static("codex"))
             );
+            assert!(app.session().key_entry_has_draft());
+            assert_eq!(
+                api.calls(),
+                ["read_noninteractive"],
+                "a cancelled Continue advance must not auto-save"
+            );
             assert!(
                 !app.session()
                     .text_snapshot()
@@ -2392,6 +2454,203 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
         })
         .expect("window read");
     assert_eq!(*configured.borrow(), vec![claude]);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(requests.len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn ordinary_key_continue_save_failure_enters_clients_with_visible_warning(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let core = MixedSetupCore::new(
+        port,
+        harness_detection(&["claude-code"]),
+        configured.clone(),
+    );
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        HARNESS_LOOPBACK_KEY.to_owned(),
+    ));
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
+    draw(&window, cx);
+    click(cx, &window, "btn-paste-key");
+    draw(&window, cx);
+    api.fail_next(CredentialError::AccessDenied);
+    click(cx, &window, "btn-continue-key");
+    drain_background(cx, &window);
+
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().state.screen,
+                Screen::Clients,
+                "a save failure still enters Clients"
+            );
+            assert_eq!(app.session().state.key_state, KeyState::Valid);
+            assert!(matches!(
+                app.session().key_entry_status(),
+                Some(KeyEntryStatus::Unsaved(CredentialError::AccessDenied))
+            ));
+            assert!(app.session().key_entry_has_draft());
+            assert!(!app.session().key_entry_has_active());
+            assert!(
+                app.session().key_entry_current_verified(),
+                "the exact verified draft stays current after the failed save"
+            );
+            assert_eq!(api.calls(), ["read_noninteractive", "store"]);
+            assert!(!api.stored_is_some());
+            let warning = app
+                .session()
+                .key_continue_unsaved_notice()
+                .expect("the Clients screen shows the unsaved warning");
+            assert_eq!(
+                warning,
+                "这个 Key 没有保存到系统凭据；下次打开时需要重新输入。"
+            );
+            let snapshot = app.session().text_snapshot();
+            assert!(snapshot_has(&snapshot, warning));
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
+            );
+        })
+        .expect("window read");
+    assert!(has_debug_bounds(
+        cx,
+        &window,
+        "key-continue-unsaved-warning"
+    ));
+
+    // The visible Configure action still succeeds now with the exact verified
+    // draft even though the Key was not saved for next time.
+    let target = Target::native(ui::ClientId::from_static("claude-code"));
+    settle(cx, &window);
+    assert!(has_debug_bounds(cx, &window, "btn-configure"));
+    click(cx, &window, "btn-configure");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Results);
+            let report = app.session().state.results.as_ref().expect("results");
+            assert_eq!(
+                report.outcome_for(&target).map(|outcome| outcome.status),
+                Some(OutcomeStatus::Configured)
+            );
+            assert!(
+                !app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line.contains(HARNESS_LOOPBACK_KEY))
+            );
+        })
+        .expect("window read");
+    assert_eq!(*configured.borrow(), vec![target]);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(requests.len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn ordinary_key_continue_explicit_off_skips_auto_save_and_keeps_explicit_save(
+    cx: &mut TestAppContext,
+) {
+    let old = "stored-secret-old";
+    let (port, count, handle) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let core = MixedSetupCore::new(
+        port,
+        harness_detection(&["claude-code"]),
+        configured.clone(),
+    );
+    let api = Arc::new(SyntheticCredentials::persistent(Some(old)));
+    let preferences = Arc::new(SyntheticPreferences::default());
+    preferences
+        .save_remember_key(false)
+        .expect("record the explicit off choice");
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(preferences.clone());
+    let preference_calls = preferences.calls();
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        HARNESS_LOOPBACK_KEY.to_owned(),
+    ));
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
+    draw(&window, cx);
+    click(cx, &window, "btn-paste-key");
+    draw(&window, cx);
+    click(cx, &window, "btn-continue-key");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert_eq!(app.session().state.key_state, KeyState::Valid);
+            assert!(app.session().key_entry_current_verified());
+            assert!(app.session().key_entry_has_draft());
+            assert!(api.calls().is_empty(), "explicit off must not auto-save");
+            assert!(api.stored_matches(old));
+            assert!(app.session().key_continue_unsaved_notice().is_none());
+        })
+        .expect("window read");
+    assert!(!has_debug_bounds(
+        cx,
+        &window,
+        "key-continue-unsaved-warning"
+    ));
+    let after_continue = preferences.calls();
+    assert_eq!(
+        &after_continue[..preference_calls.len()],
+        &preference_calls[..]
+    );
+    assert!(
+        after_continue[preference_calls.len()..]
+            .iter()
+            .all(|call| *call == "load"),
+        "Continue only re-reads the durable preference: {after_continue:?}"
+    );
+
+    // Explicit Save remains available by the existing rules.
+    click(cx, &window, "nav-key");
+    draw(&window, cx);
+    assert!(has_debug_bounds(cx, &window, "btn-save-key"));
+    click(cx, &window, "btn-save-key");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Saved)
+            );
+            assert_eq!(api.calls(), ["store"]);
+            assert!(api.stored_matches(HARNESS_LOOPBACK_KEY));
+        })
+        .expect("window read");
+    assert_eq!(preferences.calls(), after_continue);
+    assert_eq!(preferences.current_remember_key(), Some(false));
+    assert!(configured.borrow().is_empty());
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let requests = handle.join().expect("loopback server");
     assert_eq!(requests.len(), 1);
@@ -3473,7 +3732,7 @@ fn storage_notice_session(
                 .save_remember_key(false)
                 .expect("record an explicit off");
         }
-        StorageNoticeCase::WindowsPreferencesUnreadable => preferences.fail_next_load(),
+        StorageNoticeCase::WindowsPreferencesUnreadable => preferences.fail_every_load(),
         StorageNoticeCase::WindowsAutoLoad => {}
     }
     let mut session = UiSession::new(

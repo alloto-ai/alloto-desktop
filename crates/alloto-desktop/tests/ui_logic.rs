@@ -37,8 +37,8 @@ use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
 use ui::model::{
-    KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateGate, UpdateJob,
-    UpdateState,
+    ContinueStep, KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateGate,
+    UpdateJob, UpdateState,
 };
 #[cfg(target_os = "macos")]
 use ui::preferences::FilePreferences;
@@ -3395,12 +3395,19 @@ impl KeyValidator for AcceptingKeyValidator {
 }
 
 fn key_entry_session(api: Arc<SyntheticCredentials>) -> UiSession {
+    key_entry_session_with_language(api, Language::Chinese)
+}
+
+fn key_entry_session_with_language(
+    api: Arc<SyntheticCredentials>,
+    language: Language,
+) -> UiSession {
     let detection = native_inventory(&["claude-code"]);
     UiSession::new(
         Box::new(KeyEntryCore {
             inner: ui::ordinary::OrdinaryCore::with_detection(detection),
         }),
-        Language::Chinese,
+        language,
     )
     .with_key_entry(api)
 }
@@ -3714,12 +3721,13 @@ fn windows_explicit_remember_off_prevents_startup_load_but_explicit_load_works()
 
     let copy = session.copy();
     let expected = copy.windows_key_storage_notice(false);
-    assert!(expected.starts_with(copy.windows_key_storage_note()));
-    assert!(expected.contains(copy.windows_key_storage_auto_load_exception()));
+    assert_eq!(expected, copy.windows_key_storage_unavailable_note());
+    assert!(!expected.contains("loads automatically"));
+    assert!(!expected.contains("下次打开会自动载入"));
     let key_lines = session.text_snapshot();
     assert!(
         key_lines.iter().any(|line| line == &expected),
-        "explicit off keeps the approved notice and appends the off exception"
+        "explicit off shows the exact disabled/unconfirmed storage help"
     );
     assert!(
         !key_lines
@@ -3731,7 +3739,7 @@ fn windows_explicit_remember_off_prevents_startup_load_but_explicit_load_works()
     let settings_lines = session.text_snapshot();
     assert!(
         settings_lines.iter().any(|line| line == &expected),
-        "explicit off Settings uses the same approved notice plus exception"
+        "explicit off Settings uses the same disabled/unconfirmed storage help"
     );
     assert!(
         !settings_lines
@@ -3813,11 +3821,11 @@ fn windows_explicit_delete_is_not_resurrected_on_the_next_start() {
 fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
     for unreadable_store in [false, true] {
         let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+        let preferences = Arc::new(SyntheticPreferences::default());
         let mut session = key_entry_session(api.clone()).with_platform(CopyPlatform::Windows);
         if unreadable_store {
-            let preferences = Arc::new(SyntheticPreferences::default());
             preferences.fail_next_load();
-            session = session.with_preferences(preferences);
+            session = session.with_preferences(preferences.clone());
             assert!(session.preferences_available());
             assert!(
                 !session.remember_key_available(),
@@ -3843,12 +3851,13 @@ fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
 
         let copy = session.copy();
         let expected = copy.windows_key_storage_notice(false);
-        assert!(expected.starts_with(copy.windows_key_storage_note()));
-        assert!(expected.contains(copy.windows_key_storage_auto_load_exception()));
+        assert_eq!(expected, copy.windows_key_storage_unavailable_note());
+        assert!(!expected.contains("loads automatically"));
+        assert!(!expected.contains("下次打开会自动载入"));
         let key_lines = session.text_snapshot();
         assert!(
             key_lines.iter().any(|line| line == &expected),
-            "Key screen keeps the approved notice and appends the unconfirmed-load exception"
+            "Key screen shows the exact disabled/unconfirmed storage help"
         );
         assert!(
             !key_lines
@@ -3871,6 +3880,9 @@ fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
             );
         }
 
+        if unreadable_store {
+            preferences.fail_next_load();
+        }
         session.set_screen(Screen::Settings);
         let lines = session.text_snapshot();
         assert!(
@@ -3880,7 +3892,7 @@ fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
         );
         assert!(
             lines.iter().any(|line| line == &expected),
-            "Settings uses the same approved notice plus exception"
+            "Settings uses the same disabled/unconfirmed storage help"
         );
         assert!(
             !lines
@@ -4111,7 +4123,11 @@ fn ordinary_key_continue_is_actionable_only_with_a_key_and_advances_after_verifi
         "an empty Key is not actionable"
     );
     assert!(!session.key_entry_current_verified());
-    assert!(!session.advance_from_verified_key());
+    assert_eq!(
+        session.continue_from_verified_key(),
+        ContinueStep::Blocked,
+        "an unverified Key cannot continue"
+    );
     assert_eq!(session.state.screen, Screen::Key);
 
     session
@@ -4134,14 +4150,14 @@ fn ordinary_key_continue_is_actionable_only_with_a_key_and_advances_after_verifi
     assert!(session.key_entry_can_continue());
     assert_eq!(session.state.screen, Screen::Key);
 
-    assert!(session.advance_from_verified_key());
+    assert_eq!(session.continue_from_verified_key(), ContinueStep::Advanced);
     assert_eq!(session.state.screen, Screen::Clients);
 
     // Returning to Connection keeps the verified current Key: Continue
     // advances again without another probe.
     session.set_screen(Screen::Key);
     assert!(session.key_entry_current_verified());
-    assert!(session.advance_from_verified_key());
+    assert_eq!(session.continue_from_verified_key(), ContinueStep::Advanced);
     assert_eq!(session.state.screen, Screen::Clients);
 
     // Editing the Key withdraws the verified state before another Continue.
@@ -4150,7 +4166,7 @@ fn ordinary_key_continue_is_actionable_only_with_a_key_and_advances_after_verifi
         .paste_key_text("replacement-draft")
         .expect("replacement draft");
     assert!(!session.key_entry_current_verified());
-    assert!(!session.advance_from_verified_key());
+    assert_eq!(session.continue_from_verified_key(), ContinueStep::Blocked);
     assert_eq!(session.state.screen, Screen::Key);
     assert!(session.key_entry_can_continue());
     let snapshot = session.text_snapshot();
@@ -4177,7 +4193,7 @@ fn ordinary_key_continue_discards_a_late_result_after_an_edit_during_pending() {
         !session.apply_key_test(job.execute()),
         "a late success for the replaced draft must be discarded"
     );
-    assert!(!session.advance_from_verified_key());
+    assert_eq!(session.continue_from_verified_key(), ContinueStep::Blocked);
     assert_eq!(session.state.screen, Screen::Key);
     assert_eq!(session.state.key_state, KeyState::Missing);
     assert!(session.key_entry_has_draft());
@@ -4216,7 +4232,7 @@ fn ordinary_continue_departure_cancels_advance_and_keeps_evidence() {
     assert!(api.calls().is_empty(), "validation never touches the store");
 
     // A later explicit Continue click may still use the retained evidence.
-    assert!(session.advance_from_verified_key());
+    assert_eq!(session.continue_from_verified_key(), ContinueStep::Advanced);
     assert_eq!(session.state.screen, Screen::Clients);
 }
 
@@ -4323,6 +4339,838 @@ fn ordinary_continue_stale_result_does_not_consume_a_newer_continue_intent() {
         assert!(!snapshot.iter().any(|line| line.contains(plaintext)));
     }
     assert!(api.calls().is_empty());
+}
+
+#[test]
+fn continue_auto_saves_on_both_platforms_and_the_next_start_loads_it() {
+    for platform in [CopyPlatform::MacOs, CopyPlatform::Windows] {
+        let key = "continue-auto-save-secret";
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut session = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        assert!(
+            session.remember_key_on(),
+            "first launch defaults to remembering"
+        );
+        session.paste_key_text(key).expect("private Continue draft");
+        let probe = session.begin_key_continue().expect("Continue validates");
+        assert!(session.apply_key_test(probe.execute()));
+        assert_eq!(
+            session.state.screen,
+            Screen::Key,
+            "Clients opens only after the automatic save finishes"
+        );
+        assert!(session.key_entry_is_saving());
+        assert!(
+            !session.key_entry_can_continue(),
+            "duplicate Continue is disabled while saving"
+        );
+        assert!(api.calls().is_empty(), "validation never touches the store");
+        let save = session
+            .take_key_continue_save_job()
+            .expect("Continue auto-save starts");
+        let CredentialJob::Save { generation, .. } = save else {
+            panic!("expected a save job");
+        };
+        let result = api.store(&StoredApiKey::parse(key).expect("candidate key"));
+        assert!(result.is_ok());
+        assert!(session.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+        assert_eq!(session.state.screen, Screen::Clients);
+        assert_eq!(session.state.key_state, KeyState::Valid);
+        assert!(
+            session.key_entry_current_verified(),
+            "the saved Key keeps the accepted Test evidence"
+        );
+        assert!(session.has_key());
+        assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
+        assert!(!session.key_entry_has_draft());
+        assert!(session.key_entry_has_active());
+        assert_eq!(api.calls(), ["store"]);
+        assert!(api.stored_matches(key));
+        assert!(session.key_continue_unsaved_notice().is_none());
+        assert!(
+            !session
+                .text_snapshot()
+                .iter()
+                .any(|line| line.contains(key))
+        );
+        let preference_calls = preferences.calls();
+        assert!(
+            !preference_calls.iter().any(|call| call.starts_with("save")),
+            "auto-save must not change the remember preference: {preference_calls:?}"
+        );
+
+        // A normal next start loads the key through the existing startup path.
+        let mut reopened = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        let load = reopened
+            .begin_startup_key_load()
+            .expect("next start loads the saved key");
+        let CredentialJob::Load { generation, .. } = load else {
+            panic!("expected a load job");
+        };
+        assert!(reopened.apply_key_outcome(CredentialOutcome::Load {
+            generation,
+            result: api.read_noninteractive(),
+        }));
+        assert_eq!(reopened.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+        assert!(reopened.key_entry_has_active());
+        assert_eq!(reopened.key_entry_mask(), Some(KEY_MASK));
+        assert_eq!(api.calls(), ["store", "read_noninteractive"]);
+    }
+}
+
+#[test]
+fn continue_auto_save_failure_advances_with_localized_redacted_warning() {
+    for (language, expected) in [
+        (
+            Language::Chinese,
+            "这个 Key 没有保存到系统凭据；下次打开时需要重新输入。",
+        ),
+        (
+            Language::English,
+            "This key was not saved to the system credential; you will need to enter it again next time.",
+        ),
+    ] {
+        let key = "continue-unsaved-secret";
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut session = key_entry_session_with_language(api.clone(), language)
+            .with_platform(CopyPlatform::Windows)
+            .with_preferences(preferences);
+        session.paste_key_text(key).expect("private Continue draft");
+        let probe = session.begin_key_continue().expect("Continue validates");
+        assert!(session.apply_key_test(probe.execute()));
+        let save = session
+            .take_key_continue_save_job()
+            .expect("Continue auto-save starts");
+        let CredentialJob::Save { generation, .. } = save else {
+            panic!("expected a save job");
+        };
+        api.fail_next(CredentialError::AccessDenied);
+        let result = api.store(&StoredApiKey::parse(key).expect("candidate key"));
+        assert!(result.is_err());
+        assert!(session.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+        assert_eq!(
+            session.state.screen,
+            Screen::Clients,
+            "a save failure still enters Clients"
+        );
+        let warning = session
+            .key_continue_unsaved_notice()
+            .expect("the Clients screen shows the unsaved warning");
+        assert_eq!(warning, expected);
+        let snapshot = session.text_snapshot();
+        assert!(
+            snapshot.iter().any(|line| line == expected),
+            "the warning belongs to the Clients snapshot: {snapshot:?}"
+        );
+        assert!(!snapshot.iter().any(|line| line.contains(key)));
+        assert!(matches!(
+            session.key_entry_status(),
+            Some(KeyEntryStatus::Unsaved(CredentialError::AccessDenied))
+        ));
+        assert!(session.key_entry_has_draft());
+        assert!(!session.key_entry_has_active());
+        assert_eq!(session.state.key_state, KeyState::Valid);
+        assert!(
+            session.key_entry_current_verified(),
+            "the exact verified draft stays current after the failed auto-save"
+        );
+        assert!(session.has_key());
+        assert!(session.state.catalog.is_some());
+        assert_eq!(api.calls(), ["store"]);
+
+        // Leaving Clients clears the warning; the verified draft remains the
+        // current Key and can still be configured or explicitly saved now.
+        session.set_screen(Screen::Key);
+        assert!(session.key_continue_unsaved_notice().is_none());
+        assert!(session.key_entry_has_draft());
+        assert!(session.key_entry_can_save());
+    }
+}
+
+#[test]
+fn continue_with_explicit_remember_off_never_writes_store_or_preference() {
+    for platform in [CopyPlatform::MacOs, CopyPlatform::Windows] {
+        let key = "explicit-off-continue-secret";
+        let old = "stored-secret-old";
+        let api = Arc::new(SyntheticCredentials::persistent(Some(old)));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        preferences
+            .save_remember_key(false)
+            .expect("record the explicit off choice");
+        let mut session = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        let before = preferences.calls();
+        assert!(!session.remember_key_on(), "the explicit off is loaded");
+        session.paste_key_text(key).expect("private Continue draft");
+        let probe = session.begin_key_continue().expect("Continue validates");
+        assert!(session.apply_key_test(probe.execute()));
+        assert_eq!(session.state.screen, Screen::Clients);
+        assert!(session.take_key_continue_save_job().is_none());
+        assert!(api.calls().is_empty(), "explicit off writes nothing");
+        assert!(api.stored_matches(old), "the old stored key is unchanged");
+        let after_continue = preferences.calls();
+        assert_eq!(&after_continue[..before.len()], &before[..]);
+        assert!(
+            after_continue[before.len()..]
+                .iter()
+                .all(|call| *call == "load"),
+            "Continue only re-reads the stored preference: {after_continue:?}"
+        );
+        assert_eq!(preferences.current_remember_key(), Some(false));
+        assert!(
+            session.key_continue_unsaved_notice().is_none(),
+            "an explicit opt-out is not a save failure"
+        );
+        assert!(session.key_entry_current_verified());
+        assert!(session.key_entry_has_draft());
+        assert_eq!(session.state.key_state, KeyState::Valid);
+
+        // Explicit Save remains available by the existing rules.
+        session.set_screen(Screen::Key);
+        assert!(session.key_entry_can_save());
+        let save = session.begin_key_save().expect("explicit Save starts");
+        let CredentialJob::Save { generation, .. } = save else {
+            panic!("expected a save job");
+        };
+        let result = api.store(&StoredApiKey::parse(key).expect("candidate key"));
+        assert!(session.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+        assert_eq!(api.calls(), ["store"]);
+        assert!(api.stored_matches(key));
+        assert_eq!(preferences.calls(), after_continue);
+        assert_eq!(preferences.current_remember_key(), Some(false));
+
+        // The already-verified path also respects the explicit off.
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        preferences
+            .save_remember_key(false)
+            .expect("record the explicit off choice");
+        let mut verified = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences);
+        verified
+            .paste_key_text(key)
+            .expect("private verified draft");
+        assert!(accept_key_draft(&mut verified));
+        assert!(verified.key_entry_current_verified());
+        assert_eq!(
+            verified.continue_from_verified_key(),
+            ContinueStep::Advanced
+        );
+        assert_eq!(verified.state.screen, Screen::Clients);
+        assert!(verified.take_key_continue_save_job().is_none());
+        assert!(api.calls().is_empty());
+    }
+}
+
+#[test]
+fn continue_auth_failure_writes_nothing_and_stays_on_connection() {
+    let (port, count, handle) = loopback_sequence(vec![LoopbackReply::Respond(response_bytes(
+        "401 Unauthorized",
+        "",
+    ))]);
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = ordinary_loopback_session(port, api.clone()).with_preferences(preferences);
+    session
+        .paste_key_text(ORDINARY_TEST_KEY)
+        .expect("private Continue draft");
+    let job = session.begin_key_continue().expect("Continue validates");
+    assert!(session.apply_key_test(job.execute()));
+    let requests = handle.join().expect("loopback server");
+    assert_request_is_one_synthetic_get(&requests, count.load(Ordering::SeqCst));
+    assert_eq!(session.state.screen, Screen::Key);
+    let KeyState::Invalid(issue) = &session.state.key_state else {
+        panic!(
+            "expected an invalid Key state, got {:?}",
+            session.state.key_state
+        );
+    };
+    assert_eq!(issue.code, ErrorCode::InvalidKey);
+    assert!(
+        session.take_key_continue_save_job().is_none(),
+        "failed verification never saves"
+    );
+    assert!(api.calls().is_empty(), "an auth error writes nothing");
+    assert!(session.key_continue_unsaved_notice().is_none());
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
+    assert_no_plaintext_key(&session);
+}
+
+#[test]
+fn continue_after_prior_verified_test_auto_saves_once_and_reuses_the_saved_key() {
+    for platform in [CopyPlatform::MacOs, CopyPlatform::Windows] {
+        let key = "prior-verified-continue-secret";
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut session = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences);
+        session.paste_key_text(key).expect("private verified draft");
+        assert!(
+            accept_key_draft(&mut session),
+            "explicit Test only verifies"
+        );
+        assert!(session.key_entry_current_verified());
+        assert_eq!(
+            session.state.screen,
+            Screen::Key,
+            "Test Key remains test-only"
+        );
+        assert!(api.calls().is_empty(), "explicit Test never writes");
+
+        assert_eq!(session.continue_from_verified_key(), ContinueStep::Saving);
+        assert_eq!(session.state.screen, Screen::Key);
+        assert!(session.key_entry_is_saving());
+        assert!(
+            !session.key_entry_can_continue(),
+            "duplicate Continue is guarded while saving"
+        );
+        assert_eq!(
+            session.continue_from_verified_key(),
+            ContinueStep::Blocked,
+            "a duplicate Continue click starts no second save"
+        );
+        let save = session
+            .take_key_continue_save_job()
+            .expect("one Continue save job");
+        let CredentialJob::Save { generation, .. } = save else {
+            panic!("expected a save job");
+        };
+        let result = api.store(&StoredApiKey::parse(key).expect("candidate key"));
+        assert!(session.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+        assert_eq!(session.state.screen, Screen::Clients);
+        assert!(session.key_entry_current_verified());
+        assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
+        assert!(!session.key_entry_has_draft());
+        assert_eq!(api.calls(), ["store"]);
+
+        // Returning to Connection and pressing Continue again reuses the
+        // verified saved key without another save.
+        session.set_screen(Screen::Key);
+        assert!(session.key_entry_current_verified());
+        assert!(session.key_entry_can_continue());
+        assert_eq!(session.continue_from_verified_key(), ContinueStep::Advanced);
+        assert_eq!(session.state.screen, Screen::Clients);
+        assert!(session.take_key_continue_save_job().is_none());
+        assert_eq!(api.calls(), ["store"], "no duplicate save");
+
+        // The explicit Test action still only tests the saved active key.
+        session.set_screen(Screen::Key);
+        let test = session.begin_key_test().expect("Test the saved active key");
+        assert!(session.apply_key_test(test.execute()));
+        assert_eq!(session.state.screen, Screen::Key);
+        assert_eq!(api.calls(), ["store"], "Test Key never writes");
+    }
+}
+
+#[test]
+fn continue_stale_or_navigated_save_completion_never_navigates_or_warns_for_replacement() {
+    // Leaving Connection for Settings cancels the auto-advance; the chosen
+    // screen stays put and shows no Clients-only warning.
+    let key = "navigated-save-secret";
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = key_entry_session(api.clone())
+        .with_platform(CopyPlatform::Windows)
+        .with_preferences(preferences.clone());
+    session.paste_key_text(key).expect("draft");
+    let probe = session.begin_key_continue().expect("Continue validates");
+    assert!(session.apply_key_test(probe.execute()));
+    let save = session.take_key_continue_save_job().expect("save starts");
+    let CredentialJob::Save { generation, .. } = save else {
+        panic!("expected a save job");
+    };
+    session.set_screen(Screen::Settings);
+    api.fail_next(CredentialError::AccessDenied);
+    let result = api.store(&StoredApiKey::parse(key).expect("candidate key"));
+    assert!(session.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+    assert_eq!(session.state.screen, Screen::Settings);
+    assert!(session.key_continue_unsaved_notice().is_none());
+    assert!(matches!(
+        session.key_entry_status(),
+        Some(KeyEntryStatus::Unsaved(CredentialError::AccessDenied))
+    ));
+    session.set_screen(Screen::Key);
+    assert!(session.key_continue_unsaved_notice().is_none());
+
+    // Choosing Clients manually while the save is pending keeps that screen
+    // and still shows the matching failure warning there.
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = key_entry_session(api.clone())
+        .with_platform(CopyPlatform::MacOs)
+        .with_preferences(preferences);
+    session
+        .paste_key_text("clients-nav-save-secret")
+        .expect("draft");
+    let probe = session.begin_key_continue().expect("Continue validates");
+    assert!(session.apply_key_test(probe.execute()));
+    let save = session.take_key_continue_save_job().expect("save starts");
+    let CredentialJob::Save { generation, .. } = save else {
+        panic!("expected a save job");
+    };
+    session.set_screen(Screen::Clients);
+    api.fail_next(CredentialError::AccessDenied);
+    let result = api.store(&StoredApiKey::parse("clients-nav-save-secret").expect("candidate key"));
+    assert!(session.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+    assert_eq!(session.state.screen, Screen::Clients);
+    let warning = session
+        .key_continue_unsaved_notice()
+        .expect("failure warns on the manually chosen Clients screen");
+    assert!(session.text_snapshot().iter().any(|line| line == warning));
+    assert!(session.key_entry_has_draft());
+    assert!(session.key_entry_current_verified());
+
+    // Choosing Clients while the save succeeds keeps that screen with no warning.
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = key_entry_session(api.clone())
+        .with_platform(CopyPlatform::Windows)
+        .with_preferences(preferences);
+    session
+        .paste_key_text("clients-nav-save-ok-secret")
+        .expect("draft");
+    let probe = session.begin_key_continue().expect("Continue validates");
+    assert!(session.apply_key_test(probe.execute()));
+    let save = session.take_key_continue_save_job().expect("save starts");
+    let CredentialJob::Save { generation, .. } = save else {
+        panic!("expected a save job");
+    };
+    session.set_screen(Screen::Clients);
+    let result =
+        api.store(&StoredApiKey::parse("clients-nav-save-ok-secret").expect("candidate key"));
+    assert!(session.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+    assert_eq!(session.state.screen, Screen::Clients);
+    assert!(session.key_continue_unsaved_notice().is_none());
+    assert!(session.key_entry_current_verified());
+
+    // A stale completion for a different revision neither navigates nor warns.
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = key_entry_session(api.clone())
+        .with_platform(CopyPlatform::MacOs)
+        .with_preferences(preferences);
+    session.paste_key_text("stale-save-secret").expect("draft");
+    let probe = session.begin_key_continue().expect("Continue validates");
+    assert!(session.apply_key_test(probe.execute()));
+    let save = session.take_key_continue_save_job().expect("save starts");
+    let CredentialJob::Save { generation, .. } = save else {
+        panic!("expected a save job");
+    };
+    let stale = generation.wrapping_add(1);
+    assert!(!session.apply_key_outcome(CredentialOutcome::Save {
+        generation: stale,
+        result: Err(CredentialError::AccessDenied),
+    }));
+    assert_eq!(session.state.screen, Screen::Key);
+    assert!(session.key_continue_unsaved_notice().is_none());
+    assert!(
+        session.key_entry_is_saving(),
+        "the real save is still pending"
+    );
+    assert!(session.key_entry_has_draft());
+    let result = api.store(&StoredApiKey::parse("stale-save-secret").expect("candidate key"));
+    assert!(session.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+    assert_eq!(session.state.screen, Screen::Clients);
+    assert!(session.key_continue_unsaved_notice().is_none());
+
+    // Replaying the old save completion after a replacement draft neither
+    // navigates nor claims the warning for that replacement key.
+    session.set_screen(Screen::Key);
+    session
+        .paste_key_text("replacement-continue-draft")
+        .expect("replacement draft");
+    assert!(!session.apply_key_outcome(CredentialOutcome::Save {
+        generation,
+        result: Err(CredentialError::AccessDenied),
+    }));
+    assert_eq!(session.state.screen, Screen::Key);
+    assert!(session.key_continue_unsaved_notice().is_none());
+    assert!(session.key_entry_has_draft());
+    assert!(!session.text_snapshot().iter().any(|line| {
+        line.contains("stale-save-secret") || line.contains("replacement-continue-draft")
+    }));
+}
+
+#[test]
+fn continue_auto_save_keeps_validated_handoff_for_configuration() {
+    let (port, count, handle) = loopback_sequence(vec![json_reply(
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let (mut session, records, _supported) =
+        recording_loopback_session(port, api.clone(), "sk-private-continue");
+    session = session.with_preferences(Arc::new(SyntheticPreferences::default()));
+    session
+        .paste_key_text("sk-private-continue")
+        .expect("private Continue draft");
+    let job = session.begin_key_continue().expect("Continue validates");
+    assert!(session.apply_key_test(job.execute()));
+    let save = session
+        .take_key_continue_save_job()
+        .expect("auto-save starts");
+    let CredentialJob::Save { generation, .. } = save else {
+        panic!("expected a save job");
+    };
+    let result = api.store(&StoredApiKey::parse("sk-private-continue").expect("candidate key"));
+    assert!(session.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+    assert_eq!(session.state.screen, Screen::Clients);
+    assert_eq!(api.calls(), ["store"]);
+    assert!(api.stored_matches("sk-private-continue"));
+
+    let targets = session.selected_targets();
+    assert!(!targets.is_empty());
+    let report = session
+        .configure()
+        .expect("configuration still uses the verified saved Key");
+    assert_eq!(report.configured_count(), targets.len());
+    {
+        let records = records.borrow();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].key_matches_expected);
+        assert!(records[0].catalog_belongs_to_expected);
+        assert_eq!(records[0].catalog_models, vec!["alpha"]);
+        assert_eq!(records[0].targets, targets);
+    }
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 1);
+    assert_no_plaintext_key(&session);
+}
+
+#[test]
+fn continue_failed_save_keeps_exact_verified_draft_for_configure_and_drops_it_on_edit() {
+    const DRAFT: &str = "sk-failed-continue-draft";
+    const REPLACEMENT: &str = "sk-replacement-continue-draft";
+    let (port, count, handle) = loopback_sequence(vec![json_reply(
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let (mut session, records, _supported) = recording_loopback_session(port, api.clone(), DRAFT);
+    session = session.with_preferences(Arc::new(SyntheticPreferences::default()));
+    session
+        .paste_key_text(DRAFT)
+        .expect("private Continue draft");
+    let job = session.begin_key_continue().expect("Continue validates");
+    assert!(session.apply_key_test(job.execute()));
+    let save = session
+        .take_key_continue_save_job()
+        .expect("auto-save starts");
+    let CredentialJob::Save { generation, .. } = save else {
+        panic!("expected a save job");
+    };
+    api.fail_next(CredentialError::AccessDenied);
+    let failed = api.store(&StoredApiKey::parse(DRAFT).expect("candidate key"));
+    assert!(failed.is_err());
+    assert!(session.apply_key_outcome(CredentialOutcome::Save {
+        generation,
+        result: failed,
+    }));
+    assert_eq!(session.state.screen, Screen::Clients);
+    assert!(session.key_continue_unsaved_notice().is_some());
+    assert!(session.key_entry_has_draft());
+    assert!(
+        session.key_entry_current_verified(),
+        "the exact draft stays verified after the failed auto-save"
+    );
+    assert!(session.state.catalog.is_some());
+    assert_eq!(api.calls(), ["store"]);
+
+    // Clients can configure with that exact verified draft right now.
+    let targets = session.selected_targets();
+    assert!(!targets.is_empty());
+    let report = session
+        .configure()
+        .expect("Configure succeeds now with the verified unsaved Key");
+    assert_eq!(report.configured_count(), targets.len());
+    {
+        let records = records.borrow();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].key_matches_expected);
+        assert!(records[0].catalog_belongs_to_expected);
+        assert_eq!(records[0].catalog_models, vec!["alpha"]);
+        assert_eq!(records[0].targets, targets);
+    }
+
+    // Editing to a replacement withdraws the old evidence; a stale completion
+    // can neither configure nor claim the warning for the replacement draft.
+    session.set_screen(Screen::Key);
+    session
+        .paste_key_text(REPLACEMENT)
+        .expect("replacement draft");
+    assert!(!session.key_entry_current_verified());
+    assert_eq!(session.state.key_state, KeyState::Missing);
+    assert_eq!(session.manual_config(), Err(ManualCopyUnavailable::NoKey));
+    assert!(!session.apply_key_outcome(CredentialOutcome::Save {
+        generation,
+        result: Err(CredentialError::AccessDenied),
+    }));
+    assert_eq!(session.state.screen, Screen::Key);
+    assert!(session.key_entry_has_draft());
+    assert!(session.state.catalog.is_none());
+    session.set_screen(Screen::Clients);
+    assert!(session.key_continue_unsaved_notice().is_none());
+    assert!(
+        session.configure().is_none(),
+        "a replacement draft never reuses stale evidence"
+    );
+    assert_eq!(records.borrow().len(), 1);
+    let snapshot = session.text_snapshot();
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains(DRAFT) || line.contains(REPLACEMENT))
+    );
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 1);
+}
+
+#[test]
+fn continue_rereads_shared_durable_preference_before_auto_save_off_skips() {
+    for platform in [CopyPlatform::MacOs, CopyPlatform::Windows] {
+        let key = "reread-off-continue-secret";
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut first = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        assert!(first.remember_key_on());
+        let mut second = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        assert!(second.remember_key_on());
+        second.toggle_remember_key();
+        assert!(!second.remember_key_on());
+        assert_eq!(preferences.current_remember_key(), Some(false));
+        assert!(
+            first.remember_key_on(),
+            "the first session still holds its startup snapshot"
+        );
+
+        first.paste_key_text(key).expect("private Continue draft");
+        let probe = first.begin_key_continue().expect("Continue validates");
+        assert!(first.apply_key_test(probe.execute()));
+        assert_eq!(first.state.screen, Screen::Clients);
+        assert!(
+            first.take_key_continue_save_job().is_none(),
+            "the fresh durable Off skips the automatic write"
+        );
+        assert!(api.calls().is_empty(), "no key store access");
+        assert!(!api.stored_is_some());
+        assert!(
+            first.key_continue_unsaved_notice().is_none(),
+            "a fresh explicit Off is not a save failure"
+        );
+        assert!(
+            !first.remember_key_on(),
+            "the session reflects the fresh durable choice"
+        );
+        assert_eq!(preferences.current_remember_key(), Some(false));
+        assert!(
+            first.key_entry_can_save(),
+            "explicit Save remains available by existing rules"
+        );
+
+        // The already verified Continue path re-reads the same way.
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut verified = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        verified
+            .paste_key_text(key)
+            .expect("private verified draft");
+        assert!(accept_key_draft(&mut verified));
+        let mut second = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        second.toggle_remember_key();
+        assert!(verified.remember_key_on());
+        assert_eq!(
+            verified.continue_from_verified_key(),
+            ContinueStep::Advanced
+        );
+        assert_eq!(verified.state.screen, Screen::Clients);
+        assert!(verified.take_key_continue_save_job().is_none());
+        assert!(api.calls().is_empty());
+        assert!(verified.key_continue_unsaved_notice().is_none());
+        assert!(!verified.remember_key_on());
+    }
+}
+
+#[test]
+fn continue_rereads_shared_durable_preference_on_and_read_failure_fails_closed() {
+    for platform in [CopyPlatform::MacOs, CopyPlatform::Windows] {
+        let key = "reread-on-continue-secret";
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut writer = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        writer.toggle_remember_key();
+        assert_eq!(preferences.current_remember_key(), Some(false));
+        let mut first = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        assert!(
+            !first.remember_key_on(),
+            "the first session loaded the durable Off"
+        );
+        writer.toggle_remember_key();
+        assert_eq!(preferences.current_remember_key(), Some(true));
+        assert!(
+            !first.remember_key_on(),
+            "the first session still holds its stale Off snapshot"
+        );
+        first.paste_key_text(key).expect("private Continue draft");
+        let probe = first.begin_key_continue().expect("Continue validates");
+        assert!(first.apply_key_test(probe.execute()));
+        let save = first
+            .take_key_continue_save_job()
+            .expect("the fresh durable On allows the automatic save");
+        let CredentialJob::Save { generation, .. } = save else {
+            panic!("expected a save job");
+        };
+        let result = api.store(&StoredApiKey::parse(key).expect("candidate key"));
+        assert!(first.apply_key_outcome(CredentialOutcome::Save { generation, result }));
+        assert_eq!(first.state.screen, Screen::Clients);
+        assert_eq!(api.calls(), ["store"]);
+        assert!(api.stored_matches(key));
+        assert!(first.key_continue_unsaved_notice().is_none());
+    }
+
+    // A read failure at Continue fails closed with the unsaved warning.
+    for platform in [CopyPlatform::MacOs, CopyPlatform::Windows] {
+        let key = "reread-failed-continue-secret";
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut session = key_entry_session(api.clone())
+            .with_platform(platform)
+            .with_preferences(preferences.clone());
+        assert!(session.remember_key_on());
+        preferences.fail_next_load();
+        session.paste_key_text(key).expect("private Continue draft");
+        let probe = session.begin_key_continue().expect("Continue validates");
+        assert!(session.apply_key_test(probe.execute()));
+        assert_eq!(session.state.screen, Screen::Clients);
+        assert!(session.take_key_continue_save_job().is_none());
+        assert!(
+            api.calls().is_empty(),
+            "an unreadable preference fails closed with no key store access"
+        );
+        assert!(!api.stored_is_some());
+        assert!(
+            session.key_continue_unsaved_notice().is_some(),
+            "the user is told the Key was not saved"
+        );
+        assert!(!session.remember_key_available());
+        assert!(session.key_entry_has_draft());
+        assert_eq!(session.state.key_state, KeyState::Valid);
+        assert!(session.key_entry_current_verified());
+        assert_eq!(preferences.current_remember_key(), None);
+    }
+}
+
+#[test]
+fn settings_entry_retries_unloaded_preferences_after_continue() {
+    for (durable_on, still_unreadable) in [(true, false), (false, false), (true, true)] {
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let preferences = Arc::new(SyntheticPreferences::default());
+        preferences.save_remember_key(!durable_on).unwrap();
+        let mut session = key_entry_session(api.clone()).with_preferences(preferences.clone());
+        assert_eq!(session.remember_key_on(), !durable_on);
+
+        preferences.fail_next_load();
+        session.paste_key_text("synthetic-continue-draft").unwrap();
+        let probe = session.begin_key_continue().expect("Continue validates");
+        assert!(session.apply_key_test(probe.execute()));
+        assert_eq!(session.state.screen, Screen::Clients);
+        assert!(session.take_key_continue_save_job().is_none());
+        assert!(!session.remember_key_available());
+
+        // The durable choice can differ from the session's last readable value.
+        preferences.save_remember_key(durable_on).unwrap();
+        if still_unreadable {
+            preferences.fail_next_load();
+        }
+        let before = preferences.calls().len();
+        session.set_screen(Screen::Steps);
+        assert!(!session.remember_key_available());
+        session.set_screen(Screen::Settings);
+        assert_eq!(session.remember_key_available(), !still_unreadable);
+        assert_eq!(session.remember_key_on(), durable_on && !still_unreadable);
+        session.set_screen(Screen::Settings);
+        assert_eq!(session.remember_key_available(), !still_unreadable);
+        assert_eq!(&preferences.calls()[before..], &["load"]);
+        assert_eq!(preferences.current_remember_key(), Some(durable_on));
+        assert!(api.calls().is_empty());
+
+        if !still_unreadable {
+            if durable_on {
+                session.toggle_remember_key();
+                assert_eq!(preferences.current_remember_key(), Some(false));
+            }
+            session.set_screen(Screen::Key);
+            assert_eq!(session.continue_from_verified_key(), ContinueStep::Advanced);
+            assert!(session.take_key_continue_save_job().is_none());
+            assert!(api.calls().is_empty());
+        }
+    }
+}
+
+#[test]
+fn continue_unconfirmed_preferences_fail_closed_without_a_store_write() {
+    for platform in [CopyPlatform::MacOs, CopyPlatform::Windows] {
+        for unreadable in [false, true] {
+            let key = "unconfirmed-preference-secret";
+            let api = Arc::new(SyntheticCredentials::persistent(None));
+            let mut session = key_entry_session(api.clone()).with_platform(platform);
+            let preferences = if unreadable {
+                let preferences = Arc::new(SyntheticPreferences::default());
+                preferences.fail_next_load();
+                session = session.with_preferences(preferences.clone());
+                assert!(!session.remember_key_available());
+                Some(preferences)
+            } else {
+                assert!(!session.preferences_available());
+                None
+            };
+            if let Some(preferences) = &preferences {
+                preferences.fail_next_load();
+            }
+            session.paste_key_text(key).expect("private draft");
+            let probe = session.begin_key_continue().expect("Continue validates");
+            assert!(session.apply_key_test(probe.execute()));
+            assert_eq!(session.state.screen, Screen::Clients);
+            assert!(session.take_key_continue_save_job().is_none());
+            assert!(
+                api.calls().is_empty(),
+                "an unconfirmed preference fails closed with no store write"
+            );
+            assert!(
+                session.key_continue_unsaved_notice().is_some(),
+                "the user is told the Key was not saved"
+            );
+            assert!(session.key_entry_has_draft());
+            assert_eq!(session.state.key_state, KeyState::Valid);
+            assert!(session.key_entry_current_verified());
+            session.set_screen(Screen::Key);
+            assert!(
+                session.key_entry_can_save(),
+                "explicit Save remains available by existing rules"
+            );
+            assert!(api.calls().is_empty());
+        }
+    }
 }
 
 #[test]
@@ -6458,28 +7306,27 @@ fn windows_persistent_key_copy_is_the_exact_approved_copy_on_key_and_settings() 
     );
     assert_eq!(windows_english.windows_key_storage_note(), english);
     assert_eq!(windows_chinese.windows_key_storage_note(), chinese);
-    let exception_english =
-        "Automatic loading is off or unconfirmed; choose Load saved key after restarting.";
-    let exception_chinese = "自动载入未开启或无法确认；重启后请选择“载入已保存的 Key”。";
+    let unavailable_english = "Your key can be stored in Windows Credential Manager. Automatic loading is off or could not be confirmed; after restarting, choose Load saved key. Other programs running under this Windows account may be able to read it.";
+    let unavailable_chinese = "Key 可以存在 Windows 凭据管理器里。自动载入未开启或无法确认，重启后请点‘载入已保存的 Key’。用这个 Windows 账户运行的其他程序也可能读到。";
     assert_eq!(
-        windows_english.windows_key_storage_auto_load_exception(),
-        exception_english
+        windows_english.windows_key_storage_unavailable_note(),
+        unavailable_english
     );
     assert_eq!(
-        windows_chinese.windows_key_storage_auto_load_exception(),
-        exception_chinese
+        windows_chinese.windows_key_storage_unavailable_note(),
+        unavailable_chinese
     );
     assert_eq!(windows_english.windows_key_storage_notice(true), english);
     assert_eq!(windows_chinese.windows_key_storage_notice(true), chinese);
     assert_eq!(
         windows_english.windows_key_storage_notice(false),
-        format!("{english} {exception_english}"),
-        "the approved string stays intact and the localized exception is appended"
+        unavailable_english,
+        "disabled or unknown automatic loading uses the exact approved help"
     );
     assert_eq!(
         windows_chinese.windows_key_storage_notice(false),
-        format!("{chinese} {exception_chinese}"),
-        "the approved string stays intact and the localized exception is appended"
+        unavailable_chinese,
+        "disabled or unknown automatic loading uses the exact approved help"
     );
     assert!(
         !windows_english
@@ -6499,6 +7346,16 @@ fn windows_persistent_key_copy_is_the_exact_approved_copy_on_key_and_settings() 
                 .to_lowercase()
                 .contains("does not load it automatically")
         );
+    }
+    for note in [unavailable_english, unavailable_chinese] {
+        assert!(
+            note.contains("Load saved key") || note.contains("载入已保存的 Key"),
+            "disabled/unknown help points to the explicit load action: {note}"
+        );
+        assert!(!note.contains("loads automatically next time"));
+        assert!(!note.contains("下次打开会自动载入"));
+        assert!(!note.contains("Windows Credential Manager and loads"));
+        assert!(!note.contains("凭据管理器里，下次打开会自动载入"));
     }
 }
 
@@ -6612,7 +7469,7 @@ fn macos_settings_keeps_the_remember_row_without_a_preference_store() {
             .any(|line| line == copy.windows_key_storage_note()
                 || line.as_str() == copy.windows_key_storage_notice(false)
                 || line == copy.settings_native_windows_heading()
-                || line.contains(copy.windows_key_storage_auto_load_exception()))
+                || line.contains(copy.windows_key_storage_unavailable_note()))
     );
 }
 

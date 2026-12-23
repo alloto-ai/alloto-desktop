@@ -481,7 +481,7 @@ impl Copy {
     }
 
     /// The exact approved Windows Credential Manager notice used on both the
-    /// Key screen and Settings.
+    /// Key screen and Settings when automatic loading is enabled.
     pub fn windows_key_storage_note(self) -> &'static str {
         self.text(
             "Key 存在 Windows 凭据管理器里，下次打开会自动载入。用这个 Windows 账户运行的其他程序也可能读到。",
@@ -489,25 +489,32 @@ impl Copy {
         )
     }
 
-    /// Short localized exception appended to the approved Windows notice when
-    /// the preference choice is explicitly off or cannot be loaded, so the
-    /// automatic-load promise is not left uncorrected.
-    pub fn windows_key_storage_auto_load_exception(self) -> &'static str {
+    /// The exact approved Windows notice when automatic loading is explicitly
+    /// off or cannot be confirmed. It never promises automatic loading.
+    pub fn windows_key_storage_unavailable_note(self) -> &'static str {
         self.text(
-            "自动载入未开启或无法确认；重启后请选择“载入已保存的 Key”。",
-            "Automatic loading is off or unconfirmed; choose Load saved key after restarting.",
+            "Key 可以存在 Windows 凭据管理器里。自动载入未开启或无法确认，重启后请点‘载入已保存的 Key’。用这个 Windows 账户运行的其他程序也可能读到。",
+            "Your key can be stored in Windows Credential Manager. Automatic loading is off or could not be confirmed; after restarting, choose Load saved key. Other programs running under this Windows account may be able to read it.",
         )
     }
 
-    /// The approved Windows notice, with the exception appended only when the
-    /// automatic startup load is off or unconfirmed.
+    /// The Windows notice for the session's automatic-load state. The enabled
+    /// wording is kept only when automatic loading is actually allowed.
     pub fn windows_key_storage_notice(self, automatic_load: bool) -> String {
-        let base = self.windows_key_storage_note();
         if automatic_load {
-            base.to_owned()
+            self.windows_key_storage_note().to_owned()
         } else {
-            format!("{base} {}", self.windows_key_storage_auto_load_exception())
+            self.windows_key_storage_unavailable_note().to_owned()
         }
+    }
+
+    /// Shown on Clients when Continue verified the Key but the automatic save
+    /// did not store it. It never includes the key or any fragment of it.
+    pub fn key_continue_unsaved_warning(self) -> &'static str {
+        self.text(
+            "这个 Key 没有保存到系统凭据；下次打开时需要重新输入。",
+            "This key was not saved to the system credential; you will need to enter it again next time.",
+        )
     }
 
     /// Storage explanation for the explicit credential lifecycle. The preview
