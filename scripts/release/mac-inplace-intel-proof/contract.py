@@ -93,6 +93,8 @@ MARKER_ROLLED_BACK = "ALLOTO_INPLACE_ROLLED_BACK"
 MARKER_RECOVERY_REQUIRED = "ALLOTO_INPLACE_RECOVERY_REQUIRED"
 MARKER_INPLACE_ERROR = "ALLOTO_INPLACE_ERROR"
 MARKER_READY_TIMEOUT = "ALLOTO_INPLACE_READY_TIMEOUT"
+MARKER_STARTUP_FRAME = "ALLOTO_INPLACE_STARTUP_FRAME"
+MARKER_STARTUP_COMMITTED = "ALLOTO_INPLACE_STARTUP_COMMITTED"
 
 # Check compiled evidence in its owning binary. The helper cannot prove the
 # app's feature-only confinement; the app does not emit helper results.
@@ -106,6 +108,8 @@ APP_COMPILED_MARKERS = (
     MARKER_REFUSED,
     MARKER_WINDOW_READY,
     MARKER_WINDOW_READY_FAILED,
+    MARKER_STARTUP_FRAME,
+    MARKER_STARTUP_COMMITTED,
 )
 # Helper-owned sanitized marks. STATE_SCHEMA is deliberately not a byte guard:
 # the helper only compares `record.schema != TXN_SCHEMA`, an equality against a
@@ -189,6 +193,11 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
         main_text,
         r"case_trigger\s*&&\s*alloto_desktop::updater::run_update_trial_from_env\(\)\s*==\s*0",
     )
+    need_pattern(
+        "main.rs startup recovery second-frame ordering",
+        main_text,
+        r"if\s+recovery\.mark_second_frame\(\)\s*\{\s*let\s+_\s*=\s*recovery\.finish\(\);",
+    )
 
     # updater/mod.rs: fixture route, no production fallback, sanitized marks.
     for token in (
@@ -260,6 +269,15 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
         "fn prepare_startup_recovery(",
         "fn verify_recovered_bundles(",
         "fn fixture_swapped_rendezvous(",
+        "fn fixture_supervise_helper(",
+        "fn certify_terminal_record(",
+        "fn reflush_exact_record(",
+        "fn mark_second_frame(",
+        "if !self.second_frame.get()",
+        MARKER_STARTUP_FRAME,
+        MARKER_STARTUP_COMMITTED,
+        "alloto-fixture-helper-reap/v1",
+        "HELPER_SIGKILL_DEADLINE",
         "RENDEZVOUS_ENV",
     ):
         need("updater/inplace.rs", updater_inplace, token)

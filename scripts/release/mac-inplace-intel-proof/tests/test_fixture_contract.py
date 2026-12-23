@@ -209,5 +209,259 @@ class FixtureContractTests(unittest.TestCase):
             )
 
 
+def baseline_record(txn: str = "123-456") -> dict:
+    return {
+        "schema": contract.STATE_SCHEMA,
+        "txn": txn,
+        "phase": "swapped",
+        "version": "0.1.1",
+        "architecture": "x86_64",
+        "bundle_token": sample_token(),
+        "installed_app": "/tmp/case/Applications/Alloto.app",
+        "candidate_app": f"/tmp/case/Applications/.alloto-inplace-{txn}/Alloto.app",
+        "payload_sha256": "a" * 64,
+        "payload_size": 10,
+        "helper_sha256": "b" * 64,
+        "helper_pid": 10,
+        "helper_start_sec": 20,
+        "helper_start_usec": 30,
+        "old_pid": 1,
+        "old_start_sec": 2,
+        "old_start_usec": 3,
+        "child_pid": None,
+        "child_start_sec": None,
+        "child_start_usec": None,
+        "failure": None,
+    }
+
+
+def committed_record(txn: str, identity: tuple[int, int, int]) -> dict:
+    record = baseline_record(txn)
+    record.update(
+        {
+            "phase": "committed",
+            "failure": None,
+            "child_pid": identity[0],
+            "child_start_sec": identity[1],
+            "child_start_usec": identity[2],
+        }
+    )
+    return record
+
+
+def startup_marker_lines(txn: str, identity: tuple[int, int, int]) -> tuple[str, str]:
+    fields = f"txn={txn} pid={identity[0]} start_sec={identity[1]} start_usec={identity[2]}"
+    return (
+        f"{contract.MARKER_STARTUP_FRAME} {fields}",
+        f"{contract.MARKER_STARTUP_COMMITTED} {fields}",
+    )
+
+
+def valid_reap_evidence(txn: str, helper_key: tuple[int, int, int], parent_key: tuple[int, int, int]) -> dict:
+    return {
+        "schema": "alloto-fixture-helper-reap/v1",
+        "txn": txn,
+        "parent_pid": parent_key[0],
+        "parent_start_sec": parent_key[1],
+        "parent_start_usec": parent_key[2],
+        "helper_pid": helper_key[0],
+        "helper_start_sec": helper_key[1],
+        "helper_start_usec": helper_key[2],
+        "reaped": True,
+        "exited": False,
+        "exit_code": None,
+        "signaled": True,
+        "termsig": 9,
+        "waitpid_error": None,
+        "command_seen": True,
+        "command_dev": 55,
+        "command_ino": 66,
+        "command_sha256": hashlib.sha256(b"SIGKILL\n").hexdigest(),
+        "command_to_reap_ms": 25,
+        "deadline_ms": 10000,
+        "within_deadline": True,
+    }
+
+
+class StartupOrderingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.txn = "123-456"
+        self.identity = (9001, 100, 7)
+        self.baseline = baseline_record(self.txn)
+        self.committed = committed_record(self.txn, self.identity)
+
+    def test_accepts_exact_ordered_second_frame_terminal_receipt_and_window(self) -> None:
+        frame, receipt = startup_marker_lines(self.txn, self.identity)
+        events = observe.parse_startup_events([frame, receipt], self.txn, self.identity)
+        self.assertEqual([event["kind"] for event in events], ["frame", "receipt"])
+        trace = [
+            {"kind": "frame", "elapsed": 1.0},
+            {"kind": "window", "elapsed": 1.1},
+            {"kind": "terminal", "elapsed": 1.2, "record": self.committed},
+            {"kind": "receipt", "elapsed": 1.3},
+        ]
+        summary = observe.validate_startup_trace(
+            trace, txn=self.txn, identity=self.identity, baseline=self.baseline
+        )
+        self.assertTrue(summary["second_frame_before_commit"])
+        self.assertTrue(summary["receipt_after_checked_persistence"])
+
+    def test_rejects_visible_unconfirmed_terminal_even_with_window(self) -> None:
+        trace = [
+            {"kind": "frame", "elapsed": 1.0},
+            {"kind": "window", "elapsed": 1.1},
+            {"kind": "terminal", "elapsed": 1.2, "record": self.committed},
+        ]
+        with self.assertRaises(observe.ObserveError):
+            observe.validate_startup_trace(
+                trace, txn=self.txn, identity=self.identity, baseline=self.baseline
+            )
+
+    def test_rejects_early_commit_even_with_eventual_window_and_late_receipt(self) -> None:
+        trace = [
+            {"kind": "terminal", "elapsed": 1.0, "record": self.committed},
+            {"kind": "frame", "elapsed": 1.2},
+            {"kind": "window", "elapsed": 1.3},
+            {"kind": "receipt", "elapsed": 1.4},
+        ]
+        with self.assertRaises(observe.ObserveError):
+            observe.validate_startup_trace(
+                trace, txn=self.txn, identity=self.identity, baseline=self.baseline
+            )
+
+    def test_rejects_receipt_before_checked_persistence_even_with_late_terminal(self) -> None:
+        trace = [
+            {"kind": "frame", "elapsed": 1.0},
+            {"kind": "receipt", "elapsed": 1.1},
+            {"kind": "terminal", "elapsed": 1.2, "record": self.committed},
+            {"kind": "window", "elapsed": 1.3},
+        ]
+        with self.assertRaises(observe.ObserveError):
+            observe.validate_startup_trace(
+                trace, txn=self.txn, identity=self.identity, baseline=self.baseline
+            )
+
+    def test_rejects_duplicate_and_nonmonotonic_events(self) -> None:
+        duplicate = [
+            {"kind": "frame", "elapsed": 1.0},
+            {"kind": "frame", "elapsed": 1.1},
+            {"kind": "terminal", "elapsed": 1.2, "record": self.committed},
+            {"kind": "receipt", "elapsed": 1.3},
+            {"kind": "window", "elapsed": 1.4},
+        ]
+        with self.assertRaises(observe.ObserveError):
+            observe.validate_startup_trace(
+                duplicate, txn=self.txn, identity=self.identity, baseline=self.baseline
+            )
+        nonmonotonic = [
+            {"kind": "frame", "elapsed": 2.0},
+            {"kind": "terminal", "elapsed": 1.0, "record": self.committed},
+            {"kind": "receipt", "elapsed": 3.0},
+            {"kind": "window", "elapsed": 3.1},
+        ]
+        with self.assertRaises(observe.ObserveError):
+            observe.validate_startup_trace(
+                nonmonotonic, txn=self.txn, identity=self.identity, baseline=self.baseline
+            )
+
+    def test_rejects_wrong_process_txn_and_malformed_startup_markers(self) -> None:
+        frame, receipt = startup_marker_lines(self.txn, self.identity)
+        for lines in (
+            [frame.replace(self.txn, "999-999"), receipt],
+            [frame.replace(f"pid={self.identity[0]}", "9002"), receipt],
+            [frame, receipt.replace(f"start_usec={self.identity[2]}", "1000000")],
+            [f"{frame} extra", receipt],
+            [contract.MARKER_STARTUP_FRAME, receipt],
+        ):
+            with self.assertRaises(observe.ObserveError):
+                observe.parse_startup_events(lines, self.txn, self.identity)
+
+    def test_startup_markers_clean_allows_only_bound_startup_events(self) -> None:
+        frame, receipt = startup_marker_lines(self.txn, self.identity)
+        self.assertTrue(observe.startup_markers_clean(observe.parse_markers([frame, receipt])))
+        self.assertTrue(observe.startup_markers_clean(observe.parse_markers([frame])))
+        for forbidden in (
+            "ALLOTO_INPLACE_COMMITTED",
+            "ALLOTO_UPDATE_WINDOW_READY",
+            "ALLOTO_UPDATE_TEST_REFUSED stage=check reason=Guard",
+            "ALLOTO_INPLACE_RECOVERY_REQUIRED reason=record",
+        ):
+            self.assertFalse(observe.startup_markers_clean(observe.parse_markers([forbidden])))
+
+
+class HelperReapEvidenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.txn = "123-456"
+        self.helper_key = (7002, 200, 6)
+        self.parent_key = (7001, 100, 5)
+        self.command_identity = {
+            "dev": 55,
+            "ino": 66,
+            "sha256": hashlib.sha256(b"SIGKILL\n").hexdigest(),
+        }
+
+    def validate(self, evidence: object) -> dict:
+        return observe.validate_helper_reap_evidence(
+            evidence,
+            txn=self.txn,
+            helper_key=self.helper_key,
+            parent_key=self.parent_key,
+            command_identity=self.command_identity,
+        )
+
+    def test_accepts_exact_direct_parent_sigkill_wait_status_within_own_deadline(self) -> None:
+        summary = self.validate(valid_reap_evidence(self.txn, self.helper_key, self.parent_key))
+        self.assertEqual(summary["termsig"], 9)
+        self.assertEqual(summary["command_to_reap_ms"], 25)
+        self.assertEqual(summary["deadline_ms"], 10000)
+
+    def test_rejects_disappearance_exit_137_and_non_sigkill_statuses(self) -> None:
+        base = valid_reap_evidence(self.txn, self.helper_key, self.parent_key)
+        self.validate(base)
+        mutations = [
+            {"reaped": False, "signaled": False, "termsig": None},
+            {"signaled": False, "exited": True, "exit_code": 137, "termsig": None},
+            {"exited": True, "exit_code": 137},
+            {"signaled": True, "termsig": 15, "exited": False},
+            {"termsig": None},
+            {"waitpid_error": 10},
+            {"exit_code": 0},
+        ]
+        for mutation in mutations:
+            with self.assertRaises(observe.ObserveError):
+                self.validate({**base, **mutation})
+        missing = dict(base)
+        del missing["signaled"]
+        with self.assertRaises(observe.ObserveError):
+            self.validate(missing)
+        with self.assertRaises(observe.ObserveError):
+            self.validate({**base, "extra": True})
+
+    def test_rejects_missing_or_overdeadline_command_and_wrong_identities(self) -> None:
+        base = valid_reap_evidence(self.txn, self.helper_key, self.parent_key)
+        mutations = [
+            {"command_seen": False},
+            {"command_dev": 56},
+            {"command_ino": 67},
+            {"command_sha256": "0" * 64},
+            {"deadline_ms": 20000},
+            {"command_to_reap_ms": 10001},
+            {"command_to_reap_ms": -1},
+            {"within_deadline": False},
+            {"parent_pid": 7003},
+            {"parent_start_sec": 101},
+            {"helper_pid": 7003},
+            {"helper_start_usec": 7},
+            {"txn": "999-999"},
+            {"schema": "other/v1"},
+        ]
+        for mutation in mutations:
+            with self.assertRaises(observe.ObserveError):
+                self.validate({**base, **mutation})
+        # A disappearance record (the old non-parent shape) is never accepted.
+        with self.assertRaises(observe.ObserveError):
+            self.validate({"identity": {"pid": 7002}, "confirmed_elapsed": 1.0})
+
+
 if __name__ == "__main__":
     unittest.main()

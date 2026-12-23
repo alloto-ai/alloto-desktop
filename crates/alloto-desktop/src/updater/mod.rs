@@ -114,7 +114,14 @@ pub struct InplaceStartupRecovery(inplace::StartupRecovery);
 
 #[cfg(target_os = "macos")]
 impl InplaceStartupRecovery {
-    /// Write the durable terminal record for this exact startup PID/start.
+    /// Emit the exact new process/txn bound second-frame event once before
+    /// any commit initiation. Returns false without committing if it cannot.
+    pub fn mark_second_frame(&self) -> bool {
+        self.0.mark_second_frame().is_ok()
+    }
+
+    /// Write the durable terminal record for this exact startup PID/start and
+    /// emit the post-flush success receipt only after checked persistence.
     /// Returns false (and leaves the journal and both bundles untouched) on
     /// any verification or flush failure.
     pub fn finish(self) -> bool {

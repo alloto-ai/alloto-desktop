@@ -348,13 +348,16 @@ struct StartupRecovery;
 
 /// Mirror the helper child's two-frame readiness point: the first callback
 /// registers the second; the second runs after the first frame's synchronous
-/// draw and present returned. A journal or flush failure never blocks or
-/// closes the ordinary window.
+/// draw and present returned. The exact process/txn second-frame event is
+/// emitted before any commit initiation, and a journal or flush failure never
+/// blocks or closes the ordinary window.
 #[cfg(target_os = "macos")]
 fn arm_startup_recovery(window: &Window, recovery: StartupRecovery) {
     window.on_next_frame(move |window, _cx| {
         window.on_next_frame(move |_window, _cx| {
-            let _ = recovery.finish();
+            if recovery.mark_second_frame() {
+                let _ = recovery.finish();
+            }
         });
     });
 }

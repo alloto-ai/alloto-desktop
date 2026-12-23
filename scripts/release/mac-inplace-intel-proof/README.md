@@ -275,12 +275,33 @@ during failure cleanup cannot contribute evidence to a passing verdict.
   corrupt/multiple/unverifiable state, and nonterminal rollback/recovery phases
   produce no mutation.
 * The startup may finish only at the first ordinary window readiness point
-  (the same second-frame callback used for READY). It rechecks the journal and
-  pinned identities, flushes both pinned parent directories, then writes the
-  durable terminal `committed` record for the same transaction naming its own
-  PID/start as `child_pid/child_start_sec/child_start_usec`. It never exchanges,
-  guesses or signals PIDs, promotes stale state, or removes either bundle or
-  the journal. Journal/flush failures never block the ordinary window.
+  (the same second-frame callback used for READY). It emits the exact new
+  process/txn bound `ALLOTO_INPLACE_STARTUP_FRAME txn=... pid=... start_sec=...
+  start_usec=...` event before commit initiation and refuses to commit without
+  that once-only event. It rechecks the journal and pinned identities, flushes
+  both pinned parent directories, then writes the durable terminal `committed`
+  record for the same transaction naming its own PID/start as
+  `child_pid/child_start_sec/child_start_usec`, revalidates the exact persisted
+  record under the held lock, and only then emits the post-flush success
+  receipt `ALLOTO_INPLACE_STARTUP_COMMITTED txn=... pid=... start_sec=...
+  start_usec=...`. It never exchanges, guesses or signals PIDs, promotes stale
+  state, or removes either bundle or the journal. Journal/flush failures never
+  block the ordinary window and never emit the success receipt.
+* A visible terminal `committed` or `rolled-back` record is tentative to every
+  production reader: the writer's rename can expose the record before the
+  parent directory flush succeeded, and no second journal marker can attest
+  its own fsync. Before relying on a terminal record, an affected reader
+  (`prepare_startup_recovery`/`scan_recovery_records`, `recovery_required_at`,
+  and activation's recovery gate) acquires the existing independent
+  nonblocking per-install OFD lock, verifies the exact transaction/path and
+  pinned bundle token orientation for that phase, performs a checked re-flush
+  of the exact state record file and its parent directory, and revalidates the
+  same vnode/record and bundle identity. Busy lock, flush failure, or any
+  identity mismatch leaves both bundles and all evidence intact and keeps the
+  ordinary window usable (startup returns no recovery action and the session
+  treats the state as recovery-pending); it never removes or exchanges a
+  bundle. This certifies durability now, not that the original writer's flush
+  succeeded.
 * Helper-supervised children remain the only post-spawn record writers: they
   never run startup recovery, keep the two-frame READY behavior, and on a
   broken handoff close only this process's inherited OFD lock reference (never
@@ -303,6 +324,8 @@ and the other intermediate phases live only in `state.json`):
 | `ALLOTO_INPLACE_READY_TIMEOUT txn=<txn> child_pid=<pid> elapsed_ms=<ms>` | test-feature-only helper mark at `ReadyOutcome::Timeout`: bounded monotonic elapsed milliseconds from the same `Instant` that formed the 30 s readiness deadline, tied to the exact transaction/child |
 | `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download` | product rejected the altered artifact |
 | `ALLOTO_UPDATE_TEST_REFUSED stage=download reason=Conflict` | matching tampered refusal |
+| `ALLOTO_INPLACE_STARTUP_FRAME txn=<txn> pid=<pid> start_sec=<sec> start_usec=<usec>` | ordinary startup recovery's once-only exact new-process/txn second-frame event, emitted before commit initiation |
+| `ALLOTO_INPLACE_STARTUP_COMMITTED txn=<txn> pid=<pid> start_sec=<sec> start_usec=<usec>` | post-flush success receipt emitted only after checked persistence and revalidation of the exact committed record |
 | `ALLOTO_INPLACE_RECOVERY_REQUIRED reason=...` / `ALLOTO_INPLACE_ERROR reason=...` / `ALLOTO_UPDATE_WINDOW_READY_FAILED` | failure markers; fail closed in every case |
 
 No synthetic events or marks are written by the harness.
@@ -400,21 +423,37 @@ Complete success requires all of:
   helper PID/start equals the record identity, is owned by the current user,
   maps the copied `txn/alloto-update-helper` vnode with the recorded digest,
   and is the only live fixture process,
-* the observer writes the private `SIGKILL` command; the helper must SIGKILL
-  itself within the bounded window, leaving the durable `swapped` record and
-  both pinned bundles unchanged,
+* in this fixture-only case the original old app remains alive as the helper's
+  existing direct parent and narrow supervisor (still spawning the exact copied
+  helper with the exact product helper arguments, fds, session, and pinned
+  identity) while the helper skips only the parent-exit wait; it performs one
+  bounded monotonic `waitpid` loop for that exact child and writes private
+  `reap.json` direct-parent evidence containing the real wait status and its
+  own command-to-reap deadline,
+* the observer writes the private `SIGKILL` command; the helper must be reaped
+  by that exact direct parent with `WIFSIGNALED` and `WTERMSIG == SIGKILL`
+  within the evidence's own bounded deadline before the supervisor exits,
+  leaving the durable `swapped` record and both pinned bundles unchanged.
+  Helper disappearance, a non-parent event, or a plain exit code such as 137
+  is never accepted as wait status; the observer also corroborates the exact
+  old direct-parent identity, the helper's `ppid`, and the exact command file
+  vnode/digest bound in the evidence,
 * the observer then launches the installed new app with zero arguments on the
   standard path: no handoff descriptors and no rendezvous variable. The launch
   must not auto-trigger any trial/check/download (no new HTTP request and no
   fixture trigger/refusal/readiness/error mark in its log),
 * success requires the verified installed image bound to the hashed new
-  executable, the exact launched PID's owned window, and the same
-  transaction's startup-written durable terminal record: phase `committed`,
+  executable, the exact launched PID's owned window, the exact new
+  process/txn bound once-only second-frame event before commit initiation, the
+  durable committed terminal record, and the post-flush success receipt after
+  checked persistence, all in monotonic event order: phase `committed`,
   failure `null`, unchanged helper/old identities, architecture and
   `bundle_token`, and `child_pid/start` equal to the exact launched startup
-  PID/start. Both pinned bundles and the transaction journal (state record and
-  copied helper) must remain; the helper stays dead. The state holds stable
-  for 1 s.
+  PID/start. A visible unconfirmed terminal (missing or early receipt) or an
+  early commit (terminal observed before the second-frame event) fails even
+  with an eventual window or late receipt. Both pinned bundles and the
+  transaction journal (state record and copied helper) must remain; the helper
+  stays dead. The state holds stable for 1 s.
 
 This fourth case uses no disk-full or power-loss injection; the only fault is
 the fixture-only helper self-SIGKILL at the exact post-swap durable boundary.
@@ -467,4 +506,4 @@ This branch is not pushed, dispatched, or merged by the authoring session.
 | `fixture.py` | test signing, independent signature verification, exact loopback server, complete-GET accounting |
 | `observe.py` | inert confined baseline proof, one-launch case trigger, external PID/start/image/window observation, durable record/marker binding, verdict and summary |
 | `ed25519_verify.swift` | independent CryptoKit Ed25519 verifier for the exact bytes |
-| `tests/test_fixture_contract.py` | offline contract tests for the four-case registration, pinned-swap token evidence, and startup-recovery marker cleanliness |
+| `tests/test_fixture_contract.py` | offline contract tests for the four-case registration, pinned-swap token evidence, startup-recovery event ordering/receipt acceptance and false-pass rejection, and direct-parent SIGKILL wait-status evidence |
