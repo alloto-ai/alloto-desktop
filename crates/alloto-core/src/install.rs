@@ -2,11 +2,12 @@
 //!
 //! Supported evidence, by platform:
 //!
-//! * Windows: uninstall registry `DisplayName` values, command shims, VS Code family extension directories, and WSL2 registration status.
+//! * Windows: uninstall registry `DisplayName` values, command shims, VS Code
+//!   family extension directories, and WSL2 registration status.
 //! * macOS: application bundles directly inside `/Applications` and
-//!   `~/Applications`, `PATH` command shims, and VS Code family extension
+//!   `~/Applications`, command shims, and VS Code family extension
 //!   directories.
-//! * Linux: `PATH` command shims and VS Code family extension directories.
+//! * Linux: command shims and VS Code family extension directories.
 //!   Native desktop bundles are not detected on Linux.
 //!
 //! Command shims are looked up in `PATH`, and in the folders where installers

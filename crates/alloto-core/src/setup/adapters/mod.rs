@@ -204,7 +204,7 @@ fn commands(client: &str) -> &'static [&'static str] {
 }
 
 fn command_found(context: &TargetContext, command: &str) -> bool {
-    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::var_os("PATH");
     #[cfg_attr(not(windows), allow(unused_mut, clippy::useless_vec))]
     let mut names = vec![command.to_owned()];
     #[cfg(windows)]
@@ -214,7 +214,8 @@ fn command_found(context: &TargetContext, command: &str) -> bool {
             names.push(format!("{command}{extension}"));
         }
     }
-    std::env::split_paths(&path)
+    path.iter()
+        .flat_map(std::env::split_paths)
         .chain(crate::install::usual_command_dirs(
             crate::install::Platform::current(),
             Some(&context.home),
