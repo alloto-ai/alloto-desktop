@@ -11,6 +11,8 @@
 //! `cargo nextest --workspace` run unchanged while still exercising the real
 //! GPUI test application and a real first draw of every screen.
 
+#[path = "common/storage_notice.rs"]
+mod storage_notice;
 #[path = "../../alloto-desktop/src/ui/mod.rs"]
 mod ui;
 
@@ -26,22 +28,26 @@ use std::time::Instant;
 
 use alloto_core::install::Detection;
 use alloto_credentials::CredentialError;
-use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
+use gpui::{AppContext as _, TestAppContext, WindowHandle};
 
 use ui::contract::{
     ApiKey, AvailableUpdate, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Model,
     NetworkState, OutcomeStatus, Report, Selection, StagedUpdate, Target, TargetOutcome,
     UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
-use ui::copy::{Copy, CopyPlatform, Language, LanguageSetting};
+use ui::copy::{CopyPlatform, Language, LanguageSetting};
 use ui::credentials::{
-    CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
-    KeyEditError, KeyEntryStatus, SyntheticCredentials,
+    CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK, KeyEditError, KeyEntryStatus,
+    SyntheticCredentials,
 };
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
-use ui::preferences::PreferenceApi;
 use ui::{AllotoApp, Capabilities, ErrorCode, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
+
+use storage_notice::{
+    STORAGE_NOTICE_SIZES, StorageNoticeCase, draw, next_frame, painted, render_storage_notice,
+    resize, scroll_to_bottom, settle, viewport,
+};
 
 /// A test core with a service address. It delegates the rest to the fixed
 /// preview fixture; ordinary launches never use it.
@@ -353,26 +359,6 @@ fn has_debug_bounds(
     let handle: gpui::AnyWindowHandle = (*window).into();
     let mut visual = gpui::VisualTestContext::from_window(handle, cx);
     visual.debug_bounds(selector).is_some()
-}
-
-fn draw<W: Render + 'static>(window: &WindowHandle<W>, cx: &mut TestAppContext) {
-    let handle: gpui::AnyWindowHandle = (*window).into();
-    cx.update_window(handle, |_, window, cx| {
-        let clear = window.draw(cx);
-        clear.clear(cx);
-    })
-    .expect("test window is open");
-    cx.background_executor.run_until_parked();
-}
-
-/// Deliver one frame's queued `on_next_frame` callbacks before drawing.
-fn next_frame(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> usize {
-    let handle: gpui::AnyWindowHandle = (*window).into();
-    let count = cx
-        .update_window(handle, |_, window, cx| window.simulate_next_frame(cx))
-        .expect("test window is open");
-    cx.background_executor.run_until_parked();
-    count
 }
 
 #[gpui::test]
@@ -1363,60 +1349,12 @@ async fn empty_selection_disables_configure_and_shows_next_step(cx: &mut TestApp
 // one shared result count.
 // ---------------------------------------------------------------------------
 
-fn resize(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, width: f32, height: f32) {
-    let handle: gpui::AnyWindowHandle = (*window).into();
-    {
-        let visual = gpui::VisualTestContext::from_window(handle, cx);
-        visual.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
-    }
-    cx.background_executor.run_until_parked();
-}
-
-/// Let every page/row/checkbox animation finish before asserting layout.
-fn settle(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
-    cx.dispatcher
-        .advance_clock(std::time::Duration::from_millis(600));
-    next_frame(cx, window);
-    draw(window, cx);
-    draw(window, cx);
-}
-
-#[cfg(target_os = "macos")]
-fn viewport(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> gpui::Size<gpui::Pixels> {
-    let handle: gpui::AnyWindowHandle = (*window).into();
-    cx.update_window(handle, |_, window, _| window.viewport_size())
-        .expect("window open")
-}
-
-#[cfg(target_os = "macos")]
-fn content_scroll_viewport(
-    cx: &mut TestAppContext,
-    window: &WindowHandle<AllotoApp>,
-) -> gpui::Bounds<gpui::Pixels> {
-    window
-        .read_with(cx, |app, _| app.content_scroll_bounds())
-        .expect("window read")
-}
-
 #[cfg(target_os = "macos")]
 fn click(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>, selector: &'static str) {
     let bounds = painted(cx, window, selector);
     let handle: gpui::AnyWindowHandle = (*window).into();
     let mut visual = gpui::VisualTestContext::from_window(handle, cx);
     visual.simulate_click(bounds.center(), gpui::Modifiers::default());
-}
-
-#[cfg(target_os = "macos")]
-fn painted(
-    cx: &TestAppContext,
-    window: &WindowHandle<AllotoApp>,
-    selector: &'static str,
-) -> gpui::Bounds<gpui::Pixels> {
-    let handle: gpui::AnyWindowHandle = (*window).into();
-    let mut visual = gpui::VisualTestContext::from_window(handle, cx);
-    visual
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} was not painted"))
 }
 
 #[cfg(target_os = "macos")]
@@ -1461,19 +1399,6 @@ fn assert_horizontally_inside(
         bounds.right() <= viewport.width + gpui::px(1.),
         "{selector} overflows to the right: {bounds:?}, viewport {viewport:?}"
     );
-}
-
-fn scroll_to_bottom(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
-    window
-        .update(cx, |app, _window, cx| {
-            app.scroll_content_to_bottom();
-            cx.notify();
-        })
-        .expect("window update");
-    // The first draw turns the request into a real offset; the second paints
-    // the scrolled frame the way the platform frame loop does.
-    draw(window, cx);
-    draw(window, cx);
 }
 
 #[gpui::test]
@@ -2878,74 +2803,6 @@ async fn steps_scroll_end_shows_all_three_controls_and_wraps_long_text(cx: &mut 
     cx.update(|cx| cx.set_window_appearance(None));
 }
 
-/// One rendered copy branch for the Windows/macOS storage notice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum StorageNoticeCase {
-    MacRememberOff,
-    WindowsAutoLoad,
-    WindowsRememberOff,
-    WindowsPreferencesUnreadable,
-}
-
-impl StorageNoticeCase {
-    fn platform(self) -> CopyPlatform {
-        match self {
-            Self::MacRememberOff => CopyPlatform::MacOs,
-            Self::WindowsAutoLoad
-            | Self::WindowsRememberOff
-            | Self::WindowsPreferencesUnreadable => CopyPlatform::Windows,
-        }
-    }
-}
-
-/// Build a session that renders the platform's storage notice without any
-/// credential-store access. The Windows cases cover the exact approved notice
-/// with automatic load on, the explicit-off exception, and the unreadable
-/// preference exception (the fail-closed state).
-fn storage_notice_session(
-    case: StorageNoticeCase,
-    language: Language,
-    screen: Screen,
-) -> UiSession {
-    let preferences = Arc::new(ui::preferences::SyntheticPreferences::default());
-    match case {
-        StorageNoticeCase::MacRememberOff | StorageNoticeCase::WindowsRememberOff => {
-            preferences
-                .save_remember_key(false)
-                .expect("record an explicit off");
-        }
-        StorageNoticeCase::WindowsPreferencesUnreadable => preferences.fail_next_load(),
-        StorageNoticeCase::WindowsAutoLoad => {}
-    }
-    let mut session = UiSession::new(
-        Box::new(KeyEntryCore {
-            inner: ui::ordinary::OrdinaryCore::with_detection(Detection {
-                rows: Vec::new(),
-                issues: Vec::new(),
-            }),
-        }),
-        language,
-    )
-    .with_platform(case.platform())
-    .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
-    .with_preferences(preferences);
-    session.set_screen(screen);
-    session
-}
-
-fn storage_notice_expected(case: StorageNoticeCase, language: Language, screen: Screen) -> String {
-    let copy = Copy::for_platform(language, case.platform());
-    match (case, screen) {
-        (StorageNoticeCase::MacRememberOff, Screen::Key) => copy
-            .key_entry_storage_note(CredentialAvailability::Persistent)
-            .to_owned(),
-        (StorageNoticeCase::MacRememberOff, Screen::Settings) => {
-            copy.settings_remember_note().to_owned()
-        }
-        _ => copy.windows_key_storage_notice(case == StorageNoticeCase::WindowsAutoLoad),
-    }
-}
-
 /// Rendered headless GPUI proof for every platform-copy branch and language at
 /// the supported widths (900x480 and the shared 760x480 minimum). It measures
 /// the full notice block inside the real content-scroll viewport, including the
@@ -2957,57 +2814,12 @@ fn storage_notice_expected(case: StorageNoticeCase, language: Language, screen: 
 async fn storage_notices_fit_the_content_viewport_for_all_platform_copy_branches(
     cx: &mut TestAppContext,
 ) {
-    for (width, height) in [(900., 480.), (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)] {
+    for &(width, height) in STORAGE_NOTICE_SIZES {
         for language in [Language::English, Language::Chinese] {
-            for (screen, note_selector) in [
-                (Screen::Key, "key-storage-note"),
-                (Screen::Settings, "settings-key-note"),
-            ] {
+            for screen in [Screen::Key, Screen::Settings] {
                 let mut heights = std::collections::HashMap::new();
-                for case in [
-                    StorageNoticeCase::MacRememberOff,
-                    StorageNoticeCase::WindowsAutoLoad,
-                    StorageNoticeCase::WindowsRememberOff,
-                    StorageNoticeCase::WindowsPreferencesUnreadable,
-                ] {
-                    let session = storage_notice_session(case, language, screen);
-                    let expected_notice = storage_notice_expected(case, language, screen);
-                    let window = cx.add_window(|_, _| AllotoApp::new(session));
-                    resize(cx, &window, width, height);
-                    draw(&window, cx);
-                    settle(cx, &window);
-                    if screen == Screen::Key {
-                        scroll_to_bottom(cx, &window);
-                    }
-                    let lines = window
-                        .read_with(cx, |app, _| app.session().text_snapshot())
-                        .expect("window read");
-                    assert!(
-                        lines.iter().any(|line| line == &expected_notice),
-                        "{case:?}/{language:?}/{screen:?} did not render its expected notice: {lines:?}"
-                    );
-                    let bounds = painted(cx, &window, note_selector);
-                    let scroll = content_scroll_viewport(cx, &window);
-                    assert!(
-                        bounds.left() >= scroll.left() + gpui::px(40.) - gpui::px(1.),
-                        "{case:?}/{language:?}/{screen:?} notice crossed the left content edge at {width}x{height}: {bounds:?}, content scroll {scroll:?}"
-                    );
-                    assert!(
-                        bounds.right() <= scroll.right() - gpui::px(40.) + gpui::px(1.),
-                        "{case:?}/{language:?}/{screen:?} notice crossed the right content edge at {width}x{height}: {bounds:?}, content scroll {scroll:?}"
-                    );
-                    assert!(
-                        bounds.top() >= scroll.top() - gpui::px(1.),
-                        "{case:?}/{language:?}/{screen:?} notice starts above the content scroll viewport at {width}x{height}: {bounds:?}, content scroll {scroll:?}"
-                    );
-                    assert!(
-                        bounds.bottom() <= scroll.bottom() + gpui::px(1.),
-                        "{case:?}/{language:?}/{screen:?} notice is clipped below the content scroll viewport at {width}x{height}: {bounds:?}, content scroll {scroll:?}"
-                    );
-                    assert!(
-                        bounds.size.height >= gpui::px(18.),
-                        "{case:?}/{language:?}/{screen:?} notice had no full line at {width}x{height}: {bounds:?}"
-                    );
+                for case in StorageNoticeCase::ALL {
+                    let bounds = render_storage_notice(cx, case, language, screen, width, height);
                     heights.insert(case, bounds.size.height);
                 }
                 let base = heights[&StorageNoticeCase::WindowsAutoLoad];

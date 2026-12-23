@@ -18,8 +18,26 @@ zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", features = [
     "test-support",
 ] }
+# Same exact pinned revision and platform features as the root workspace. The
+# opt-in native-font target needs the real platform text system instead of the
+# default test platform's NoopTextSystem.
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", optional = true, features = [
+    "font-kit",
+    "wayland",
+    "x11",
+    "runtime_shaders",
+] }
+
+[[test]]
+name = "native_font_fit"
+path = "tests/native_font_fit.rs"
+harness = false
+required-features = ["native-font-fit"]
 
 [features]
 # Matches the source-level feature name used by the included UI module. The
 # loopback model endpoint is already enabled on alloto-core above.
 test-endpoint = []
+# Opt-in main-thread native-font target; the default headless suite does not
+# compile or run it.
+native-font-fit = ["dep:gpui_platform"]

@@ -19,6 +19,11 @@
 # resource. The config-write steps come last: they redirect HOME for the rest of
 # the job.
 #
+# `native_font_fit` (default false) adds the opt-in main-thread native-font
+# storage notice fit harness on the selected hosted image. It injects the
+# platform's real text system into GPUI's test app, opens no native window, and
+# uploads nothing.
+#
 # `xcode-27` is the exact standard public hosted label for macOS 27 ARM64 (it
 # does not begin with `macos-`). Replace it with `macos-27` once GitHub provides
 # that label; the future D4 milestone uses the same label and is
@@ -60,6 +65,11 @@ on:
         required: false
         type: boolean
         default: false
+      native_font_fit:
+        description: Run the opt-in main-thread native-font storage notice fit harness on the selected OS.
+        required: false
+        type: boolean
+        default: false
     outputs:
       artifact-url:
         description: Download URL for the uploaded screenshot artifact.
@@ -97,6 +107,11 @@ on:
         default: false
       macos_suites:
         description: Also run the headless UI harness and the 25 config-write cases (required macos-15-intel lane).
+        required: false
+        type: boolean
+        default: false
+      native_font_fit:
+        description: Run the opt-in main-thread native-font storage notice fit harness on the selected OS.
         required: false
         type: boolean
         default: false
@@ -456,6 +471,14 @@ jobs:
         id: ui-harness
         if: inputs.macos_suites
         run: cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
+
+      # Opt-in main-thread native-font fit proof. It injects the selected
+      # platform's real text system into GPUI's TestAppContext, uses the
+      # shipped fonts, and renders only synthetic storage-notice sessions.
+      - name: Run native-font storage notice fit harness
+        id: native-font-fit
+        if: inputs.native_font_fit
+        run: cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml --features native-font-fit --test native_font_fit
 
       # Hosted-only native harness. It runs after the screenshot capture,
       # validation, upload and summary, so the system proxy/keychain/trust
