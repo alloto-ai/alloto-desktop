@@ -239,18 +239,22 @@ impl LocalHost {
             }
         }
 
-        let mut trusted_roots: Vec<PathBuf> = home.iter().cloned().collect();
+        #[cfg(windows)]
+        let system_roots: [&str; 0] = [];
         #[cfg(not(windows))]
-        for prefix in [
+        let system_roots = [
             "/usr",
             "/bin",
             "/sbin",
             "/opt",
             "/Applications",
             "/System/Applications",
-        ] {
-            trusted_roots.push(PathBuf::from(prefix));
-        }
+        ];
+        let trusted_roots = home
+            .iter()
+            .cloned()
+            .chain(system_roots.into_iter().map(PathBuf::from))
+            .collect();
 
         Self {
             platform,
