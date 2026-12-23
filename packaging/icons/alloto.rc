@@ -1,0 +1,2 @@
+// The window, taskbar and Explorer icon. GPUI loads the window icon by id 1.
+1 ICON "Alloto.ico"

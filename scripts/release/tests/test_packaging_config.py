@@ -171,6 +171,27 @@ class MutationTests(unittest.TestCase):
         cfg["nsis"]["installMode"] = "perMachine"
         self.assertTrue(any("currentUser" in e for e in errors_for(CHECKER_MODULE, "windows", cfg)))
 
+    def test_only_the_committed_icons_are_allowed(self):
+        cfg = load(MAC_CONFIG)
+        cfg["icons"] = ["../../elsewhere/*.icns"]
+        self.assertTrue(any("macos.icons" in e for e in errors_for(CHECKER_MODULE, "macos", cfg)))
+        cfg = load(WIN_CONFIG)
+        cfg["nsis"]["installerIcon"] = "other.ico"
+        self.assertTrue(any("installerIcon" in e for e in errors_for(CHECKER_MODULE, "windows", cfg)))
+        del cfg["nsis"]["installerIcon"]
+        self.assertTrue(any("installerIcon" in e for e in errors_for(CHECKER_MODULE, "windows", cfg)))
+
+    def test_staging_puts_the_icon_next_to_the_config(self):
+        for label, exe_name in (("macos", "alloto-desktop"), ("windows", "alloto-desktop.exe")):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                exe, attempt = root / exe_name, root / "attempt"
+                exe.write_bytes(b"built")
+                attempt.mkdir(mode=0o700)
+                config, _, _ = CHECKER_MODULE.stage_inputs(label, attempt, exe)
+                icon = CHECKER_MODULE.ICONS[label]
+                self.assertEqual((config.parent / icon.name).read_bytes(), icon.read_bytes())
+
     def test_name_must_be_explicit(self):
         cfg = load(MAC_CONFIG)
         del cfg["name"]

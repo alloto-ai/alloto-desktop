@@ -8,8 +8,7 @@
 # alloto-desktop_<version>_arm64-setup.exe. `installMode = "currentUser"` keeps
 # the installer per-user (no elevation), matching the first-release policy.
 #
-# No signing identity, icons, hooks, or resources are configured in this
-# prototype. `version` must stay identical to [workspace.package].version in
+# No signing identity, hooks, or resources are configured in this prototype. `version` must stay identical to [workspace.package].version in
 # the root Cargo.toml; scripts/release/check-packaging-config.py enforces that.
 
 productName = "Alloto"
@@ -33,3 +32,6 @@ formats = ["nsis"]
 [nsis]
 installMode = "currentUser"
 compression = "lzma"
+# Copied from packaging/icons next to this file for every attempt. The app's own
+# icon is embedded in the executable by crates/alloto-desktop/build.rs.
+installerIcon = "Alloto.ico"

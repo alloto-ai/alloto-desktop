@@ -1,0 +1,2 @@
+<!-- The approved Alloto icon on the macOS icon grid: an 824 px tile in a 1024 px canvas. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024"><rect x="100" y="100" width="824" height="824" rx="185" fill="#0a0b0d"/><g transform="translate(100 100) scale(0.8046875)"><g transform="translate(176.000 176.000) scale(28.0000)"><circle cx="12" cy="12" r="10" fill="none" stroke="#2a2e35" stroke-width="1.5"/><path d="M12 4.5L17.5 16H12Z" fill="#ff7a4d"/><path d="M11 7.5V16H6.5Z" fill="#e8eaed"/></g></g></svg>

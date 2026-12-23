@@ -392,7 +392,7 @@ impl AllotoApp {
                         copy.client_name(status.client),
                         Some(Tone::Quiet),
                         format!("other-{id}"),
-                        None,
+                        client_mark(status.client, 13., theme).map(|mark| mark.into_any_element()),
                         0,
                         look,
                     ))

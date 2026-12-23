@@ -845,18 +845,21 @@ pub(super) fn hint(text: impl Into<SharedString>, theme: Theme) -> Div {
         .child(text.into())
 }
 
-/// A client's mark, or two letters where there is no official asset.
-pub(super) fn logo(client: ClientId, theme: Theme) -> AnyElement {
+/// A client's mark in one color.
+pub(super) fn client_mark(client: ClientId, size: f32, theme: Theme) -> Option<gpui::Svg> {
     let id = client.as_str();
-    let mark = match assets::logo_path(id) {
-        Some(path) => {
-            let tone = if id.starts_with("claude") {
-                theme.claude
-            } else {
-                theme.text
-            };
-            icon(path, 17., color(tone)).into_any_element()
-        }
+    let tone = if id.starts_with("claude") {
+        theme.claude
+    } else {
+        theme.text
+    };
+    assets::logo_path(id).map(|path| icon(path, size, color(tone)))
+}
+
+/// A client's mark in a tile, or two letters for a client without one.
+pub(super) fn logo(client: ClientId, theme: Theme) -> AnyElement {
+    let mark = match client_mark(client, 17., theme) {
+        Some(mark) => mark.into_any_element(),
         None => div()
             .text_size(px(12.))
             .font_weight(WEIGHT_SEMIBOLD)
