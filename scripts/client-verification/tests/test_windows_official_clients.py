@@ -304,43 +304,84 @@ class WindowsPrivateDirectoryTests(unittest.TestCase):
             environ={"SystemRoot": r"C:\Windows"},
         )
 
-    def test_binds_exact_owner_and_protected_dacl_with_checked_icacls(self) -> None:
-        results = [mock.Mock(returncode=0), mock.Mock(returncode=0)]
+    def test_binds_exact_owner_and_protected_dacl_with_one_set_acl(self) -> None:
         with (
             mock.patch.object(windows, "os", self._windows_os()),
             mock.patch.object(
                 windows, "_windows_user_sid", return_value=self.SID
             ) as user_sid,
-            mock.patch.object(windows.subprocess, "run", side_effect=results) as run,
+            mock.patch.object(
+                windows.subprocess, "run", return_value=mock.Mock(returncode=0)
+            ) as run,
         ):
             windows._private_windows_directory(self.PATH)
         user_sid.assert_called_once_with()
-        icacls = r"C:\Windows\System32\icacls.exe"
+        self.assertEqual(run.call_count, 1)
+        call = run.call_args
+        powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        arguments = call.args[0]
         self.assertEqual(
-            [call.args[0] for call in run.call_args_list],
-            [
-                [
-                    icacls,
-                    str(self.PATH),
-                    "/inheritance:r",
-                    "/grant:r",
-                    f"*{self.SID}:(OI)(CI)F",
-                ],
-                [icacls, str(self.PATH), "/setowner", f"*{self.SID}"],
-            ],
+            arguments[:5],
+            [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"],
         )
-        for call in run.call_args_list:
-            self.assertEqual(call.kwargs["stdin"], windows.subprocess.DEVNULL)
-            self.assertTrue(call.kwargs["capture_output"])
-            self.assertTrue(call.kwargs["text"])
-            self.assertFalse(call.kwargs["check"])
+        self.assertEqual(len(arguments), 6)
+        script = arguments[-1]
+        self.assertIn(
+            "New-Object System.Security.AccessControl.DirectorySecurity", script
+        )
+        self.assertIn(
+            "$acl.SetSecurityDescriptorSddlForm($env:ALLOTO_ACL_SDDL, $sections)",
+            script,
+        )
+        self.assertIn(
+            "Set-Acl -LiteralPath $env:ALLOTO_ACL_TARGET -AclObject $acl", script
+        )
+        self.assertNotIn("Sacl", script)
+        self.assertNotIn("Audit", script)
+        self.assertNotIn("Get-Acl", script)
+        self.assertNotIn("icacls", script)
+        self.assertNotIn(str(self.PATH), script)
+        self.assertNotIn(self.SID, script)
+        env = call.kwargs["env"]
+        self.assertEqual(env["ALLOTO_ACL_TARGET"], str(self.PATH))
+        self.assertEqual(
+            env["ALLOTO_ACL_SDDL"],
+            f"O:{self.SID}D:PAI(A;OICI;FA;;;{self.SID})",
+        )
+        self.assertEqual(
+            env["PSModulePath"],
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+        )
+        for name in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA"):
+            self.assertNotIn(name, env)
+        self.assertEqual(call.kwargs["stdin"], windows.subprocess.DEVNULL)
+        self.assertTrue(call.kwargs["capture_output"])
+        self.assertFalse(call.kwargs["check"])
 
-    def test_acl_failure_aborts_before_setowner(self) -> None:
-        results = [mock.Mock(returncode=5)]
+    def test_exact_descriptor_replaces_retained_builtin_admin_ace(self) -> None:
+        # The hosted x64 Codex root kept an explicit (A;;FA;;;BA) ACE beside
+        # the current-user grant after icacls /inheritance:r /grant:r. The
+        # replacement descriptor carries only the token SID's OI/CI FullControl.
+        retained = (
+            f"O:{self.SID}G:{self.SID}"
+            f"D:PAI(A;;FA;;;BA)(A;OICI;FA;;;{self.SID})"
+        )
+        exact = windows._windows_private_sddl(self.SID)
+        self.assertIn("(A;;FA;;;BA)", retained)
+        self.assertEqual(exact, f"O:{self.SID}D:PAI(A;OICI;FA;;;{self.SID})")
+        self.assertNotIn("BA", exact)
+        self.assertNotIn("G:", exact)
+        self.assertEqual(exact.count("("), 1)
+        self.assertEqual(exact.count("A;OICI;FA;;;" + self.SID), 1)
+        self.assertTrue(exact.startswith(f"O:{self.SID}D:PAI("))
+
+    def test_set_acl_failure_aborts(self) -> None:
         with (
             mock.patch.object(windows, "os", self._windows_os()),
             mock.patch.object(windows, "_windows_user_sid", return_value=self.SID),
-            mock.patch.object(windows.subprocess, "run", side_effect=results) as run,
+            mock.patch.object(
+                windows.subprocess, "run", return_value=mock.Mock(returncode=5)
+            ) as run,
         ):
             with self.assertRaisesRegex(
                 windows.AcceptanceError, "windows_private_acl_failed"
@@ -348,22 +389,53 @@ class WindowsPrivateDirectoryTests(unittest.TestCase):
                 windows._private_windows_directory(self.PATH)
         self.assertEqual(run.call_count, 1)
 
-    def test_setowner_failure_aborts(self) -> None:
-        results = [mock.Mock(returncode=0), mock.Mock(returncode=5)]
+    def test_set_acl_launch_failure_aborts(self) -> None:
         with (
             mock.patch.object(windows, "os", self._windows_os()),
             mock.patch.object(windows, "_windows_user_sid", return_value=self.SID),
-            mock.patch.object(windows.subprocess, "run", side_effect=results) as run,
+            mock.patch.object(
+                windows.subprocess, "run", side_effect=OSError("denied")
+            ) as run,
         ):
             with self.assertRaisesRegex(
-                windows.AcceptanceError, "windows_private_owner_failed"
+                windows.AcceptanceError, "windows_private_acl_failed"
             ):
                 windows._private_windows_directory(self.PATH)
-        self.assertEqual(run.call_count, 2)
-        self.assertEqual(
-            run.call_args_list[1].args[0][-2:],
-            ["/setowner", f"*{self.SID}"],
-        )
+        self.assertEqual(run.call_count, 1)
+
+    def test_invalid_sid_aborts_before_powershell(self) -> None:
+        for bad in (
+            f"{self.SID})(A;;FA;;;BA",
+            "S-1-5-21\n::error::injected",
+            "not-a-sid",
+        ):
+            with (
+                self.subTest(sid=bad),
+                mock.patch.object(windows, "os", self._windows_os()),
+                mock.patch.object(windows, "_windows_user_sid", return_value=bad),
+                mock.patch.object(windows.subprocess, "run") as run,
+            ):
+                with self.assertRaisesRegex(
+                    windows.AcceptanceError, "windows_user_sid_unavailable"
+                ):
+                    windows._private_windows_directory(self.PATH)
+                run.assert_not_called()
+
+    def test_whoami_sid_parsing_rejects_injected_values(self) -> None:
+        for stdout in (
+            "RUNNER\\runneruser,S-1-5-21-1)(A;;FA;;;BA\r\n",
+            "RUNNER\\runneruser,not-a-sid\r\n",
+        ):
+            completed = mock.Mock(returncode=0, stdout=stdout)
+            with (
+                self.subTest(stdout=stdout),
+                mock.patch.object(windows, "os", self._windows_os()),
+                mock.patch.object(windows.subprocess, "run", return_value=completed),
+            ):
+                with self.assertRaisesRegex(
+                    windows.AcceptanceError, "windows_user_sid_unavailable"
+                ):
+                    windows._windows_user_sid()
 
     def test_is_a_noop_off_windows(self) -> None:
         with (
@@ -403,15 +475,15 @@ class WindowsPrivateDirectoryTests(unittest.TestCase):
             self.assertEqual(root.roaming, root.home / "AppData" / "Roaming")
             self.assertEqual(root.local, root.home / "AppData" / "Local")
 
-    def test_hosted_root_creation_aborts_when_owner_binding_fails(self) -> None:
+    def test_hosted_root_creation_aborts_when_exact_acl_binding_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            failure = windows.AcceptanceError("windows_private_owner_failed")
+            failure = windows.AcceptanceError("windows_private_acl_failed")
             with mock.patch.object(
                 windows, "_private_windows_directory", side_effect=[None, failure]
             ) as bind:
                 with self.assertRaisesRegex(
-                    windows.AcceptanceError, "windows_private_owner_failed"
+                    windows.AcceptanceError, "windows_private_acl_failed"
                 ):
                     windows.HostedRoot.create(base)
             self.assertEqual(bind.call_count, 2)
@@ -490,10 +562,15 @@ class WindowsAclDiagnosticTests(unittest.TestCase):
 
     def test_targets_are_exact_and_scoped_to_the_generated_root(self) -> None:
         root = self._root()
+        settings = root.home / ".claude" / "settings.json"
         config = root.home / ".codex" / "config.toml"
         self.assertEqual(
             windows._windows_acl_targets(root, "claude-code"),
-            (("root", root.root),),
+            (
+                ("root", root.root),
+                ("claude-settings-json", settings),
+                ("claude-settings-parent", settings.parent),
+            ),
         )
         self.assertEqual(
             windows._windows_acl_targets(root, "codex"),
@@ -503,8 +580,9 @@ class WindowsAclDiagnosticTests(unittest.TestCase):
                 ("codex-config-parent", config.parent),
             ),
         )
-        for _label, path in windows._windows_acl_targets(root, "codex"):
-            self.assertTrue(path == root.root or root.root in path.parents)
+        for client in ("claude-code", "codex"):
+            for _label, path in windows._windows_acl_targets(root, client):
+                self.assertTrue(path == root.root or root.root in path.parents)
 
     def test_is_inert_off_windows_or_outside_hosted_x64(self) -> None:
         root = self._root()
@@ -599,7 +677,12 @@ class WindowsAclDiagnosticTests(unittest.TestCase):
             mock.patch.object(
                 windows.subprocess,
                 "run",
-                side_effect=[self._whoami(), self._completed(payload)],
+                side_effect=[
+                    self._whoami(),
+                    self._completed(payload),
+                    self._completed(payload),
+                    self._completed(payload),
+                ],
             ),
             contextlib.redirect_stdout(io.StringIO()) as capture,
         ):
@@ -611,7 +694,12 @@ class WindowsAclDiagnosticTests(unittest.TestCase):
         self.assertIn(r"\x23\x23[warning]", text)
         self.assertIn("...", text)
         self.assertIn("truncated=true", text)
-        self.assertLessEqual(len(text.encode("utf-8")), windows.DIAGNOSTIC_LIMIT + 256)
+        targets = windows._windows_acl_targets(root, "claude-code")
+        self.assertEqual(len(targets), 3)
+        self.assertLessEqual(
+            len(text.encode("utf-8")),
+            len(targets) * (windows.DIAGNOSTIC_LIMIT + 256),
+        )
 
     def test_acl_entries_are_capped(self) -> None:
         root = self._root()
@@ -632,7 +720,12 @@ class WindowsAclDiagnosticTests(unittest.TestCase):
             mock.patch.object(
                 windows.subprocess,
                 "run",
-                side_effect=[self._whoami(), self._completed(payload)],
+                side_effect=[
+                    self._whoami(),
+                    self._completed(payload),
+                    self._completed(payload),
+                    self._completed(payload),
+                ],
             ),
             contextlib.redirect_stdout(io.StringIO()) as capture,
         ):
@@ -641,6 +734,40 @@ class WindowsAclDiagnosticTests(unittest.TestCase):
         self.assertIn("entry=15 ", text)
         self.assertNotIn("entry=16 ", text)
         self.assertIn("entries_truncated=4", text)
+
+    def test_claude_diagnostic_reads_settings_and_parent_targets(self) -> None:
+        root = self._root()
+        acl = self._acl_payload()
+        results = [
+            self._whoami(),
+            self._completed(acl),
+            self._completed(acl),
+            self._completed(acl),
+        ]
+        with (
+            mock.patch.object(windows, "os", self._windows_os()),
+            mock.patch.object(windows.subprocess, "run", side_effect=results) as run,
+            contextlib.redirect_stdout(io.StringIO()) as capture,
+        ):
+            windows.emit_windows_fixture_acl_diagnostic(root, "claude-code", "x64")
+        text = capture.getvalue()
+        self.assertIn("client=claude-code arch=x64", text)
+        power_calls = run.call_args_list[1:]
+        self.assertEqual(len(power_calls), 3)
+        self.assertEqual(
+            [call.kwargs["env"]["ALLOTO_ACL_TARGET"] for call in power_calls],
+            [
+                str(path)
+                for _label, path in windows._windows_acl_targets(root, "claude-code")
+            ],
+        )
+        for label, path in windows._windows_acl_targets(root, "claude-code"):
+            self.assertIn(
+                f"[windows-fixture-acl] target={label} path={windows._safe_acl_value(path)}",
+                text,
+            )
+        for call in power_calls:
+            self.assertNotIn("ALLOTO_ACL_SDDL", call.kwargs["env"])
 
     def test_acl_read_failure_is_safe_and_nonfatal(self) -> None:
         root = self._root()
@@ -654,7 +781,7 @@ class WindowsAclDiagnosticTests(unittest.TestCase):
             mock.patch.object(
                 windows.subprocess,
                 "run",
-                side_effect=[self._whoami(), failure],
+                side_effect=[self._whoami(), failure, failure, failure],
             ),
             contextlib.redirect_stdout(io.StringIO()) as capture,
         ):
@@ -687,6 +814,14 @@ class FixtureTests(unittest.TestCase):
             auth = originals[root.home / ".codex/auth.json"]
             self.assertEqual(config, b'approval_policy = "never"\n')
             self.assertEqual(auth, b"\x00synthetic-official-auth\xff")
+
+    def test_write_fixtures_leaves_seeded_client_configs_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._root(directory)
+            with mock.patch.object(windows, "_private_windows_directory") as bind:
+                windows.write_fixtures(root, "claude-code")
+                windows.write_fixtures(root, "codex")
+            bind.assert_not_called()
 
     def test_claude_configured_values_are_exact_and_keep_the_model(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
