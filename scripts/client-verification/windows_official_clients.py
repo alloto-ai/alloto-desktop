@@ -1214,6 +1214,11 @@ def accept(
             home=client_home,
             temp_dir=client_tmp,
         )
+        if client_id == "codex":
+            # Upstream Codex on Windows resolves its home through
+            # SHGetKnownFolderPath, not HOME/USERPROFILE, so bind the copied
+            # fixture explicitly for the official child.
+            client_env["CODEX_HOME"] = str(client_home / ".codex")
         summary.append(
             f"- `configure` accepted the synthetic key and wrote the exact "
             f"managed values for `{client_id}`."
