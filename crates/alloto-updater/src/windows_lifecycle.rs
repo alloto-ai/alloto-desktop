@@ -24,12 +24,10 @@
 //!    mismatched registry value gives manual official reinstall guidance;
 //! 4. the private handoff lives outside the installer-owned install directory
 //!    and uses a differently named helper executable;
-//! 5. the old application exits cleanly only after the exact launched helper
-//!    process handle/identity reports ready over the private handoff channel
-//!    for this transaction, holds the serialization/competing-process lock,
-//!    and owns the exact old-application process handle bound to this
-//!    transaction; another instance of the same signed helper cannot claim
-//!    readiness;
+//! 5. clean app exit requires receiver-verified readiness bound to the exact
+//!    retained launched helper OS handle, private channel instance, and owned
+//!    old-application process handle for this transaction, with serialization
+//!    held and no competing process;
 //! 6. only after that owned handle is signaled may the installer run, through
 //!    an absolute `CreateProcessW` with the fixed non-elevating current-user
 //!    `/S /NS` switches and no shell, `runas`, or general command interface;
@@ -50,7 +48,8 @@
 //! model. This module never executes an installer, launches a helper, writes to
 //! the real install location, or reaches a real account. The native Windows
 //! primitives in the child module are compile-checked for the Windows target
-//! but are not wired to the application in this slice.
+//! but are not wired to the application. There is no private inherited
+//! readiness transport in this slice, so the model cannot authorize app exit.
 
 use std::fmt;
 
@@ -174,8 +173,7 @@ pub enum WindowsLifecycleRefusal {
     SerializationNotHeld,
     CompetingProcessDetected,
     HelperIdentityMismatch,
-    HelperChannelMismatch,
-    TransactionMismatch,
+    HelperReadinessUnavailable,
     ProcessHandleNotOwned,
     OutOfOrderEvent,
     InstallerHandleNotPinned,
@@ -251,13 +249,8 @@ impl WindowsLifecycleRefusal {
             }
             Self::SerializationNotHeld => "the update serialization lock is not held",
             Self::CompetingProcessDetected => "another update or helper process is already running",
-            Self::HelperIdentityMismatch => {
-                "the ready process is not the exact launched pinned helper executable"
-            }
-            Self::HelperChannelMismatch => {
-                "readiness did not arrive over the private handoff channel for this launch"
-            }
-            Self::TransactionMismatch => "readiness is not bound to this handoff transaction",
+            Self::HelperIdentityMismatch => "the process identity does not match the pinned helper",
+            Self::HelperReadinessUnavailable => "receiver-verified helper readiness is unavailable",
             Self::ProcessHandleNotOwned => {
                 "the helper does not own the exact bound OS handle to the old application process"
             }
@@ -354,13 +347,37 @@ impl ManualReinstallGuidance {
 /// installer's registry view).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowsPackageInstallDirectory {
-    /// The observed registry views agree on this value.
+    /// The NSIS view has a canonical value and no alternate view vetoed it.
     Present(String),
-    /// The saved-location value is absent.
+    /// The saved-location value is absent in the NSIS view.
     Missing,
     /// The registry views disagree, the value is not a string, or it cannot be
     /// read unambiguously.
     Ambiguous,
+}
+
+#[cfg(any(windows, test))]
+fn select_nsis_install_directory(
+    nsis_view: Result<Option<String>, ()>,
+    alternate_views: impl IntoIterator<Item = Result<Option<String>, ()>>,
+) -> WindowsPackageInstallDirectory {
+    use WindowsPackageInstallDirectory::{Ambiguous, Missing, Present};
+    let raw = match nsis_view {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Missing,
+        Err(()) => return Ambiguous,
+    };
+    let Some(canonical) = canonical_windows_absolute_path(&raw) else {
+        return Ambiguous;
+    };
+    if alternate_views.into_iter().any(|view| match view {
+        Ok(Some(raw)) => !same_windows_path(&canonical, &raw),
+        Ok(None) => false,
+        Err(()) => true,
+    }) {
+        return Ambiguous;
+    }
+    Present(canonical)
 }
 
 /// Observed facts about the currently installed Windows application.
@@ -634,10 +651,8 @@ impl WindowsPrivateChannel {
 
 /// App-owned handoff identities bound to one lifecycle request.
 ///
-/// The transaction and private channel are minted for this single lifecycle;
-/// the old-application handle is the exact OS handle the app owns and hands to
-/// the launched helper. Readiness evidence must echo all three, so another
-/// signed helper instance cannot claim readiness for this transaction.
+/// These model identifiers do not prove that the sender used the bound channel
+/// or owns the bound old-application handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowsHandoffBinding {
     transaction: WindowsLifecycleTransaction,
@@ -671,10 +686,10 @@ impl WindowsHandoffBinding {
     }
 }
 
-/// The exact launched helper process handle and identity the app retains.
+/// Model metadata for the launched helper, not an owned OS process handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsLaunchedHelper {
-    /// Owned OS process handle retained by the app for this launch.
+    /// Identifier for the process handle retained by the app for this launch.
     pub process_handle: WindowsHandleIdentity,
     /// Exact process identity read through that retained handle.
     pub process: WindowsProcessIdentity,
@@ -938,13 +953,7 @@ pub fn prepare_windows_lifecycle(
     Ok(WindowsLifecycleStart::Prepared(Box::new(request)))
 }
 
-/// Evidence from the exact launched helper process that it is ready to take
-/// over.
-///
-/// The evidence must arrive over the private handoff channel for this exact
-/// transaction, name the exact retained launched helper process identity, and
-/// carry the exact owned old-application process handle and identity. A
-/// different instance of the same signed helper cannot satisfy these bindings.
+/// Unverified READY payload fields, not evidence of sender or handle ownership.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsHelperReadyEvidence {
     pub transaction: WindowsLifecycleTransaction,
@@ -956,20 +965,16 @@ pub struct WindowsHelperReadyEvidence {
     pub competing_processes: bool,
 }
 
-/// The app-side action. The app exits cleanly only for [`Self::ExitCleanly`].
+/// The app-side action. This slice cannot authorize clean exit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowsAppAction {
     WaitForExactHelperReady,
-    ExitCleanly {
-        helper_process: WindowsProcessIdentity,
-    },
     Aborted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowsAppHandoffState {
     WaitingForExactHelperReady,
-    ExitCleanly,
     Aborted,
 }
 
@@ -979,7 +984,6 @@ pub struct WindowsAppHandoff {
     request: WindowsLifecycleRequest,
     state: WindowsAppHandoffState,
     launched_helper: Option<WindowsLaunchedHelper>,
-    exit_helper: Option<WindowsProcessIdentity>,
 }
 
 impl WindowsAppHandoff {
@@ -988,7 +992,6 @@ impl WindowsAppHandoff {
             request,
             state: WindowsAppHandoffState::WaitingForExactHelperReady,
             launched_helper: None,
-            exit_helper: None,
         }
     }
 
@@ -1005,22 +1008,16 @@ impl WindowsAppHandoff {
     }
 
     pub fn action(&self) -> WindowsAppAction {
-        match (&self.state, &self.exit_helper) {
-            (WindowsAppHandoffState::ExitCleanly, Some(helper_process)) => {
-                WindowsAppAction::ExitCleanly {
-                    helper_process: helper_process.clone(),
-                }
+        match self.state {
+            WindowsAppHandoffState::Aborted => WindowsAppAction::Aborted,
+            WindowsAppHandoffState::WaitingForExactHelperReady => {
+                WindowsAppAction::WaitForExactHelperReady
             }
-            (WindowsAppHandoffState::Aborted, _) => WindowsAppAction::Aborted,
-            _ => WindowsAppAction::WaitForExactHelperReady,
         }
     }
 
-    /// Record the exact helper process the app just launched and retained an
-    /// owned OS handle to.
-    ///
-    /// Readiness is accepted only from this exact launched handle/identity
-    /// over the private channel and transaction bound at preparation.
+    /// Record the modeled helper launch. Its metadata does not authenticate
+    /// subsequent readiness.
     pub fn helper_launched(
         &mut self,
         launched: &WindowsLaunchedHelper,
@@ -1043,65 +1040,22 @@ impl WindowsAppHandoff {
         Ok(())
     }
 
-    /// Accept helper readiness only from the exact launched and retained
-    /// helper process handle/identity over this transaction's private channel,
-    /// carrying the exact owned old-application process handle and identity.
-    ///
-    /// The helper must also hold serialization and see no competing process.
-    /// Any other evidence is refused and the app stays running.
+    /// Refuse READY payloads until native private inherited transport can bind
+    /// receiver-verified readiness to the retained launched helper OS handle,
+    /// exact channel instance, and exact owned old-process handle.
     pub fn helper_ready(
         &mut self,
-        ready: &WindowsHelperReadyEvidence,
+        _ready: &WindowsHelperReadyEvidence,
     ) -> Result<WindowsAppAction, WindowsLifecycleRefusal> {
-        if self.state != WindowsAppHandoffState::WaitingForExactHelperReady {
+        if self.state != WindowsAppHandoffState::WaitingForExactHelperReady
+            || self.launched_helper.is_none()
+        {
             return Err(WindowsLifecycleRefusal::OutOfOrderEvent);
         }
-        let Some(launched) = self.launched_helper.as_ref() else {
-            return Err(WindowsLifecycleRefusal::OutOfOrderEvent);
-        };
-        let handoff = self.request.handoff_binding();
-        if ready.transaction != handoff.transaction() {
-            return Err(WindowsLifecycleRefusal::TransactionMismatch);
-        }
-        if ready.private_channel != handoff.private_channel() {
-            return Err(WindowsLifecycleRefusal::HelperChannelMismatch);
-        }
-        let layout = self.request.handoff_layout();
-        if ready.helper_sha256 != self.request.helper_sha256()
-            || ready.helper_process.pid() == self.request.old_app_process().pid()
-            || !ready.helper_process.is_same_process(&launched.process)
-            || !ready
-                .helper_process
-                .matches_executable(layout.helper_path())
-        {
-            return Err(WindowsLifecycleRefusal::HelperIdentityMismatch);
-        }
-        if !ready.old_app_handle.owned_handle
-            || !ready.old_app_handle.wait_uses_handle_only
-            || ready.old_app_handle.handle != handoff.old_app_process_handle()
-        {
-            return Err(WindowsLifecycleRefusal::ProcessHandleNotOwned);
-        }
-        if !ready
-            .old_app_handle
-            .identity
-            .is_same_process(self.request.old_app_process())
-        {
-            return Err(WindowsLifecycleRefusal::ProcessIdentityMismatch);
-        }
-        if !ready.holds_serialization {
-            return Err(WindowsLifecycleRefusal::SerializationNotHeld);
-        }
-        if ready.competing_processes {
-            return Err(WindowsLifecycleRefusal::CompetingProcessDetected);
-        }
-        self.state = WindowsAppHandoffState::ExitCleanly;
-        self.exit_helper = Some(launched.process.clone());
-        Ok(self.action())
+        Err(WindowsLifecycleRefusal::HelperReadinessUnavailable)
     }
 
-    /// Abort before the clean-exit decision. Once exit is authorized it cannot
-    /// be undone.
+    /// Abort the pending handoff without exiting the app.
     pub fn abort(&mut self) -> Result<WindowsAppAction, WindowsLifecycleRefusal> {
         if self.state != WindowsAppHandoffState::WaitingForExactHelperReady {
             return Err(WindowsLifecycleRefusal::OutOfOrderEvent);
@@ -1682,6 +1636,44 @@ mod native;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nsis_registry_view_must_supply_the_install_directory() {
+        use WindowsPackageInstallDirectory::{Ambiguous, Missing};
+        let matching = || Ok(Some(r"C:\Users\name\AppData\Local\Alloto".to_owned()));
+
+        for (nsis_view, expected) in [
+            (Ok(None), Missing),
+            (Err(()), Ambiguous),
+            (Ok(Some(String::new())), Ambiguous),
+            (Ok(Some(r"C:\Alloto\..\Other".to_owned())), Ambiguous),
+        ] {
+            assert_eq!(
+                select_nsis_install_directory(nsis_view, [matching(), matching()]),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn alternate_registry_views_can_only_veto_the_nsis_value() {
+        use WindowsPackageInstallDirectory::{Ambiguous, Present};
+        const NSIS_LOCATION: &str = r"C:\Users\name\AppData\Local\Alloto";
+        let nsis_view = || Ok(Some(NSIS_LOCATION.to_owned()));
+        assert_eq!(
+            select_nsis_install_directory(
+                nsis_view(),
+                [Ok(None), Ok(Some(NSIS_LOCATION.to_ascii_lowercase()))],
+            ),
+            Present(NSIS_LOCATION.to_owned())
+        );
+        for alternate in [Ok(Some(r"C:\Other".to_owned())), Err(())] {
+            assert_eq!(
+                select_nsis_install_directory(nsis_view(), [Ok(None), alternate]),
+                Ambiguous
+            );
+        }
+    }
 
     #[test]
     fn canonical_paths_refuse_aliases_and_relative_spellings() {

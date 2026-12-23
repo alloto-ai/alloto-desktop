@@ -763,10 +763,9 @@ fn handoff_layout_is_private_differently_named_and_outside_install() {
 }
 
 #[test]
-fn app_exits_cleanly_only_after_exact_launched_helper_ready() {
+fn app_handoff_refuses_even_exact_ready_payload_without_receiver_verification() {
     let request = prepare_request();
     let plan = request.helper_plan();
-    let helper = helper_process_for(&plan);
     let launched = launched_helper_for(&plan);
     let mut app = WindowsAppHandoff::prepare(*request);
     assert_eq!(
@@ -776,10 +775,10 @@ fn app_exits_cleanly_only_after_exact_launched_helper_ready() {
     assert_eq!(app.action(), WindowsAppAction::WaitForExactHelperReady);
     assert_eq!(app.launched_helper(), None);
 
-    let valid = ready_evidence(&plan);
+    let ready = ready_evidence(&plan);
 
     assert_eq!(
-        app.helper_ready(&valid),
+        app.helper_ready(&ready),
         Err(WindowsLifecycleRefusal::OutOfOrderEvent),
         "readiness before the helper launch is recorded is refused"
     );
@@ -802,141 +801,22 @@ fn app_exits_cleanly_only_after_exact_launched_helper_ready() {
         Err(WindowsLifecycleRefusal::OutOfOrderEvent)
     );
 
-    let mut wrong_image = valid.clone();
-    wrong_image.helper_process = old_process();
     assert_eq!(
-        app.helper_ready(&wrong_image),
-        Err(WindowsLifecycleRefusal::HelperIdentityMismatch)
+        app.helper_ready(&ready),
+        Err(WindowsLifecycleRefusal::HelperReadinessUnavailable),
+        "matching READY fields are not receiver-verified readiness"
     );
-
-    let mut other_signed_helper = valid.clone();
-    other_signed_helper.helper_process =
-        WindowsProcessIdentity::new(9876, 133_000_000_000_000_009, plan.helper_path())
-            .expect("same helper path with a different process identity");
-    assert_eq!(
-        app.helper_ready(&other_signed_helper),
-        Err(WindowsLifecycleRefusal::HelperIdentityMismatch),
-        "another signed helper instance must not claim readiness"
-    );
-
-    let mut other_pid = valid.clone();
-    other_pid.helper_process =
-        WindowsProcessIdentity::new(9877, 133_000_000_000_000_001, plan.helper_path())
-            .expect("same helper path with a different pid");
-    assert_eq!(
-        app.helper_ready(&other_pid),
-        Err(WindowsLifecycleRefusal::HelperIdentityMismatch)
-    );
-
-    let mut wrong_digest = valid.clone();
-    wrong_digest.helper_sha256 = Sha256Digest::of(b"substituted helper");
-    assert_eq!(
-        app.helper_ready(&wrong_digest),
-        Err(WindowsLifecycleRefusal::HelperIdentityMismatch)
-    );
-
-    let mut wrong_transaction = valid.clone();
-    wrong_transaction.transaction =
-        WindowsLifecycleTransaction::new(TRANSACTION + 1).expect("nonzero transaction");
-    assert_eq!(
-        app.helper_ready(&wrong_transaction),
-        Err(WindowsLifecycleRefusal::TransactionMismatch)
-    );
-
-    let mut wrong_channel = valid.clone();
-    wrong_channel.private_channel =
-        WindowsPrivateChannel::new(CHANNEL + 1).expect("nonzero channel");
-    assert_eq!(
-        app.helper_ready(&wrong_channel),
-        Err(WindowsLifecycleRefusal::HelperChannelMismatch)
-    );
-
-    let mut wrong_old_handle = valid.clone();
-    wrong_old_handle.old_app_handle.handle =
-        WindowsHandleIdentity::new(OLD_APP_HANDLE + 1).expect("nonzero handle");
-    assert_eq!(
-        app.helper_ready(&wrong_old_handle),
-        Err(WindowsLifecycleRefusal::ProcessHandleNotOwned),
-        "a different old-process handle must not satisfy readiness"
-    );
-
-    let mut wrong_old_identity = valid.clone();
-    wrong_old_identity.old_app_handle.identity = WindowsProcessIdentity::new(
-        plan.old_app_process().pid(),
-        plan.old_app_process().creation_time() + 1,
-        plan.current_executable(),
-    )
-    .expect("valid old-shaped process");
-    assert_eq!(
-        app.helper_ready(&wrong_old_identity),
-        Err(WindowsLifecycleRefusal::ProcessIdentityMismatch)
-    );
-
-    let mut no_serialization = valid.clone();
-    no_serialization.holds_serialization = false;
-    assert_eq!(
-        app.helper_ready(&no_serialization),
-        Err(WindowsLifecycleRefusal::SerializationNotHeld)
-    );
-
-    let mut competing = valid.clone();
-    competing.competing_processes = true;
-    assert_eq!(
-        app.helper_ready(&competing),
-        Err(WindowsLifecycleRefusal::CompetingProcessDetected)
-    );
-
-    for mutated in [
-        WindowsOldAppHandleEvidence {
-            owned_handle: false,
-            ..valid.old_app_handle.clone()
-        },
-        WindowsOldAppHandleEvidence {
-            wait_uses_handle_only: false,
-            ..valid.old_app_handle.clone()
-        },
-    ] {
-        let mut no_handle = valid.clone();
-        no_handle.old_app_handle = mutated;
-        assert_eq!(
-            app.helper_ready(&no_handle),
-            Err(WindowsLifecycleRefusal::ProcessHandleNotOwned)
-        );
-    }
     assert_eq!(
         app.state(),
         WindowsAppHandoffState::WaitingForExactHelperReady,
         "refused readiness must keep the app running"
     );
 
+    assert_eq!(app.action(), WindowsAppAction::WaitForExactHelperReady);
+    assert_eq!(app.abort(), Ok(WindowsAppAction::Aborted));
+    assert_eq!(app.action(), WindowsAppAction::Aborted);
     assert_eq!(
-        app.helper_ready(&valid),
-        Ok(WindowsAppAction::ExitCleanly {
-            helper_process: helper.clone()
-        })
-    );
-    assert_eq!(app.state(), WindowsAppHandoffState::ExitCleanly);
-    assert_eq!(
-        app.action(),
-        WindowsAppAction::ExitCleanly {
-            helper_process: helper
-        }
-    );
-    assert_eq!(
-        app.helper_ready(&valid),
-        Err(WindowsLifecycleRefusal::OutOfOrderEvent)
-    );
-    assert_eq!(app.abort(), Err(WindowsLifecycleRefusal::OutOfOrderEvent));
-
-    let mut aborted = WindowsAppHandoff::prepare(*prepare_request());
-    assert_eq!(aborted.abort(), Ok(WindowsAppAction::Aborted));
-    assert_eq!(aborted.action(), WindowsAppAction::Aborted);
-    assert_eq!(
-        aborted.helper_launched(&launched),
-        Err(WindowsLifecycleRefusal::OutOfOrderEvent)
-    );
-    assert_eq!(
-        aborted.helper_ready(&valid),
+        app.helper_ready(&ready),
         Err(WindowsLifecycleRefusal::OutOfOrderEvent)
     );
 }

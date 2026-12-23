@@ -541,23 +541,22 @@ Handoff to the app-owned helper stage is modelled by the dormant
   scan alone cannot prove safety, and no caller-supplied flag can override
   this;
 - the model pins the per-user install location (`%LOCALAPPDATA%\Alloto`), the
-  bound HKCU package install directory read from the same saved-location value
-  and registry view the stock NSIS installer uses, installed executable,
-  architecture, and version, and requires the accepted catalog generation, one
-  pinned key, the bound installer, and the exact old process identity.
-  Missing, ambiguous, cross-view-disagreeing, or mismatched registry state
+  bound HKCU package install directory read from the stock NSIS installer's
+  64-bit registry view for x64 and arm64 (other views can only veto), installed
+  executable, architecture, and version, and requires the accepted catalog
+  generation, one pinned key, the bound installer, and the exact old process
+  identity. Missing, ambiguous, cross-view-disagreeing, or mismatched registry state
   returns manual official reinstall guidance that preserves settings and the
   saved Key;
 - the private handoff stays outside the installer-owned directory and uses the
   differently named `alloto-update-helper.exe`; the app hands structured
   identity/evidence, never a shell command string; no shell, elevation, UAC
   prompt, `runas`, `cmd`, or PowerShell wrapper;
-- the app exits cleanly only after the exact launched and retained helper
-  process handle/identity reports ready over the private channel for this
-  transaction, while holding the serialization/competing-process check and
-  owning the exact bound old-application process handle and identity. Another
-  instance of the same signed helper, a different transaction or channel, or a
-  different old-process handle is refused;
+- this slice cannot authorize app exit. It has no native private inherited
+  transport to verify readiness against the exact retained launched helper OS
+  handle, exact channel instance, and exact owned old-application process handle
+  for this transaction, with serialization held and no competing process.
+  Matching READY fields alone do not establish any of those facts;
 - NSIS runs with absolute `CreateProcessW` and the fixed non-elevating
   current-user `/S /NS` switches only after that owned handle is signaled;
 - verified installer and post-install executable handles stay pinned against

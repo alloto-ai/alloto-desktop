@@ -54,9 +54,9 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    Arch, WINDOWS_NSIS_SILENT_ARGS, WindowsInstallFacts, WindowsPackageInstallDirectory,
-    WindowsProcessIdentity, build_windows_command_line, canonical_windows_absolute_path,
-    same_windows_path,
+    Arch, WINDOWS_NSIS_SILENT_ARGS, WINDOWS_PACKAGE_INSTALL_REGISTRY_KEY, WindowsInstallFacts,
+    WindowsPackageInstallDirectory, WindowsProcessIdentity, build_windows_command_line,
+    canonical_windows_absolute_path, same_windows_path, select_nsis_install_directory,
 };
 
 const UPDATE_MUTEX_NAME: &str = "Local\\AllotoDesktopUpdateLifecycle";
@@ -459,9 +459,6 @@ pub(crate) fn current_local_app_data() -> io::Result<String> {
         .ok_or_else(|| invalid("LocalAppData path is not a canonical drive path"))
 }
 
-/// Stock NSIS saved-location key whose default value restores `$INSTDIR`.
-const PACKAGE_SAVED_LOCATION_KEY: &str = r"Software\Alloto\Alloto";
-
 struct RegKey(HKEY);
 
 impl Drop for RegKey {
@@ -479,7 +476,7 @@ impl Drop for RegKey {
 /// non-string type, empty value, or malformed size is `Err(())` so the caller
 /// fails closed to manual guidance.
 fn read_saved_install_location(view: REG_SAM_FLAGS) -> Result<Option<String>, ()> {
-    let subkey: Vec<u16> = PACKAGE_SAVED_LOCATION_KEY
+    let subkey: Vec<u16> = WINDOWS_PACKAGE_INSTALL_REGISTRY_KEY
         .encode_utf16()
         .chain([0])
         .collect();
@@ -562,34 +559,18 @@ fn read_saved_install_location(view: REG_SAM_FLAGS) -> Result<Option<String>, ()
 /// Read the HKCU package install directory from the same value the stock NSIS
 /// installer restores (`HKCU\Software\Alloto\Alloto` default value).
 ///
-/// The stock NSIS installer is a 32-bit process, so its default registry view
-/// is the WOW64 32-bit view; the default and 64-bit views are cross-checked
-/// too. Absent views are skipped, but any disagreement, read failure, or
-/// non-string value is reported as ambiguous so the model fails closed.
+/// The pinned cargo-packager 0.11.8 template runs `SetContext` before
+/// `RestorePreviousInstallLocation`. It selects `SetRegView 64` for both shipped
+/// architectures (x64 and arm64), despite the 32-bit launcher. The 32-bit and
+/// process-default views may veto a conflicting or unreadable value, never
+/// replace a missing or unreadable NSIS value.
 pub(crate) fn read_package_install_directory() -> WindowsPackageInstallDirectory {
-    let mut agreed: Option<String> = None;
-    for view in [KEY_WOW64_32KEY, KEY_WOW64_64KEY, 0] {
-        match read_saved_install_location(view) {
-            Ok(Some(raw)) => {
-                let Some(canonical) = canonical_windows_absolute_path(&raw) else {
-                    return WindowsPackageInstallDirectory::Ambiguous;
-                };
-                if let Some(previous) = &agreed {
-                    if !same_windows_path(previous, &canonical) {
-                        return WindowsPackageInstallDirectory::Ambiguous;
-                    }
-                } else {
-                    agreed = Some(canonical);
-                }
-            }
-            Ok(None) => {}
-            Err(()) => return WindowsPackageInstallDirectory::Ambiguous,
-        }
-    }
-    match agreed {
-        Some(value) => WindowsPackageInstallDirectory::Present(value),
-        None => WindowsPackageInstallDirectory::Missing,
-    }
+    select_nsis_install_directory(
+        read_saved_install_location(KEY_WOW64_64KEY),
+        [KEY_WOW64_32KEY, 0]
+            .into_iter()
+            .map(read_saved_install_location),
+    )
 }
 
 /// Observe the current process facts used by the pure pinned-install check.

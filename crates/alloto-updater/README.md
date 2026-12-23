@@ -192,20 +192,21 @@ Packaging and the release workflow are unchanged.
   `pinnedTargetBusyRefusalNoNameKill` capability; there is no caller-supplied
   override. The model pins the per-user install location
   (`%LOCALAPPDATA%\Alloto`), the bound HKCU package install directory read from
-  the same saved-location value and registry view the stock NSIS installer
-  uses, installed executable, architecture, and version; requires the accepted
-  catalog generation, one pinned key, the bound installer, and the exact old
-  process identity; and pins a private handoff outside the install directory
-  with the differently named `alloto-update-helper.exe`. Ambiguous or
+  the stock NSIS installer's 64-bit registry view for x64 and arm64 (other views
+  can only veto), installed executable, architecture, and version; requires the
+  accepted catalog generation, one pinned key, the bound installer, and the exact
+  old process identity; and pins a private handoff outside the install directory
+  with the differently named `alloto-update-helper.exe`. Missing, ambiguous, or
   mismatched registry state gives manual official reinstall guidance that
-  preserves settings and the saved Key. The app exits cleanly only after the
-  exact launched and retained helper process handle/identity reports ready over
-  the private channel for this transaction, while holding serialization,
-  seeing no competing process, and owning the exact bound old-app process
-  handle and identity; another instance of the same signed helper cannot claim
-  readiness. Only then may the installer run with absolute `CreateProcessW` and
-  fixed `/S /NS` (no shell, `runas`, or general command interface). Verified
-  installer and post-install executable handles stay pinned against
+  preserves settings and the saved Key. The model cannot authorize app exit:
+  even matching READY fields are not receiver-verified evidence. Native private
+  inherited transport must bind readiness to the retained launched helper OS
+  handle, exact channel instance, and exact owned old-app process handle for
+  this transaction, with serialization held and no competing process. The
+  helper must then wait on that old-app handle before running the installer with
+  absolute `CreateProcessW` and fixed `/S /NS` (no shell, `runas`, or general
+  command interface). Verified installer and post-install executable handles
+  stay pinned against
   replacement; installer exit code 0 and the signed NEW target-version digest
   read from the exact same path are both required before starting the new
   ordinary process. Disabled builds, 404, and tamper never prepare or launch
@@ -852,12 +853,9 @@ Coverage includes:
   executable, architecture, and version are required, and missing, ambiguous,
   wrong-view, or mismatched registry state returns manual guidance preserving
   settings/Key; the private handoff stays outside the install directory with a
-  differently named helper; the app exits cleanly only after the exact launched
-  and retained helper process handle/identity reports ready over the private
-  channel and transaction with held serialization, no competing process, and
-  the exact bound old-app handle/identity, so another signed helper instance or
-  a wrong old handle is refused; the helper requires pinned installer and
-  new-EXE handles, waits only on the exact bound old-app handle, runs `/S /NS`
+  differently named helper; even an exact READY payload cannot authorize app
+  exit without receiver-verified readiness; the helper requires pinned installer
+  and new-EXE handles, waits only on the exact bound old-app handle, runs `/S /NS`
   only after that handle is signaled, requires exit code 0, and requires the
   signed NEW EXE digest from the exact same path before starting the ordinary
   process; partial install or unknown identity returns manual official
