@@ -96,7 +96,7 @@ impl AllotoApp {
                 look,
                 cx,
                 |this, _, cx| {
-                    this.session.refresh_status();
+                    this.session.rescan();
                     this.refreshes += 1;
                     cx.notify();
                 },

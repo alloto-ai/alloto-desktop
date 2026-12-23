@@ -1741,7 +1741,9 @@ impl UiSession {
                 shared_catalog,
                 endpoint,
             }) => {
-                self.evidence_request = self.evidence_request.wrapping_add(1);
+                // A number of its own, so rows written with an earlier key are
+                // not taken for rows written with this one.
+                self.evidence_request = self.results_request.wrapping_add(1);
                 self.manual = Some(ManualEvidence {
                     endpoint,
                     model: catalog.first_model_id().map(str::to_owned),
@@ -2190,7 +2192,9 @@ impl UiSession {
             self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
             return false;
         }
-        let report = if let Some(report) = self.reject_stale_selection(&targets) {
+        let rejected = self.reject_stale_selection(&targets);
+        let selection_changed = rejected.is_some();
+        let report = if let Some(report) = rejected {
             report
         } else if let Some((key, catalog)) = handoff {
             let Some(report) = self.core.configure_validated(&key, &catalog, &targets) else {
@@ -2206,7 +2210,10 @@ impl UiSession {
             return false;
         };
         self.record_write(report);
-        self.state.notice = None;
+        // The target that changed may have left the list, so the reason that
+        // nothing was written cannot stay in its row.
+        self.state.notice =
+            selection_changed.then(|| self.copy().selection_changed_guidance().to_owned());
         true
     }
 
@@ -2232,8 +2239,7 @@ impl UiSession {
     /// A selection may become stale between a toggle and submit. Recheck every
     /// target before any route is reached. If any target is no longer
     /// supported, return a failed report for the whole batch without asking the
-    /// core to write the still-valid subset. The selection itself is left
-    /// intact so the user can clear or choose again.
+    /// core to write the still-valid subset.
     fn reject_stale_selection(&mut self, targets: &[Target]) -> Option<Report> {
         let stale: Vec<Target> = targets
             .iter()
@@ -2479,6 +2485,27 @@ impl UiSession {
             .into_iter()
             .filter(|target| self.is_setup_supported(target))
             .collect();
+    }
+
+    /// The user asked to look again: read everything, and stop calling a file
+    /// written once someone has changed it back.
+    pub fn rescan(&mut self) {
+        self.refresh_status();
+        let Some(results) = self.state.results.as_mut() else {
+            return;
+        };
+        let clients = &self.state.status.clients;
+        results.outcomes.retain(|outcome| {
+            !matches!(
+                outcome.status,
+                OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
+            ) || !outcome.target.scope.is_native()
+                || !clients.iter().any(|status| {
+                    status.client == outcome.target.client
+                        && status.config_path.is_some()
+                        && !status.configured
+                })
+        });
     }
 
     /// Whether this session can offer any update action.
@@ -3308,7 +3335,15 @@ impl UiSession {
     fn connection_lines(&self, copy: Copy, lines: &mut Vec<String>) {
         lines.push(copy.key_label().to_owned());
         lines.extend(self.masked_key());
-        lines.push(copy.remember_label().to_owned());
+        lines.extend(self.key_message().map(|(_, text)| text));
+        lines.push(
+            if self.remember_key_available() {
+                copy.remember_label()
+            } else {
+                copy.key_storage_heading()
+            }
+            .to_owned(),
+        );
         lines.push(self.connected_key_storage_line().to_owned());
         lines.extend(self.settings_notice().map(str::to_owned));
         lines.push(copy.models_heading().to_owned());

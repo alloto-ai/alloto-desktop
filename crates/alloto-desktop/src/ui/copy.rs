@@ -672,8 +672,8 @@ impl Copy {
 
     pub fn clients_empty(self) -> &'static str {
         self.text(
-            "没有找到能配置的客户端。装好后点「重新检测」。",
-            "No supported client was found. Install one, then choose Scan again.",
+            "没有找到能配置的客户端。装好后点标题旁边的刷新按钮。",
+            "No supported client was found. Install one, then use the refresh button next to the title.",
         )
     }
 
@@ -702,6 +702,14 @@ impl Copy {
 
     pub fn no_selection_guidance(self) -> &'static str {
         self.text("勾选要写入的客户端。", "Select the clients to set up.")
+    }
+
+    /// A selected client stopped being writable before the write began.
+    pub fn selection_changed_guidance(self) -> &'static str {
+        self.text(
+            "有客户端刚刚变了，这次什么都没有写入。看一下勾选的客户端，再写一次。",
+            "A client just changed, so nothing was written. Check the selected clients, then try again.",
+        )
     }
 
     /// Shown when this platform or build cannot write client configuration.

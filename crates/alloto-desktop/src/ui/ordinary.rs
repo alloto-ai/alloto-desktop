@@ -1539,7 +1539,7 @@ mod tests {
                 .settings
                 .notice
                 .as_deref()
-                .is_some_and(|notice| notice.contains("载入或保存 Key"))
+                .is_some_and(|notice| notice.contains("填好 API Key"))
         );
     }
 

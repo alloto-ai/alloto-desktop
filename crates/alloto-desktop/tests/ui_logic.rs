@@ -22,7 +22,7 @@ use alloto_credentials::{ApiKey as StoredApiKey, CredentialError};
 use ui::contract::{
     ApiKey, AvailableUpdate, Backup, BackupRef, Capabilities, Catalog, ClientId, ConfigureMethod,
     CoreApi, ErrorCode, InstallDetection, Issue, KeyValidation, KeyValidator, Model, NetworkState,
-    OutcomeStatus, Report, ReportStats, Scope, Selection, StagedUpdate, Target, TargetOutcome,
+    OutcomeStatus, Report, Scope, Selection, StagedUpdate, Target, TargetOutcome,
     UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
 use ui::copy::{
@@ -30,15 +30,15 @@ use ui::copy::{
 };
 use ui::credential_recovery::RecoveryReadKind;
 use ui::credentials::{
-    CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
+    CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK,
     KeyEditError, KeyEntryStatus, SyntheticCredentials,
 };
 use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
 use ui::model::{
-    ContinueStep, KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateGate,
-    UpdateJob, UpdateState,
+    ContinueStep, KeyState, ManualCopyUnavailable, ManualField, RowState, Screen, UiSession,
+    UpdateGate, UpdateJob, UpdateState,
 };
 #[cfg(target_os = "macos")]
 use ui::preferences::FilePreferences;
@@ -392,7 +392,7 @@ fn chinese_buttons_are_chinese_only_and_english_buttons_are_english_only() {
             "Chinese button kept a parenthetical: {chinese}"
         );
         assert!(
-            !has_english_word_with_chinese_parentheses(&chinese),
+            !has_english_word_with_chinese_parentheses(chinese),
             "Chinese button kept an English word: {chinese}"
         );
 
@@ -406,11 +406,9 @@ fn chinese_buttons_are_chinese_only_and_english_buttons_are_english_only() {
 
     for (label, chinese) in [
         (ButtonLabel::Continue, "继续"),
-        (ButtonLabel::ConfigureSelected, "配置选中的客户端"),
         (ButtonLabel::Retry, "重试"),
-        (ButtonLabel::ViewSteps, "查看步骤"),
-        (ButtonLabel::Refresh, "刷新"),
-        (ButtonLabel::RestartClaudeDesktop, "重启 Claude 桌面端"),
+        (ButtonLabel::ShowSteps, "查看步骤"),
+        (ButtonLabel::Rescan, "重新检测"),
         (ButtonLabel::FilledIn, "我填好了"),
     ] {
         assert_eq!(label.text(Language::Chinese), chinese);
@@ -439,54 +437,27 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
     let copy = Copy::new(Language::Chinese);
     let mut strings: Vec<String> = ButtonLabel::ALL
         .iter()
-        .map(|label| label.text(Language::Chinese))
+        .map(|label| label.text(Language::Chinese).to_owned())
         .collect();
-    let screens = [
-        Screen::Key,
-        Screen::Clients,
-        Screen::Results,
-        Screen::Steps,
-        Screen::Settings,
-    ];
-    for screen in screens {
-        strings.push(copy.nav_label(screen).to_owned());
+    for screen in Screen::ALL {
         strings.push(copy.screen_title(screen).to_owned());
-        strings.push(copy.screen_subtitle(screen).to_owned());
-        strings.push(copy.screen_kicker(screen).to_owned());
-    }
-    let methods = [
-        ConfigureMethod::Automatic,
-        ConfigureMethod::AutomaticRestart,
-        ConfigureMethod::Confirm,
-        ConfigureMethod::Steps,
-        ConfigureMethod::Unsupported,
-    ];
-    for method in methods {
-        strings.push(copy.method_badge(method).to_owned());
-        strings.push(copy.method_explanation(method).to_owned());
     }
     for client in ClientId::all() {
         strings.push(copy.client_name(client).to_owned());
-        if let Some(warning) = copy.client_warning(client) {
-            strings.push(warning);
-        }
+        strings.extend(copy.client_warning(client));
+        strings.push(copy.manual_title(client));
     }
     for scope in [Scope::Native, Scope::wsl("Ubuntu-22.04")] {
         strings.push(copy.scope_label(&scope));
-        for method in methods {
-            strings.push(copy.scope_note(&scope, method).to_owned());
-        }
     }
-    for status in [
-        OutcomeStatus::Configured,
-        OutcomeStatus::NeedsRestart,
-        OutcomeStatus::ManualSteps,
-        OutcomeStatus::AwaitingConfirmation,
-        OutcomeStatus::Failed,
-        OutcomeStatus::Undone,
-        OutcomeStatus::Skipped,
+    for state in [
+        RowState::NotWritten,
+        RowState::Written,
+        RowState::NeedsRestart,
+        RowState::NeedsConfirmation,
+        RowState::Failed,
     ] {
-        strings.push(copy.result_status(status).to_owned());
+        strings.push(copy.row_state(state).to_owned());
     }
     for state in [
         ui::model::UpdateState::Idle,
@@ -514,61 +485,54 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         strings.push(copy.language_setting_label(setting).to_owned());
     }
     for value in [
-        copy.key_heading(),
+        copy.connect_title(),
         copy.key_label(),
         copy.key_placeholder(),
-        copy.key_guidance(),
-        copy.key_storage_note(),
-        copy.footer_storage_note(),
-        copy.key_validation_note(),
+        copy.remember_label(),
+        copy.key_storage_heading(),
+        copy.key_storage_system(),
+        copy.key_storage_not_remembered(),
+        copy.key_storage_still_saved(),
+        copy.key_storage_session(),
+        copy.key_storage_unavailable(),
+        copy.windows_key_storage_note(),
+        copy.key_continue_unsaved_warning(),
         copy.no_key_guidance(),
         copy.key_unavailable_guidance(),
+        copy.models_heading(),
+        copy.writing(),
+        copy.all_written(),
+        copy.restart_client(),
+        copy.confirm_in_client(),
+        copy.by_hand(),
+        copy.unsupported_heading(),
+        copy.backup_note(),
+        copy.not_connected_guidance(),
+        copy.no_selection_guidance(),
         copy.configure_unavailable_guidance(),
         copy.undo_unavailable_guidance(),
+        copy.undo_next_step(),
+        copy.undo_nothing_changed(),
         copy.sync_unavailable_guidance(),
+        copy.settings_sync_failed(),
+        copy.settings_sync_needs_key(),
+        copy.settings_sync_running(),
+        copy.settings_sync_busy(),
         copy.update_unavailable_guidance(),
         copy.settings_preferences_unavailable(),
         copy.settings_preferences_failed(),
-        copy.settings_sync_failed(),
         copy.network_guidance(),
-        copy.results_simulated_note(),
-        copy.clients_empty_title(),
-        copy.clients_empty_guidance(),
-        copy.clients_no_detection_title(),
-        copy.clients_no_detection_guidance(),
-        copy.clients_partial_title(),
-        copy.clients_partial_guidance(),
-        copy.no_install_evidence(),
-        copy.installed_heading(),
-        copy.uninstalled_heading(),
-        copy.not_installed_note(),
-        copy.installed_note(),
-        copy.configured_note(),
-        copy.wsl_heading(),
+        copy.clients_empty(),
+        copy.clients_no_detection(),
+        copy.clients_partial(),
         copy.wsl_note(true),
         copy.wsl_note(false),
-        copy.no_selection_guidance(),
-        copy.results_empty_title(),
-        copy.results_empty_guidance(),
-        copy.undo_next_step(),
-        copy.undo_nothing_changed(),
         copy.backups_heading(),
         copy.backup_empty(),
-        copy.retained_files_note(),
-        copy.undo_note(),
-        copy.restart_note(),
-        copy.cherry_note(),
-        copy.steps_intro(),
-        copy.steps_no_key(),
-        copy.base_url_label(),
-        copy.model_label(),
-        copy.settings_key_heading(),
-        copy.settings_key_present(),
-        copy.settings_key_missing(),
-        copy.settings_sync_heading(),
-        copy.settings_sync_note(),
         copy.settings_update_heading(),
-        copy.settings_update_note(),
+        copy.settings_auto_update(),
+        copy.settings_language_heading(),
+        copy.settings_version_heading(),
         copy.update_busy(),
         copy.update_download_not_ready(),
         copy.update_restart_not_ready(),
@@ -578,9 +542,16 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.wait_for_pending_request(),
         copy.update_retry_nothing(),
         &copy.update_restart_requested_for("1.2.3"),
-        copy.settings_backup_heading(),
-        copy.settings_language_heading(),
-        copy.settings_about_heading(),
+        &copy.write_button(1, false),
+        &copy.write_button(3, false),
+        &copy.write_button(3, true),
+        &copy.others_summary(4, 7),
+        &copy.others_summary(0, 7),
+        &copy.others_summary(4, 0),
+        &copy.connection_status(true, 8),
+        &copy.connection_status(false, 0),
+        &copy.write_failure(None),
+        &copy.write_failure(Some(&Issue::new(ErrorCode::PermissionDenied))),
     ] {
         strings.push(value.to_owned());
     }
@@ -593,22 +564,6 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
     ] {
         strings.push(copy.manual_copy_unavailable(reason).combined());
     }
-    strings.push(copy.uninstalled_summary(7));
-    strings.push(copy.uninstalled_disclosure(7));
-    strings.push(copy.selection_summary(3, 6));
-    strings.push(copy.results_summary(&ReportStats {
-        configured: 2,
-        needs_restart: 1,
-        failed: 1,
-        manual: 2,
-        ..ReportStats::default()
-    }));
-    strings.push(copy.settings_sync_last(None));
-    strings.push(copy.settings_sync_last(Some("今天 10:42")));
-    strings.push(copy.language_current(Language::Chinese));
-    strings.push(copy.language_current(Language::English));
-    strings.extend(copy.about_lines().map(str::to_owned));
-
     for code in ErrorCode::ALL
         .into_iter()
         .filter(|code| *code != ErrorCode::Unknown)
@@ -616,6 +571,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         let error = copy.error(&Issue::new(code));
         strings.push(error.title);
         strings.push(error.guidance);
+        strings.push(copy.key_problem(&Issue::new(code)));
     }
 
     for text in &strings {
@@ -636,10 +592,13 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         "Settings（设置）",
         "Models（模型）",
         "Override OpenAI Base URL（覆盖 OpenAI 基础地址）",
-        "API Provider（接口提供方）",
+        "API Provider（接口类型）",
+        "OpenAI Compatible（兼容 OpenAI）",
+        "Base URL（基础地址）",
     ];
-    for step in copy.cursor_steps().into_iter().chain(copy.cline_steps()) {
-        let mut stripped = step.to_owned();
+    let steps = manual_step_text(copy);
+    for step in &steps {
+        let mut stripped = step.clone();
         for term in third_party_terms {
             stripped = stripped.replace(term, "");
         }
@@ -648,128 +607,69 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
             "step kept an unexplained parenthetical: {step}"
         );
     }
-    let steps = copy
-        .cursor_steps()
-        .into_iter()
-        .chain(copy.cline_steps())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let steps = steps.join(" ");
     for term in [
         "Settings（设置）",
         "Models（模型）",
-        "API Provider（接口提供方）",
+        "API Provider（接口类型）",
+        "OpenAI Compatible（兼容 OpenAI）",
     ] {
         assert!(steps.contains(term), "missing third-party term: {term}");
     }
 }
 
+/// The instructions for both clients that are filled in by hand.
+fn manual_step_text(copy: Copy) -> Vec<String> {
+    ["cursor", "cline"]
+        .into_iter()
+        .flat_map(|client| copy.manual_steps(ClientId::from_static(client)))
+        .map(|(text, _)| text.to_owned())
+        .collect()
+}
+
 #[test]
-fn wsl_copy_matches_supported_manual_and_unsupported_states() {
+fn wsl_copy_says_whether_a_distribution_is_changed() {
     for language in [Language::Chinese, Language::English] {
         let copy = Copy::new(language);
-        let wsl = Scope::wsl("Ubuntu-22.04");
-
-        let unsupported = copy.scope_note(&wsl, ConfigureMethod::Unsupported);
-        assert!(
-            matches!(
-                language,
-                Language::Chinese if unsupported.contains("不会改动")
-            ) || matches!(
-                language,
-                Language::English if unsupported.contains("will not change")
-            )
-        );
-        assert!(!unsupported.contains("wsl.localhost"));
+        assert_ne!(copy.wsl_note(true), copy.wsl_note(false));
         assert!(!copy.wsl_note(false).contains("一并配置"));
         assert!(!copy.wsl_note(false).contains("also configures"));
-
-        let manual = copy.scope_note(&wsl, ConfigureMethod::Steps);
-        assert!(
-            matches!(
-                language,
-                Language::Chinese if manual.contains("手动")
-            ) || matches!(
-                language,
-                Language::English if manual.contains("follow the steps")
-            )
-        );
-        assert!(!manual.contains("wsl.localhost"));
-
-        let supported = copy.scope_note(&wsl, ConfigureMethod::Automatic);
-        assert!(supported.contains("wsl.localhost"));
+        assert!(!copy.wsl_note(false).contains("wsl.localhost"));
     }
 }
 
 #[test]
-fn ordinary_inventory_copy_names_every_source_and_never_claims_registry_only() {
-    let chinese = Copy::new(Language::Chinese);
-    for text in [
-        chinese.clients_empty_guidance(),
-        chinese.clients_no_detection_guidance(),
-        chinese.not_installed_note(),
-    ] {
-        assert!(
-            !text.contains("只在 Windows 卸载注册表") && !text.contains("只读 Windows 卸载注册表"),
-            "stale registry-only copy: {text}"
-        );
+fn inventory_copy_never_promises_a_complete_list() {
+    for language in [Language::Chinese, Language::English] {
+        let copy = Copy::new(language);
+        for text in [
+            copy.clients_empty().to_owned(),
+            copy.clients_no_detection().to_owned(),
+            copy.clients_partial().to_owned(),
+            copy.others_summary(4, 5),
+        ] {
+            let lower = text.to_lowercase();
+            for forbidden in ["完整名单", "所有客户端", "full list", "every client"] {
+                assert!(!lower.contains(forbidden), "{forbidden}: {text}");
+            }
+        }
     }
-    let empty = chinese.clients_empty_guidance();
-    assert!(empty.contains("macOS"));
-    assert!(empty.contains("Windows 卸载注册表"));
-    assert!(empty.contains("WSL2 注册"));
-    assert!(empty.contains("PATH"));
-    assert!(empty.contains("VS Code"));
     assert!(
-        !empty.contains("完整名单") && !empty.contains("所有客户端"),
-        "the expanded list is not promised to be complete: {empty}"
+        Copy::new(Language::Chinese)
+            .clients_partial()
+            .contains("可能不完整")
     );
-    let partial = chinese.clients_partial_guidance();
-    assert!(partial.contains("WSL2"));
     assert!(
-        partial.contains("注册") && partial.contains("内部"),
-        "WSL registrations must be distinguished from distribution interiors: {partial}"
+        Copy::new(Language::English)
+            .clients_partial()
+            .contains("may be incomplete")
     );
-
-    let english = Copy::new(Language::English);
-    for text in [
-        english.clients_empty_guidance(),
-        english.clients_no_detection_guidance(),
-        english.not_installed_note(),
-    ] {
-        let lower = text.to_lowercase();
-        assert!(
-            !lower.contains("only in the windows uninstall registry")
-                && !lower.contains("only from the windows uninstall registry"),
-            "stale registry-only copy: {text}"
-        );
-    }
-    let empty = english.clients_empty_guidance();
-    assert!(empty.contains("WSL2 registrations"));
-    assert!(empty.contains("distribution interiors"));
-    assert!(
-        !empty.to_lowercase().contains("full list")
-            && !empty.to_lowercase().contains("full registry"),
-        "the expanded list is not promised to be complete: {empty}"
-    );
-    let partial = english.clients_partial_guidance();
-    assert!(partial.contains("WSL2"));
-    assert!(partial.contains("registration") && partial.contains("interiors"));
-
-    for copy in [chinese, english] {
-        let subtitle = copy.screen_subtitle(Screen::Clients);
-        assert!(
-            !subtitle.contains("完整名单") && !subtitle.contains("full list"),
-            "the client subtitle still promises a full list: {subtitle}"
-        );
-    }
 }
 
 #[test]
 fn demo_label_is_the_only_trial_copy_left() {
     let chinese = Copy::new(Language::Chinese);
     assert_eq!(chinese.demo_data_badge(), "演示数据");
-    assert_eq!(chinese.trial_badge(), chinese.demo_data_badge());
-    assert_eq!(chinese.trial_note(), "");
     assert_eq!(Copy::new(Language::English).demo_data_badge(), "Demo data");
 }
 
@@ -818,132 +718,100 @@ fn known_errors_are_chinese_only_and_always_have_a_next_step() {
 }
 
 #[test]
-fn warnings_appear_on_both_the_list_and_results_screens() {
+fn warnings_name_only_the_clients_this_build_writes() {
     let (mut session, _) = session_with_key(Scenario::Full);
     assert_eq!(session.state.screen, Screen::Clients);
-    let list_warnings = session.visible_warnings();
-    assert_eq!(list_warnings.len(), 2);
-    assert!(
-        list_warnings
-            .iter()
-            .any(|warning| warning.starts_with("Claude 桌面端："))
-    );
-    assert!(
-        list_warnings
-            .iter()
-            .any(|warning| warning.starts_with("Codex："))
-    );
-    for warning in &list_warnings {
-        assert!(warning.contains("桌面端看不到原来账号下的会话"));
-        assert!(warning.contains("什么都不会删"));
-    }
+    // Claude Desktop is detected but not offered, so its warning would only
+    // be noise.
+    let warnings = session.visible_warnings();
+    assert_eq!(warnings.len(), 1);
+    let (client, text) = &warnings[0];
+    assert_eq!(client.as_str(), "codex");
+    assert!(text.starts_with("Codex："));
+    assert!(text.contains("桌面端看不到原来账号下的会话"));
+    assert!(text.contains("什么都不会删"));
 
     session.configure().expect("configuration report");
-    assert_eq!(session.state.screen, Screen::Results);
-    let result_warnings = session.visible_warnings();
-    // Only the supported native Codex row reaches Results; Claude Desktop and
-    // its WSL scopes are not selectable in the preview.
-    assert_eq!(result_warnings.len(), 1);
-    assert!(
-        result_warnings
-            .iter()
-            .any(|warning| warning.starts_with("Codex："))
-    );
-
-    let snapshot = session.text_snapshot();
     assert_eq!(
-        snapshot
+        session
+            .text_snapshot()
             .iter()
             .filter(|line| line.contains("什么都不会删"))
             .count(),
-        1
+        1,
+        "the warning stays once after the write"
     );
+    session.set_screen(Screen::Settings);
+    assert!(session.visible_warnings().is_empty());
 }
 
 #[test]
-fn default_list_hides_uninstalled_until_expanded() {
+fn the_list_groups_clients_by_what_can_be_done_with_them() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    assert_eq!(session.installed_clients().len(), 8);
+    let ids = |clients: Vec<&ui::contract::ClientStatus>| -> Vec<&'static str> {
+        clients
+            .into_iter()
+            .map(|status| status.client.as_str())
+            .collect()
+    };
+    assert_eq!(ids(session.writable_clients()), ["claude-code", "codex"]);
+    assert_eq!(ids(session.manual_clients()), ["cursor", "cline"]);
+    assert_eq!(session.unsupported_clients().len(), 4);
     assert_eq!(session.uninstalled_count(), 5);
-    assert_eq!(session.visible_clients().len(), 8);
+    assert_eq!(session.others_count(), 9);
 
-    let collapsed = session.text_snapshot();
+    let closed = session.text_snapshot();
     assert!(
-        collapsed
+        closed
             .iter()
-            .any(|line| line.contains("另有 5 个没有安装证据"))
+            .any(|line| line == "另外 4 个暂不支持，5 个没有检测到")
     );
-    assert!(
-        collapsed
-            .iter()
-            .any(|line| line.contains("安装后点“刷新”重新检测"))
-    );
-    assert!(
-        collapsed
-            .iter()
-            .any(|line| line.contains("检测到安装证据的客户端"))
-    );
+    assert!(closed.iter().any(|line| line == "Claude Code — 未配置"));
+    assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
+    assert!(!closed.iter().any(|line| line == "WorkBuddy"));
 
-    session.toggle_uninstalled();
-    assert_eq!(session.visible_clients().len(), 13);
-    let expanded = session.text_snapshot();
-    assert!(expanded.iter().any(|line| line == "没有安装证据"));
-    assert!(
-        expanded
-            .iter()
-            .any(|line| line.contains("WorkBuddy") && line.contains("未检测到安装证据"))
-    );
+    session.toggle_others();
+    let open = session.text_snapshot();
+    for name in ["OpenCode", "Claude 桌面端", "WorkBuddy"] {
+        assert!(open.iter().any(|line| line == name), "missing {name}");
+    }
 
-    session.toggle_uninstalled();
-    assert_eq!(session.visible_clients().len(), 8);
+    session.toggle_others();
+    assert_eq!(session.text_snapshot(), closed);
 }
 
 #[test]
 fn empty_machine_start_state_explains_the_next_step_everywhere() {
     let core = FakeCore::new(Scenario::EmptyMachine);
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    let copy = session.copy();
 
     let key = session.text_snapshot();
-    assert!(key.iter().any(|line| line.contains("还没有可用的 Key")));
-    assert!(
-        key.iter()
-            .any(|line| line.contains("Key 只在本次运行中使用"))
-    );
+    assert!(key.iter().any(|line| line == copy.connect_title()));
+    assert!(key.iter().any(|line| line == copy.key_label()));
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
-    // The fixture has no installed clients, so the list must not claim the
-    // clients are missing.
     assert!(clients.iter().any(|line| {
-        line.contains("本机还没有可用的安装检测") || line.contains("没有检测到安装证据")
+        line == copy.clients_empty() || line == copy.clients_no_detection()
     }));
     assert!(
-        clients
-            .iter()
-            .any(|line| line.contains("Windows 卸载注册表"))
+        !clients.iter().any(|line| line == copy.backup_note()),
+        "nothing can be written, so nothing is said about backups"
     );
-    assert!(
-        clients
-            .iter()
-            .any(|line| line.contains("安装后点“刷新”重新检测"))
-    );
-
-    session.set_screen(Screen::Results);
-    let results = session.text_snapshot();
-    assert!(results.iter().any(|line| line.contains("还没有配置结果")));
-    assert!(results.iter().any(|line| line.contains("先在客户端列表")));
 
     session.set_screen(Screen::Steps);
     let steps = session.text_snapshot();
-    assert!(steps.iter().any(|line| line.contains("还没有可用的 Key")));
+    assert!(
+        steps
+            .iter()
+            .any(|line| line.contains("填好 API Key")),
+        "{steps:?}"
+    );
 
     session.set_screen(Screen::Settings);
     let settings = session.text_snapshot();
-    assert!(
-        settings
-            .iter()
-            .any(|line| line.contains("还没有可用的 Key"))
-    );
+    assert!(settings.iter().any(|line| line == "未连接"));
 
     session.set_screen(Screen::Key);
     session.set_test_key_input("sk-test-key");
@@ -951,14 +819,13 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         .submit_key()
         .expect("empty machine still has models");
     assert!(session.installed_clients().is_empty());
-    assert_eq!(session.visible_clients().len(), 0);
+    assert_eq!(session.uninstalled_count(), 13);
     assert!(
         session.configure().is_none(),
         "no installed target selected"
     );
 
-    session.toggle_uninstalled();
-    assert_eq!(session.visible_clients().len(), 13);
+    session.toggle_others();
     let expanded = session.text_snapshot();
     for client in [
         "Claude Code",
@@ -976,8 +843,8 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         "WorkBuddy",
     ] {
         assert!(
-            expanded.iter().any(|line| line.starts_with(client)),
-            "missing expanded row: {client}"
+            expanded.iter().any(|line| line == client),
+            "missing expanded name: {client}"
         );
     }
 }
@@ -997,7 +864,6 @@ fn network_failure_is_a_chinese_next_step_and_retry_fetches_again() {
     assert!(session.state.catalog.is_none());
 
     let snapshot = session.text_snapshot();
-    assert!(snapshot.iter().any(|line| line == "离线演示场景"));
     assert!(snapshot.iter().any(|line| line.contains("--scenario full")));
     assert!(
         !snapshot
@@ -1118,11 +984,7 @@ fn undo_restores_the_target_without_another_fetch() {
         .expect("outcome");
     assert_eq!(outcome.status, OutcomeStatus::Undone);
     assert!(
-        session
-            .state
-            .notice
-            .as_deref()
-            .is_some_and(|notice| notice.contains("已恢复写入前的备份"))
+        session.state.notice.as_deref() == Some(session.copy().undo_next_step())
     );
 }
 
@@ -1179,25 +1041,14 @@ fn screen_transitions_and_settings_language_work() {
     session.set_screen(Screen::Steps);
     assert_eq!(session.state.screen, Screen::Steps);
     let steps = session.text_snapshot();
-    assert!(
-        steps
-            .iter()
-            .any(|line| line.contains("还没有接通真实服务地址"))
-    );
+    assert!(steps.iter().any(|line| line.contains("没有服务地址")));
     assert!(!steps.iter().any(|line| line.starts_with("Base URL:")));
-    assert!(steps.iter().any(|line| line.contains("Cursor")));
-    assert!(steps.iter().any(|line| line.contains("Cline")));
+    assert!(steps.iter().any(|line| line == "手动配置 Cline"));
 
-    session.back_to_results();
-    assert_eq!(
-        session.state.screen,
-        Screen::Clients,
-        "manual steps without a report must return to Clients"
-    );
+    session.back_to_clients();
+    assert_eq!(session.state.screen, Screen::Clients);
     session.configure().expect("supported report");
     session.open_steps(ClientId::from_static("cline"));
-    session.back_to_results();
-    assert_eq!(session.state.screen, Screen::Results);
     session.back_to_clients();
     assert_eq!(session.state.screen, Screen::Clients);
 
@@ -1208,8 +1059,6 @@ fn screen_transitions_and_settings_language_work() {
     assert!(session.state.settings.auto_update);
     let _ = session.sync_models_now();
     assert!(session.state.settings.last_sync.is_some());
-    session.check_for_updates();
-    assert!(session.state.settings.notice.is_some());
 
     session.set_language_setting(LanguageSetting::English);
     let english = session.text_snapshot();
@@ -1222,28 +1071,25 @@ fn screen_transitions_and_settings_language_work() {
 }
 
 #[test]
-fn manual_steps_return_to_clients_until_a_report_exists() {
+fn manual_steps_return_to_the_client_list() {
     let (mut session, _) = session_with_key(Scenario::Full);
     let cursor = ClientId::from_static("cursor");
-
     session.open_steps(cursor);
     assert_eq!(session.state.screen, Screen::Steps);
-    session.back_to_results();
+    assert_eq!(session.steps_client(), cursor);
+    session.back_to_clients();
+    assert_eq!(session.state.screen, Screen::Clients);
+
+    session.configure().expect("supported report");
     assert_eq!(
         session.state.screen,
         Screen::Clients,
-        "finishing steps from Clients must not open an empty Results screen"
+        "a write reports in the list it was started from"
     );
-    assert!(session.state.results.is_none());
-
-    session.configure().expect("supported report");
     session.open_steps(cursor);
-    session.back_to_results();
-    assert_eq!(
-        session.state.screen,
-        Screen::Results,
-        "a real report keeps the existing result navigation"
-    );
+    session.back_to_clients();
+    assert_eq!(session.state.screen, Screen::Clients);
+    assert!(session.all_written(), "the report is still there");
 }
 
 #[test]
@@ -1282,7 +1128,7 @@ fn settings_sync_and_update_only_show_real_results_and_trigger_requests() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("同步失败"))
+            .is_some_and(|notice| notice.contains("没能刷新模型"))
     );
 
     // Offline and permission failures are failures, never "up to date".
@@ -1589,7 +1435,7 @@ fn unavailable_update_build_is_not_an_error_and_reaches_no_backend_step() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("还没有接通更新检查"))
+            .is_some_and(|notice| notice.contains("不能自动更新"))
     );
 }
 
@@ -1982,7 +1828,7 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("偏好没有保存"))
+            .is_some_and(|notice| notice.contains("没有保存"))
     );
 
     // A failed load leaves both switches off and blocks saves, so the values
@@ -2032,7 +1878,7 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("不能保存设置偏好"))
+            .is_some_and(|notice| notice.contains("还不能保存设置"))
     );
 }
 
@@ -2161,7 +2007,7 @@ fn offline_preview_service_reports_failure_not_success_or_up_to_date() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("同步失败"))
+            .is_some_and(|notice| notice.contains("没能刷新模型"))
     );
 
     // An offline update check is a network failure, never "up to date".
@@ -2200,16 +2046,9 @@ fn ordinary_settings_sync_needs_a_loaded_key_and_update_stays_disabled() {
     session.set_screen(Screen::Settings);
     let settings = session.text_snapshot();
     assert!(
-        settings
-            .iter()
-            .any(|line| line.as_str() == session.copy().settings_sync_automatic_unavailable()),
-        "automatic sync stays disabled while the manual action remains available"
-    );
-    assert!(
-        !settings
-            .iter()
-            .any(|line| line.as_str() == session.copy().settings_sync_note()),
-        "the ordinary launch must not describe an automatic sync it cannot enable"
+        !settings.iter().any(|line| line.contains("自动同步")
+            || line == session.copy().settings_update_heading()),
+        "the ordinary launch must not offer what it cannot do: {settings:?}"
     );
 
     // Sync is wired, but the active-Key authority only exists after an explicit
@@ -2222,7 +2061,7 @@ fn ordinary_settings_sync_needs_a_loaded_key_and_update_stays_disabled() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("载入或保存 Key"))
+            .is_some_and(|notice| notice.contains("填好 API Key"))
     );
 
     session.check_for_updates();
@@ -2233,7 +2072,7 @@ fn ordinary_settings_sync_needs_a_loaded_key_and_update_stays_disabled() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("还没有接通更新检查"))
+            .is_some_and(|notice| notice.contains("不能自动更新"))
     );
 
     // Attempting a disabled switch changes nothing and explains the gap.
@@ -2445,29 +2284,33 @@ fn change_key_withdraws_copyable_values_even_when_cancelled() {
 }
 
 #[test]
-fn non_online_reports_revoke_copy_until_revalidation() {
-    for non_online in [NetworkState::Offline, NetworkState::Unknown] {
-        let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
-        let network = core.status_network.clone();
-        let mut session = UiSession::new(Box::new(core), Language::Chinese);
-        session.set_test_key_input("sk-emulator-key");
-        session.submit_key().expect("wired core validates");
-        assert!(session.manual_config().is_ok());
+fn an_offline_report_revokes_copy_until_revalidation() {
+    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    let network = core.status_network.clone();
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_test_key_input("sk-emulator-key");
+    session.submit_key().expect("wired core validates");
+    assert!(session.manual_config().is_ok());
 
-        for report in [non_online, NetworkState::Online] {
-            network.set(report);
-            session.refresh_status();
-            assert_eq!(
-                session.copy_manual_value(ManualField::Key, |_| panic!("must not write")),
-                Err(ManualCopyUnavailable::Offline),
-                "report {report:?} must not restore proof lost to {non_online:?}"
-            );
-        }
+    // Reading local files says nothing about the network, so it proves
+    // nothing against the key that was just verified.
+    network.set(NetworkState::Unknown);
+    session.refresh_status();
+    assert!(session.manual_config().is_ok());
 
-        session.set_test_key_input("sk-emulator-key");
-        session.submit_key().expect("wired core revalidates");
-        assert!(session.manual_config().is_ok());
+    for report in [NetworkState::Offline, NetworkState::Online] {
+        network.set(report);
+        session.refresh_status();
+        assert_eq!(
+            session.copy_manual_value(ManualField::Key, |_| panic!("must not write")),
+            Err(ManualCopyUnavailable::Offline),
+            "report {report:?} must not restore the proof that was lost"
+        );
     }
+
+    session.set_test_key_input("sk-emulator-key");
+    session.submit_key().expect("wired core revalidates");
+    assert!(session.manual_config().is_ok());
 }
 
 #[test]
@@ -2556,13 +2399,10 @@ fn preview_is_fixed_to_the_demo_token_only() {
 
 #[test]
 fn manual_setup_copy_is_formal_and_points_at_third_party_terms() {
-    for setting in [LanguageSetting::English, LanguageSetting::Chinese] {
-        let session = preview_session(Scenario::Full, Screen::Results, setting);
-        let copy = session.copy();
-        let cursor = copy.cursor_steps().join(" ").to_lowercase();
-        let cline = copy.cline_steps().join(" ").to_lowercase();
-        let steps = format!("{cursor} {cline}");
-
+    for language in [Language::English, Language::Chinese] {
+        let steps = manual_step_text(Copy::new(language))
+            .join(" ")
+            .to_lowercase();
         for forbidden in [
             "preview only",
             "demo values",
@@ -2572,129 +2412,68 @@ fn manual_setup_copy_is_formal_and_points_at_third_party_terms() {
             "假数据",
             "请勿粘贴",
             "example.invalid",
-            "粘贴上面的 base url",
-            "paste the base url above",
-            "粘贴上面的模型名",
-            "paste the model name above",
+            "above",
+            "上面的",
+            "alloto will write",
+            "alloto 会写入",
         ] {
             assert!(!steps.contains(forbidden), "{forbidden}: {steps}");
         }
-        assert!(steps.contains("settings"), "{steps}");
-        assert!(steps.contains("models"), "{steps}");
-        assert!(steps.contains("base url"), "{steps}");
-        assert!(steps.contains("api key"), "{steps}");
-        assert!(
-            steps.contains("override openai base url"),
-            "third-party field name lost: {steps}"
-        );
-        assert!(
-            steps.contains("openai api key"),
-            "third-party field name lost: {steps}"
-        );
-        assert!(
-            steps.contains("openai compatible"),
-            "third-party field name lost: {steps}"
-        );
-        assert!(!steps.contains("alloto will write"), "{steps}");
-        assert!(!steps.contains("alloto 会写入"), "{steps}");
+        for term in [
+            "settings",
+            "models",
+            "base url",
+            "api key",
+            "override openai base url",
+            "openai compatible",
+        ] {
+            assert!(
+                steps.contains(term),
+                "third-party term lost, {term}: {steps}"
+            );
+        }
+    }
+    assert!(
+        manual_step_text(Copy::new(Language::Chinese))
+            .join(" ")
+            .contains("Settings（设置）→ Models（模型）")
+    );
 
-        let intro = copy.steps_intro().to_lowercase();
-        assert!(
-            intro.contains("服务值") || intro.contains("service values"),
-            "manual steps do not name the service values: {intro}"
-        );
-        assert!(
-            !intro.contains("示例") && !intro.contains("example"),
-            "manual steps still call the values examples: {intro}"
-        );
-        let done = if copy.language.is_chinese() {
-            "我填好了"
-        } else {
-            "i've filled it in"
-        };
-        assert!(
-            steps.contains(done),
-            "manual steps do not point at the actual continuation {done}: {steps}"
+    // Every client asks for the address and the model exactly once.
+    for client in ["cursor", "cline"] {
+        let fields: Vec<ManualField> = Copy::new(Language::English)
+            .manual_steps(ClientId::from_static(client))
+            .into_iter()
+            .filter_map(|(_, field)| field)
+            .collect();
+        assert_eq!(
+            fields,
+            [ManualField::BaseUrl, ManualField::Model],
+            "{client}"
         );
     }
-
-    let chinese = Copy::new(Language::Chinese);
-    let steps = chinese
-        .cursor_steps()
-        .into_iter()
-        .chain(chinese.cline_steps())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        steps.contains("Settings（设置）→ Models（模型）"),
-        "{steps}"
-    );
 }
 
 #[test]
-fn connect_and_settings_copy_do_not_claim_input_keychain_or_two_calls() {
-    let chinese = Copy::new(Language::Chinese);
-    let mut chinese_texts = vec![
-        chinese.key_placeholder().to_owned(),
-        chinese.key_guidance().to_owned(),
-        chinese.key_storage_note().to_owned(),
-        chinese.footer_storage_note().to_owned(),
-        chinese.key_validation_note().to_owned(),
-        chinese.no_key_guidance().to_owned(),
-        chinese.settings_key_present().to_owned(),
-        chinese.settings_key_missing().to_owned(),
-        chinese.screen_subtitle(Screen::Key).to_owned(),
-    ];
-    chinese_texts.push(chinese.error(&Issue::new(ErrorCode::InvalidKey)).combined());
-    for text in &chinese_texts {
-        for forbidden in ["钥匙串", "粘贴", "先验证", "读取一次"] {
-            assert!(
-                !text.contains(forbidden),
-                "connect/settings copy still claims {forbidden}: {text}"
-            );
-        }
-    }
-    assert!(
-        chinese.key_storage_note().contains("本次运行"),
-        "{}",
-        chinese.key_storage_note()
-    );
-    assert!(
-        chinese.key_validation_note().contains("同时验证"),
-        "{}",
-        chinese.key_validation_note()
-    );
+fn key_storage_copy_matches_where_the_key_really_is() {
+    // Without a store that keeps the key, nothing on the page may promise one.
+    let api = Arc::new(SyntheticCredentials::session_only());
+    let session = key_entry_session(api);
+    let copy = session.copy();
+    let lines = session.text_snapshot();
+    assert!(lines.iter().any(|line| line == copy.key_storage_session()));
+    assert!(!lines.iter().any(|line| line.contains("钥匙串")));
 
-    let english = Copy::new(Language::English);
-    let mut english_texts = vec![
-        english.key_placeholder().to_owned(),
-        english.key_guidance().to_owned(),
-        english.key_storage_note().to_owned(),
-        english.footer_storage_note().to_owned(),
-        english.key_validation_note().to_owned(),
-        english.no_key_guidance().to_owned(),
-        english.settings_key_present().to_owned(),
-        english.settings_key_missing().to_owned(),
-        english.screen_subtitle(Screen::Key).to_owned(),
-    ];
-    english_texts.push(english.error(&Issue::new(ErrorCode::InvalidKey)).combined());
-    for text in &english_texts {
-        for forbidden in ["keychain", "Paste", "paste", "validates the key first"] {
-            assert!(
-                !text.contains(forbidden),
-                "connect/settings copy still claims {forbidden}: {text}"
-            );
-        }
-    }
-    assert!(
-        english.key_storage_note().contains("this run"),
-        "{}",
-        english.key_storage_note()
-    );
-    assert!(
-        english.key_validation_note().contains("also validates"),
-        "{}",
-        english.key_validation_note()
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = key_entry_session(api)
+        .with_platform(CopyPlatform::MacOs)
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    let copy = session.copy();
+    assert_eq!(session.key_storage_line(), copy.key_storage_system());
+    session.toggle_remember_key();
+    assert_eq!(
+        session.key_storage_line(),
+        copy.key_storage_not_remembered()
     );
 }
 
@@ -2751,48 +2530,6 @@ fn unsupported_preview_targets_are_never_selected_or_routed() {
 }
 
 #[test]
-fn restart_and_cherry_notices_are_formal_in_results() {
-    let (mut session, _) = session_with_key(Scenario::Full);
-    session.configure().expect("report");
-
-    session.request_restart(ClientId::from_static("claude-desktop"));
-    let restart = session.text_snapshot();
-    assert!(restart.iter().any(|line| line.contains("请手动重启")));
-    assert!(
-        restart
-            .iter()
-            .any(|line| line.contains("重启完成后再确认配置"))
-    );
-    assert!(
-        !restart
-            .iter()
-            .any(|line| line.contains("本预览") || line.contains("模拟"))
-    );
-    assert!(
-        !restart.iter().any(|line| line.contains("正在重启")),
-        "notice must not claim a restart began"
-    );
-
-    session.request_cherry_confirmation();
-    let cherry = session.text_snapshot();
-    assert!(
-        cherry
-            .iter()
-            .any(|line| line.contains("请手动打开 Cherry Studio"))
-    );
-    assert!(
-        cherry.iter().any(|line| line.contains("确认模型")),
-        "cherry notice should tell the user to verify models"
-    );
-    assert!(
-        !cherry.iter().any(|line| line.contains("本预览")
-            || line.contains("模拟")
-            || line.contains("Alloto 会打开 Cherry Studio")),
-        "notice must not claim Alloto opens Cherry Studio"
-    );
-}
-
-#[test]
 fn settings_restore_uses_the_exact_selected_generation_and_refreshes_the_list() {
     let (mut session, stats) = session_with_key(Scenario::Full);
     let backup = session
@@ -2827,7 +2564,7 @@ fn settings_restore_uses_the_exact_selected_generation_and_refreshes_the_list() 
     assert!(feedback.restored);
     assert_eq!(feedback.backup, backup);
     assert!(
-        feedback.message.contains("已恢复所选备份") && feedback.message.contains("Codex"),
+        feedback.message.contains("已换回备份里的配置") && feedback.message.contains("Codex"),
         "{}",
         feedback.message
     );
@@ -2857,7 +2594,7 @@ fn settings_restore_uses_the_exact_selected_generation_and_refreshes_the_list() 
         session
             .text_snapshot()
             .iter()
-            .any(|line| line.contains("已恢复所选备份")),
+            .any(|line| line.contains("已换回备份里的配置")),
         "the result is visible on the Settings snapshot"
     );
 }
@@ -2881,7 +2618,7 @@ fn settings_restore_failure_keeps_the_list_and_retries_only_from_the_list() {
     assert!(!feedback.restored, "a failure must never claim a restore");
     assert_eq!(feedback.backup, backup);
     assert!(
-        feedback.message.contains("未恢复") && feedback.message.contains("权限"),
+        feedback.message.contains("没有还原") && feedback.message.contains("权限"),
         "{}",
         feedback.message
     );
@@ -2989,39 +2726,123 @@ fn settings_restore_keeps_both_success_and_refresh_error_visible() {
     let feedback = session.settings_restore().expect("keyed restore result");
     assert!(feedback.restored, "the restore itself succeeded");
     assert!(
-        feedback.message.contains("已恢复所选备份")
-            && feedback.message.contains("刷新备份列表失败"),
+        feedback.message.contains("已换回备份里的配置")
+            && feedback.message.contains("没能刷新备份列表"),
         "both the genuine result and the refresh error stay visible: {}",
         feedback.message
     );
 }
 
 #[test]
+fn a_write_covers_only_what_is_still_to_be_done() {
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    let codex = ClientId::from_static("codex");
+    let claude_target = Target::native(ClientId::from_static("claude-code"));
+    let codex_target = Target::native(codex);
+    assert_eq!(session.pending_targets().len(), 2);
+    assert!(!session.all_written());
+
+    session.toggle_client(codex);
+    session.configure().expect("the first client is written");
+    assert_eq!(stats.borrow().last_configure_targets, [claude_target.clone()]);
+    assert!(session.all_written());
+    assert!(!session.can_write(), "there is nothing left to write");
+
+    session.toggle_client(codex);
+    assert_eq!(session.pending_targets(), [codex_target.clone()]);
+    session.configure().expect("the second client is written");
+    assert_eq!(stats.borrow().last_configure_targets, [codex_target.clone()]);
+    assert!(session.all_written());
+
+    // An undone client is up for writing again; the other one is not.
+    session.undo_target(codex_target.clone());
+    assert_eq!(session.row_state(&codex_target), RowState::NotWritten);
+    assert_eq!(session.row_state(&claude_target), RowState::Written);
+    assert_eq!(session.pending_targets(), [codex_target]);
+}
+
+#[test]
+fn another_key_makes_every_selected_client_worth_writing_again() {
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    session.configure().expect("written with the first key");
+    assert!(session.all_written());
+
+    session.change_key();
+    session.set_test_key_input("sk-second-key");
+    session.submit_key().expect("the second key is valid");
+    session.set_screen(Screen::Clients);
+    assert!(
+        !session.all_written(),
+        "the files still hold the first key"
+    );
+    assert_eq!(session.pending_targets().len(), 2);
+    session.configure().expect("written with the second key");
+    assert_eq!(stats.borrow().last_configure_targets.len(), 2);
+    assert!(session.all_written());
+}
+
+#[test]
+fn a_reopened_app_shows_what_is_already_written() {
+    let stats = Rc::new(RefCell::new(FakeStats::default()));
+    let codex = Target::native(ClientId::from_static("codex"));
+    stats.borrow_mut().recorded_targets.push(codex.clone());
+    let core = FakeCore::with_stats(Scenario::Full, stats.clone());
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_test_key_input("sk-test-key");
+    session.submit_key().expect("the key is valid");
+
+    assert!(
+        session.state.results.is_none(),
+        "nothing was written in this run"
+    );
+    assert_eq!(session.row_state(&codex), RowState::Written);
+    assert!(
+        session.pending_targets().contains(&codex),
+        "writing again refreshes the key in the file"
+    );
+    assert!(!session.all_written());
+}
+
+#[test]
+fn a_rescan_notices_a_file_that_was_changed_back() {
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    let codex = Target::native(ClientId::from_static("codex"));
+    session.configure().expect("both clients are written");
+    session.rescan();
+    assert!(session.all_written(), "nothing changed on disk");
+
+    stats
+        .borrow_mut()
+        .recorded_targets
+        .retain(|target| *target != codex);
+    session.rescan();
+    assert_eq!(session.row_state(&codex), RowState::NotWritten);
+    assert_eq!(session.pending_targets(), [codex]);
+}
+
+#[test]
 fn undo_all_restores_only_successful_writes_across_configure_runs() {
     let (mut session, stats) = session_with_key(Scenario::Full);
-    let claude_code = ClientId::from_static("claude-code");
     let codex = ClientId::from_static("codex");
-    let claude = Target::native(claude_code);
+    let claude = Target::native(ClientId::from_static("claude-code"));
     let codex_target = Target::native(codex);
 
+    session.toggle_client(codex);
     let first = session.configure().expect("first report");
     assert_eq!(
         first.outcome_for(&claude).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
     );
+    assert!(first.outcome_for(&codex_target).is_none());
+
+    // Each client is written in a run of its own.
+    session.toggle_client(codex);
+    let latest = session.configure().expect("second report");
+    assert_eq!(latest.outcomes.len(), 2, "the first write is still listed");
     assert_eq!(
-        first
-            .outcome_for(&codex_target)
-            .map(|outcome| outcome.status),
+        latest.outcome_for(&claude).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
     );
-
-    session.back_to_clients();
-    session.clear_selection();
-    session.toggle_client(claude_code);
-    let latest = session.configure().expect("second report");
-    assert_eq!(latest.outcomes.len(), 1);
-    assert_eq!(latest.outcomes[0].target, claude);
 
     let expected = vec![claude.clone(), codex_target.clone()];
     let recorded = stats.borrow().recorded_targets.clone();
@@ -3136,28 +2957,16 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
     let unique: BTreeSet<Target> = report.outcomes.iter().map(|o| o.target.clone()).collect();
     assert_eq!(unique.len(), 2, "each client + scope appears once");
 
-    let summary = session.copy().results_summary(&stats);
-    for fragment in [
-        "共 2 项目标",
-        "完成 2 项",
-        "失败 0 项",
-        "需手动 0 项",
-        "待确认 0 项",
-    ] {
-        assert!(summary.contains(fragment), "missing {fragment}: {summary}");
+    let lines = session.text_snapshot();
+    for line in ["Claude Code — 已写入", "Codex — 已写入"] {
+        assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }
-    assert!(session.text_snapshot().iter().any(|line| line == &summary));
+    assert!(lines.iter().any(|line| line == session.copy().all_written()));
 
     let claude_code = report
         .outcome_for(&Target::native(ClientId::from_static("claude-code")))
         .expect("claude code row");
     assert_eq!(claude_code.status, OutcomeStatus::Configured);
-    assert!(
-        session
-            .copy()
-            .result_next_step(claude_code)
-            .contains("已写入")
-    );
 }
 
 #[test]
@@ -3233,8 +3042,12 @@ fn undo_replaces_only_its_own_row_and_moves_the_count() {
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Undone)
     );
-    let summary = session.copy().results_summary(&stats);
-    assert!(summary.contains("已撤销 1 项"), "{summary}");
+    assert_eq!(session.row_state(&codex), RowState::NotWritten);
+    assert!(
+        !session.can_undo(&codex),
+        "an undone write is not undone again"
+    );
+    assert!(!session.all_written());
 }
 
 #[test]
@@ -3246,16 +3059,11 @@ fn request_level_failure_adds_no_result_rows() {
     assert!(report.issue.is_some());
     assert!(report.outcomes.is_empty());
     assert_eq!(report.stats().total(), 0);
-    assert_eq!(session.state.screen, Screen::Results);
+    assert_eq!(session.state.screen, Screen::Clients);
 
     let snapshot = session.text_snapshot();
     assert!(snapshot.iter().any(|line| line.contains("没有权限")));
-    assert!(snapshot.iter().any(|line| line.contains("共 0 项目标")));
-    assert!(
-        !snapshot
-            .iter()
-            .any(|line| line.contains("已写入") || line.contains("失败 1 项"))
-    );
+    assert!(!snapshot.iter().any(|line| line.contains("已写入")));
 }
 
 #[test]
@@ -3263,24 +3071,13 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     let mut session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
     assert!(session.key_entry_enabled());
     assert_eq!(session.capabilities(), Capabilities::ORDINARY);
+    let copy = session.copy();
     let key = session.text_snapshot();
-    assert!(!key.iter().any(|line| line == "演示数据"));
-    assert!(
-        key.iter()
-            .any(|line| line.contains("可以输入并保存这份 Key"))
-    );
+    assert!(!key.iter().any(|line| line == copy.demo_data_badge()));
     assert!(
         !key.iter()
-            .any(|line| line.contains("还没有接通 Key 输入和验证"))
-    );
-    assert!(
-        !key.iter()
-            .any(|line| line.contains("Alloto 会验证这份 Key"))
-    );
-    assert!(
-        !key.iter()
-            .any(|line| line.contains("配置写入和撤销还没有接通")),
-        "setup writes are reachable in the regular launch; the Key guidance must not deny them"
+            .any(|line| line == copy.key_unavailable_guidance()),
+        "this build does take a key: {key:?}"
     );
     assert!(session.masked_key().is_none());
     assert!(session.configure().is_none());
@@ -3288,48 +3085,17 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
-    assert!(
-        clients
-            .iter()
-            .any(|line| line.as_str() == session.copy().configure_unavailable_guidance())
-    );
-    assert!(
-        clients
-            .iter()
-            .any(|line| line.contains("输入后保存，或载入系统凭据中已保存的 Key"))
-    );
-
-    session.set_screen(Screen::Results);
-    let results = session.text_snapshot();
-    assert!(
-        results
-            .iter()
-            .any(|line| line.as_str() == session.copy().configure_unavailable_guidance())
-    );
+    assert!(!clients.iter().any(|line| line.contains("已写入")));
 
     session.set_screen(Screen::Settings);
     let settings = session.text_snapshot();
+    assert!(settings.iter().any(|line| line == "未连接"));
     assert!(
-        settings
+        !settings
             .iter()
-            .any(|line| line.as_str() == session.copy().settings_sync_automatic_unavailable()),
-        "manual sync is wired, but automatic sync stays disabled"
+            .any(|line| line == copy.settings_update_heading()),
+        "an update row needs something that can update: {settings:?}"
     );
-    let no_sync = session.copy().settings_sync_last(None);
-    assert!(
-        settings.iter().any(|line| line == &no_sync),
-        "no sync time exists before a verified response"
-    );
-    assert!(
-        settings
-            .iter()
-            .any(|line| line.contains("还没有接通更新检查"))
-    );
-    assert!(settings.iter().any(|line| line.contains("不会自动清理")));
-    let up_to_date = session
-        .copy()
-        .update_state(&ui::model::UpdateState::UpToDate);
-    assert!(!settings.iter().any(|line| line == &up_to_date));
     assert!(session.state.settings.last_sync.is_none());
     assert_eq!(session.state.settings.update, ui::model::UpdateState::Idle);
 }
@@ -3435,6 +3201,30 @@ fn apply_remove(session: &mut UiSession, api: &SyntheticCredentials) -> bool {
         generation,
         result: api.remove(),
     })
+}
+
+/// A session whose key went through Continue, including the save that follows.
+fn connected_session(
+    api: Arc<SyntheticCredentials>,
+    platform: CopyPlatform,
+    remember: Option<bool>,
+) -> UiSession {
+    let mut session = recovery_session_for(platform, api.clone(), remember);
+    let key = "sk-connected-session-key";
+    session.paste_key_text(key).expect("private draft");
+    let check = session.begin_key_continue().expect("Continue starts");
+    assert!(session.apply_key_test(check.execute()));
+    if let Some(job) = session.take_key_continue_save_job() {
+        let CredentialJob::Save { generation, .. } = job else {
+            panic!("expected a save job");
+        };
+        assert!(session.apply_key_outcome(CredentialOutcome::Save {
+            generation,
+            result: api.store(&StoredApiKey::parse(key).expect("candidate key")),
+        }));
+    }
+    assert!(session.connected());
+    session
 }
 
 fn accept_key_draft(session: &mut UiSession) -> bool {
@@ -3664,48 +3454,14 @@ fn windows_startup_loads_the_saved_key_without_a_prompt_by_default() {
 
     let copy = session.copy();
     let lines = session.text_snapshot();
-    assert!(
-        lines
-            .iter()
-            .any(|line| line == copy.windows_key_storage_note()),
-        "the Windows Key screen uses the exact approved storage copy"
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.as_str() == copy.windows_key_storage_notice(false)),
-        "automatic load on keeps the exact approved copy without the exception"
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key")),
-        "Windows no longer asks for an explicit Load after a normal start"
-    );
+    assert!(lines.iter().any(|line| line == copy.key_storage_system()));
     assert!(
         !lines.iter().any(|line| line.contains("stored-secret-old")),
         "the loaded secret never reaches the snapshot"
     );
-
-    session.set_screen(Screen::Settings);
-    let lines = session.text_snapshot();
     assert!(
-        lines
-            .iter()
-            .any(|line| line == copy.windows_key_storage_note()),
-        "bound Windows Settings uses the same exact approved storage copy"
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.as_str() == copy.windows_key_storage_notice(false)),
-        "Settings omits the exception while automatic load is on"
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key")),
-        "Settings makes no manual-load promise while automatic load is on"
+        !session.key_entry_can_load(),
+        "a loaded key leaves nothing to load by hand"
     );
 }
 
@@ -3723,14 +3479,11 @@ fn windows_explicit_remember_off_prevents_startup_load_but_explicit_load_works()
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
 
     let copy = session.copy();
-    let expected = copy.windows_key_storage_notice(false);
-    assert_eq!(expected, copy.windows_key_storage_unavailable_note());
-    assert!(!expected.contains("loads automatically"));
-    assert!(!expected.contains("下次打开会自动载入"));
+    let expected = copy.key_storage_not_remembered();
     let key_lines = session.text_snapshot();
     assert!(
-        key_lines.iter().any(|line| line == &expected),
-        "explicit off shows the exact disabled/unconfirmed storage help"
+        key_lines.iter().any(|line| line == expected),
+        "explicit off says that the key will not be kept"
     );
     assert!(
         !key_lines
@@ -3738,19 +3491,6 @@ fn windows_explicit_remember_off_prevents_startup_load_but_explicit_load_works()
             .any(|line| line == copy.windows_key_storage_note()),
         "explicit off must not leave the unqualified automatic-load promise"
     );
-    session.set_screen(Screen::Settings);
-    let settings_lines = session.text_snapshot();
-    assert!(
-        settings_lines.iter().any(|line| line == &expected),
-        "explicit off Settings uses the same disabled/unconfirmed storage help"
-    );
-    assert!(
-        !settings_lines
-            .iter()
-            .any(|line| line == copy.windows_key_storage_note()),
-        "explicit off Settings must not promise automatic loading"
-    );
-    session.set_screen(Screen::Key);
 
     assert!(apply_load(&mut session, &api));
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
@@ -3808,15 +3548,8 @@ fn windows_explicit_delete_is_not_resurrected_on_the_next_start() {
         "a deleted key is never rewritten or resurrected"
     );
     assert!(!api.calls().contains(&"store"));
-    let copy = reopened.copy();
     let lines = reopened.text_snapshot();
-    assert!(lines.iter().any(|line| line.as_str()
-        == copy.key_entry_status_text(
-            &KeyEntryStatus::Missing,
-            false,
-            false,
-            CredentialAvailability::Persistent,
-        )));
+    assert!(reopened.key_message().is_none());
     assert!(!lines.iter().any(|line| line.contains("stored-secret-old")));
 }
 
@@ -3837,7 +3570,6 @@ fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
         } else {
             assert!(!session.preferences_available());
         }
-        assert!(session.native_windows_storage_note());
         assert!(
             session.begin_startup_key_load().is_none(),
             "an unbound or unreadable preference choice cannot prove there is no saved opt-out, so no startup read runs"
@@ -3853,20 +3585,18 @@ fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
         assert_eq!(session.state.key_state, KeyState::Missing);
 
         let copy = session.copy();
-        let expected = copy.windows_key_storage_notice(false);
-        assert_eq!(expected, copy.windows_key_storage_unavailable_note());
-        assert!(!expected.contains("loads automatically"));
-        assert!(!expected.contains("下次打开会自动载入"));
         let key_lines = session.text_snapshot();
         assert!(
-            key_lines.iter().any(|line| line == &expected),
-            "Key screen shows the exact disabled/unconfirmed storage help"
+            key_lines
+                .iter()
+                .any(|line| line == copy.key_storage_not_remembered()),
+            "nothing is promised that a failed startup cannot keep: {key_lines:?}"
         );
         assert!(
             !key_lines
                 .iter()
-                .any(|line| line == copy.windows_key_storage_note()),
-            "the unqualified automatic-load promise must not appear when startup fails closed"
+                .any(|line| line == copy.windows_key_storage_note()
+                    || line == copy.key_storage_system())
         );
         for forbidden in [
             "读取或保存系统凭据失败",
@@ -3887,34 +3617,6 @@ fn windows_startup_fails_closed_when_the_preference_choice_cannot_be_loaded() {
             preferences.fail_next_load();
         }
         session.set_screen(Screen::Settings);
-        let lines = session.text_snapshot();
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == copy.settings_native_windows_heading())
-        );
-        assert!(
-            lines.iter().any(|line| line == &expected),
-            "Settings uses the same disabled/unconfirmed storage help"
-        );
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line == copy.windows_key_storage_note()),
-            "Settings must not leave the contradictory unqualified promise"
-        );
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line == copy.settings_remember_unavailable()
-                    || line == copy.settings_remember_note())
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("Load saved key")
-                && line.contains("this build does not")
-                || line.contains("此版本不会自动载入")),
-            "the stale manual-load Settings note is gone"
-        );
         assert_eq!(
             api.calls(),
             Vec::<&str>::new(),
@@ -3984,17 +3686,11 @@ fn windows_startup_missing_unreadable_or_invalid_leaves_the_key_blank_without_an
 
         let copy = session.copy();
         let lines = session.text_snapshot();
-        assert!(lines.iter().any(|line| line.as_str()
-            == copy.key_entry_status_text(
-                &KeyEntryStatus::Missing,
-                false,
-                false,
-                CredentialAvailability::Persistent,
-            )));
+        assert!(session.key_message().is_none());
         assert!(
             lines
                 .iter()
-                .any(|line| line == copy.windows_key_storage_note())
+                .any(|line| line == copy.key_storage_system())
         );
         for forbidden in [
             "读取或保存系统凭据失败",
@@ -4085,11 +3781,7 @@ fn key_entry_starts_without_store_access_and_never_snapshots_plaintext() {
     let startup = session.text_snapshot();
     assert!(api.calls().is_empty(), "launch must not touch the store");
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
-    assert!(
-        startup
-            .iter()
-            .any(|line| line.contains("可以输入并保存这份 Key"))
-    );
+    assert!(session.key_message().is_none(), "an empty field needs no words");
     assert!(
         !startup
             .iter()
@@ -4109,7 +3801,7 @@ fn key_entry_starts_without_store_access_and_never_snapshots_plaintext() {
     assert!(
         snapshot
             .iter()
-            .any(|line| line.contains(&format!("Key: {KEY_MASK}")))
+            .any(|line| line == KEY_MASK)
     );
     assert!(
         session.key_for_copy().is_none(),
@@ -4431,11 +4123,11 @@ fn continue_auto_save_failure_advances_with_localized_redacted_warning() {
     for (language, expected) in [
         (
             Language::Chinese,
-            "这个 Key 没有保存到系统凭据；下次打开时需要重新输入。",
+            "这个 Key 没有存下来，下次打开时需要重新输入。",
         ),
         (
             Language::English,
-            "This key was not saved to the system credential; you will need to enter it again next time.",
+            "This key was not saved. You will need to enter it again next time.",
         ),
     ] {
         let key = "continue-unsaved-secret";
@@ -5330,16 +5022,7 @@ fn key_entry_reopen_and_failed_save_keep_the_old_key_and_retry_draft() {
     );
     assert!(api.stored_matches("stored-secret-old"));
     let failed = session.text_snapshot();
-    assert!(
-        failed
-            .iter()
-            .any(|line| line.contains("保存失败，保存结果未确认"))
-    );
-    assert!(
-        failed
-            .iter()
-            .any(|line| line.contains("原来保存或载入的 Key 仍在使用"))
-    );
+    assert!(failed.iter().any(|line| line.contains("没有存下来")));
     for plaintext in ["stored-secret-old", "replacement-secret"] {
         assert!(!failed.iter().any(|line| line.contains(plaintext)));
     }
@@ -5348,12 +5031,7 @@ fn key_entry_reopen_and_failed_save_keep_the_old_key_and_retry_draft() {
     assert!(apply_save(&mut session, &api, "replacement-secret"));
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
     assert!(api.stored_matches("replacement-secret"));
-    assert!(
-        session
-            .text_snapshot()
-            .iter()
-            .any(|line| line.contains("遮罩后的重试草稿已清除"))
-    );
+    assert!(session.key_message().is_none(), "a saved key needs no words");
 }
 
 #[test]
@@ -5368,23 +5046,9 @@ fn first_save_failure_states_unconfirmed_and_no_loaded_old_key() {
     assert!(!session.key_entry_has_active());
     assert!(session.key_entry_has_draft());
     assert!(!api.stored_is_some());
-    let snapshot = session.text_snapshot();
-    assert!(
-        snapshot
-            .iter()
-            .any(|line| line.contains("已保留遮罩后的重试输入"))
-    );
-    assert!(
-        snapshot
-            .iter()
-            .any(|line| line.contains("本次会话没有已载入的旧 Key"))
-    );
-    assert!(
-        !snapshot
-            .iter()
-            .any(|line| line.contains("原来保存或载入的 Key 仍在使用"))
-    );
-    assert!(!snapshot.iter().any(|line| line.contains("first-secret")));
+    let (_, text) = session.key_message().expect("a failed save needs words");
+    assert!(text.contains("没有存下来"), "{text}");
+    assert!(!snapshot_contains(&session, "first-secret"));
 }
 
 #[test]
@@ -5406,13 +5070,7 @@ fn synthetic_session_only_key_is_not_saved_and_asks_for_reentry() {
     assert!(
         snapshot
             .iter()
-            .any(|line| line.contains("重启后需要重新输入"))
-    );
-    assert!(snapshot.iter().any(|line| line.contains("输入草稿已清除")));
-    assert!(
-        snapshot
-            .iter()
-            .any(|line| line.contains("未写入任何持久存储"))
+            .any(|line| line == session.copy().key_storage_session())
     );
     assert!(
         !snapshot
@@ -5428,21 +5086,13 @@ fn denied_access_is_not_reported_as_a_fine_grained_cancel() {
     api.fail_next(CredentialError::AccessDenied);
     assert!(apply_load(&mut session, &api));
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Denied));
-    let snapshot = session.text_snapshot();
+    let (_, text) = session.key_message().expect("a refusal needs words");
+    assert!(text.contains("系统没有允许"), "{text}");
+    assert!(text.contains("重新粘贴"), "{text}");
+    assert!(!text.contains("取消"), "{text}");
     assert!(
-        snapshot
-            .iter()
-            .any(|line| line.contains("无法区分拒绝和取消"))
-    );
-    assert!(
-        snapshot
-            .iter()
-            .any(|line| line.contains("更新构建后可能需要重新授权"))
-    );
-    assert!(
-        !snapshot
-            .iter()
-            .any(|line| line.contains("已取消") || line.contains("cancelled"))
+        session.key_entry_can_load(),
+        "the saved key can be asked for again"
     );
 }
 
@@ -5457,13 +5107,12 @@ fn interaction_required_status_is_neutral_and_suggests_load_or_reentry() {
         Some(&KeyEntryStatus::InteractionRequired)
     );
 
-    let text = session.copy().key_entry_status_text(
-        &KeyEntryStatus::InteractionRequired,
-        false,
-        false,
-        CredentialAvailability::Persistent,
-    );
-    for next_step in ["载入已保存的 Key", "重新输入 Key"] {
+    let (_, text) = session.key_message().expect("the state needs words");
+    assert!(session.key_entry_can_load());
+    for next_step in [
+        ButtonLabel::LoadSavedKey.text(Language::Chinese),
+        "重新粘贴",
+    ] {
         assert!(
             text.contains(next_step),
             "the neutral status must offer {next_step}: {text}"
@@ -5482,30 +5131,19 @@ fn interaction_required_status_is_neutral_and_suggests_load_or_reentry() {
 }
 
 #[test]
-fn synthetic_session_only_test_failure_is_neutral_and_asks_for_reentry() {
+fn a_refused_key_says_what_to_do_and_blames_nothing_else() {
     for language in [Language::English, Language::Chinese] {
         let copy = Copy::new(language);
-        let error = copy.key_entry_test_failure(
-            &Issue::new(ErrorCode::InvalidKey),
-            CredentialAvailability::SessionOnly,
-        );
-        let lower = error.guidance.to_ascii_lowercase();
-        for forbidden in ["locked", "unlock", "authoriz", "continue", "system store"] {
-            assert!(
-                !lower.contains(forbidden),
-                "{language:?} guidance must not claim {forbidden}: {}",
-                error.guidance
-            );
+        let text = copy.key_problem(&Issue::new(ErrorCode::InvalidKey));
+        let lower = text.to_ascii_lowercase();
+        for forbidden in ["locked", "unlock", "authoriz", "keychain", "钥匙串", "invalid_key"] {
+            assert!(!lower.contains(forbidden), "{forbidden}: {text}");
         }
-        if language == Language::English {
-            assert!(error.guidance.contains("Re-enter the key"));
-            assert!(error.guidance.contains("Test key again"));
-            assert!(error.guidance.contains("nothing is persisted"));
-        } else {
-            assert!(error.guidance.contains("重新输入 Key"));
-            assert!(error.guidance.contains("测试 Key"));
-            assert!(error.guidance.contains("不会写入持久存储"));
-        }
+        let next_step = match language {
+            Language::English => "create a new one",
+            Language::Chinese => "新建一个",
+        };
+        assert!(text.contains(next_step), "{text}");
     }
 }
 
@@ -5609,12 +5247,11 @@ impl CoreApi for ActiveSetupCore {
 }
 
 #[test]
-fn ordinary_client_list_says_no_evidence_not_missing() {
+fn ordinary_client_list_says_nothing_was_found_not_that_it_is_missing() {
     let mut session =
         ui::ordinary::ordinary_session_with_detection(native_inventory(&[]), Language::Chinese);
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
-
     assert_eq!(
         session.state.status.install_detection,
         InstallDetection::Supported
@@ -5622,30 +5259,20 @@ fn ordinary_client_list_says_no_evidence_not_missing() {
     assert!(
         clients
             .iter()
-            .any(|line| line.contains("没有检测到安装证据")),
-        "the empty list must say there is no evidence: {clients:?}"
+            .any(|line| line == session.copy().clients_empty()),
+        "{clients:?}"
     );
     assert!(
-        !clients
+        clients.iter().any(|line| line.contains("没有检测到")),
+        "{clients:?}"
+    );
+    session.toggle_others();
+    assert!(
+        session
+            .text_snapshot()
             .iter()
-            .any(|line| line.contains("只在 Windows 卸载注册表")),
-        "detection is not registry-only any more: {clients:?}"
+            .all(|line| !line.contains("未安装"))
     );
-    assert!(
-        clients.iter().any(|line| line.contains("PATH")),
-        "the empty guidance names the detector sources: {clients:?}"
-    );
-    assert!(!clients.iter().any(|line| line == "未安装"));
-
-    session.toggle_uninstalled();
-    let expanded = session.text_snapshot();
-    assert!(expanded.iter().any(|line| line == "没有安装证据"));
-    assert!(
-        expanded
-            .iter()
-            .any(|line| line.contains("本机未检测到安装证据"))
-    );
-    assert!(expanded.iter().all(|line| !line.ends_with(" — 未安装")));
 }
 
 #[test]
@@ -5822,12 +5449,11 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_selection() {
 
     let snapshot = session.text_snapshot();
     for line in [
-        "Claude Code — 自动写入",
-        "WSL · Ubuntu-22.04 — 暂不支持",
-        "OpenCode — 暂不支持",
-        "Cursor — 照步骤",
-        "WSL · Debian — 照步骤",
-        "Cline — 照步骤",
+        "Claude Code — 未配置",
+        "Claude Code · WSL · Ubuntu-22.04 — 暂不支持",
+        "Cursor — 需要手动填写",
+        "Cline — 需要手动填写",
+        "另外 1 个暂不支持",
     ] {
         assert!(
             snapshot.iter().any(|value| value == line),
@@ -5912,23 +5538,15 @@ fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
     assert!(
         clients
             .iter()
-            .any(|line| line.contains("部分安装证据读取不到"))
+            .any(|line| line == session.copy().clients_partial()),
+        "{clients:?}"
     );
-    assert!(clients.iter().any(|line| line.contains("WSL2")));
-    assert!(
-        !clients
-            .iter()
-            .any(|line| line.contains("Windows 卸载注册表"))
-    );
-    assert!(!clients.iter().any(|line| line.starts_with("Cursor")));
-
-    session.toggle_uninstalled();
+    session.toggle_others();
     let expanded = session.text_snapshot();
     assert!(
         expanded.iter().all(|line| !line.starts_with("Cursor")),
-        "an undetermined client must not appear in the no-evidence list: {expanded:?}"
+        "an undetermined client is not claimed to be absent: {expanded:?}"
     );
-    assert!(expanded.iter().all(|line| !line.ends_with(" — 未安装")));
 }
 
 #[test]
@@ -6278,13 +5896,9 @@ fn ordinary_test_action_validates_private_unsaved_draft_without_store_or_key_cop
     );
 
     let snapshot = session.text_snapshot();
-    assert!(
-        snapshot
-            .iter()
-            .any(|line| line == "验证成功，返回 2 个模型。")
-    );
-    assert!(snapshot.iter().any(|line| line == "模型: alpha"));
-    assert!(snapshot.iter().any(|line| line == "模型: beta"));
+    for line in ["已连接 · 2 个模型", "alpha", "beta"] {
+        assert!(snapshot.iter().any(|text| text == line), "{snapshot:?}");
+    }
     assert_no_plaintext_key(&session);
 
     let config = session.manual_config().expect("same-request evidence");
@@ -6461,8 +6075,7 @@ fn ordinary_test_held_response_does_not_block_the_ui() {
     // The UI thread keeps answering while the response is held.
     assert_eq!(session.state.key_state, KeyState::Validating);
     assert!(session.key_entry_is_validating());
-    let snapshot = session.text_snapshot();
-    assert!(snapshot.iter().any(|line| line.contains("正在后台验证")));
+    assert!(session.connecting(), "the button says so while it waits");
     session.set_screen(Screen::Key);
     assert_eq!(session.state.screen, Screen::Key);
 
@@ -6566,13 +6179,13 @@ fn ordinary_test_failures_keep_no_model_address_or_copy_ability() {
         (
             LoopbackReply::Respond(response_bytes("401 Unauthorized", "")),
             ErrorCode::InvalidKey,
-            "API Key 无效",
+            "这个 Key 无效",
         ),
-        (LoopbackReply::Close, ErrorCode::Network, "网络不通"),
+        (LoopbackReply::Close, ErrorCode::Network, "连不上 Alloto"),
         (
             json_reply(r#"{"data":[]}"#),
             ErrorCode::NoModels,
-            "套餐里没有可用模型",
+            "没有可用的模型",
         ),
     ] {
         let (port, count, handle) =
@@ -6914,10 +6527,11 @@ fn stale_selection_fails_the_batch_without_routing_the_valid_subset() {
         ErrorCode::UnsupportedReplace
     );
     assert_eq!(
-        session.selected_targets(),
-        vec![claude.clone(), opencode.clone()],
-        "a rejected batch is not silently rewritten"
+        session.state.notice.as_deref(),
+        Some(session.copy().selection_changed_guidance()),
+        "a rejected batch says that nothing was written"
     );
+    assert_eq!(session.selected_targets(), vec![claude.clone()]);
 
     // Retry uses the same recheck and leaves the existing row in place.
     session.retry_target(opencode.clone());
@@ -7057,7 +6671,7 @@ fn ordinary_sync_uses_active_key_and_keeps_last_success_on_failure() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("同步失败"))
+            .is_some_and(|notice| notice.contains("没能刷新模型"))
     );
 
     assert_eq!(requests.len(), 2);
@@ -7159,7 +6773,6 @@ fn windows_startup_fails_closed_on_a_corrupt_preferences_record() {
         !session.remember_key_available(),
         "a corrupt record cannot provide the remember switch"
     );
-    assert!(session.native_windows_storage_note());
     assert!(
         session.begin_startup_key_load().is_none(),
         "a corrupt preference record cannot prove an opt-out is absent"
@@ -7167,17 +6780,13 @@ fn windows_startup_fails_closed_on_a_corrupt_preferences_record() {
     assert!(api.calls().is_empty(), "no credential read is attempted");
 
     let copy = session.copy();
-    let expected = copy.windows_key_storage_notice(false);
     let key_lines = session.text_snapshot();
-    assert!(key_lines.iter().any(|line| line == &expected));
     assert!(
-        !key_lines
+        key_lines
             .iter()
-            .any(|line| line == copy.windows_key_storage_note())
+            .any(|line| line == copy.key_storage_not_remembered())
     );
     session.set_screen(Screen::Settings);
-    let lines = session.text_snapshot();
-    assert!(lines.iter().any(|line| line == &expected));
     assert_eq!(api.calls(), Vec::<&str>::new());
 
     fs::remove_dir_all(&root).expect("clean temporary preferences tree");
@@ -7293,187 +6902,81 @@ fn compiled_copy_platform_matches_the_target() {
 }
 
 #[test]
-fn windows_persistent_key_copy_is_the_exact_approved_copy_on_key_and_settings() {
+fn windows_storage_copy_is_the_exact_approved_copy_where_a_key_is_in_use() {
     let english = "Your key is stored in Windows Credential Manager and loads automatically next time. Other programs running under this Windows account may be able to read it.";
     let chinese = "Key 存在 Windows 凭据管理器里，下次打开会自动载入。用这个 Windows 账户运行的其他程序也可能读到。";
-    let windows_english = Copy::for_platform(Language::English, CopyPlatform::Windows);
-    let windows_chinese = Copy::for_platform(Language::Chinese, CopyPlatform::Windows);
+    for (language, note) in [(Language::English, english), (Language::Chinese, chinese)] {
+        let copy = Copy::for_platform(language, CopyPlatform::Windows);
+        assert_eq!(copy.windows_key_storage_note(), note);
 
-    assert_eq!(
-        windows_english.key_entry_storage_note(CredentialAvailability::Persistent),
-        english
-    );
-    assert_eq!(
-        windows_chinese.key_entry_storage_note(CredentialAvailability::Persistent),
-        chinese
-    );
-    assert_eq!(windows_english.windows_key_storage_note(), english);
-    assert_eq!(windows_chinese.windows_key_storage_note(), chinese);
-    let unavailable_english = "Your key can be stored in Windows Credential Manager. Automatic loading is off or could not be confirmed; after restarting, choose Load saved key. Other programs running under this Windows account may be able to read it.";
-    let unavailable_chinese = "Key 可以存在 Windows 凭据管理器里。自动载入未开启或无法确认，重启后请点‘载入已保存的 Key’。用这个 Windows 账户运行的其他程序也可能读到。";
-    assert_eq!(
-        windows_english.windows_key_storage_unavailable_note(),
-        unavailable_english
-    );
-    assert_eq!(
-        windows_chinese.windows_key_storage_unavailable_note(),
-        unavailable_chinese
-    );
-    assert_eq!(windows_english.windows_key_storage_notice(true), english);
-    assert_eq!(windows_chinese.windows_key_storage_notice(true), chinese);
-    assert_eq!(
-        windows_english.windows_key_storage_notice(false),
-        unavailable_english,
-        "disabled or unknown automatic loading uses the exact approved help"
-    );
-    assert_eq!(
-        windows_chinese.windows_key_storage_notice(false),
-        unavailable_chinese,
-        "disabled or unknown automatic loading uses the exact approved help"
-    );
-    assert!(
-        !windows_english
-            .settings_native_windows_heading()
-            .contains("Saved key")
-    );
-    assert!(
-        !windows_chinese
-            .settings_native_windows_heading()
-            .contains("已保存")
-    );
-    for note in [english, chinese] {
-        assert!(!note.contains("Load saved key"));
-        assert!(!note.contains("载入已保存的 Key"));
-        assert!(
-            !note
-                .to_lowercase()
-                .contains("does not load it automatically")
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let mut session = connected_session(api.clone(), CopyPlatform::Windows, None);
+        session.set_language_setting(match language {
+            Language::English => LanguageSetting::English,
+            Language::Chinese => LanguageSetting::Chinese,
+        });
+        assert!(session.key_entry_has_active(), "Continue saved the key");
+        assert_eq!(session.connected_key_storage_line(), note);
+
+        // With remembering off, the saved copy is not read again by itself.
+        session.toggle_remember_key();
+        assert_eq!(
+            session.connected_key_storage_line(),
+            copy.key_storage_still_saved()
         );
-    }
-    for note in [unavailable_english, unavailable_chinese] {
-        assert!(
-            note.contains("Load saved key") || note.contains("载入已保存的 Key"),
-            "disabled/unknown help points to the explicit load action: {note}"
-        );
-        assert!(!note.contains("loads automatically next time"));
-        assert!(!note.contains("下次打开会自动载入"));
-        assert!(!note.contains("Windows Credential Manager and loads"));
-        assert!(!note.contains("凭据管理器里，下次打开会自动载入"));
     }
 }
 
 #[test]
 fn macos_persistent_key_copy_keeps_keychain_wording() {
-    let english = Copy::for_platform(Language::English, CopyPlatform::MacOs)
-        .key_entry_storage_note(CredentialAvailability::Persistent);
-    assert!(english.contains("system keychain"));
-    assert!(!english.contains("Windows Credential Manager"));
-
-    let chinese = Copy::for_platform(Language::Chinese, CopyPlatform::MacOs)
-        .key_entry_storage_note(CredentialAvailability::Persistent);
-    assert!(chinese.contains("系统钥匙串"));
-    assert!(!chinese.contains("Windows 凭据管理器"));
+    for (language, name) in [
+        (Language::English, "macOS Keychain"),
+        (Language::Chinese, "macOS 钥匙串"),
+    ] {
+        let copy = Copy::for_platform(language, CopyPlatform::MacOs);
+        for text in [copy.key_storage_system(), copy.key_storage_still_saved()] {
+            assert!(text.contains(name), "{text}");
+            assert!(!text.contains("Windows"), "{text}");
+        }
+        let windows = Copy::for_platform(language, CopyPlatform::Windows);
+        for text in [windows.key_storage_system(), windows.key_storage_still_saved()] {
+            assert!(!text.contains("Keychain") && !text.contains("钥匙串"), "{text}");
+        }
+    }
 }
 
 #[test]
-fn windows_settings_with_bound_preferences_uses_exact_storage_copy_and_remember_switch() {
-    for language in [Language::English, Language::Chinese] {
-        let credentials = Arc::new(SyntheticCredentials::persistent(None));
-        let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), language)
-            .with_platform(CopyPlatform::Windows)
-            .with_key_entry(credentials.clone())
+fn both_platforms_offer_the_same_remember_choice() {
+    for platform in [CopyPlatform::Windows, CopyPlatform::MacOs] {
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let session = key_entry_session(api.clone())
+            .with_platform(platform)
             .with_preferences(Arc::new(SyntheticPreferences::default()));
-        assert!(session.preferences_available());
-        assert!(!session.native_windows_storage_note());
-        assert!(
-            session.remember_key_available(),
-            "a bound Windows preference store offers the same remember choice as macOS"
-        );
+        assert!(session.remember_key_available());
         assert!(session.remember_key_on());
-        let copy = session.copy();
-        let key_lines = session.text_snapshot();
-        assert!(
-            key_lines
-                .iter()
-                .any(|line| line == copy.windows_key_storage_note()),
-            "bound Windows Key screen shows the exact approved storage copy"
+        assert_eq!(
+            session.key_storage_line(),
+            session.copy().key_storage_system()
         );
         assert!(
-            !key_lines
-                .iter()
-                .any(|line| line.as_str() == copy.windows_key_storage_notice(false)),
-            "bound Windows Key screen omits the exception while auto load is on"
-        );
-        session.set_screen(Screen::Settings);
-        let lines = session.text_snapshot();
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == copy.settings_remember_heading())
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == copy.windows_key_storage_note()),
-            "bound Windows Settings shows the exact approved storage copy"
-        );
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line.as_str() == copy.windows_key_storage_notice(false)),
-            "bound Windows Settings omits the exception while auto load is on"
-        );
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line == copy.settings_remember_note())
-        );
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line == copy.settings_native_windows_heading())
-        );
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key")),
-            "the stale manual-load instruction must not appear on Settings"
-        );
-        assert!(
-            credentials.calls().is_empty(),
-            "Settings must not read the credential store"
+            api.calls().is_empty(),
+            "showing the choice must not read the credential store"
         );
     }
 }
 
 #[test]
-fn macos_settings_keeps_the_remember_row_without_a_preference_store() {
-    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::English)
-        .with_platform(CopyPlatform::MacOs)
-        .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)));
-    assert!(!session.native_windows_storage_note());
-    assert!(!session.remember_key_available());
-    session.set_screen(Screen::Settings);
-    let copy = session.copy();
-    let lines = session.text_snapshot();
-    assert!(
-        lines
-            .iter()
-            .any(|line| line == copy.settings_remember_heading())
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line == copy.settings_remember_unavailable())
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line == copy.windows_key_storage_note()
-                || line.as_str() == copy.windows_key_storage_notice(false)
-                || line == copy.settings_native_windows_heading()
-                || line.contains(copy.windows_key_storage_unavailable_note()))
-    );
+fn without_a_preference_store_the_remember_choice_is_not_offered() {
+    for platform in [CopyPlatform::Windows, CopyPlatform::MacOs] {
+        let session = key_entry_session(Arc::new(SyntheticCredentials::persistent(None)))
+            .with_platform(platform);
+        assert!(!session.remember_key_available());
+        assert_eq!(
+            session.key_storage_line(),
+            session.copy().key_storage_not_remembered(),
+            "a choice that cannot be read back is never assumed to be on"
+        );
+    }
 }
 
 #[test]

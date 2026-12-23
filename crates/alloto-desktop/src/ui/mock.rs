@@ -252,6 +252,10 @@ impl CoreApi for FakeCore {
         self.stats.borrow_mut().status_calls += 1;
         let mut status = self.status.clone();
         status.issue = self.status_issue.clone();
+        let written = &self.stats.borrow().recorded_targets;
+        for client in &mut status.clients {
+            client.configured |= written.contains(&Target::native(client.client));
+        }
         status
     }
 
