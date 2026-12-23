@@ -22,6 +22,16 @@ profile when imported. It provides the testable pieces the future
 * bounded, redacted failure diagnostics that neutralize both GitHub workflow
   command syntaxes.
 
+The temporary ``window-trial`` mode in this module is the inert orchestrator
+for the manual ``desktop-probe`` Windows ordinary-window trial. It reuses the
+same synthetic hosted root, ACLs, allowlisted child environment, fixtures and
+loopback fixture, plus a gated inert ``PATH`` discovery directory that is
+never executed. All screen capture, stock WinRT OCR, stock clipboard and stock
+mouse input run inline in the existing workflow driver; this module validates
+the exact unique OCR target, the PID/HWND/window proofs and the byte-exact
+restore. It never calls the product CLI, simulates a model POST, uses a
+headless harness, or reads a real credential or profile.
+
 The Windows setup executor and the Windows hosted-root guard are not part of
 this module. The manual `desktop-official-windows-client-acceptance` workflow
 fails closed until the sibling storage/executor lands; it claims no acceptance
@@ -31,8 +41,10 @@ when the CLI's Windows route is unavailable.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -40,10 +52,11 @@ import shutil
 import string
 import subprocess
 import sys
+import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import loopback_server as loopback
 
@@ -57,6 +70,48 @@ DIAGNOSTIC_LIMIT = 4096
 ACL_DIAGNOSTIC_VALUE_LIMIT = 512
 ACL_DIAGNOSTIC_ENTRY_LIMIT = 16
 CLIENT_TIMEOUT_SECONDS = 180
+
+# The temporary manual desktop-probe Windows ordinary-window trial. Every
+# value is exact: the trial branch/ref, the window title, the rendered control
+# labels it must observe uniquely, and the only PNG names it may persist.
+TRIAL_BRANCH_REF = "refs/heads/desktop-round6/windows-ui-trial"
+TRIAL_WORKFLOW = "desktop-probe"
+TRIAL_WORKFLOW_REF = (
+    "alloto-ai/alloto-desktop/.github/workflows/desktop-probe.yml"
+    "@refs/heads/desktop-round6/windows-ui-trial"
+)
+TRIAL_REPOSITORY = "alloto-ai/alloto-desktop"
+TRIAL_REVIEW_DIR = "alloto-windows-ui-trial-png"
+TRIAL_WINDOW_TITLE = "Alloto Desktop"
+TRIAL_PNG_ALLOWLIST = (
+    "01-start.png",
+    "02-after-paste.png",
+    "03-after-continue.png",
+    "04-after-clear.png",
+    "05-after-select-claude-code.png",
+    "06-after-select-codex.png",
+    "07-after-configure-selected.png",
+    "08-after-undo.png",
+)
+TRIAL_CONTROL_PASTE = "Paste"
+TRIAL_CONTROL_CONTINUE = "Continue"
+TRIAL_CONTROL_SELECT_ALL = "Select all"
+TRIAL_CONTROL_CLEAR = "Clear"
+TRIAL_CONTROL_CLAUDE_CODE = "Claude Code"
+TRIAL_CONTROL_CODEX = "Codex"
+TRIAL_CONTROL_CONFIGURE = "Configure selected"
+TRIAL_CONTROL_UNDO_ALL = "Undo all"
+TRIAL_OCR_SCALE = 2
+TRIAL_TARGET_TOLERANCE_PX = 3.0
+TRIAL_SETTLE_SECONDS = 0.6
+TRIAL_WAIT_SECONDS = 60.0
+TRIAL_POLL_SECONDS = 0.25
+TRIAL_DRIVER_SCRIPT_LIMIT = 200_000
+INERT_DISCOVERY_NAMES = ("claude.exe", "codex.exe")
+INERT_DISCOVERY_BYTES = b"Alloto inert discovery fixture; never executed.\n"
+_DRIVER_RESULT_PREFIX = "ALLOTO_UI_RESULT="
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_DOWNLOADABLE_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 # Only names a native Windows client or the test build needs. No ambient
 # credential, proxy, or cloud/SDK variable is copied.
@@ -1344,6 +1399,959 @@ def accept(
     }
 
 
+# ---------------------------------------------------------------------------
+# Temporary manual desktop-probe Windows ordinary-window trial
+# ---------------------------------------------------------------------------
+
+
+def require_trial_launch(source: Mapping[str, str] | None = None) -> str:
+    """Require the exact hosted Windows x64 manual trial branch and SHA."""
+
+    env = os.environ if source is None else source
+    arch = require_hosted_windows(env)
+    _require(arch == "x64", "trial_arch_invalid")
+    _require(_env_lookup(env, "GITHUB_WORKFLOW") == TRIAL_WORKFLOW, "trial_workflow")
+    _require(
+        _env_lookup(env, "GITHUB_WORKFLOW_REF") == TRIAL_WORKFLOW_REF,
+        "trial_workflow_ref",
+    )
+    _require(
+        _env_lookup(env, "GITHUB_REPOSITORY") == TRIAL_REPOSITORY,
+        "trial_repository",
+    )
+    _require(
+        _env_lookup(env, "GITHUB_EVENT_NAME") == "workflow_dispatch",
+        "trial_event",
+    )
+    _require(_env_lookup(env, "GITHUB_REF") == TRIAL_BRANCH_REF, "trial_branch")
+    reviewed = _env_lookup(env, "REVIEWED_SHA") or ""
+    _require(_DOWNLOADABLE_SHA.fullmatch(reviewed) is not None, "trial_reviewed_sha_invalid")
+    _require(_env_lookup(env, "GITHUB_SHA") == reviewed, "trial_reviewed_sha_mismatch")
+    return arch
+
+
+def prepare_trial_review_dir(runner_temp: str | os.PathLike[str]) -> Path:
+    """Create the one clean exact directory that holds only trial PNGs."""
+
+    base = _absolute_path(runner_temp, "runner_temp").resolve(strict=True)
+    _require(base.is_dir(), "runner_temp_not_directory")
+    review = base / TRIAL_REVIEW_DIR
+    if os.path.lexists(review):
+        _require(review.is_dir() and not _is_reparse(review), "trial_review_dir_unsafe")
+        shutil.rmtree(review)
+    os.mkdir(review)
+    _private_windows_directory(review)
+    if os.name != "nt":
+        os.chmod(review, 0o700)
+    resolved = review.resolve(strict=True)
+    _require(resolved == review and resolved.parent == base, "trial_review_dir_unsafe")
+    return resolved
+
+
+def _png_header_ok(path: Path) -> bool:
+    try:
+        with open(path, "rb") as source:
+            header = source.read(24)
+    except OSError:
+        return False
+    if len(header) != 24 or header[:8] != _PNG_SIGNATURE or header[12:16] != b"IHDR":
+        return False
+    width = int.from_bytes(header[16:20], "big")
+    height = int.from_bytes(header[20:24], "big")
+    return 0 < width <= 65535 and 0 < height <= 65535
+
+
+def validate_trial_pngs(review_dir: str | os.PathLike[str], *, require_all: bool) -> list[str]:
+    """Prove the exact review directory holds only complete allowlisted PNGs."""
+
+    review = Path(review_dir)
+    _require(review.is_dir() and not _is_reparse(review), "trial_review_dir_invalid")
+    names: list[str] = []
+    for entry in sorted(review.iterdir(), key=lambda item: item.name):
+        _require(entry.name in TRIAL_PNG_ALLOWLIST, "trial_png_unexpected")
+        _require(not _is_reparse(entry) and entry.is_file(), "trial_png_invalid")
+        _require(_png_header_ok(entry), "trial_png_invalid")
+        names.append(entry.name)
+    if require_all:
+        _require(set(names) == set(TRIAL_PNG_ALLOWLIST), "trial_png_missing")
+    return names
+
+
+def write_inert_discovery(proof: Path) -> tuple[Path, dict[Path, bytes]]:
+    """Create inert claude.exe/codex.exe discovery files; never execute them."""
+
+    _require(proof.is_dir() and not _is_reparse(proof), "proof_not_directory")
+    bin_dir = proof / "discovery-bin"
+    _require(not os.path.lexists(bin_dir), "inert_discovery_exists")
+    _make_private_dir(bin_dir)
+    _require(bin_dir.is_dir() and not _is_reparse(bin_dir), "inert_discovery_invalid")
+    written: dict[Path, bytes] = {}
+    for name in INERT_DISCOVERY_NAMES:
+        path = bin_dir / name
+        _write_private(path, INERT_DISCOVERY_BYTES)
+        _require(
+            path.is_file() and not _is_reparse(path),
+            "inert_discovery_invalid",
+        )
+        _require(path.read_bytes() == INERT_DISCOVERY_BYTES, "inert_discovery_invalid")
+        written[path] = INERT_DISCOVERY_BYTES
+    return bin_dir, written
+
+
+def trial_child_environment(
+    root: HostedRoot,
+    *,
+    arch: str,
+    endpoint_port: int,
+    inert_bin: str | os.PathLike[str],
+    source: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return the allowlisted child env with only the gated inert PATH added."""
+
+    resolved = Path(_absolute_path(inert_bin, "inert_bin").resolve(strict=True))
+    proof = (root.root / "proof").resolve(strict=True)
+    _require(
+        resolved.parent == proof and resolved.name == "discovery-bin",
+        "inert_discovery_outside_proof",
+    )
+    _require(resolved.is_dir() and not _is_reparse(resolved), "inert_discovery_invalid")
+    for name in INERT_DISCOVERY_NAMES:
+        path = resolved / name
+        _require(path.is_file() and not _is_reparse(path), "inert_discovery_invalid")
+    env = root.client_environment(
+        arch=arch,
+        endpoint_port=endpoint_port,
+        source=source,
+    )
+    ambient = env.get("PATH", "")
+    entries = [entry for entry in ambient.split(os.pathsep) if entry]
+    folded = os.path.normcase(os.path.normpath(str(resolved)))
+    _require(
+        all(os.path.normcase(os.path.normpath(entry)) != folded for entry in entries),
+        "inert_discovery_ambient",
+    )
+    env["PATH"] = str(resolved) + os.pathsep + ambient
+    return env
+
+
+def _finite_number(value: Any, code: str) -> float:
+    _require(
+        isinstance(value, (int, float)) and not isinstance(value, bool),
+        code,
+    )
+    number = float(value)
+    _require(math.isfinite(number), code)
+    return number
+
+
+def parse_ocr_tokens(payload: Mapping[str, Any]) -> list[list[dict[str, Any]]]:
+    """Group the driver's flat OCR tokens into ordered lines."""
+
+    raw = payload.get("tokens")
+    if raw is None:
+        raw = []
+    if isinstance(raw, Mapping):
+        raw = [raw]
+    _require(isinstance(raw, list), "ocr_tokens_invalid")
+    lines: dict[int, list[dict[str, Any]]] = {}
+    for token in raw:
+        _require(isinstance(token, Mapping), "ocr_tokens_invalid")
+        line = token.get("line")
+        _require(
+            isinstance(line, int) and not isinstance(line, bool) and 0 <= line <= 10000,
+            "ocr_tokens_invalid",
+        )
+        text = token.get("text")
+        _require(isinstance(text, str), "ocr_tokens_invalid")
+        x = _finite_number(token.get("x"), "ocr_tokens_invalid")
+        y = _finite_number(token.get("y"), "ocr_tokens_invalid")
+        width = _finite_number(token.get("width"), "ocr_tokens_invalid")
+        height = _finite_number(token.get("height"), "ocr_tokens_invalid")
+        _require(width >= 0 and height >= 0, "ocr_tokens_invalid")
+        lines.setdefault(line, []).append(
+            {"text": text, "x": x, "y": y, "width": width, "height": height}
+        )
+    return [lines[index] for index in sorted(lines)]
+
+
+def match_control(
+    lines: Sequence[Sequence[Mapping[str, Any]]],
+    label: str,
+) -> list[dict[str, float]]:
+    """Find every contiguous exact word-sequence match for one label."""
+
+    _require(isinstance(label, str), "control_label_invalid")
+    wanted = [part.casefold() for part in label.split()]
+    _require(bool(wanted), "control_label_invalid")
+    found: list[dict[str, float]] = []
+    for line in lines:
+        words: list[tuple[str, Mapping[str, Any]]] = []
+        for token in line:
+            folded = " ".join(str(token["text"]).split()).casefold()
+            if not folded:
+                continue
+            for piece in folded.split(" "):
+                if piece:
+                    words.append((piece, token))
+        for start in range(0, len(words) - len(wanted) + 1):
+            if [word for word, _ in words[start : start + len(wanted)]] != wanted:
+                continue
+            group = [token for _, token in words[start : start + len(wanted)]]
+            left = min(float(token["x"]) for token in group)
+            top = min(float(token["y"]) for token in group)
+            right = max(float(token["x"]) + float(token["width"]) for token in group)
+            bottom = max(float(token["y"]) + float(token["height"]) for token in group)
+            found.append(
+                {
+                    "left": left,
+                    "top": top,
+                    "right": right,
+                    "bottom": bottom,
+                    "width": right - left,
+                    "height": bottom - top,
+                    "center_x": (left + right) / 2.0,
+                    "center_y": (top + bottom) / 2.0,
+                }
+            )
+    return found
+
+
+def locate_unique_control(
+    lines: Sequence[Sequence[Mapping[str, Any]]],
+    label: str,
+) -> dict[str, float]:
+    """Require exactly one exact rendered text control on the observed image."""
+
+    found = match_control(lines, label)
+    _require(len(found) == 1, "control_not_unique" if found else "control_not_visible")
+    return found[0]
+
+
+def _is_models_request(row: Any) -> bool:
+    return (
+        isinstance(row, Mapping)
+        and row.get("method") == "GET"
+        and row.get("path") == loopback.MODELS_PATH
+        and row.get("authenticated") is True
+        and row.get("model") == EXPECTED_MODEL
+        and row.get("status") == 200
+        and row.get("rejected") is None
+    )
+
+
+def assert_models_only_ledger(rows: Any) -> int:
+    """Require at least one authenticated GET /v1/models and nothing else."""
+
+    _require(isinstance(rows, list) and bool(rows), "ledger_models_missing")
+    for row in rows:
+        _require(_is_models_request(row), "ledger_unexpected_request")
+    return len(rows)
+
+
+def parse_driver_result(stdout: bytes | None) -> dict[str, Any] | None:
+    """Decode the single base64 JSON result line printed by the inline driver."""
+
+    if not stdout:
+        return None
+    lines = [
+        line
+        for line in stdout.decode("utf-8", "replace").splitlines()
+        if line.startswith(_DRIVER_RESULT_PREFIX)
+    ]
+    if len(lines) != 1:
+        return None
+    try:
+        payload = base64.b64decode(lines[0][len(_DRIVER_RESULT_PREFIX) :], validate=True)
+        result = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
+        return None
+    if result["ok"]:
+        return result
+    error = result.get("error")
+    if not isinstance(error, str) or re.fullmatch(r"[a-z0-9_]{1,80}", error) is None:
+        return None
+    return result
+
+
+def _windows_driver_environment(fields: Mapping[str, str]) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for name in (
+        *SYSTEM_ENV,
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ):
+        value = _env_lookup(os.environ, name)
+        if value is not None:
+            env[name] = value
+    system_root = _env_lookup(os.environ, "SystemRoot") or r"C:\Windows"
+    env["PSModulePath"] = os.path.join(
+        system_root,
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "Modules",
+    )
+    for name, value in fields.items():
+        env["ALLOTO_UI_" + name] = value
+    return env
+
+
+def _run_ui_driver(
+    driver_script: str,
+    command: str,
+    fields: Mapping[str, str],
+    *,
+    timeout: int = 90,
+) -> dict[str, Any]:
+    """Run one stock PowerShell OCR/clipboard/input driver command inline."""
+
+    _require(
+        isinstance(driver_script, str)
+        and bool(driver_script.strip())
+        and driver_script.isascii(),
+        "driver_script_invalid",
+    )
+    _require(
+        isinstance(command, str) and re.fullmatch(r"[a-z0-9-]{1,40}", command) is not None,
+        "driver_command_invalid",
+    )
+    clean: dict[str, str] = {}
+    for name, value in fields.items():
+        _require(
+            isinstance(name, str) and re.fullmatch(r"[A-Z0-9_]{1,40}", name) is not None,
+            "driver_field_invalid",
+        )
+        text = str(value)
+        _require("\x00" not in text, "driver_field_invalid")
+        clean[name] = text
+    env = _windows_driver_environment(clean)
+    env["ALLOTO_UI_COMMAND"] = command
+    key_bytes = clean.get("CLIPBOARD_TEXT")
+    redaction = key_bytes.encode("utf-8") if key_bytes else None
+    try:
+        completed = subprocess.run(
+            [
+                _windows_powershell(),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Sta",
+                "-Command",
+                "-",
+            ],
+            input=driver_script.encode("ascii"),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise AcceptanceError("ui_driver_timeout") from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise AcceptanceError("ui_driver_launch_failed") from error
+    result = parse_driver_result(completed.stdout)
+    if result is None:
+        print(safe_output_lines(completed.stderr, redaction), flush=True)
+        raise AcceptanceError("ui_driver_output_invalid")
+    if completed.returncode != 0 or result.get("ok") is not True:
+        error = str(result.get("error", "failed"))
+        if error == "driver_failure":
+            print(safe_output_lines(completed.stderr, redaction), flush=True)
+        raise AcceptanceError(f"ui_driver_{error}")
+    return result
+
+
+def _driver_int(result: Mapping[str, Any], name: str, *, minimum: int | None = None) -> int:
+    value = result.get(name)
+    _require(
+        isinstance(value, int) and not isinstance(value, bool),
+        "ui_driver_output_invalid",
+    )
+    if minimum is not None:
+        _require(value >= minimum, "ui_driver_output_invalid")
+    return int(value)
+
+
+def _capture_trial_png(
+    call: Callable[[str, Mapping[str, str]], dict[str, Any]],
+    target: Mapping[str, Any],
+    review_dir: Path,
+    name: str,
+) -> None:
+    _require(name in TRIAL_PNG_ALLOWLIST, "trial_png_not_allowlisted")
+    path = review_dir / name
+    _require(path.parent == review_dir, "trial_png_not_allowlisted")
+    _require(not os.path.lexists(path), "trial_png_exists")
+    result = call(
+        "capture",
+        {
+            **{key: str(value) for key, value in target.items()},
+            "PNG": str(path),
+            "OVERWRITE": "0",
+        },
+    )
+    _require(isinstance(result, Mapping), "ui_driver_output_invalid")
+    _require(result.get("ok") is True, "ui_driver_output_invalid")
+    _require(path.is_file() and not _is_reparse(path), "trial_png_missing")
+    validate_trial_pngs(review_dir, require_all=False)
+
+
+def _observe_trial_tokens(
+    call: Callable[[str, Mapping[str, str]], dict[str, Any]],
+    target: Mapping[str, Any],
+    scratch: Path,
+    scratch_ocr: Path,
+    scale: int,
+) -> list[list[dict[str, Any]]]:
+    result = call(
+        "observe",
+        {
+            **{key: str(value) for key, value in target.items()},
+            "SCRATCH": str(scratch),
+            "SCRATCH_OCR": str(scratch_ocr),
+            "SCALE": str(scale),
+        },
+    )
+    _require(isinstance(result, Mapping), "ui_driver_output_invalid")
+    _require(result.get("ok") is True, "ui_driver_output_invalid")
+    for name, expected in (
+        ("left", target["LEFT"]),
+        ("top", target["TOP"]),
+        ("width", target["WIDTH"]),
+        ("height", target["HEIGHT"]),
+    ):
+        _require(
+            _driver_int(result, name) == int(expected),
+            "ui_window_geometry_changed",
+        )
+    return parse_ocr_tokens(result)
+
+
+def _click_trial_control(
+    call: Callable[[str, Mapping[str, str]], dict[str, Any]],
+    target: Mapping[str, Any],
+    label: str,
+    *,
+    scratch: Path,
+    scratch_ocr: Path,
+    scale: int,
+    tolerance: float,
+) -> dict[str, Any]:
+    """Observe, re-observe the exact unique control, then click its centre."""
+
+    first_lines = _observe_trial_tokens(call, target, scratch, scratch_ocr, scale)
+    first = locate_unique_control(first_lines, label)
+    second_lines = _observe_trial_tokens(call, target, scratch, scratch_ocr, scale)
+    second = locate_unique_control(second_lines, label)
+    for field in ("center_x", "center_y", "width", "height"):
+        _require(
+            abs(float(first[field]) - float(second[field])) <= tolerance,
+            "ui_target_moved",
+        )
+    x = int(round(float(second["center_x"])))
+    y = int(round(float(second["center_y"])))
+    _require(
+        0 <= x < int(target["WIDTH"]) and 0 <= y < int(target["HEIGHT"]),
+        "ui_target_outside_client",
+    )
+    result = call(
+        "click",
+        {
+            **{key: str(value) for key, value in target.items()},
+            "X": str(x),
+            "Y": str(y),
+        },
+    )
+    _require(isinstance(result, Mapping), "ui_driver_output_invalid")
+    _require(result.get("ok") is True, "ui_driver_output_invalid")
+    return {"label": label, "x": x, "y": y}
+
+
+def _wait_for_label(
+    call: Callable[[str, Mapping[str, str]], dict[str, Any]],
+    target: Mapping[str, Any],
+    label: str,
+    *,
+    process: subprocess.Popen[Any],
+    scratch: Path,
+    scratch_ocr: Path,
+    scale: int,
+    timeout: float,
+    poll: float,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AcceptanceError("window_process_exited")
+        lines = _observe_trial_tokens(call, target, scratch, scratch_ocr, scale)
+        found = match_control(lines, label)
+        if len(found) == 1:
+            return
+        if len(found) > 1:
+            raise AcceptanceError("control_not_unique")
+        time.sleep(poll)
+    raise AcceptanceError("control_not_visible")
+
+
+def _wait_for_models_request(
+    server: loopback.LoopbackServer,
+    *,
+    process: subprocess.Popen[Any],
+    timeout: float,
+    poll: float,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AcceptanceError("window_process_exited")
+        if any(_is_models_request(row) for row in server.evidence):
+            return
+        time.sleep(poll)
+    raise AcceptanceError("models_request_missing")
+
+
+def _wait_until(
+    predicate: Callable[[], bool],
+    *,
+    process: subprocess.Popen[Any],
+    timeout: float,
+    poll: float,
+    code: str,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AcceptanceError("window_process_exited")
+        if predicate():
+            return
+        time.sleep(poll)
+    raise AcceptanceError(code)
+
+
+def _both_configured(root: HostedRoot, key: str, port: int) -> bool:
+    try:
+        verify_configured(root, "claude-code", key, port)
+        verify_configured(root, "codex", key, port)
+    except (AcceptanceError, ValueError, OSError):
+        return False
+    return True
+
+
+def _both_restored(originals: Mapping[Path, bytes], key: str) -> bool:
+    try:
+        verify_restored(originals, key=key)
+    except (AcceptanceError, ValueError, OSError):
+        return False
+    return True
+
+
+def _stop_trial_process(process: subprocess.Popen[Any]) -> None:
+    if process.poll() is None:
+        _terminate_tree(process)
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired as error:
+                raise AcceptanceError("trial_cleanup_process_failed") from error
+    _require(process.poll() is not None, "trial_cleanup_process_failed")
+
+
+def _remove_private_tree(path: Path) -> None:
+    if not os.path.lexists(path):
+        return
+    _require(path.is_dir() and not _is_reparse(path), "trial_cleanup_root_unsafe")
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        for base, directories, files in os.walk(path, topdown=False):
+            for name in files:
+                try:
+                    os.chmod(os.path.join(base, name), 0o600)
+                except OSError:
+                    pass
+            for name in directories:
+                try:
+                    os.chmod(os.path.join(base, name), 0o700)
+                except OSError:
+                    pass
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+        shutil.rmtree(path)
+    _require(not os.path.lexists(path), "trial_cleanup_root_failed")
+
+
+def _launch_trial_gui(
+    binary: Path,
+    env: Mapping[str, str],
+    cwd: Path,
+    proof: Path,
+) -> subprocess.Popen[Any]:
+    out_path = proof / "app.out"
+    err_path = proof / "app.err"
+    _write_private(out_path, b"")
+    _write_private(err_path, b"")
+    window = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+    try:
+        with open(out_path, "wb") as out, open(err_path, "wb") as err:
+            return subprocess.Popen(
+                [str(binary)],
+                cwd=str(cwd),
+                env=dict(env),
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+                creationflags=window,
+            )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise AcceptanceError("window_launch_failed") from error
+
+
+def _emit_trial_app_diagnostics(proof: Path, key: str | None) -> None:
+    key_bytes = key.encode("utf-8") if key else None
+    for stream in ("app.out", "app.err"):
+        path = proof / stream
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if not data:
+            continue
+        print(f"[windows-ui-trial] {stream}:", flush=True)
+        print(safe_output_lines(data, key_bytes), flush=True)
+
+
+def window_trial(
+    *,
+    runner_temp: str | os.PathLike[str],
+    alloto_binary: str | os.PathLike[str],
+    driver_script: str | None,
+    runner_env: Mapping[str, str],
+    driver: Callable[[str, Mapping[str, str]], dict[str, Any]] | None = None,
+    ocr_scale: int = TRIAL_OCR_SCALE,
+    target_tolerance: float = TRIAL_TARGET_TOLERANCE_PX,
+    settle_seconds: float = TRIAL_SETTLE_SECONDS,
+    wait_seconds: float = TRIAL_WAIT_SECONDS,
+    poll_seconds: float = TRIAL_POLL_SECONDS,
+) -> dict[str, Any]:
+    """Drive the real ordinary window through Paste, Continue, Configure and Undo.
+
+    The compiled test-endpoint GUI is launched zero-argument with the exact
+    hosted Windows markers and the shared synthetic home. The inline driver
+    proves the exact PID/HWND/window before every observation, input and crop;
+    this controller requires a unique exact OCR word match for every control.
+    The loopback fixture may record only authenticated ``GET /v1/models``.
+    """
+
+    arch = require_trial_launch(runner_env)
+    alloto_path = Path(alloto_binary)
+    _require(alloto_path.is_absolute(), "alloto_binary_not_absolute")
+    _require(alloto_path.is_file(), "alloto_binary_missing")
+    _require(not _is_reparse(alloto_path), "alloto_binary_reparse")
+    _require(alloto_path.suffix.lower() == ".exe", "alloto_binary_not_native_exe")
+    _require(
+        isinstance(ocr_scale, int) and not isinstance(ocr_scale, bool) and 1 <= ocr_scale <= 2,
+        "ocr_scale_invalid",
+    )
+    _require(
+        isinstance(target_tolerance, (int, float))
+        and not isinstance(target_tolerance, bool)
+        and math.isfinite(float(target_tolerance))
+        and 0.0 <= float(target_tolerance) <= 16.0,
+        "target_tolerance_invalid",
+    )
+    _require(
+        isinstance(settle_seconds, (int, float)) and float(settle_seconds) >= 0.0,
+        "settle_invalid",
+    )
+    _require(
+        isinstance(wait_seconds, (int, float)) and 0.0 < float(wait_seconds) <= 300.0,
+        "wait_invalid",
+    )
+    _require(
+        isinstance(poll_seconds, (int, float)) and 0.0 < float(poll_seconds) <= 10.0,
+        "poll_invalid",
+    )
+    if driver is None:
+        _require(
+            isinstance(driver_script, str)
+            and 0 < len(driver_script) <= TRIAL_DRIVER_SCRIPT_LIMIT
+            and driver_script.isascii(),
+            "driver_script_invalid",
+        )
+
+        def call(
+            command: str, fields: Mapping[str, str], timeout: int = 90
+        ) -> dict[str, Any]:
+            assert driver_script is not None
+            return _run_ui_driver(driver_script, command, fields, timeout=timeout)
+    else:
+        _require(callable(driver), "driver_invalid")
+
+        def call(
+            command: str, fields: Mapping[str, str], timeout: int = 90
+        ) -> dict[str, Any]:
+            result = driver(command, fields)
+            _require(isinstance(result, Mapping), "ui_driver_output_invalid")
+            _require(result.get("ok") is True, "ui_driver_output_invalid")
+            return dict(result)
+    real_profile = _env_lookup(runner_env, "USERPROFILE")
+    _require(bool(real_profile), "profile_missing")
+    profile_before = profile_snapshot(real_profile)
+    review_dir: Path | None = None
+    root: HostedRoot | None = None
+    server: loopback.LoopbackServer | None = None
+    process: subprocess.Popen[Any] | None = None
+    server_stopped = False
+    clipboard_touched = False
+    key: str | None = None
+    failure: BaseException | None = None
+    cleanup_errors: list[BaseException] = []
+    result: dict[str, Any] = {}
+    proof: Path | None = None
+    try:
+        # Explicit stock OCR preflight before creating a root or launching.
+        call("preflight-ocr", {}, timeout=45)
+        review_dir = prepare_trial_review_dir(runner_temp)
+        root = HostedRoot.create(runner_temp)
+        proof = root.root / "proof"
+        _make_private_dir(proof)
+        work = proof / "work"
+        _make_private_dir(work)
+        inert_bin, _ = write_inert_discovery(proof)
+        scratch = proof / "observe.png"
+        scratch_ocr = proof / "observe-ocr.png"
+        originals: dict[Path, bytes] = {}
+        for client_id in ("claude-code", "codex"):
+            originals.update(write_fixtures(root, client_id))
+        server = loopback.LoopbackServer()
+        server.publish_evidence_to(proof / "evidence.json")
+        server.start()
+        config = server.fixture_config()
+        key = str(config["api_key"])
+        port = int(server.port)
+        _require(bool(key), "synthetic_key_missing")
+        _require(0 < port <= 65535, "endpoint_port_invalid")
+        _require(config.get("model") == EXPECTED_MODEL, "fixture_model_mismatch")
+        _write_private(
+            proof / "loopback.json",
+            json.dumps(config, sort_keys=True).encode("utf-8"),
+        )
+        env = trial_child_environment(
+            root,
+            arch=arch,
+            endpoint_port=port,
+            inert_bin=inert_bin,
+            source=runner_env,
+        )
+        process = _launch_trial_gui(alloto_path, env, root.root, proof)
+        pid = process.pid
+        window = call(
+            "wait-window",
+            {
+                "PID": str(pid),
+                "TITLE": TRIAL_WINDOW_TITLE,
+                "TIMEOUT": str(max(1, int(round(float(wait_seconds))))),
+            },
+            timeout=max(60, int(float(wait_seconds)) + 30),
+        )
+        hwnd_text = window.get("hwnd")
+        _require(
+            isinstance(hwnd_text, str)
+            and hwnd_text.isascii()
+            and hwnd_text.isdigit()
+            and 0 < int(hwnd_text) < 1 << 63,
+            "ui_driver_output_invalid",
+        )
+        target = {
+            "PID": pid,
+            "HWND": int(hwnd_text),
+            "TITLE": TRIAL_WINDOW_TITLE,
+            "LEFT": _driver_int(window, "left"),
+            "TOP": _driver_int(window, "top"),
+            "WIDTH": _driver_int(window, "width", minimum=1),
+            "HEIGHT": _driver_int(window, "height", minimum=1),
+        }
+        _require(process.poll() is None, "window_process_exited")
+        call("clipboard-set", {"CLIPBOARD_TEXT": key}, timeout=45)
+        clipboard_touched = True
+
+        def capture(name: str) -> None:
+            assert review_dir is not None
+            _capture_trial_png(call, target, review_dir, name)
+
+        def click(label: str) -> None:
+            _click_trial_control(
+                call,
+                target,
+                label,
+                scratch=scratch,
+                scratch_ocr=scratch_ocr,
+                scale=ocr_scale,
+                tolerance=float(target_tolerance),
+            )
+
+        def wait_label(label: str) -> None:
+            _wait_for_label(
+                call,
+                target,
+                label,
+                process=process,
+                scratch=scratch,
+                scratch_ocr=scratch_ocr,
+                scale=ocr_scale,
+                timeout=float(wait_seconds),
+                poll=float(poll_seconds),
+            )
+
+        capture("01-start.png")
+        click(TRIAL_CONTROL_PASTE)
+        time.sleep(float(settle_seconds))
+        capture("02-after-paste.png")
+        click(TRIAL_CONTROL_CONTINUE)
+        _wait_for_models_request(
+            server,
+            process=process,
+            timeout=float(wait_seconds),
+            poll=float(poll_seconds),
+        )
+        wait_label(TRIAL_CONTROL_SELECT_ALL)
+        capture("03-after-continue.png")
+        click(TRIAL_CONTROL_CLEAR)
+        time.sleep(float(settle_seconds))
+        capture("04-after-clear.png")
+        click(TRIAL_CONTROL_CLAUDE_CODE)
+        time.sleep(float(settle_seconds))
+        capture("05-after-select-claude-code.png")
+        click(TRIAL_CONTROL_CODEX)
+        time.sleep(float(settle_seconds))
+        capture("06-after-select-codex.png")
+        click(TRIAL_CONTROL_CONFIGURE)
+        assert key is not None
+        _wait_until(
+            lambda: _both_configured(root, key, port),
+            process=process,
+            timeout=float(wait_seconds),
+            poll=float(poll_seconds),
+            code="configure_not_confirmed",
+        )
+        wait_label(TRIAL_CONTROL_UNDO_ALL)
+        capture("07-after-configure-selected.png")
+        click(TRIAL_CONTROL_UNDO_ALL)
+        _wait_until(
+            lambda: _both_restored(originals, key),
+            process=process,
+            timeout=float(wait_seconds),
+            poll=float(poll_seconds),
+            code="undo_not_confirmed",
+        )
+        time.sleep(float(settle_seconds))
+        capture("08-after-undo.png")
+        try:
+            server.stop()
+        except TimeoutError as error:
+            raise AcceptanceError("fixture_drain_timeout") from error
+        server_stopped = True
+        final_rows = read_ledger(proof / "evidence.json")
+        models_count = assert_models_only_ledger(final_rows)
+        assert review_dir is not None
+        names = validate_trial_pngs(review_dir, require_all=True)
+        profile_after = profile_snapshot(real_profile)
+        _require(profile_after == profile_before, "profile_changed")
+        summary = [
+            "- The exact PID/HWND ordinary window was observed unobstructed and foreground; "
+            "stock OCR matched each control uniquely before input and crop.",
+            "- `Paste` was clicked with only the synthetic fixture key on the clipboard; "
+            "`Continue` sent authenticated `GET /v1/models` with the expected fixture model "
+            f"({models_count} recorded, no prompt POST).",
+            "- Default selection was cleared and both native rows (`Claude Code`, `Codex`) "
+            "were clicked explicitly before `Configure selected`.",
+            "- Both clients' managed values were verified in the shared synthetic home; "
+            "`Undo all` restored the exact original settings/TOML/auth bytes.",
+            f"- The real hosted runner profile was unchanged (sha256 {profile_after}).",
+            "- Window reopen after save was not tested: 窗口保存后重开未实测.",
+        ]
+        result = {
+            "client_ids": ["claude-code", "codex"],
+            "arch": arch,
+            "port": port,
+            "review_dir": str(review_dir),
+            "pngs": names,
+            "profile_sha256": profile_after,
+            "models_requests": models_count,
+            "summary": summary,
+        }
+    except BaseException as error:
+        failure = error
+    finally:
+        if process is not None:
+            try:
+                _stop_trial_process(process)
+            except BaseException as error:
+                cleanup_errors.append(error)
+        if clipboard_touched:
+            try:
+                call("clipboard-clear", {}, timeout=30)
+            except BaseException as error:
+                if failure is None and not cleanup_errors:
+                    cleanup_errors.append(error)
+                else:
+                    print(
+                        f"::error::trial clipboard cleanup failed: {error}",
+                        file=sys.stderr,
+                    )
+        if server is not None and not server_stopped:
+            try:
+                server.stop()
+            except TimeoutError:
+                print("::error::fixture_drain_timeout", file=sys.stderr)
+            except BaseException as error:
+                if failure is None and not cleanup_errors:
+                    cleanup_errors.append(error)
+        if failure is not None and proof is not None:
+            try:
+                _emit_trial_app_diagnostics(proof, key)
+            except BaseException:
+                pass
+        if review_dir is not None:
+            try:
+                validate_trial_pngs(review_dir, require_all=False)
+            except BaseException as error:
+                if failure is None and not cleanup_errors:
+                    cleanup_errors.append(error)
+        if root is not None:
+            try:
+                _remove_private_tree(root.root)
+            except BaseException as error:
+                if failure is None and not cleanup_errors:
+                    cleanup_errors.append(error)
+                else:
+                    print(
+                        f"::error::trial root cleanup failed: {error}",
+                        file=sys.stderr,
+                    )
+    if failure is not None:
+        raise failure
+    if cleanup_errors:
+        raise cleanup_errors[0]
+    _require(bool(result), "trial_unconfirmed")
+    return result
+
+
 def pe_machine(path: str | os.PathLike[str]) -> int:
     """Read the PE ``Machine`` field without executing the image."""
 
@@ -1622,6 +2630,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     accept_parser.add_argument("--arch", choices=sorted(RUNNER_ARCHES.values()))
     accept_parser.add_argument("--timeout", type=int, default=CLIENT_TIMEOUT_SECONDS)
 
+    trial_parser = sub.add_parser("window-trial")
+    trial_parser.add_argument("--runner-temp", required=True)
+    trial_parser.add_argument("--alloto-binary", required=True)
+    trial_parser.add_argument("--driver-script", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "profile-hash":
@@ -1654,6 +2667,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print("\n".join(result["summary"]))
             print(json.dumps(result))
+            return 0
+        if args.command == "window-trial":
+            _require(args.driver_script == "-", "driver_script_invalid")
+            raw = sys.stdin.buffer.read(TRIAL_DRIVER_SCRIPT_LIMIT + 1)
+            _require(0 < len(raw) <= TRIAL_DRIVER_SCRIPT_LIMIT, "driver_script_invalid")
+            try:
+                script = raw.decode("ascii")
+            except UnicodeDecodeError as error:
+                raise AcceptanceError("driver_script_invalid") from error
+            result = window_trial(
+                runner_temp=args.runner_temp,
+                alloto_binary=args.alloto_binary,
+                driver_script=script,
+                runner_env=os.environ,
+            )
+            print("\n".join(result["summary"]))
+            public = {key: value for key, value in result.items() if key != "summary"}
+            print(json.dumps(public))
             return 0
     except AcceptanceError as error:
         print(f"::error::windows acceptance: {error}", file=sys.stderr)

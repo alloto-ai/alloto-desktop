@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import http.client
 import io
@@ -1189,7 +1190,7 @@ class ReportTests(unittest.TestCase):
 
 class DiagnosticTests(unittest.TestCase):
     def test_failure_diagnostic_is_bounded_redacted_and_neutralized(self) -> None:
-        key = b"alloto-synthetic-fixture-key-not-a-credential"
+        key = b"alloto-synthetic-synthetic-clipboard-key-not-a-credential"
         stdout = (
             b"stdout-first\n::error::injected::bad\n::add-mask::injected\n"
             + key
@@ -1223,7 +1224,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertLess(len(text.encode("utf-8")), 2 * 4096 + 512)
 
     def test_key_straddling_the_display_limit_is_redacted(self) -> None:
-        key = b"alloto-synthetic-fixture-key-not-a-credential"
+        key = b"alloto-synthetic-synthetic-clipboard-key-not-a-credential"
         stdout = b"A" * (4096 - 10) + key + b"B" * 200
         capture = io.StringIO()
         with contextlib.redirect_stdout(capture):
@@ -1876,6 +1877,1072 @@ class AcceptanceOrchestrationTests(unittest.TestCase):
             for relative, expected in originals.items():
                 live = smoke[0] / "home" / Path(relative)
                 self.assertEqual(live.read_bytes(), expected)
+
+
+def _trial_env(root: Path, profile: Path, **overrides: str) -> dict[str, str]:
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "Windows",
+        "RUNNER_ARCH": "X64",
+        "RUNNER_TEMP": str(root),
+        "GITHUB_WORKFLOW": windows.TRIAL_WORKFLOW,
+        "GITHUB_WORKFLOW_REF": windows.TRIAL_WORKFLOW_REF,
+        "GITHUB_REPOSITORY": windows.TRIAL_REPOSITORY,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": windows.TRIAL_BRANCH_REF,
+        "GITHUB_SHA": "a" * 64,
+        "REVIEWED_SHA": "a" * 64,
+        "USERPROFILE": str(profile),
+        "SystemRoot": os.environ.get("SystemRoot", "/"),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    }
+    env.update(overrides)
+    return env
+
+
+def _png_fixture(width: int = 1080, height: int = 700) -> bytes:
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\x0d"
+        + b"IHDR"
+        + width.to_bytes(4, "big")
+        + height.to_bytes(4, "big")
+        + b"\x08\x02\x00\x00\x00"
+        + b"\x00\x00\x00\x00"
+        + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+
+def _ocr_token(
+    line: int,
+    text: str,
+    x: float,
+    y: float,
+    width: float = 70.0,
+    height: float = 18.0,
+) -> dict[str, object]:
+    return {
+        "line": line,
+        "text": text,
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+    }
+
+
+def _driver_line(payload: dict[str, object]) -> bytes:
+    encoded = base64.b64encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    return f"{windows._DRIVER_RESULT_PREFIX}{encoded}\n".encode("ascii")
+
+
+class TrialGuardTests(unittest.TestCase):
+    def test_trial_launch_admits_only_exact_hosted_windows_x64_trial_branch_and_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            profile = base / "profile"
+            profile.mkdir()
+            env = _trial_env(base, profile)
+            self.assertEqual(windows.require_trial_launch(env), "x64")
+            self.assertEqual(
+                windows.require_trial_launch({**env, "REVIEWED_SHA": "b" * 40, "GITHUB_SHA": "b" * 40}),
+                "x64",
+            )
+            for name, value, code in (
+                ("GITHUB_WORKFLOW", "other", "trial_workflow"),
+                (
+                    "GITHUB_WORKFLOW_REF",
+                    "alloto-ai/alloto-desktop/.github/workflows/desktop-probe.yml@refs/heads/main",
+                    "trial_workflow_ref",
+                ),
+                ("GITHUB_REPOSITORY", "other/repo", "trial_repository"),
+                ("GITHUB_EVENT_NAME", "push", "trial_event"),
+                ("GITHUB_REF", "refs/heads/main", "trial_branch"),
+                ("GITHUB_REF", windows.TRIAL_BRANCH_REF + " ", "trial_branch"),
+                ("REVIEWED_SHA", "A" * 64, "trial_reviewed_sha_invalid"),
+                ("REVIEWED_SHA", "a" * 63, "trial_reviewed_sha_invalid"),
+                ("REVIEWED_SHA", "a" * 32, "trial_reviewed_sha_invalid"),
+                ("REVIEWED_SHA", "b" * 40, "trial_reviewed_sha_mismatch"),
+                ("GITHUB_SHA", "b" * 64, "trial_reviewed_sha_mismatch"),
+                ("RUNNER_ARCH", "ARM64", "trial_arch_invalid"),
+                ("RUNNER_ARCH", "x64", "runner_arch_invalid"),
+                ("RUNNER_OS", "Windows ", "not_windows_runner"),
+                ("RUNNER_ENVIRONMENT", "self-hosted", "not_hosted_runner"),
+                ("GITHUB_ACTIONS", "false", "not_github_actions"),
+                ("ANTHROPIC_API_KEY", "not-a-real-key", "ambient_credential_environment"),
+            ):
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(windows.AcceptanceError) as caught:
+                        windows.require_trial_launch({**env, name: value})
+                    self.assertIn(code, str(caught.exception))
+
+
+class TrialFixtureTests(unittest.TestCase):
+    def test_inert_discovery_lives_only_in_the_gated_temp_path_and_is_never_executed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            runner_temp = base / "runner"
+            runner_temp.mkdir()
+            profile = base / "profile"
+            profile.mkdir()
+            source = _trial_env(runner_temp, profile)
+            hosted = windows.HostedRoot.create(runner_temp)
+            proof = hosted.root / "proof"
+            windows._make_private_dir(proof)
+            bin_dir, written = windows.write_inert_discovery(proof)
+            self.assertEqual(bin_dir, proof / "discovery-bin")
+            self.assertEqual(
+                sorted(path.name for path in written),
+                sorted(windows.INERT_DISCOVERY_NAMES),
+            )
+            self.assertEqual(set(written), {bin_dir / "claude.exe", bin_dir / "codex.exe"})
+            for path, data in written.items():
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(data, windows.INERT_DISCOVERY_BYTES)
+                self.assertFalse(data.startswith(b"MZ"))
+            with self.assertRaisesRegex(windows.AcceptanceError, "inert_discovery_exists"):
+                windows.write_inert_discovery(proof)
+            child = windows.trial_child_environment(
+                hosted,
+                arch="x64",
+                endpoint_port=47831,
+                inert_bin=bin_dir,
+                source=source,
+            )
+            entries = child["PATH"].split(os.pathsep)
+            self.assertEqual(entries[0], str(bin_dir.resolve()))
+            self.assertEqual(entries[1:], source["PATH"].split(os.pathsep))
+            self.assertEqual(child["ALLOTO_TEST_ENDPOINT_PORT"], "47831")
+            for marker in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH", "RUNNER_TEMP"):
+                self.assertEqual(child[marker], source[marker])
+            for forbidden in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", *windows.CREDENTIAL_ENV):
+                self.assertNotIn(forbidden, child)
+            self.assertNotIn(str(bin_dir.resolve()), os.environ.get("PATH", ""))
+            with self.assertRaisesRegex(windows.AcceptanceError, "inert_discovery_outside_proof"):
+                windows.trial_child_environment(
+                    hosted,
+                    arch="x64",
+                    endpoint_port=47831,
+                    inert_bin=hosted.home,
+                    source=source,
+                )
+            ambient = {**source, "PATH": str(bin_dir.resolve()) + os.pathsep + source["PATH"]}
+            with self.assertRaisesRegex(windows.AcceptanceError, "inert_discovery_ambient"):
+                windows.trial_child_environment(
+                    hosted,
+                    arch="x64",
+                    endpoint_port=47831,
+                    inert_bin=bin_dir,
+                    source=ambient,
+                )
+            (bin_dir / "codex.exe").unlink()
+            with self.assertRaisesRegex(windows.AcceptanceError, "inert_discovery_invalid"):
+                windows.trial_child_environment(
+                    hosted,
+                    arch="x64",
+                    endpoint_port=47831,
+                    inert_bin=bin_dir,
+                    source=source,
+                )
+
+
+class TrialPngTests(unittest.TestCase):
+    def test_review_dir_accepts_only_complete_allowlisted_pngs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runner_temp = Path(directory).resolve()
+            review = windows.prepare_trial_review_dir(runner_temp)
+            self.assertEqual(review.parent, runner_temp.resolve())
+            self.assertEqual(review.name, windows.TRIAL_REVIEW_DIR)
+            first = windows.TRIAL_PNG_ALLOWLIST[0]
+            (review / first).write_bytes(_png_fixture())
+            self.assertEqual(
+                windows.validate_trial_pngs(review, require_all=False), [first]
+            )
+            with self.assertRaisesRegex(windows.AcceptanceError, "trial_png_missing"):
+                windows.validate_trial_pngs(review, require_all=True)
+            for name in windows.TRIAL_PNG_ALLOWLIST[1:]:
+                (review / name).write_bytes(_png_fixture())
+            self.assertEqual(
+                windows.validate_trial_pngs(review, require_all=True),
+                list(windows.TRIAL_PNG_ALLOWLIST),
+            )
+            (review / "extra.png").write_bytes(_png_fixture())
+            with self.assertRaisesRegex(windows.AcceptanceError, "trial_png_unexpected"):
+                windows.validate_trial_pngs(review, require_all=False)
+            (review / "extra.png").unlink()
+            (review / "notes.txt").write_text("not allowed", encoding="utf-8")
+            with self.assertRaisesRegex(windows.AcceptanceError, "trial_png_unexpected"):
+                windows.validate_trial_pngs(review, require_all=False)
+            (review / "notes.txt").unlink()
+            (review / "nested").mkdir()
+            with self.assertRaisesRegex(windows.AcceptanceError, "trial_png_unexpected"):
+                windows.validate_trial_pngs(review, require_all=False)
+            (review / "nested").rmdir()
+            (review / first).write_bytes(b"not a png")
+            with self.assertRaisesRegex(windows.AcceptanceError, "trial_png_invalid"):
+                windows.validate_trial_pngs(review, require_all=False)
+            (review / first).write_bytes(_png_fixture())
+            (review / "stale").write_text("x", encoding="utf-8")
+            recreated = windows.prepare_trial_review_dir(runner_temp)
+            self.assertEqual(list(recreated.iterdir()), [])
+
+
+class TrialOcrTests(unittest.TestCase):
+    def test_unique_exact_text_selects_continue_between_two_primary_labels(self) -> None:
+        lines = windows.parse_ocr_tokens(
+            {
+                "tokens": [
+                    _ocr_token(0, "Use", 300, 220, 30, 18),
+                    _ocr_token(0, "for", 335, 220, 26, 18),
+                    _ocr_token(0, "this", 366, 220, 26, 18),
+                    _ocr_token(0, "run", 397, 220, 26, 18),
+                    _ocr_token(0, "Test", 500, 220, 32, 18),
+                    _ocr_token(0, "key", 537, 220, 24, 18),
+                    _ocr_token(1, "Continue", 700, 220, 60, 18),
+                    _ocr_token(2, "Paste", 420, 360, 38, 18),
+                    _ocr_token(2, "Clear", 470, 360, 34, 18),
+                ]
+            }
+        )
+        target = windows.locate_unique_control(lines, windows.TRIAL_CONTROL_CONTINUE)
+        self.assertEqual(target["left"], 700.0)
+        self.assertEqual(target["top"], 220.0)
+        self.assertEqual(target["width"], 60.0)
+        self.assertEqual(target["height"], 18.0)
+        self.assertEqual(target["center_x"], 730.0)
+        self.assertEqual(target["center_y"], 229.0)
+        paste = windows.locate_unique_control(lines, windows.TRIAL_CONTROL_PASTE)
+        self.assertEqual((paste["center_x"], paste["center_y"]), (439.0, 369.0))
+
+    def test_duplicate_punctuated_and_cross_line_labels_are_refused(self) -> None:
+        lines = [
+            [
+                {"text": "Undo", "x": 950.0, "y": 215.0, "width": 40.0, "height": 18.0},
+            ],
+            [
+                {"text": "Undo", "x": 950.0, "y": 287.0, "width": 40.0, "height": 18.0},
+            ],
+            [
+                {"text": "Undo", "x": 400.0, "y": 600.0, "width": 40.0, "height": 18.0},
+                {"text": "all", "x": 445.0, "y": 600.0, "width": 18.0, "height": 18.0},
+            ],
+        ]
+        with self.assertRaisesRegex(windows.AcceptanceError, "control_not_unique"):
+            windows.locate_unique_control(lines, "Undo")
+        undo_all = windows.locate_unique_control(lines, windows.TRIAL_CONTROL_UNDO_ALL)
+        self.assertEqual(undo_all["left"], 400.0)
+        self.assertEqual(undo_all["right"], 463.0)
+        self.assertEqual(undo_all["center_x"], 431.5)
+        spaced = [[{"text": "Configure selected", "x": 10.0, "y": 20.0, "width": 100.0, "height": 18.0}]]
+        found = windows.locate_unique_control(spaced, windows.TRIAL_CONTROL_CONFIGURE)
+        self.assertEqual((found["center_x"], found["center_y"]), (60.0, 29.0))
+        punctuated = [[{"text": "Configure", "x": 0.0, "y": 0.0, "width": 50.0, "height": 18.0},
+                       {"text": "selected.", "x": 55.0, "y": 0.0, "width": 55.0, "height": 18.0}]]
+        with self.assertRaisesRegex(windows.AcceptanceError, "control_not_visible"):
+            windows.locate_unique_control(punctuated, windows.TRIAL_CONTROL_CONFIGURE)
+        split = [
+            [{"text": "Configure", "x": 0.0, "y": 0.0, "width": 50.0, "height": 18.0}],
+            [{"text": "selected", "x": 55.0, "y": 0.0, "width": 55.0, "height": 18.0}],
+        ]
+        with self.assertRaisesRegex(windows.AcceptanceError, "control_not_visible"):
+            windows.locate_unique_control(split, windows.TRIAL_CONTROL_CONFIGURE)
+
+    def test_parse_ocr_tokens_handles_single_objects_and_rejects_malformed_values(self) -> None:
+        single = windows.parse_ocr_tokens(
+            {"tokens": _ocr_token(3, "Codex", 1, 2, 3, 4)}
+        )
+        self.assertEqual(len(single), 1)
+        self.assertEqual(single[0][0]["text"], "Codex")
+        self.assertEqual(windows.parse_ocr_tokens({"tokens": None}), [])
+        for bad in (
+            {"tokens": [{"line": True, "text": "x", "x": 0, "y": 0, "width": 1, "height": 1}]},
+            {"tokens": [{"line": 0, "text": 7, "x": 0, "y": 0, "width": 1, "height": 1}]},
+            {"tokens": [{"line": 0, "text": "x", "x": "0", "y": 0, "width": 1, "height": 1}]},
+            {"tokens": [{"line": 0, "text": "x", "x": float("nan"), "y": 0, "width": 1, "height": 1}]},
+            {"tokens": [{"line": 0, "text": "x", "x": 0, "y": 0, "width": -1, "height": 1}]},
+            {"tokens": "bad"},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(windows.AcceptanceError, "ocr_tokens_invalid"):
+                    windows.parse_ocr_tokens(bad)
+
+    def test_models_only_ledger_accepts_only_authenticated_expected_models_gets(self) -> None:
+        row = {
+            "method": "GET",
+            "path": windows.loopback.MODELS_PATH,
+            "authenticated": True,
+            "model": windows.EXPECTED_MODEL,
+            "status": 200,
+            "rejected": None,
+        }
+        self.assertEqual(windows.assert_models_only_ledger([row, dict(row)]), 2)
+        for bad in (
+            [],
+            "not-a-list",
+            [{**row, "method": "POST"}],
+            [{**row, "authenticated": False}],
+            [{**row, "model": "other"}],
+            [{**row, "status": 401}],
+            [{**row, "rejected": "auth"}],
+            [{**row, "path": windows.loopback.MESSAGES_PATH}],
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(
+                    windows.AcceptanceError, "ledger_models_missing|ledger_unexpected_request"
+                ):
+                    windows.assert_models_only_ledger(bad)
+
+    def test_parser_and_matcher_require_normalized_exact_words(self) -> None:
+        lines = [[{"text": "Paste", "x": 1.0, "y": 2.0, "width": 30.0, "height": 10.0}]]
+        self.assertIsNotNone(windows.match_control(lines, "paste"))
+        self.assertEqual(windows.match_control(lines, "Paste"), windows.match_control(lines, "paste"))
+        self.assertEqual(len(windows.match_control(lines, "Pas")), 0)
+
+
+class TrialDriverTests(unittest.TestCase):
+    def test_parse_driver_result_accepts_only_one_valid_base64_envelope(self) -> None:
+        self.assertEqual(
+            windows.parse_driver_result(b"noise\n" + _driver_line({"ok": True, "value": 1})),
+            {"ok": True, "value": 1},
+        )
+        self.assertEqual(
+            windows.parse_driver_result(_driver_line({"ok": False, "error": "window_occluded"})),
+            {"ok": False, "error": "window_occluded"},
+        )
+        for raw in (
+            None,
+            b"",
+            b"no result\n",
+            _driver_line({"ok": True}) + _driver_line({"ok": True}),
+            b"ALLOTO_UI_RESULT=***\n",
+            b"ALLOTO_UI_RESULT=" + base64.b64encode(b"[]") + b"\n",
+            _driver_line({"ok": "true"}),
+            _driver_line({"ok": False}),
+            _driver_line({"ok": False, "error": "../escape"}),
+            _driver_line({"ok": False, "error": "Upper"}),
+        ):
+            with self.subTest(raw=raw):
+                self.assertIsNone(windows.parse_driver_result(raw))
+
+    def test_driver_adapter_keeps_an_allowlisted_env_and_rejects_bad_fields(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GITHUB_TOKEN": "not-a-real-token",
+                "ANTHROPIC_API_KEY": "not-a-real-key",
+                "RUNNER_TEMP": r"C:\runner\temp",
+            },
+            clear=False,
+        ):
+            env = windows._windows_driver_environment({"PID": "7", "TITLE": "Alloto Desktop"})
+        self.assertNotIn("GITHUB_TOKEN", env)
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertEqual(env["ALLOTO_UI_PID"], "7")
+        self.assertEqual(env["ALLOTO_UI_TITLE"], "Alloto Desktop")
+        with mock.patch.object(windows.subprocess, "run") as run:
+            run.return_value = mock.Mock(
+                returncode=0, stdout=_driver_line({"ok": True, "x": 1}), stderr=b""
+            )
+            result = windows._run_ui_driver("Write-Output ignored", "observe", {"PID": "7"}, timeout=5)
+        self.assertEqual(result, {"ok": True, "x": 1})
+        _, kwargs = run.call_args
+        self.assertEqual(kwargs["input"], b"Write-Output ignored")
+        self.assertEqual(kwargs["env"]["ALLOTO_UI_COMMAND"], "observe")
+        self.assertEqual(kwargs["env"]["ALLOTO_UI_PID"], "7")
+        for script, command, fields, code in (
+            ("script", "bad command", {}, "driver_command_invalid"),
+            ("script", "observe", {"bad": "1"}, "driver_field_invalid"),
+            ("script", "observe", {"bad-name": "1"}, "driver_field_invalid"),
+            ("script", "observe", {"X": "a\x00b"}, "driver_field_invalid"),
+            ("non-ascii \u00e9", "observe", {}, "driver_script_invalid"),
+            ("", "observe", {}, "driver_script_invalid"),
+        ):
+            with self.subTest(script=script, command=command, fields=fields):
+                with self.assertRaisesRegex(windows.AcceptanceError, code):
+                    windows._run_ui_driver(script, command, fields, timeout=5)
+        with mock.patch.object(windows.subprocess, "run") as run:
+            run.return_value = mock.Mock(
+                returncode=1,
+                stdout=_driver_line({"ok": False, "error": "window_occluded"}),
+                stderr=b"",
+            )
+            with self.assertRaisesRegex(windows.AcceptanceError, "ui_driver_window_occluded"):
+                windows._run_ui_driver("script", "observe", {}, timeout=5)
+        with mock.patch.object(windows.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout=b"garbage\n", stderr=b"driver stderr")
+            with mock.patch.object(windows, "safe_output_lines", return_value="| bounded") as safe:
+                with self.assertRaisesRegex(windows.AcceptanceError, "ui_driver_output_invalid"):
+                    windows._run_ui_driver(
+                        "script", "clipboard-set", {"CLIPBOARD_TEXT": "synthetic-clipboard-key"}, timeout=5
+                    )
+            safe.assert_called_once_with(b"driver stderr", b"synthetic-clipboard-key")
+
+
+class _TrialScriptedCall:
+    def __init__(self, responses: list[dict[str, object]]) -> None:
+        self.responses = list(responses)
+        self.commands: list[tuple[str, dict[str, str]]] = []
+
+    def __call__(self, command: str, fields: dict[str, object]) -> dict[str, object]:
+        self.commands.append((command, dict(fields)))
+        return self.responses.pop(0)
+
+
+class TrialControlTests(unittest.TestCase):
+    def _target(self) -> dict[str, object]:
+        return {
+            "PID": 7,
+            "HWND": 4242,
+            "TITLE": windows.TRIAL_WINDOW_TITLE,
+            "LEFT": 100,
+            "TOP": 80,
+            "WIDTH": 1080,
+            "HEIGHT": 700,
+        }
+
+    def _observe(self, tokens: list[dict[str, object]]) -> dict[str, object]:
+        return {
+            "ok": True,
+            "left": 100,
+            "top": 80,
+            "width": 1080,
+            "height": 700,
+            "language": "en-US",
+            "tokens": tokens,
+        }
+
+    def test_controller_refuses_duplicate_controls_and_moved_targets_before_input(self) -> None:
+        duplicated = _TrialScriptedCall([self._observe([_ocr_token(0, "Continue", 10, 10, 50, 18), _ocr_token(1, "Continue", 10, 60, 50, 18)])])
+        with self.assertRaisesRegex(windows.AcceptanceError, "control_not_unique"):
+            windows._click_trial_control(
+                duplicated, self._target(), "Continue",
+                scratch=Path("scratch.png"), scratch_ocr=Path("scratch-ocr.png"),
+                scale=2, tolerance=3.0,
+            )
+        self.assertEqual([name for name, _ in duplicated.commands], ["observe"])
+        moved = _TrialScriptedCall(
+            [
+                self._observe([_ocr_token(0, "Paste", 100, 100, 40, 18)]),
+                self._observe([_ocr_token(0, "Paste", 130, 100, 40, 18)]),
+            ]
+        )
+        with self.assertRaisesRegex(windows.AcceptanceError, "ui_target_moved"):
+            windows._click_trial_control(
+                moved, self._target(), "Paste",
+                scratch=Path("scratch.png"), scratch_ocr=Path("scratch-ocr.png"),
+                scale=2, tolerance=3.0,
+            )
+        self.assertEqual([name for name, _ in moved.commands], ["observe", "observe"])
+        unique = _TrialScriptedCall(
+            [
+                self._observe([_ocr_token(0, "Continue", 700, 300, 60, 20)]),
+                self._observe([_ocr_token(0, "Continue", 700, 300, 60, 20)]),
+                {"ok": True, "x": 730, "y": 310},
+            ]
+        )
+        clicked = windows._click_trial_control(
+            unique, self._target(), "Continue",
+            scratch=Path("scratch.png"), scratch_ocr=Path("scratch-ocr.png"),
+            scale=2, tolerance=3.0,
+        )
+        self.assertEqual(clicked, {"label": "Continue", "x": 730, "y": 310})
+        self.assertEqual(unique.commands[2][1]["X"], "730")
+        self.assertEqual(unique.commands[2][1]["Y"], "310")
+        self.assertEqual(unique.commands[2][1]["LEFT"], "100")
+
+    def test_controller_refuses_geometry_changes_and_off_client_targets(self) -> None:
+        changed = _TrialScriptedCall([{**self._observe([_ocr_token(0, "Paste", 10, 10, 40, 18)]), "left": 101}])
+        with self.assertRaisesRegex(windows.AcceptanceError, "ui_window_geometry_changed"):
+            windows._click_trial_control(
+                changed, self._target(), "Paste",
+                scratch=Path("s.png"), scratch_ocr=Path("o.png"), scale=2, tolerance=3.0,
+            )
+        outside = _TrialScriptedCall(
+            [
+                self._observe([_ocr_token(0, "Paste", 1200, 10, 40, 18)]),
+                self._observe([_ocr_token(0, "Paste", 1200, 10, 40, 18)]),
+            ]
+        )
+        with self.assertRaisesRegex(windows.AcceptanceError, "ui_target_outside_client"):
+            windows._click_trial_control(
+                outside, self._target(), "Paste",
+                scratch=Path("s.png"), scratch_ocr=Path("o.png"), scale=2, tolerance=3.0,
+            )
+        self.assertEqual([name for name, _ in outside.commands], ["observe", "observe"])
+
+
+class _TrialLoopback:
+    def __init__(self) -> None:
+        self.port = 47831
+        self.api_key = windows.loopback.TEST_API_KEY
+        self.evidence: list[dict[str, object]] = []
+        self.started = False
+        self.stopped = False
+        self.evidence_path: Path | None = None
+
+    def publish_evidence_to(self, path: Path) -> None:
+        self.evidence_path = Path(path)
+        self.evidence_path.write_text("[]", encoding="utf-8")
+
+    def start(self) -> "_TrialLoopback":
+        self.started = True
+        return self
+
+    def fixture_config(self) -> dict[str, object]:
+        return {
+            "api_key": self.api_key,
+            "model": windows.EXPECTED_MODEL,
+            "loopback_only": True,
+        }
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def record_models_get(self) -> None:
+        self.evidence.append(
+            {
+                "request_id": len(self.evidence) + 1,
+                "method": "GET",
+                "path": windows.loopback.MODELS_PATH,
+                "authenticated": True,
+                "model": windows.EXPECTED_MODEL,
+                "status": 200,
+                "rejected": None,
+                "phase": None,
+            }
+        )
+        if self.evidence_path is not None:
+            self.evidence_path.write_text(json.dumps(self.evidence), encoding="utf-8")
+
+
+class _FakeTrialDriver:
+    def __init__(
+        self,
+        runner_temp: Path,
+        profile: Path,
+        server: _TrialLoopback,
+        *,
+        visible_labels: tuple[str, ...] | None = None,
+    ) -> None:
+        self.runner_temp = runner_temp
+        self.profile = profile
+        self.server = server
+        self.visible_labels = visible_labels
+        self.calls: list[tuple[str, dict[str, str]]] = []
+        self.clicks: list[str] = []
+        self.clipboard_text: str | None = None
+        self.clipboard_cleared = 0
+        self.phase = "key"
+        self.pasted = False
+        self.selected: set[str] = set()
+        self.modify_profile = False
+
+    def _current_tokens(self) -> list[dict[str, object]]:
+        token = _ocr_token
+        if self.phase == "key":
+            return [
+                token(0, "Use", 300, 220, 30), token(0, "for", 335, 220, 26),
+                token(0, "this", 366, 220, 26), token(0, "run", 397, 220, 26),
+                token(0, "Test", 500, 220, 32), token(0, "key", 537, 220, 24),
+                token(1, "Continue", 700, 220, 60),
+                token(2, "Paste", 420, 360, 38), token(2, "Clear", 470, 360, 34),
+            ]
+        if self.phase == "clients":
+            return [
+                token(0, "Clients", 260, 120, 55),
+                token(1, "Claude", 400, 220, 55), token(1, "Code", 460, 220, 34),
+                token(2, "Codex", 400, 292, 45),
+                token(3, "Select", 500, 560, 42), token(3, "all", 546, 560, 18),
+                token(3, "Clear", 590, 560, 34),
+                token(3, "Configure", 760, 560, 68), token(3, "selected", 832, 560, 56),
+            ]
+        return [
+            token(0, "Claude", 400, 215, 55), token(0, "Code", 460, 215, 34),
+            token(0, "Configured", 700, 215, 70), token(0, "Undo", 950, 215, 40),
+            token(1, "Codex", 400, 287, 45),
+            token(1, "Configured", 700, 287, 70), token(1, "Undo", 950, 287, 40),
+            token(2, "Undo", 400, 600, 40), token(2, "all", 445, 600, 18),
+            token(2, "Done", 900, 600, 36),
+        ]
+
+    def _centers(self) -> dict[tuple[int, int], str]:
+        grouped: dict[int, list[dict[str, object]]] = {}
+        for token in self._current_tokens():
+            grouped.setdefault(int(token["line"]), []).append(token)
+        lines = [grouped[index] for index in sorted(grouped)]
+        centers: dict[tuple[int, int], str] = {}
+        for label in (
+            windows.TRIAL_CONTROL_PASTE,
+            windows.TRIAL_CONTROL_CONTINUE,
+            windows.TRIAL_CONTROL_CLEAR,
+            windows.TRIAL_CONTROL_CLAUDE_CODE,
+            windows.TRIAL_CONTROL_CODEX,
+            windows.TRIAL_CONTROL_CONFIGURE,
+            windows.TRIAL_CONTROL_UNDO_ALL,
+        ):
+            if self.visible_labels is not None and label not in self.visible_labels:
+                continue
+            found = windows.match_control(lines, label)
+            if len(found) == 1:
+                point = (
+                    int(round(float(found[0]["center_x"]))),
+                    int(round(float(found[0]["center_y"]))),
+                )
+                centers[point] = label
+        return centers
+
+    def _smoke_home(self) -> Path:
+        roots = [path for path in self.runner_temp.glob("alloto-installed-smoke-*") if path.is_dir()]
+        self.assertion = len(roots)
+        if len(roots) != 1:
+            raise AssertionError(f"expected one smoke root, found {roots}")
+        return roots[0] / "home"
+
+    def _configure(self) -> None:
+        home = self._smoke_home()
+        port = self.server.port
+        settings_path = home / ".claude/settings.json"
+        document = json.loads(settings_path.read_text(encoding="utf-8"))
+        document["env"].update(
+            {
+                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+                "ANTHROPIC_AUTH_TOKEN": self.server.api_key,
+                "ALLOTO_MANAGED": "1",
+            }
+        )
+        settings_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        config_path = home / ".codex/config.toml"
+        config_path.write_text(
+            config_path.read_text(encoding="utf-8")
+            + f'openai_base_url = "http://127.0.0.1:{port}/v1"\n'
+            + f'model = "{windows.EXPECTED_MODEL}"\n',
+            encoding="utf-8",
+        )
+        (home / ".codex/auth.json").write_text(
+            json.dumps({"OPENAI_API_KEY": self.server.api_key}) + "\n",
+            encoding="utf-8",
+        )
+        if self.modify_profile:
+            target = self.profile / ".claude/settings.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("{}\n", encoding="utf-8")
+
+    def _restore(self) -> None:
+        home = self._smoke_home()
+        for client in ("claude-code", "codex"):
+            for relative, data in windows.fixture_files(client).items():
+                (home / relative).write_bytes(data)
+
+    def __call__(self, command: str, fields: dict[str, object]) -> dict[str, object]:
+        self.calls.append((command, dict(fields)))
+        if command == "preflight-ocr":
+            return {"ok": True, "language": "en-US", "max_image_dimension": 2600}
+        if command == "wait-window":
+            return {
+                "ok": True,
+                "hwnd": "4242",
+                "left": 100,
+                "top": 80,
+                "width": 1080,
+                "height": 700,
+            }
+        if command == "clipboard-set":
+            self.clipboard_text = str(fields["CLIPBOARD_TEXT"])
+            return {"ok": True}
+        if command == "clipboard-clear":
+            self.clipboard_text = None
+            self.clipboard_cleared += 1
+            return {"ok": True}
+        if command == "observe":
+            return {
+                "ok": True,
+                "left": 100,
+                "top": 80,
+                "width": 1080,
+                "height": 700,
+                "language": "en-US",
+                "tokens": [dict(token) for token in self._current_tokens()],
+            }
+        if command == "capture":
+            path = Path(str(fields["PNG"]))
+            if fields.get("OVERWRITE") != "0" or path.exists():
+                raise AssertionError(f"capture refused: {path}")
+            path.write_bytes(_png_fixture())
+            return {"ok": True, "width": 1080, "height": 700}
+        if command == "click":
+            point = (int(str(fields["X"])), int(str(fields["Y"])))
+            label = self._centers().get(point)
+            if label is None:
+                raise AssertionError(f"unexpected click at {point}")
+            self.clicks.append(label)
+            if label == windows.TRIAL_CONTROL_PASTE:
+                if self.clipboard_text != self.server.api_key:
+                    raise AssertionError("clipboard does not hold the synthetic fixture key")
+                self.pasted = True
+            elif label == windows.TRIAL_CONTROL_CONTINUE:
+                if not self.pasted:
+                    raise AssertionError("Continue clicked before Paste")
+                self.server.record_models_get()
+                self.phase = "clients"
+            elif label == windows.TRIAL_CONTROL_CLEAR:
+                self.selected.clear()
+            elif label == windows.TRIAL_CONTROL_CLAUDE_CODE:
+                self.selected.add("claude-code")
+            elif label == windows.TRIAL_CONTROL_CODEX:
+                self.selected.add("codex")
+            elif label == windows.TRIAL_CONTROL_CONFIGURE:
+                if self.selected != {"claude-code", "codex"}:
+                    raise AssertionError(f"Configure clicked with selection {self.selected}")
+                self._configure()
+                self.phase = "results"
+            elif label == windows.TRIAL_CONTROL_UNDO_ALL:
+                self._restore()
+                self.phase = "undone"
+            return {"ok": True, "x": point[0], "y": point[1]}
+        raise AssertionError(f"unexpected driver command {command}")
+
+
+@unittest.skipIf(os.name == "nt", "POSIX fake launcher uses a shell shebang")
+class WindowTrialOrchestrationTests(unittest.TestCase):
+    def _binary(self, base: Path) -> Path:
+        binary = base / "alloto-fake.exe"
+        binary.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+        binary.chmod(0o755)
+        return binary
+
+    def _base(self) -> tuple[Path, Path, Path]:
+        base = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, base, True)
+        runner_temp = base / "runner"
+        runner_temp.mkdir()
+        profile = base / "profile"
+        profile.mkdir()
+        return base, runner_temp, profile
+
+    def test_window_trial_drives_exact_controls_captures_pngs_and_restores(self) -> None:
+        base, runner_temp, profile = self._base()
+        binary = self._binary(base)
+        env = _trial_env(runner_temp, profile)
+        server = _TrialLoopback()
+        driver = _FakeTrialDriver(runner_temp, profile, server)
+        with mock.patch.object(windows.loopback, "LoopbackServer", lambda: server):
+            result = windows.window_trial(
+                runner_temp=runner_temp,
+                alloto_binary=binary,
+                driver_script=None,
+                runner_env=env,
+                driver=driver,
+                settle_seconds=0.0,
+                wait_seconds=2.0,
+                poll_seconds=0.01,
+            )
+        self.assertEqual(
+            driver.clicks,
+            [
+                windows.TRIAL_CONTROL_PASTE,
+                windows.TRIAL_CONTROL_CONTINUE,
+                windows.TRIAL_CONTROL_CLEAR,
+                windows.TRIAL_CONTROL_CLAUDE_CODE,
+                windows.TRIAL_CONTROL_CODEX,
+                windows.TRIAL_CONTROL_CONFIGURE,
+                windows.TRIAL_CONTROL_UNDO_ALL,
+            ],
+        )
+        self.assertEqual(driver.clipboard_cleared, 1)
+        self.assertEqual(result["pngs"], list(windows.TRIAL_PNG_ALLOWLIST))
+        review = runner_temp / windows.TRIAL_REVIEW_DIR
+        self.assertEqual(
+            sorted(path.name for path in review.iterdir()),
+            list(windows.TRIAL_PNG_ALLOWLIST),
+        )
+        for name in windows.TRIAL_PNG_ALLOWLIST:
+            self.assertEqual((review / name).read_bytes(), _png_fixture())
+        self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
+        self.assertTrue(server.started and server.stopped)
+        self.assertEqual(result["models_requests"], 1)
+        self.assertIn("窗口保存后重开未实测", "\n".join(result["summary"]))
+        self.assertNotIn(windows.loopback.TEST_API_KEY, json.dumps(result, ensure_ascii=False))
+        self.assertNotIn(
+            windows.loopback.TEST_API_KEY,
+            json.dumps([fields for _, fields in driver.calls if "CLIPBOARD_TEXT" not in fields]),
+        )
+        enabled = [
+            fields for command, fields in driver.calls if command == "click"
+        ]
+        self.assertTrue(enabled)
+        self.assertTrue(all(fields["PID"] == str(driver.calls[1][1]["PID"]) for fields in enabled))
+
+    def test_missing_paste_fails_closed_with_cleanup_and_only_safe_partial_pngs(self) -> None:
+        base, runner_temp, profile = self._base()
+        binary = self._binary(base)
+        env = _trial_env(runner_temp, profile)
+        server = _TrialLoopback()
+
+        class _MissingPasteDriver(_FakeTrialDriver):
+            def _current_tokens(self) -> list[dict[str, object]]:
+                return [
+                    token
+                    for token in super()._current_tokens()
+                    if token["text"] != windows.TRIAL_CONTROL_PASTE
+                ]
+
+        driver = _MissingPasteDriver(runner_temp, profile, server)
+        with mock.patch.object(windows.loopback, "LoopbackServer", lambda: server):
+            with self.assertRaisesRegex(windows.AcceptanceError, "control_not_visible"):
+                windows.window_trial(
+                    runner_temp=runner_temp,
+                    alloto_binary=binary,
+                    driver_script=None,
+                    runner_env=env,
+                    driver=driver,
+                    settle_seconds=0.0,
+                    wait_seconds=0.5,
+                    poll_seconds=0.01,
+                )
+        self.assertEqual(driver.clicks, [])
+        self.assertEqual(driver.clipboard_cleared, 1)
+        self.assertTrue(server.started and server.stopped)
+        self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
+        review = runner_temp / windows.TRIAL_REVIEW_DIR
+        self.assertEqual(sorted(path.name for path in review.iterdir()), ["01-start.png"])
+
+    def test_profile_change_fails_closed_and_still_cleans_up(self) -> None:
+        base, runner_temp, profile = self._base()
+        binary = self._binary(base)
+        env = _trial_env(runner_temp, profile)
+        server = _TrialLoopback()
+        driver = _FakeTrialDriver(runner_temp, profile, server)
+        driver.modify_profile = True
+        with mock.patch.object(windows.loopback, "LoopbackServer", lambda: server):
+            with self.assertRaisesRegex(windows.AcceptanceError, "profile_changed"):
+                windows.window_trial(
+                    runner_temp=runner_temp,
+                    alloto_binary=binary,
+                    driver_script=None,
+                    runner_env=env,
+                    driver=driver,
+                    settle_seconds=0.0,
+                    wait_seconds=2.0,
+                    poll_seconds=0.01,
+                )
+        self.assertEqual(driver.clipboard_cleared, 1)
+        self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
+        review = runner_temp / windows.TRIAL_REVIEW_DIR
+        self.assertEqual(
+            sorted(path.name for path in review.iterdir()),
+            list(windows.TRIAL_PNG_ALLOWLIST),
+        )
+
+    def test_prompt_post_in_the_settled_ledger_is_refused(self) -> None:
+        base, runner_temp, profile = self._base()
+        binary = self._binary(base)
+        env = _trial_env(runner_temp, profile)
+        server = _TrialLoopback()
+        driver = _FakeTrialDriver(runner_temp, profile, server)
+        original = driver.__call__
+
+        def call(command: str, fields: dict[str, object]) -> dict[str, object]:
+            result = original(command, fields)
+            if command == "click" and driver.clicks and driver.clicks[-1] == windows.TRIAL_CONTROL_CONFIGURE:
+                server.evidence.append(
+                    {"request_id": 2, "method": "POST", "path": "/v1/responses",
+                     "authenticated": True, "model": windows.EXPECTED_MODEL,
+                     "status": 200, "rejected": None, "phase": "first"}
+                )
+                assert server.evidence_path is not None
+                server.evidence_path.write_text(json.dumps(server.evidence), encoding="utf-8")
+            return result
+
+        with mock.patch.object(windows.loopback, "LoopbackServer", lambda: server):
+            with self.assertRaisesRegex(windows.AcceptanceError, "ledger_unexpected_request"):
+                windows.window_trial(
+                    runner_temp=runner_temp,
+                    alloto_binary=binary,
+                    driver_script=None,
+                    runner_env=env,
+                    driver=call,
+                    settle_seconds=0.0,
+                    wait_seconds=2.0,
+                    poll_seconds=0.01,
+                )
+        self.assertEqual(list(runner_temp.glob("alloto-installed-smoke-*")), [])
+
+
+PROBE_WORKFLOW = (
+    Path(__file__).resolve().parents[3] / ".github" / "workflows" / "desktop-probe.yml"
+)
+
+
+def _workflow_job(text: str, name: str) -> str:
+    marker = f"\n  {name}:\n"
+    start = text.find(marker)
+    if start < 0:
+        raise AssertionError(f"job {name!r} is missing")
+    following = re.search(r"\n  [A-Za-z0-9_-]+:\n", text[start + len(marker) :])
+    end = start + len(marker) + following.start() if following else len(text)
+    return text[start:end]
+
+
+def _workflow_step(block: str, name: str) -> str:
+    marker = f"      - name: {name}\n"
+    start = block.find(marker)
+    if start < 0:
+        raise AssertionError(f"step {name!r} is missing")
+    following = re.search(r"\n      - name: ", block[start + len(marker) :])
+    end = start + len(marker) + following.start() if following else len(block)
+    return block[start:end]
+
+
+class WindowsUiTrialWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = PROBE_WORKFLOW.read_text(encoding="utf-8")
+        cls.job = _workflow_job(cls.text, "windows-ui-trial")
+        cls.probe = _workflow_job(cls.text, "probe")
+
+    def test_trial_job_preserves_original_probe_lanes_and_workflow_call(self) -> None:
+        self.assertIn("  workflow_call:\n", self.text)
+        self.assertIn("      artifact-url:\n", self.text)
+        self.assertIn("      ui-harness:\n", self.text)
+        self.assertIn("      hosted-writes:\n", self.text)
+        self.assertIn("runs-on: ${{ inputs.os }}", self.probe)
+        self.assertIn("if: inputs.macos_suites", self.probe)
+        self.assertIn("inputs.screenshot && runner.os == 'macOS'", self.probe)
+        self.assertIn("inputs.screenshot && runner.os == 'Windows'", self.probe)
+        self.assertNotIn("windows-ui-trial", self.probe)
+        self.assertIn("  windows_ui_trial:\n", self.text)
+        self.assertIn("  reviewed_sha:\n", self.text)
+
+    def test_trial_job_is_manual_own_branch_windows_2022_x64_read_only_no_secrets(self) -> None:
+        self.assertIn("workflow_dispatch", self.job)
+        for condition in (
+            "github.event_name == 'workflow_dispatch'",
+            "github.repository == 'alloto-ai/alloto-desktop'",
+            "github.ref == 'refs/heads/desktop-round6/windows-ui-trial'",
+            "inputs.os == 'windows-2022'",
+            "inputs.windows_ui_trial == true",
+        ):
+            self.assertIn(condition, self.job)
+        self.assertNotIn("  workflow_call:\n", self.job)
+        self.assertNotIn("pull_request", self.job)
+        self.assertIn("runs-on: windows-2022", self.job)
+        self.assertIn("timeout-minutes: 90", self.job)
+        self.assertIn("    permissions:\n      contents: read\n", self.job)
+        self.assertNotIn("secrets.", self.job)
+        self.assertNotIn("secrets:", self.job)
+        self.assertIn("persist-credentials: false", self.job)
+        self.assertRegex(
+            self.job,
+            r"uses: actions/[^\s]+@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1\n"
+            r"\s+with:\n\s+ref: \$\{\{ github\.sha \}\}\n\s+persist-credentials: false",
+        )
+        self.assertNotIn("\n  pull_request_target:\n", self.text)
+
+    def test_trial_guard_and_build_are_exact(self) -> None:
+        guard = _workflow_step(self.job, "Guard exact trial branch, manual dispatch, windows-2022 x64, and reviewed SHA")
+        for needle in (
+            "'desktop-probe'",
+            "alloto-ai/alloto-desktop/.github/workflows/desktop-probe.yml@refs/heads/desktop-round6/windows-ui-trial",
+            "'alloto-ai/alloto-desktop'",
+            "'workflow_dispatch'",
+            "'refs/heads/desktop-round6/windows-ui-trial'",
+            "$env:GITHUB_ACTIONS -cne 'true'",
+            "$env:RUNNER_ENVIRONMENT -cne 'github-hosted'",
+            "$env:RUNNER_OS -cne 'Windows'",
+            "$env:RUNNER_ARCH -cne 'X64'",
+            "$env:EXPECTED_IMAGE -cne 'windows-2022'",
+            "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+            "$env:REVIEWED_SHA -cne $env:GITHUB_SHA",
+        ):
+            self.assertIn(needle, guard)
+        self.assertIn(
+            "cargo build --locked -p alloto-desktop --features test-endpoint --bin alloto-desktop",
+            self.job,
+        )
+        self.assertIn("Verify checked-out HEAD is the reviewed commit", self.job)
+        self.assertIn("HEAD^{commit}", self.job)
+        self.assertIn("test_windows_official_clients.py", self.job)
+        self.assertIn("py_compile scripts/client-verification/windows_official_clients.py", self.job)
+
+    def test_trial_ocr_preflight_and_inline_driver_use_only_stock_windows_apis(self) -> None:
+        preflight = _workflow_step(
+            self.job, "Preflight installed English Windows OCR (stock WinRT; fail closed)"
+        )
+        for needle in (
+            "Windows.Media.Ocr.OcrEngine",
+            "AvailableRecognizerLanguages",
+            "TryCreateFromLanguage",
+            "^en(-|$)",
+            "MaxImageDimension",
+            "throw",
+        ):
+            self.assertIn(needle, preflight)
+        for forbidden in (
+            "TryCreateFromUserProfileLanguages",
+            "Install-Module",
+            "choco",
+            "winget",
+            "pip install",
+            "dotnet add",
+        ):
+            self.assertNotIn(forbidden, preflight)
+        self.assertIn("$driver = @'", self.job)
+        self.assertIn("ALLOTO_UI_RESULT=", self.job)
+        for api in (
+            "EnumWindows",
+            "GetWindowThreadProcessId",
+            "GetForegroundWindow",
+            "GetTopWindow",
+            "GetClientRect",
+            "ClientToScreen",
+            "CopyFromScreen",
+            "SetProcessDPIAware",
+            "OpenClipboard",
+            "SetClipboardData",
+            "SetCursorPos",
+            "mouse_event",
+            "Windows.Media.Ocr.OcrEngine",
+            "AvailableRecognizerLanguages",
+            "TryCreateFromLanguage",
+        ):
+            self.assertIn(api, self.job)
+        for forbidden in ("SendKeys", "UIAutomation", "WinAppDriver", "pywinauto", "Test-Path $env:ALLOTO_UI_DRIVER"):
+            self.assertNotIn(forbidden, self.job)
+        self.assertIn(
+            "window-trial --runner-temp $env:RUNNER_TEMP --alloto-binary $binary --driver-script -",
+            self.job,
+        )
+        self.assertIn("Set-DisplayResolution -Width 1920 -Height 1080 -Force", self.job)
+
+    def test_trial_upload_is_exactly_the_allowlist_and_profile_is_hashed_before_and_after(self) -> None:
+        upload = _workflow_step(self.job, "Upload only the exact allowlisted cropped trial PNGs")
+        self.assertIn("if: always()", upload)
+        self.assertIn("if-no-files-found: ignore", upload)
+        self.assertIn("alloto-windows-ui-trial-png-${{ github.run_attempt }}", upload)
+        listed = [
+            line.strip()
+            for line in upload.splitlines()
+            if line.strip().endswith(".png")
+        ]
+        expected = [
+            "${{ runner.temp }}/alloto-windows-ui-trial-png/" + name
+            for name in windows.TRIAL_PNG_ALLOWLIST
+        ]
+        self.assertEqual(listed, expected)
+        for forbidden in ("*", "alloto-installed-smoke", "proof", "evidence", ".log", "loopback", "ALLOTO_UI"):
+            self.assertNotIn(forbidden, upload)
+        before = _workflow_step(self.job, "Hash the real runner profile before the trial")
+        self.assertIn("profile-hash --profile $env:USERPROFILE", before)
+        after = _workflow_step(self.job, "Verify the real hosted profile is unchanged")
+        self.assertIn("if: always()", after)
+        self.assertIn("profile-hash --profile $env:USERPROFILE", after)
+        self.assertIn("$after -cne $before", after)
+        self.assertIn("窗口保存后重开未实测", self.job)
+        self.assertIn("partial evidence", self.job)
+        self.assertNotIn("窗口保存后重开未实测", before)
 
 
 if __name__ == "__main__":

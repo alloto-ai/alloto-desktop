@@ -100,6 +100,15 @@ on:
         required: false
         type: boolean
         default: false
+      reviewed_sha:
+        description: Independently reviewed lowercase 40- or 64-hex commit SHA for the trial branch (must equal the dispatch SHA; Windows UI trial only).
+        required: false
+        type: string
+      windows_ui_trial:
+        description: Run the manual Windows ordinary-window UI trial (trial branch and windows-2022 only; separate from every CI caller).
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -899,3 +908,757 @@ jobs:
           fi
           echo "original hosted runner home unchanged (sha256 $post_hash)"
           echo "Original hosted runner home (\`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`): unchanged (sha256 \`$post_hash\`)." >> "$GITHUB_STEP_SUMMARY"
+
+  windows-ui-trial:
+    # Temporary manual trial only: exact branch, exact reviewed SHA, windows-2022
+    # x64, read-only, no secrets, and never reachable from workflow_call/ci.yml.
+    name: windows ordinary-window UI trial (windows-2022)
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'alloto-ai/alloto-desktop' &&
+      github.ref == 'refs/heads/desktop-round6/windows-ui-trial' &&
+      inputs.os == 'windows-2022' &&
+      inputs.windows_ui_trial == true
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Guard exact trial branch, manual dispatch, windows-2022 x64, and reviewed SHA
+        id: guard
+        shell: pwsh
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          EXPECTED_IMAGE: ${{ inputs.os }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Fail([string]$message) { throw "FAIL: $message" }
+          if ($env:GITHUB_WORKFLOW -cne 'desktop-probe') {
+            Fail "unexpected workflow name: $env:GITHUB_WORKFLOW"
+          }
+          if ($env:GITHUB_WORKFLOW_REF -cne 'alloto-ai/alloto-desktop/.github/workflows/desktop-probe.yml@refs/heads/desktop-round6/windows-ui-trial') {
+            Fail "workflow ref is not the exact trial branch workflow: $env:GITHUB_WORKFLOW_REF"
+          }
+          if ($env:GITHUB_REPOSITORY -cne 'alloto-ai/alloto-desktop') {
+            Fail "unexpected repository: $env:GITHUB_REPOSITORY"
+          }
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') {
+            Fail "this trial requires a manual workflow_dispatch: $env:GITHUB_EVENT_NAME"
+          }
+          if ($env:GITHUB_REF -cne 'refs/heads/desktop-round6/windows-ui-trial') {
+            Fail "this trial must be dispatched from desktop-round6/windows-ui-trial: $env:GITHUB_REF"
+          }
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            Fail "this trial requires the real GitHub-hosted runner markers"
+          }
+          if ($env:RUNNER_OS -cne 'Windows') {
+            Fail "this trial requires RUNNER_OS=Windows, got $env:RUNNER_OS"
+          }
+          if ($env:RUNNER_ARCH -cne 'X64') {
+            Fail "this trial requires RUNNER_ARCH=X64, got $env:RUNNER_ARCH"
+          }
+          if ($env:EXPECTED_IMAGE -cne 'windows-2022') {
+            Fail "this trial requires windows-2022, got $env:EXPECTED_IMAGE"
+          }
+          if ($env:REVIEWED_SHA -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+            Fail "reviewed_sha must be a full lowercase 40- or 64-hex commit SHA"
+          }
+          if ($env:REVIEWED_SHA -cne $env:GITHUB_SHA) {
+            Fail "reviewed_sha must equal the dispatch GITHUB_SHA"
+          }
+          Write-Output "guard=passed workflow=$env:GITHUB_WORKFLOW ref=$env:GITHUB_WORKFLOW_REF sha=$env:REVIEWED_SHA"
+
+      - name: Checkout the reviewed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out HEAD is the reviewed commit
+        shell: pwsh
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $head = (& git rev-parse --verify 'HEAD^{commit}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:REVIEWED_SHA) {
+            throw "FAIL: checked-out HEAD is not the reviewed SHA"
+          }
+          if ((& git status --porcelain)) {
+            throw "FAIL: the reviewed tree is dirty"
+          }
+          Write-Output "verified HEAD=$env:REVIEWED_SHA"
+
+      - name: Read pinned Rust toolchain (Windows)
+        id: trial-rust-toolchain-windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) {
+            throw "rust-toolchain.toml has no pinned channel"
+          }
+          $channel = $match.Groups[1].Value
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "rust-toolchain.toml has an empty pinned channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$channel" -Encoding ascii
+
+      - name: Setup Rust (Windows, native rustup)
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.trial-rust-toolchain-windows.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "pinned Rust toolchain channel is empty"
+          }
+          rustup toolchain install $channel --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) {
+            throw "rustup toolchain install failed for $channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "pinned Rust toolchain $channel is not usable"
+          }
+
+      - name: Setup Python for the inert contract tests and trial orchestration
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: . -> target
+          shared-key: alloto-desktop
+          save-if: false
+
+      - name: Run the inert Windows UI trial contract tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B -m unittest discover -s scripts/client-verification/tests -p 'test_windows_official_clients.py' -v
+          if ($LASTEXITCODE -ne 0) { throw "Windows UI trial contract tests failed" }
+          python -B -m py_compile scripts/client-verification/windows_official_clients.py
+          if ($LASTEXITCODE -ne 0) { throw "Windows acceptance adapter did not compile" }
+
+      - name: Preflight installed English Windows OCR (stock WinRT; fail closed)
+        id: ocr-preflight
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $null = Add-Type -AssemblyName System.Runtime.WindowsRuntime
+          $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+          $null = [Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
+          $tags = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { [string]$_.LanguageTag })
+          $english = @($tags | Where-Object { $_ -match '^en(-|$)' })
+          if ($english.Count -lt 1) {
+            throw ("OCR preflight failed: no installed English recognizer; available=" + ($tags -join ','))
+          }
+          $language = [Windows.Globalization.Language]::new([string]$english[0])
+          $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language)
+          if ($null -eq $engine) {
+            throw ("OCR preflight failed: OcrEngine is unavailable for " + $english[0])
+          }
+          $max = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+          if ($max -lt 2160) {
+            throw ("OCR preflight failed: MaxImageDimension " + $max + " is too small for the 2x 1080px window")
+          }
+          Write-Output ("OCR_PREFLIGHT ok language=" + $english[0] + " max_image_dimension=" + $max + " available=" + ($tags -join ','))
+
+      - name: Set the disposable runner display for the 1080x700 ordinary window
+        id: display
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Null
+          $null = Add-Type -AssemblyName System.Windows.Forms
+          $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          for ($i = 0; $i -lt 20 -and ($bounds.Width -lt 1100 -or $bounds.Height -lt 760); $i++) {
+            Start-Sleep -Milliseconds 500
+            $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          }
+          if ($bounds.Width -lt 1100 -or $bounds.Height -lt 760) {
+            throw "display is too small for the 1080x700 ordinary window: $($bounds.Width)x$($bounds.Height)"
+          }
+          Write-Output "display=$($bounds.Width)x$($bounds.Height)"
+
+      - name: Hash the real runner profile before the trial
+        id: profile-before
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $hash = (python -B scripts/client-verification/windows_official_clients.py profile-hash --profile $env:USERPROFILE).Trim()
+          if ($LASTEXITCODE -ne 0 -or $hash -notmatch '^[0-9a-f]{64}$') {
+            throw "cannot snapshot the original hosted runner profile"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_WINDOWS_PROFILE_BEFORE=$hash" -Encoding ascii
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "hash=$hash" -Encoding ascii
+          Write-Output "original profile pre-hash: $hash"
+
+      - name: Build the reviewed test-endpoint ordinary GUI
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked -p alloto-desktop --features test-endpoint --bin alloto-desktop
+          if ($LASTEXITCODE -ne 0) { throw "test-endpoint ordinary GUI build failed" }
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'debug\alloto-desktop.exe'
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+            throw "test-endpoint ordinary GUI is missing at the expected path"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_TEST_ENDPOINT_BINARY=$binary" -Encoding ascii
+          Write-Output "test-endpoint ordinary GUI built; compilation alone is not a trial result"
+
+      - name: Drive the ordinary window through Paste, Continue, Configure selected, and Undo
+        id: window-trial
+        shell: powershell
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $binary = $env:ALLOTO_TEST_ENDPOINT_BINARY
+          if ([string]::IsNullOrWhiteSpace($binary)) {
+            throw "test-endpoint ordinary GUI binary is unavailable"
+          }
+          $driver = @'
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $script:AllotoNativeReady = $false
+          $script:AllotoOcrReady = $false
+          $script:AllotoAsTask = $null
+          $script:AllotoOcrEngine = $null
+          $script:AllotoOcrLanguage = ""
+          $script:AllotoOcrMax = 0
+
+          function Fail-Alloto([string]$Code) {
+              throw $Code
+          }
+
+          function Initialize-AllotoNative {
+              if ($script:AllotoNativeReady) { return }
+              $lines = @(
+                  'using System;',
+                  'using System.Collections.Generic;',
+                  'using System.Runtime.InteropServices;',
+                  'using System.Text;',
+                  '',
+                  'public static class AllotoNative',
+                  '{',
+                  '    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);',
+                  '',
+                  '    [StructLayout(LayoutKind.Sequential)]',
+                  '    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }',
+                  '',
+                  '    [StructLayout(LayoutKind.Sequential)]',
+                  '    public struct POINT { public int X; public int Y; }',
+                  '',
+                  '    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();',
+                  '    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);',
+                  '    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+                  '    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);',
+                  '    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+                  '    [DllImport("user32.dll")] public static extern IntPtr GetTopWindow(IntPtr hWnd);',
+                  '    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);',
+                  '    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);',
+                  '    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);',
+                  '    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);',
+                  '    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+                  '    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);',
+                  '    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);',
+                  '    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);',
+                  '    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);',
+                  '    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);',
+                  '    [DllImport("user32.dll", SetLastError = true)] public static extern bool OpenClipboard(IntPtr owner);',
+                  '    [DllImport("user32.dll", SetLastError = true)] public static extern bool EmptyClipboard();',
+                  '    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetClipboardData(uint format, IntPtr memory);',
+                  '    [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseClipboard();',
+                  '    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);',
+                  '    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GlobalLock(IntPtr memory);',
+                  '    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GlobalUnlock(IntPtr memory);',
+                  '    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GlobalFree(IntPtr memory);',
+                  '',
+                  '    public static string WindowTitle(IntPtr hwnd)',
+                  '    {',
+                  '        StringBuilder buffer = new StringBuilder(512);',
+                  '        GetWindowText(hwnd, buffer, buffer.Capacity);',
+                  '        return buffer.ToString();',
+                  '    }',
+                  '',
+                  '    public static IntPtr[] VisibleWindows(uint processId)',
+                  '    {',
+                  '        List<IntPtr> found = new List<IntPtr>();',
+                  '        EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)',
+                  '        {',
+                  '            uint owner;',
+                  '            GetWindowThreadProcessId(hwnd, out owner);',
+                  '            if (owner == processId && IsWindowVisible(hwnd)) { found.Add(hwnd); }',
+                  '            return true;',
+                  '        }, IntPtr.Zero);',
+                  '        return found.ToArray();',
+                  '    }',
+                  '',
+                  '    public static int[] ClientGeometry(IntPtr hwnd)',
+                  '    {',
+                  '        RECT client;',
+                  '        POINT origin;',
+                  '        if (!GetClientRect(hwnd, out client)) { return null; }',
+                  '        origin.X = 0;',
+                  '        origin.Y = 0;',
+                  '        if (!ClientToScreen(hwnd, ref origin)) { return null; }',
+                  '        return new int[] { origin.X, origin.Y, client.Right - client.Left, client.Bottom - client.Top };',
+                  '    }',
+                  '',
+                  '    public static string TargetProblem(IntPtr hwnd, uint processId, string title, int left, int top, int width, int height)',
+                  '    {',
+                  '        if (!IsWindow(hwnd)) { return "window_gone"; }',
+                  '        if (!IsWindowVisible(hwnd)) { return "window_not_visible"; }',
+                  '        if (IsIconic(hwnd)) { return "window_minimized"; }',
+                  '        uint owner;',
+                  '        GetWindowThreadProcessId(hwnd, out owner);',
+                  '        if (owner != processId) { return "window_pid_mismatch"; }',
+                  '        if (WindowTitle(hwnd) != title) { return "window_title_mismatch"; }',
+                  '        if (GetForegroundWindow() != hwnd) { return "window_not_foreground"; }',
+                  '        int[] geometry = ClientGeometry(hwnd);',
+                  '        if (geometry == null) { return "window_geometry_unproven"; }',
+                  '        if (geometry[0] != left || geometry[1] != top || geometry[2] != width || geometry[3] != height) { return "window_geometry_changed"; }',
+                  '        if (width <= 0 || height <= 0) { return "window_geometry_empty"; }',
+                  '        int vsLeft = GetSystemMetrics(76);',
+                  '        int vsTop = GetSystemMetrics(77);',
+                  '        int vsWidth = GetSystemMetrics(78);',
+                  '        int vsHeight = GetSystemMetrics(79);',
+                  '        if (left < vsLeft || top < vsTop || left + width > vsLeft + vsWidth || top + height > vsTop + vsHeight) { return "window_offscreen"; }',
+                  '        IntPtr first = GetTopWindow(IntPtr.Zero);',
+                  '        IntPtr candidate = first;',
+                  '        int guard = 0;',
+                  '        while (candidate != hwnd)',
+                  '        {',
+                  '            if (candidate == IntPtr.Zero || ++guard > 4096) { return "window_z_order_unproven"; }',
+                  '            if (IsWindowVisible(candidate) && !IsIconic(candidate))',
+                  '            {',
+                  '                RECT bounds;',
+                  '                if (!GetWindowRect(candidate, out bounds)) { return "window_occlusion_unproven"; }',
+                  '                if (bounds.Left > bounds.Right || bounds.Top > bounds.Bottom) { return "window_occlusion_unproven"; }',
+                  '                int right = left + width;',
+                  '                int bottom = top + height;',
+                  '                if (Math.Max(left, bounds.Left) < Math.Min(right, bounds.Right) && Math.Max(top, bounds.Top) < Math.Min(bottom, bounds.Bottom)) { return "window_occluded"; }',
+                  '            }',
+                  '            candidate = GetWindow(candidate, 2);',
+                  '        }',
+                  '        if (GetTopWindow(IntPtr.Zero) != first) { return "window_z_order_unproven"; }',
+                  '        if (GetForegroundWindow() != hwnd) { return "window_not_foreground"; }',
+                  '        return null;',
+                  '    }',
+                  '',
+                  '    public static bool ClickAt(int x, int y)',
+                  '    {',
+                  '        if (!SetCursorPos(x, y)) { return false; }',
+                  '        System.Threading.Thread.Sleep(120);',
+                  '        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);',
+                  '        System.Threading.Thread.Sleep(70);',
+                  '        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);',
+                  '        return true;',
+                  '    }',
+                  '',
+                  '    public static bool SetClipboardText(string text)',
+                  '    {',
+                  '        if (text == null) { return false; }',
+                  '        if (!OpenClipboard(IntPtr.Zero)) { return false; }',
+                  '        try',
+                  '        {',
+                  '            if (!EmptyClipboard()) { return false; }',
+                  '            int bytes = (text.Length + 1) * 2;',
+                  '            IntPtr memory = GlobalAlloc(0x0002, (UIntPtr)(uint)bytes);',
+                  '            if (memory == IntPtr.Zero) { return false; }',
+                  '            IntPtr pointer = GlobalLock(memory);',
+                  '            if (pointer == IntPtr.Zero) { GlobalFree(memory); return false; }',
+                  '            char[] chars = text.ToCharArray();',
+                  '            Marshal.Copy(chars, 0, pointer, chars.Length);',
+                  '            Marshal.WriteInt16(pointer, chars.Length * 2, 0);',
+                  '            GlobalUnlock(memory);',
+                  '            if (SetClipboardData(13, memory) == IntPtr.Zero) { GlobalFree(memory); return false; }',
+                  '            return true;',
+                  '        }',
+                  '        finally',
+                  '        {',
+                  '            CloseClipboard();',
+                  '        }',
+                  '    }',
+                  '',
+                  '    public static bool ClearClipboard()',
+                  '    {',
+                  '        if (!OpenClipboard(IntPtr.Zero)) { return false; }',
+                  '        try { return EmptyClipboard(); }',
+                  '        finally { CloseClipboard(); }',
+                  '    }',
+                  '}'
+              )
+              $null = Add-Type -TypeDefinition ($lines -join "`n")
+              [void][AllotoNative]::SetProcessDPIAware()
+              $script:AllotoNativeReady = $true
+          }
+
+          function Initialize-AllotoOcr {
+              if ($script:AllotoOcrReady) { return }
+              $null = Add-Type -AssemblyName System.Runtime.WindowsRuntime
+              $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+              $null = [Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
+              $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+              $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
+              $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
+              $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType=WindowsRuntime]
+              $null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime]
+              $candidates = @([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+                  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+              })
+              if ($candidates.Count -lt 1) { Fail-Alloto "ocr_async_missing" }
+              $script:AllotoAsTask = $candidates[0]
+              $tags = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { [string]$_.LanguageTag })
+              $english = @($tags | Where-Object { $_ -match '^en(-|$)' })
+              if ($english.Count -lt 1) { Fail-Alloto "ocr_english_unavailable" }
+              $language = [Windows.Globalization.Language]::new([string]$english[0])
+              $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language)
+              if ($null -eq $engine) { Fail-Alloto "ocr_engine_unavailable" }
+              $script:AllotoOcrEngine = $engine
+              $script:AllotoOcrLanguage = [string]$english[0]
+              $script:AllotoOcrMax = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+              $script:AllotoOcrReady = $true
+          }
+
+          function Await-AllotoWinRt($Operation, [Type]$ResultType) {
+              $method = $script:AllotoAsTask.MakeGenericMethod($ResultType)
+              $task = $method.Invoke($null, @($Operation))
+              if (-not $task.Wait(-1)) { Fail-Alloto "ocr_timeout" }
+              return $task.Result
+          }
+
+          function Get-AllotoOcrTokens([string]$PngPath, [string]$ScratchPath, [int]$Scale) {
+              $null = Initialize-AllotoOcr
+              $null = Add-Type -AssemblyName System.Drawing
+              $source = $null
+              $upscaled = $null
+              $graphics = $null
+              try {
+                  $source = [System.Drawing.Image]::FromFile($PngPath)
+                  $wide = [int]($source.Width * $Scale)
+                  $high = [int]($source.Height * $Scale)
+                  if ($wide -le 0 -or $high -le 0 -or $wide -gt $script:AllotoOcrMax -or $high -gt $script:AllotoOcrMax) { Fail-Alloto "ocr_image_size" }
+                  $upscaled = New-Object System.Drawing.Bitmap $wide, $high
+                  $graphics = [System.Drawing.Graphics]::FromImage($upscaled)
+                  $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                  $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                  $graphics.DrawImage($source, 0, 0, $wide, $high)
+                  $graphics.Dispose()
+                  $graphics = $null
+                  $upscaled.Save($ScratchPath, [System.Drawing.Imaging.ImageFormat]::Png)
+              } finally {
+                  if ($null -ne $graphics) { $graphics.Dispose() }
+                  if ($null -ne $upscaled) { $upscaled.Dispose() }
+                  if ($null -ne $source) { $source.Dispose() }
+              }
+              $file = Await-AllotoWinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ScratchPath)) ([Windows.Storage.StorageFile])
+              $stream = $null
+              $bitmap = $null
+              $result = $null
+              try {
+                  $stream = Await-AllotoWinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+                  $decoder = Await-AllotoWinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+                  $bitmap = Await-AllotoWinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+                  $result = Await-AllotoWinRt ($script:AllotoOcrEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+              } finally {
+                  if ($null -ne $bitmap) { $bitmap.Dispose() }
+                  if ($null -ne $stream) { $stream.Dispose() }
+              }
+              $tokens = New-Object System.Collections.ArrayList
+              $lineIndex = 0
+              foreach ($line in $result.Lines) {
+                  foreach ($word in $line.Words) {
+                      $rect = $word.BoundingRect
+                      $entry = @{
+                          line = $lineIndex
+                          text = [string]$word.Text
+                          x = [double]($rect.X / $Scale)
+                          y = [double]($rect.Y / $Scale)
+                          width = [double]($rect.Width / $Scale)
+                          height = [double]($rect.Height / $Scale)
+                      }
+                      [void]$tokens.Add($entry)
+                  }
+                  $lineIndex = $lineIndex + 1
+              }
+              return $tokens
+          }
+
+          function Get-AllotoIntArgument([string]$Name) {
+              $raw = [string][Environment]::GetEnvironmentVariable($Name)
+              if ($raw -notmatch '^-?[0-9]{1,12}$') { Fail-Alloto "driver_argument_invalid" }
+              return [int]$raw
+          }
+
+          function Get-AllotoTextArgument([string]$Name) {
+              $value = [Environment]::GetEnvironmentVariable($Name)
+              if ($null -eq $value -or ([string]$value).Length -eq 0) { Fail-Alloto "driver_argument_missing" }
+              return [string]$value
+          }
+
+          function Get-AllotoTarget {
+              $target = @{}
+              $raw = [string][Environment]::GetEnvironmentVariable("ALLOTO_UI_HWND")
+              if ($raw -notmatch '^[0-9]{1,19}$') { Fail-Alloto "driver_argument_invalid" }
+              $target.Hwnd = [IntPtr]::new([int64]$raw)
+              $raw = [string][Environment]::GetEnvironmentVariable("ALLOTO_UI_PID")
+              if ($raw -notmatch '^[0-9]{1,10}$') { Fail-Alloto "driver_argument_invalid" }
+              $target.Pid = [uint32]$raw
+              $target.Title = Get-AllotoTextArgument "ALLOTO_UI_TITLE"
+              $target.Left = Get-AllotoIntArgument "ALLOTO_UI_LEFT"
+              $target.Top = Get-AllotoIntArgument "ALLOTO_UI_TOP"
+              $target.Width = Get-AllotoIntArgument "ALLOTO_UI_WIDTH"
+              $target.Height = Get-AllotoIntArgument "ALLOTO_UI_HEIGHT"
+              if ($target.Width -le 0 -or $target.Height -le 0) { Fail-Alloto "window_geometry_invalid" }
+              return $target
+          }
+
+          function Assert-AllotoTarget($Target) {
+              $problem = [AllotoNative]::TargetProblem($Target.Hwnd, [uint32]$Target.Pid, $Target.Title, [int]$Target.Left, [int]$Target.Top, [int]$Target.Width, [int]$Target.Height)
+              if ($null -ne $problem -and ([string]$problem).Length -gt 0) { Fail-Alloto ([string]$problem) }
+          }
+
+          function Invoke-AllotoCapture($Target, [string]$PngPath, [bool]$Overwrite) {
+              if ([string]::IsNullOrWhiteSpace($PngPath)) { Fail-Alloto "capture_path_invalid" }
+              if (-not [System.IO.Path]::IsPathRooted($PngPath)) { Fail-Alloto "capture_path_invalid" }
+              if (-not $PngPath.EndsWith(".png", [System.StringComparison]::OrdinalIgnoreCase)) { Fail-Alloto "capture_path_invalid" }
+              $folder = [System.IO.Path]::GetDirectoryName($PngPath)
+              if ([string]::IsNullOrWhiteSpace($folder) -or -not (Test-Path -LiteralPath $folder -PathType Container)) { Fail-Alloto "capture_directory_missing" }
+              if (-not $Overwrite -and (Test-Path -LiteralPath $PngPath)) { Fail-Alloto "capture_exists" }
+              $null = Assert-AllotoTarget $Target
+              $null = Add-Type -AssemblyName System.Drawing
+              $bitmap = $null
+              $graphics = $null
+              try {
+                  $bitmap = New-Object System.Drawing.Bitmap $Target.Width, $Target.Height
+                  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+                  $graphics.CopyFromScreen($Target.Left, $Target.Top, 0, 0, $bitmap.Size)
+                  $graphics.Dispose()
+                  $graphics = $null
+                  $null = Assert-AllotoTarget $Target
+                  if (-not $Overwrite -and (Test-Path -LiteralPath $PngPath)) { Fail-Alloto "capture_exists" }
+                  $bitmap.Save($PngPath, [System.Drawing.Imaging.ImageFormat]::Png)
+              } finally {
+                  if ($null -ne $graphics) { $graphics.Dispose() }
+                  if ($null -ne $bitmap) { $bitmap.Dispose() }
+              }
+              if (-not (Test-Path -LiteralPath $PngPath -PathType Leaf)) { Fail-Alloto "capture_missing" }
+          }
+
+          function Invoke-AllotoObserve {
+              $target = Get-AllotoTarget
+              $scale = Get-AllotoIntArgument "ALLOTO_UI_SCALE"
+              if ($scale -lt 1 -or $scale -gt 2) { Fail-Alloto "ocr_scale_invalid" }
+              $scratch = Get-AllotoTextArgument "ALLOTO_UI_SCRATCH"
+              $scratchOcr = Get-AllotoTextArgument "ALLOTO_UI_SCRATCH_OCR"
+              $tokens = @()
+              Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $scratchOcr -Force -ErrorAction SilentlyContinue
+              try {
+                  $null = Invoke-AllotoCapture $target $scratch $true
+                  $tokens = @(Get-AllotoOcrTokens $scratch $scratchOcr $scale)
+              } finally {
+                  Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath $scratchOcr -Force -ErrorAction SilentlyContinue
+              }
+              return @{
+                  left = $target.Left
+                  top = $target.Top
+                  width = $target.Width
+                  height = $target.Height
+                  language = [string]$script:AllotoOcrLanguage
+                  tokens = @($tokens)
+              }
+          }
+
+          function Invoke-AllotoWaitWindow {
+              $raw = [string][Environment]::GetEnvironmentVariable("ALLOTO_UI_PID")
+              if ($raw -notmatch '^[0-9]{1,10}$') { Fail-Alloto "driver_argument_invalid" }
+              $processId = [uint32]$raw
+              $expectedTitle = Get-AllotoTextArgument "ALLOTO_UI_TITLE"
+              $timeout = Get-AllotoIntArgument "ALLOTO_UI_TIMEOUT"
+              if ($timeout -lt 1 -or $timeout -gt 300) { Fail-Alloto "driver_argument_invalid" }
+              $deadline = [DateTime]::UtcNow.AddSeconds($timeout)
+              $last = "window_not_found"
+              while ([DateTime]::UtcNow -lt $deadline) {
+                  $handles = @([AllotoNative]::VisibleWindows($processId))
+                  $titled = @()
+                  foreach ($handle in $handles) {
+                      if ([AllotoNative]::WindowTitle($handle) -eq $expectedTitle) { $titled += $handle }
+                  }
+                  if ($titled.Count -gt 1) { Fail-Alloto "window_ambiguous" }
+                  if ($titled.Count -eq 1) {
+                      $hwnd = $titled[0]
+                      $geometry = [AllotoNative]::ClientGeometry($hwnd)
+                      if ($null -eq $geometry -or $geometry.Length -ne 4) { $last = "window_geometry_unproven" }
+                      elseif ($geometry[2] -le 0 -or $geometry[3] -le 0) { $last = "window_geometry_empty" }
+                      else {
+                          $problem = [AllotoNative]::TargetProblem($hwnd, $processId, $expectedTitle, $geometry[0], $geometry[1], $geometry[2], $geometry[3])
+                          if ($null -eq $problem -or ([string]$problem).Length -eq 0) {
+                              $handleValue = $hwnd.ToInt64()
+                              return @{ hwnd = $handleValue.ToString(); left = $geometry[0]; top = $geometry[1]; width = $geometry[2]; height = $geometry[3] }
+                          }
+                          $last = [string]$problem
+                      }
+                  }
+                  Start-Sleep -Milliseconds 250
+              }
+              Fail-Alloto $last
+          }
+
+          function Invoke-AllotoClick {
+              $target = Get-AllotoTarget
+              $x = Get-AllotoIntArgument "ALLOTO_UI_X"
+              $y = Get-AllotoIntArgument "ALLOTO_UI_Y"
+              if ($x -lt 0 -or $y -lt 0 -or $x -ge $target.Width -or $y -ge $target.Height) { Fail-Alloto "click_point_outside_client" }
+              $null = Assert-AllotoTarget $target
+              $screenX = $target.Left + $x
+              $screenY = $target.Top + $y
+              $null = Assert-AllotoTarget $target
+              if (-not [AllotoNative]::ClickAt($screenX, $screenY)) { Fail-Alloto "click_failed" }
+              Start-Sleep -Milliseconds 450
+              return @{ x = $x; y = $y }
+          }
+
+          function Invoke-AllotoPreflight {
+              $null = Initialize-AllotoOcr
+              return @{ language = [string]$script:AllotoOcrLanguage; max_image_dimension = [int]$script:AllotoOcrMax }
+          }
+
+          function Write-AllotoResult($Payload) {
+              $json = $Payload | ConvertTo-Json -Compress -Depth 6
+              $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+              [Console]::Out.WriteLine("ALLOTO_UI_RESULT=" + [Convert]::ToBase64String($bytes))
+          }
+
+          try {
+              Initialize-AllotoNative
+              $command = [string][Environment]::GetEnvironmentVariable("ALLOTO_UI_COMMAND")
+              $payload = $null
+              if ($command -eq "preflight-ocr") { $payload = Invoke-AllotoPreflight }
+              elseif ($command -eq "wait-window") { $payload = Invoke-AllotoWaitWindow }
+              elseif ($command -eq "observe") { $payload = Invoke-AllotoObserve }
+              elseif ($command -eq "click") { $payload = Invoke-AllotoClick }
+              elseif ($command -eq "capture") {
+                  $target = Get-AllotoTarget
+                  $png = Get-AllotoTextArgument "ALLOTO_UI_PNG"
+                  $overwriteRaw = [string][Environment]::GetEnvironmentVariable("ALLOTO_UI_OVERWRITE")
+                  if ($overwriteRaw -ne "0" -and $overwriteRaw -ne "1") { Fail-Alloto "driver_argument_invalid" }
+                  $null = Invoke-AllotoCapture $target $png ($overwriteRaw -eq "1")
+                  $payload = @{ width = [int]$target.Width; height = [int]$target.Height; left = [int]$target.Left; top = [int]$target.Top }
+              }
+              elseif ($command -eq "clipboard-set") {
+                  $text = Get-AllotoTextArgument "ALLOTO_UI_CLIPBOARD_TEXT"
+                  if (-not [AllotoNative]::SetClipboardText($text)) { Fail-Alloto "clipboard_set_failed" }
+                  $payload = @{}
+              }
+              elseif ($command -eq "clipboard-clear") {
+                  if (-not [AllotoNative]::ClearClipboard()) { Fail-Alloto "clipboard_clear_failed" }
+                  $payload = @{}
+              }
+              else { Fail-Alloto "unknown_command" }
+              if ($null -eq $payload) { Fail-Alloto "unknown_command" }
+              $payload["ok"] = $true
+              Write-AllotoResult $payload
+              exit 0
+          } catch {
+              $code = "driver_failure"
+              $message = ""
+              if ($null -ne $_.Exception -and $null -ne $_.Exception.Message) { $message = [string]$_.Exception.Message }
+              if ($message -match '^[a-z0-9_]{1,80}$') { $code = $message }
+              Write-AllotoResult @{ ok = $false; error = $code }
+              if ($code -eq "driver_failure") {
+                  $safe = $message -replace '[^\x20-\x7e]', ' '
+                  if ($safe.Length -gt 300) { $safe = $safe.Substring(0, 300) }
+                  [Console]::Error.WriteLine("ALLOTO_UI_DRIVER_ERROR " + $safe)
+              }
+              exit 1
+          }
+          '@
+          $driver | python -B scripts/client-verification/windows_official_clients.py window-trial --runner-temp $env:RUNNER_TEMP --alloto-binary $binary --driver-script -
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows ordinary-window UI trial failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify the real hosted profile is unchanged
+        id: profile-after
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $before = $env:ALLOTO_WINDOWS_PROFILE_BEFORE
+          if ([string]::IsNullOrWhiteSpace($before)) {
+            throw "the profile pre-hash did not complete; cannot prove profile isolation"
+          }
+          $after = (python -B scripts/client-verification/windows_official_clients.py profile-hash --profile $env:USERPROFILE).Trim()
+          if ($LASTEXITCODE -ne 0 -or $after -notmatch '^[0-9a-f]{64}$') {
+            throw "cannot snapshot the hosted runner profile after the trial"
+          }
+          if ($after -cne $before) {
+            throw "the hosted runner profile changed during the trial (before=$before after=$after)"
+          }
+          Write-Output "hosted profile unchanged (sha256 $after)"
+          $line = "- Real hosted profile (``.claude``, ``.codex``, ``AppData\Roaming\Claude*``, ``AppData\Local\AnthropicClaude``, ``AppData\Local\Alloto``): unchanged (sha256 ``$after``)."
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $line -Encoding utf8
+
+      - name: Upload only the exact allowlisted cropped trial PNGs
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-windows-ui-trial-png-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/alloto-windows-ui-trial-png/01-start.png
+            ${{ runner.temp }}/alloto-windows-ui-trial-png/02-after-paste.png
+            ${{ runner.temp }}/alloto-windows-ui-trial-png/03-after-continue.png
+            ${{ runner.temp }}/alloto-windows-ui-trial-png/04-after-clear.png
+            ${{ runner.temp }}/alloto-windows-ui-trial-png/05-after-select-claude-code.png
+            ${{ runner.temp }}/alloto-windows-ui-trial-png/06-after-select-codex.png
+            ${{ runner.temp }}/alloto-windows-ui-trial-png/07-after-configure-selected.png
+            ${{ runner.temp }}/alloto-windows-ui-trial-png/08-after-undo.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Remove the uploaded trial PNG directory
+        if: always()
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'alloto-windows-ui-trial-png'
+          if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Recurse -Force
+          }
+
+      - name: Record capability limits and non-claims
+        if: always()
+        shell: pwsh
+        env:
+          IMAGE: ${{ inputs.os }}
+          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          OCR_OUTCOME: ${{ steps.ocr-preflight.outcome }}
+          DISPLAY_OUTCOME: ${{ steps.display.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          TRIAL_OUTCOME: ${{ steps.window-trial.outcome }}
+          PROFILE_OUTCOME: ${{ steps.profile-after.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $lines = @("", "### Windows ordinary-window UI trial capability record", "")
+          if ($env:GUARD_OUTCOME -eq 'success' -and $env:OCR_OUTCOME -eq 'success' -and $env:DISPLAY_OUTCOME -eq 'success' -and $env:BUILD_OUTCOME -eq 'success' -and $env:TRIAL_OUTCOME -eq 'success' -and $env:PROFILE_OUTCOME -eq 'success' -and $env:UPLOAD_OUTCOME -eq 'success') {
+            $lines += "Observed on this disposable hosted $($env:IMAGE) runner: stock Windows.Media.Ocr found each exact control uniquely on the exact PID/HWND foreground unobstructed window before stock mouse input and cropped capture; Paste -> Continue -> Clear -> Claude Code + Codex -> Configure selected -> Undo all was driven on the real test-endpoint ordinary GUI with only the synthetic fixture key and shared synthetic home; the loopback fixture recorded authenticated GET /v1/models with the expected model and no prompt POST; Undo restored the exact Claude settings and Codex config/auth bytes; the real hosted profile hash was unchanged."
+            $lines += "Only safe per-step cropped window PNGs named in the exact allowlist were uploaded; no logs, evidence, configuration, or desktop dump is uploaded. The distinct Windows paste implementation is assumed to be present in the reviewed commit; there is no test-only paste affordance."
+            $lines += "Not claimed: reopen after save (窗口保存后重开未实测); production endpoint or traffic; real credentials; login; official client execution; headless harness proof; signing; packaging; release; publication; or any Windows runtime behavior outside this synthetic loopback root."
+          } else {
+            $lines += "No successful Windows ordinary-window UI trial is claimed: guard, stock English OCR preflight, display preflight, build, the exact OCR-driven window flow, profile verification, or upload did not pass. Any safe cropped PNGs present in the exact allowlist directory are partial evidence only; the failed job status distinguishes them from a pass. Compilation or a window launch alone is never a trial result."
+          }
+          $lines += "Window reopen after save was not tested: 窗口保存后重开未实测."
+          $lines += "This job is manual, trial-branch-only, uses no secrets, requests only contents: read, and never changes or gates ci.yml."
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
