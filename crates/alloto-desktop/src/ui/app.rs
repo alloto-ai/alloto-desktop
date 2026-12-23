@@ -415,18 +415,20 @@ impl AllotoApp {
         self.start_key_test_job(cx, true);
     }
 
-    fn start_key_test_job(&mut self, cx: &mut Context<Self>, advance_on_success: bool) {
-        let Some(job) = self.session.begin_key_test() else {
+    fn start_key_test_job(&mut self, cx: &mut Context<Self>, continuing: bool) {
+        let job = if continuing {
+            self.session.begin_key_continue()
+        } else {
+            self.session.begin_key_test()
+        };
+        let Some(job) = job else {
             return;
         };
         let task = cx.background_spawn(async move { job.execute() });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                let accepted = this.session.apply_key_test(outcome);
-                if advance_on_success && accepted {
-                    let _ = this.session.advance_from_verified_key();
-                }
+                this.session.apply_key_test(outcome);
                 cx.notify();
             });
         })

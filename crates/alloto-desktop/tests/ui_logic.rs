@@ -4191,6 +4191,141 @@ fn ordinary_key_continue_discards_a_late_result_after_an_edit_during_pending() {
 }
 
 #[test]
+fn ordinary_continue_departure_cancels_advance_and_keeps_evidence() {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = key_entry_session(api.clone());
+    session
+        .paste_key_text("departure-draft")
+        .expect("private draft");
+    let job = session.begin_key_continue().expect("Continue starts");
+    assert_eq!(session.state.key_state, KeyState::Validating);
+
+    session.set_screen(Screen::Settings);
+    session.set_screen(Screen::Key);
+    assert!(session.apply_key_test(job.execute()));
+
+    assert_eq!(
+        session.state.screen,
+        Screen::Key,
+        "returning to Connection must not rearm the cancelled advance"
+    );
+    assert_eq!(session.state.key_state, KeyState::Valid);
+    assert!(session.key_entry_current_verified());
+    assert!(session.has_key(), "valid evidence must be retained");
+    assert!(session.state.catalog.is_some());
+    assert!(api.calls().is_empty(), "validation never touches the store");
+
+    // A later explicit Continue click may still use the retained evidence.
+    assert!(session.advance_from_verified_key());
+    assert_eq!(session.state.screen, Screen::Clients);
+}
+
+#[test]
+fn ordinary_continue_touched_selection_is_preserved_and_default_resets_when_untouched() {
+    let claude = Target::native(ClientId::from_static("claude-code"));
+    let codex = Target::native(ClientId::from_static("codex"));
+    let installed = ["claude-code", "codex"];
+
+    let continue_session = || {
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let mut session = UiSession::new(
+            Box::new(ActiveSetupCore::new(native_inventory(&installed))),
+            Language::Chinese,
+        )
+        .with_key_entry(api);
+        session
+            .paste_key_text("selection-draft")
+            .expect("private draft");
+        session
+    };
+
+    // Claude only while Continue is pending: success keeps exactly Claude.
+    let mut session = continue_session();
+    let job = session.begin_key_continue().expect("Continue starts");
+    session.set_screen(Screen::Clients);
+    session.toggle_client(ClientId::from_static("claude-code"));
+    assert_eq!(session.selected_targets(), vec![claude.clone()]);
+    assert!(session.apply_key_test(job.execute()));
+    assert_eq!(session.state.screen, Screen::Clients);
+    assert_eq!(session.state.key_state, KeyState::Valid);
+    assert_eq!(
+        session.selected_targets(),
+        vec![claude.clone()],
+        "a touched selection must not reset to the default set"
+    );
+    assert!(session.has_key());
+
+    // Explicit Clear leaves an empty selection empty after delayed success.
+    let mut cleared = continue_session();
+    let job = cleared.begin_key_continue().expect("Continue starts");
+    cleared.set_screen(Screen::Clients);
+    cleared.clear_selection();
+    assert!(cleared.apply_key_test(job.execute()));
+    assert!(cleared.selected_targets().is_empty());
+    assert_eq!(cleared.state.key_state, KeyState::Valid);
+    assert!(cleared.has_key());
+
+    // A reverted toggle still counts as touched and stays empty.
+    let mut reverted = continue_session();
+    let job = reverted.begin_key_continue().expect("Continue starts");
+    reverted.set_screen(Screen::Clients);
+    reverted.toggle_client(ClientId::from_static("codex"));
+    reverted.toggle_client(ClientId::from_static("codex"));
+    assert!(reverted.selected_targets().is_empty());
+    assert!(reverted.apply_key_test(job.execute()));
+    assert!(reverted.selected_targets().is_empty());
+    assert_eq!(reverted.state.key_state, KeyState::Valid);
+
+    // Untouched Clients during Continue keeps the existing default reset.
+    let mut untouched = continue_session();
+    let job = untouched.begin_key_continue().expect("Continue starts");
+    untouched.set_screen(Screen::Clients);
+    assert!(untouched.apply_key_test(job.execute()));
+    assert_eq!(
+        untouched.selected_targets(),
+        vec![claude, codex],
+        "an untouched selection still gets the default installed set"
+    );
+    assert_eq!(untouched.state.key_state, KeyState::Valid);
+}
+
+#[test]
+fn ordinary_continue_stale_result_does_not_consume_a_newer_continue_intent() {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = key_entry_session(api.clone());
+    session.paste_key_text("first-draft").expect("first draft");
+    let stale = session.begin_key_continue().expect("first Continue");
+
+    session
+        .paste_key_text("edited-during-pending")
+        .expect("edit during pending");
+    let fresh = session
+        .begin_key_continue()
+        .expect("new Continue after the edit");
+    assert_eq!(session.state.key_state, KeyState::Validating);
+
+    assert!(
+        !session.apply_key_test(stale.execute()),
+        "the stale success must be discarded"
+    );
+    assert_eq!(session.state.screen, Screen::Key);
+    assert_eq!(session.state.key_state, KeyState::Validating);
+    assert!(!session.has_key());
+    assert!(session.state.catalog.is_none());
+
+    assert!(session.apply_key_test(fresh.execute()));
+    assert_eq!(session.state.screen, Screen::Clients);
+    assert_eq!(session.state.key_state, KeyState::Valid);
+    assert!(session.has_key());
+    assert!(session.state.catalog.is_some());
+    let snapshot = session.text_snapshot();
+    for plaintext in ["first-draft", "edited-during-pending"] {
+        assert!(!snapshot.iter().any(|line| line.contains(plaintext)));
+    }
+    assert!(api.calls().is_empty());
+}
+
+#[test]
 fn ordinary_settings_removes_the_saved_key_and_clears_the_active_copy() {
     let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
     let mut session = key_entry_session(api.clone());
@@ -4615,6 +4750,10 @@ impl CoreApi for ActiveSetupCore {
             automatic_sync_models: false,
             check_updates: false,
         }
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        Some(Arc::new(AcceptingKeyValidator))
     }
 }
 
