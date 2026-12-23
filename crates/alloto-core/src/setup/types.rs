@@ -343,6 +343,10 @@ pub struct Row {
     pub scope: String,
     pub state: RowState,
     pub can_undo: bool,
+    /// Set only after the journaled undo terminal verification and commit
+    /// succeeded for this row. Never part of the CLI JSON schema.
+    #[serde(skip)]
+    pub undo_completed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<NextAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -356,6 +360,7 @@ impl Row {
             scope: scope.as_string(),
             state,
             can_undo: false,
+            undo_completed: false,
             next_action: None,
             error: None,
         }
@@ -502,6 +507,27 @@ mod tests {
             }
         }
         assert!(Scope::wsl("x\ny").is_err());
+    }
+
+    #[test]
+    fn row_json_keys_are_unchanged_by_the_completion_signal() {
+        let mut row = Row::new(
+            &ClientId::parse("claude-code").unwrap(),
+            &Scope::Native,
+            RowState::NotConfigured,
+        );
+        let before = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            before,
+            serde_json::json!({
+                "client_id": "claude-code",
+                "scope": "native",
+                "state": "not_configured",
+                "can_undo": false,
+            })
+        );
+        row.undo_completed = true;
+        assert_eq!(serde_json::to_value(&row).unwrap(), before);
     }
 
     #[test]

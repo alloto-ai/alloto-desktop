@@ -30,12 +30,14 @@ fn writes_disabled(command: &str) -> Report {
 }
 
 /// Whether native setup mutation is supported on this host. The executor's
-/// no-follow staging and advisory locks are implemented and tested on macOS and
-/// Linux only; every other platform stays read-only so it cannot create a lock
-/// or attempt an unsupported staging step. Front ends use this same authority
-/// for their visible options and routes.
+/// no-follow staging and advisory locks are implemented and tested on macOS,
+/// Linux and Windows. Front ends use this same authority for their visible
+/// options and routes, so the production window and setup CLI opt in together.
 fn mutations_supported_on(platform: Platform) -> bool {
-    matches!(platform, Platform::MacOs | Platform::Linux)
+    matches!(
+        platform,
+        Platform::MacOs | Platform::Linux | Platform::Windows
+    )
 }
 
 pub fn mutations_supported() -> bool {
@@ -1908,7 +1910,11 @@ fn undo_record_inner(
                     let _ = fsops::remove_object_if_matches(&path, identity);
                 }
             }
-            Ok(Row::new(&client, &scope, RowState::NotConfigured))
+            // `finish_undo` verified the journaled terminal state and committed
+            // it; only this proven completion is marked for the UI.
+            let mut row = Row::new(&client, &scope, RowState::NotConfigured);
+            row.undo_completed = true;
+            Ok(row)
         }
         Err(issue) => {
             // Leave ambiguous moves and already committed client files pending.
@@ -2090,12 +2096,12 @@ mod tests {
     }
 
     #[test]
-    fn platform_gate_keeps_unsupported_hosts_read_only() {
-        // Behavior, not a constant: macOS and Linux may mutate; Windows is
-        // refused before target resolution, lock creation, or staging.
+    fn platform_gate_enables_native_writes_on_every_supported_host() {
+        // Behavior, not a constant: macOS, Linux and Windows may mutate; the
+        // shared authority opens the production window and setup CLI together.
         assert!(super::mutations_supported_on(Platform::MacOs));
         assert!(super::mutations_supported_on(Platform::Linux));
-        assert!(!super::mutations_supported_on(Platform::Windows));
+        assert!(super::mutations_supported_on(Platform::Windows));
     }
 
     #[test]
@@ -2152,6 +2158,11 @@ mod tests {
         assert_eq!(report.results.len(), 1);
         assert_eq!(report.results[0].state, RowState::NotConfigured);
         assert!(
+            !report.results[0].undo_completed,
+            "a target with no record is not a completed undo: {:?}",
+            report.results[0]
+        );
+        assert!(
             state.join("locks").join("setup.lock").exists(),
             "the setup lock is created under the supplied state root"
         );
@@ -2193,23 +2204,6 @@ mod tests {
         // or writes a client configuration or the real home directory.
         let key = ApiKey::parse("synthetic-test-input").unwrap();
         let catalog = catalog(&key);
-
-        if !super::mutations_supported() {
-            // On an unsupported host the platform gate answers first, with no
-            // lock, target, or staging work. This branch runs on Windows CI.
-            for report in [
-                configure(&key, &catalog, &[]),
-                undo(Selection::Targets(Vec::new())),
-            ] {
-                assert!(report.results.is_empty());
-                assert_eq!(report.exit_code(), 1);
-                assert_eq!(
-                    report.error.expect("platform gate").code,
-                    ErrorCode::UnsupportedReplace
-                );
-            }
-            return;
-        }
 
         // `configure` reaches the executor instead of the disabled report, and
         // the empty selection is rejected before any target resolution.
@@ -3308,15 +3302,23 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_public_exact_restore_fails_closed() {
+    fn windows_public_exact_restore_refuses_unresolvable_targets_before_locking() {
         const CHILD: &str = "ALLOTO_TEST_WINDOWS_EXACT_RESTORE_CHILD";
         const CHECKED: &str = "checked native and WSL exact restore";
         const INVALID_OVERRIDE: &str = "relative-codex-dir";
         if std::env::var_os(CHILD).is_some() {
             assert_eq!(std::env::var("CODEX_HOME").as_deref(), Ok(INVALID_OVERRIDE));
-            for target in [
-                Target::native("claude-code").unwrap(),
-                Target::wsl("claude-code", "Ubuntu").unwrap(),
+            for (target, expected_scope, expected_code) in [
+                (
+                    Target::native("claude-code").unwrap(),
+                    "native",
+                    ErrorCode::UnsafePath,
+                ),
+                (
+                    Target::wsl("claude-code", "Ubuntu").unwrap(),
+                    "wsl:Ubuntu",
+                    ErrorCode::UnsupportedReplace,
+                ),
             ] {
                 let report = crate::setup::restore_selected(&[BackupRef {
                     mutation_id: "synthetic-generation".to_owned(),
@@ -3324,11 +3326,15 @@ mod tests {
                 }]);
                 assert_eq!(report.command, "undo");
                 assert_eq!(report.exit_code(), 1);
-                assert!(
-                    report.results.is_empty(),
-                    "no target or fallback: {report:?}"
+                assert!(report.error.is_none(), "row errors: {report:?}");
+                assert_eq!(report.results.len(), 1, "no target or fallback: {report:?}");
+                let row = &report.results[0];
+                assert_eq!(row.scope, expected_scope);
+                assert_eq!(row.state, RowState::Error);
+                assert_eq!(
+                    row.error.as_ref().map(|issue| issue.code),
+                    Some(expected_code)
                 );
-                assert_eq!(report.error.unwrap().code, ErrorCode::UnsupportedReplace);
             }
             println!("{CHECKED}");
             return;
@@ -3345,13 +3351,13 @@ mod tests {
         write_private_fixture(&config, config_bytes);
         write_private_fixture(&journal, journal_bytes);
 
-        // Windows Known Folders do not use these env overrides. If the gate
-        // regresses, the relative client override stops resolution before any
+        // Windows Known Folders do not use these env overrides. The relative
+        // client override and the WSL scope both stop resolution before any
         // lock or profile file access. Set it only in the isolated child.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "setup::execute::tests::windows_public_exact_restore_fails_closed",
+                "setup::execute::tests::windows_public_exact_restore_refuses_unresolvable_targets_before_locking",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -3667,6 +3673,11 @@ mod tests {
         assert_eq!(report.results.len(), 1);
         assert_eq!(report.results[0].state, RowState::NotConfigured);
         assert!(report.results[0].error.is_none());
+        assert!(
+            report.results[0].undo_completed,
+            "the journaled exact restore completed: {:?}",
+            report.results[0]
+        );
         assert_eq!(
             std::fs::read(&claude_path).unwrap(),
             b"{}\n",
@@ -3774,6 +3785,7 @@ mod tests {
         assert_eq!(report.results.len(), 1);
         let row = &report.results[0];
         assert_eq!(row.state, RowState::Error);
+        assert!(!row.undo_completed, "a refused restore is not credited");
         assert_eq!(
             row.error.as_ref().map(|issue| issue.code),
             Some(ErrorCode::Conflict)
@@ -3810,10 +3822,74 @@ mod tests {
 
         let undo = undo_one_with_context(&record, &context);
         assert_eq!(undo.state, RowState::NotConfigured, "{undo:?}");
+        assert!(undo.undo_completed, "the completed merge undo is credited");
         let config = std::fs::read_to_string(&config).unwrap();
         assert!(config.contains("model = \"old\""), "{config}");
         assert!(config.contains("unrelated_edit = \"kept\""), "{config}");
         assert!(!config.contains("alloto-model-a"), "{config}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn completed_synthetic_undo_credits_only_the_verified_row() {
+        let temp = test_tempdir();
+        let context = synthetic_context(temp.path(), "claude-code");
+        let record = configure_temp(&context);
+        let home = context.home.clone();
+        let state = context.state_root.clone();
+        let resolve_state = state.clone();
+        let resolve = |target: &Target| {
+            TargetContext::resolve_hosted(target, &home, resolve_state.clone(), Platform::MacOs)
+        };
+        let target = Target::native("claude-code").expect("registered client");
+
+        let completed = super::undo_internal_at(
+            Selection::Targets(vec![target.clone()]),
+            state.clone(),
+            &resolve,
+        );
+        assert_eq!(completed.command, "undo");
+        assert_eq!(completed.results.len(), 1);
+        let row = &completed.results[0];
+        assert_eq!(row.state, RowState::NotConfigured);
+        assert!(row.error.is_none());
+        assert!(row.undo_completed, "finish_undo proved the undo: {row:?}");
+        assert_eq!(
+            serde_json::to_value(&completed).unwrap()["results"][0],
+            json!({
+                "client_id": "claude-code",
+                "scope": "native",
+                "state": "not_configured",
+                "can_undo": false,
+            }),
+            "the completion signal must not add or rename a JSON key"
+        );
+        assert_eq!(
+            std::fs::read(context.home.join(".claude/settings.json")).unwrap(),
+            b"{}\n"
+        );
+
+        // A second undo has no active record: a no-op row is not credited.
+        let absent = super::undo_internal_at(Selection::Targets(vec![target]), state, &resolve);
+        assert_eq!(absent.results.len(), 1);
+        assert_eq!(absent.results[0].state, RowState::NotConfigured);
+        assert!(absent.results[0].error.is_none());
+        assert!(
+            !absent.results[0].undo_completed,
+            "an absent record is not a completed undo: {:?}",
+            absent.results[0]
+        );
+
+        // A stale exact restore reports an error and is never credited.
+        let refused = restore_for(&context, &[backup_ref(&record)]);
+        assert_eq!(refused.results.len(), 1);
+        assert_eq!(refused.results[0].state, RowState::Error);
+        assert!(refused.results[0].error.is_some());
+        assert!(
+            !refused.results[0].undo_completed,
+            "an error row is not a completed undo: {:?}",
+            refused.results[0]
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
