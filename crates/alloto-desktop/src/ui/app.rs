@@ -1466,17 +1466,7 @@ impl AllotoApp {
         }
 
         content
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(4.))
-                    .text_size(px(13.))
-                    .text_color(color(theme.muted))
-                    .child(icon(assets::ICON_LOCK, 15.0, theme.muted))
-                    .child(storage_note),
-            )
+            .child(key_storage_note(theme, storage_note))
             .into_any_element()
     }
 
@@ -2883,15 +2873,16 @@ impl AllotoApp {
                 })
             },
         );
-        // Native Windows saves the key in Credential Manager. If its preference
-        // provider could not be bound, a disabled remember switch would wrongly
-        // imply the key is not saved. Show the manual Load note instead.
-        let remember_row = if self.session.native_windows_manual_load() {
+        // Native Windows saves the key in Credential Manager and its normal
+        // start attempts the automatic load. Without a loaded preference store
+        // a disabled remember switch would wrongly imply the key is not
+        // retained, so show the Windows storage heading and exact copy instead.
+        let remember_row = if self.session.native_windows_storage_note() {
             settings_row(
                 theme,
                 assets::ICON_KEY,
                 copy.settings_native_windows_heading(),
-                copy.settings_native_windows_load_note().to_owned(),
+                settings_storage_note(theme, copy.windows_key_storage_note()),
                 None,
             )
         } else {
@@ -2917,11 +2908,14 @@ impl AllotoApp {
                 switch_disabled("toggle-remember-key-disabled", false, theme).into_any_element()
             };
             let remember_subtitle = if remember_available {
-                copy.settings_remember_note()
+                if copy.is_windows() {
+                    settings_storage_note(theme, copy.windows_key_storage_note())
+                } else {
+                    settings_storage_note(theme, copy.settings_remember_note())
+                }
             } else {
-                copy.settings_remember_unavailable()
-            }
-            .to_owned();
+                settings_storage_note(theme, copy.settings_remember_unavailable())
+            };
             settings_row(
                 theme,
                 assets::ICON_KEY,
@@ -3849,6 +3843,43 @@ fn link_button(
     button.child(label).child(probe).into_any_element()
 }
 
+/// Shared wrapped layout for the credential-storage notice on the Key screen.
+fn key_storage_note(theme: Theme, text: &str) -> AnyElement {
+    div()
+        .debug_selector(|| "key-storage-note".to_owned())
+        .flex()
+        .items_start()
+        .gap(px(6.))
+        .min_w(px(0.))
+        .px(px(4.))
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(color(theme.muted))
+        .child(icon(assets::ICON_LOCK, 15.0, theme.muted))
+        .child(
+            div()
+                .debug_selector(|| "key-storage-note-text".to_owned())
+                .flex_1()
+                .min_w(px(0.))
+                .child(text.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// Shared wrapped Settings subtitle for the key-storage notice so the long
+/// approved Windows copy stays inside the minimum content width.
+fn settings_storage_note(theme: Theme, text: &str) -> AnyElement {
+    div()
+        .debug_selector(|| "settings-key-note".to_owned())
+        .w_full()
+        .min_w(px(0.))
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(color(theme.muted))
+        .child(text.to_owned())
+        .into_any_element()
+}
+
 fn warning_inline(theme: Theme, text: impl Into<String>) -> AnyElement {
     div()
         .flex()
@@ -3964,7 +3995,9 @@ fn settings_row(
                 )
                 .child(
                     div()
+                        .min_w(px(0.))
                         .text_size(px(13.))
+                        .line_height(px(18.))
                         .text_color(color(theme.muted))
                         .child(subtitle),
                 ),

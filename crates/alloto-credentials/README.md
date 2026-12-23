@@ -101,12 +101,13 @@ not used. Do not treat this credential as protected from another process under
 the same account.
 
 Credential Manager does not show a per-item authorization prompt, so
-`read_noninteractive` uses the same fixed query as `read`. The desktop app still
-requires an explicit **Load saved key** after a reopen. The current build has no
-Windows preference store, so it does not schedule an automatic startup read.
-Replacement remains explicit **Test** plus **Save**, and deletion uses the same
-`remove` call and Windows Credential Manager target. No setup-write gate is
-opened by this backend.
+`read_noninteractive` uses the same fixed query as `read`. On a normal Windows
+start the desktop app uses that non-interactive read to load a previously saved
+key automatically unless the remember-key preference is explicitly off or the
+saved item was deleted. A missing, unreadable, or invalid stored item leaves
+the key blank without a startup prompt or error. Replacement remains explicit
+**Test** plus **Save**, and deletion uses the same `remove` call and Windows
+Credential Manager target. No setup-write gate is opened by this backend.
 
 ## Deliberately absent
 

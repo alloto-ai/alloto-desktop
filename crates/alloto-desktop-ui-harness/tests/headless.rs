@@ -33,13 +33,14 @@ use ui::contract::{
     NetworkState, OutcomeStatus, Report, Selection, StagedUpdate, Target, TargetOutcome,
     UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
-use ui::copy::{Language, LanguageSetting};
+use ui::copy::{CopyPlatform, Language, LanguageSetting};
 use ui::credentials::{
     CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK, KeyEditError, KeyEntryStatus,
     SyntheticCredentials,
 };
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
+use ui::preferences::PreferenceApi;
 use ui::{AllotoApp, Capabilities, ErrorCode};
 
 /// A test core with a service address. It delegates the rest to the fixed
@@ -1956,6 +1957,7 @@ async fn ordinary_startup_uses_the_noninteractive_read_and_explicit_retry_uses_t
 ) {
     let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
     let session = ordinary_key_session(api.clone())
+        .with_platform(CopyPlatform::MacOs)
         .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::default()));
     api.fail_next(CredentialError::AccessDenied);
 
@@ -2860,6 +2862,83 @@ async fn steps_scroll_end_shows_all_three_controls_and_wraps_long_text(cx: &mut 
         }
     }
     cx.update(|cx| cx.set_window_appearance(None));
+}
+
+/// Build a session that renders the platform's storage notice without any
+/// credential-store access: the recorded remember choice is explicitly off.
+fn storage_notice_session(
+    platform: CopyPlatform,
+    language: Language,
+    screen: Screen,
+) -> UiSession {
+    let preferences = Arc::new(ui::preferences::SyntheticPreferences::default());
+    preferences
+        .save_remember_key(false)
+        .expect("record an explicit off");
+    let mut session = UiSession::new(
+        Box::new(KeyEntryCore {
+            inner: ui::ordinary::OrdinaryCore::with_detection(Detection {
+                rows: Vec::new(),
+                issues: Vec::new(),
+            }),
+        }),
+        language,
+    )
+    .with_platform(platform)
+    .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+    .with_preferences(preferences);
+    session.set_screen(screen);
+    session
+}
+
+/// Rendered headless GPUI proof for the four platform-copy/language cases at
+/// the minimum content widths (900x480 and 760x480). This exercises real
+/// layout and wrapping with the test platform's NoopTextSystem; it is not a
+/// native Windows font or screenshot proof. The static exact-copy checks live
+/// in `ui_logic.rs`.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn storage_notices_wrap_inside_minimum_content_widths_for_all_platforms_and_languages(
+    cx: &mut TestAppContext,
+) {
+    for platform in [CopyPlatform::MacOs, CopyPlatform::Windows] {
+        for language in [Language::English, Language::Chinese] {
+            for (screen, note_selector) in [
+                (Screen::Key, "key-storage-note-text"),
+                (Screen::Settings, "settings-key-note"),
+            ] {
+                for (width, height) in [(900., 480.), (760., 480.)] {
+                    let session = storage_notice_session(platform, language, screen);
+                    let window = cx.add_window(|_, _| AllotoApp::new(session));
+                    resize(cx, &window, width, height);
+                    draw(&window, cx);
+                    settle(cx, &window);
+                    if screen == Screen::Key {
+                        scroll_to_bottom(cx, &window);
+                    }
+                    assert_horizontally_inside(cx, &window, note_selector);
+                    let bounds = painted(cx, &window, note_selector);
+                    let viewport = viewport(cx, &window);
+                    assert!(
+                        bounds.right() <= viewport.width - gpui::px(40.) + gpui::px(1.),
+                        "{platform:?}/{language:?}/{screen:?} note crossed the content column at {width}x{height}: {bounds:?}, viewport {viewport:?}"
+                    );
+                    assert!(
+                        bounds.size.height >= gpui::px(18.),
+                        "{platform:?}/{language:?}/{screen:?} note was clipped at {width}x{height}: {bounds:?}"
+                    );
+                    if width < 800.
+                        && (platform == CopyPlatform::Windows || language == Language::English)
+                    {
+                        assert!(
+                            bounds.size.height >= gpui::px(30.),
+                            "the long storage notice must wrap at the minimum width ({platform:?}/{language:?}/{screen:?}): {bounds:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A retry that fails at request level keeps every row and paints its error

@@ -25,7 +25,9 @@ use ui::contract::{
     OutcomeStatus, Report, ReportStats, Scope, Selection, StagedUpdate, Target, TargetOutcome,
     UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
-use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
+use ui::copy::{
+    ButtonLabel, Copy, CopyPlatform, Language, LanguageSetting, detect_system_language_from_env,
+};
 use ui::credential_recovery::RecoveryReadKind;
 use ui::credentials::{
     CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
@@ -3439,15 +3441,27 @@ fn apply_save(session: &mut UiSession, api: &SyntheticCredentials, candidate: &s
 /// A Key lifecycle with the ordinary durable-preference gate attached.
 ///
 /// `None` models a first launch (remember shows the platform default); `Some`
-/// models an already recorded explicit choice.
-fn recovery_session(api: Arc<SyntheticCredentials>, remember: Option<bool>) -> UiSession {
+/// models an already recorded explicit choice. The original recovery tests
+/// pin the macOS policy so they keep testing the same Keychain rules when the
+/// workspace suite runs natively on Windows.
+fn recovery_session_for(
+    platform: CopyPlatform,
+    api: Arc<SyntheticCredentials>,
+    remember: Option<bool>,
+) -> UiSession {
     let preferences = Arc::new(SyntheticPreferences::default());
     if let Some(remember) = remember {
         preferences
             .save_remember_key(remember)
             .expect("store the remember choice");
     }
-    key_entry_session(api).with_preferences(preferences)
+    key_entry_session(api)
+        .with_platform(platform)
+        .with_preferences(preferences)
+}
+
+fn recovery_session(api: Arc<SyntheticCredentials>, remember: Option<bool>) -> UiSession {
+    recovery_session_for(CopyPlatform::MacOs, api, remember)
 }
 
 #[test]
@@ -3599,6 +3613,375 @@ fn an_edit_during_the_startup_read_releases_only_when_its_result_arrives() {
     assert!(api.stored_matches("stored-secret-old"));
     assert_eq!(api.calls(), ["read_noninteractive"]);
     assert!(!api.calls().contains(&"store"));
+}
+
+#[test]
+fn windows_startup_loads_the_saved_key_without_a_prompt_by_default() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session_for(CopyPlatform::Windows, api.clone(), None);
+
+    assert!(session.remember_key_on(), "Windows defaults to remembering");
+    let job = session
+        .begin_startup_key_load()
+        .expect("Windows normal start loads the saved key");
+    let CredentialJob::Load {
+        generation, read, ..
+    } = job
+    else {
+        panic!("expected a load job");
+    };
+    assert_eq!(read, RecoveryReadKind::WithoutPrompt);
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(session.key_entry_mask(), Some(KEY_MASK));
+    assert!(session.key_entry_has_active());
+    assert!(!session.key_entry_has_draft());
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(!api.calls().contains(&"store"));
+    assert!(!api.calls().contains(&"remove"));
+    assert!(
+        session.begin_startup_key_load().is_none(),
+        "a completed Windows startup read is never repeated"
+    );
+
+    let copy = session.copy();
+    let lines = session.text_snapshot();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == copy.windows_key_storage_note()),
+        "the Windows Key screen uses the exact approved storage copy"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key")),
+        "Windows no longer asks for an explicit Load after a normal start"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("stored-secret-old")),
+        "the loaded secret never reaches the snapshot"
+    );
+}
+
+#[test]
+fn windows_explicit_remember_off_prevents_startup_load_but_explicit_load_works() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session_for(CopyPlatform::Windows, api.clone(), Some(false));
+
+    assert!(!session.remember_key_on(), "the explicit off is loaded");
+    assert!(
+        session.begin_startup_key_load().is_none(),
+        "an explicit Windows off must prevent the automatic read"
+    );
+    assert!(api.calls().is_empty(), "the store was not touched");
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
+
+    assert!(apply_load(&mut session, &api));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(api.calls(), ["read"]);
+
+    // Explicit loads keep reporting their errors; only startup failures are
+    // quiet on Windows.
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session_for(CopyPlatform::Windows, api.clone(), Some(false));
+    api.fail_next(CredentialError::AccessDenied);
+    assert!(apply_load(&mut session, &api));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Denied));
+}
+
+#[test]
+fn windows_explicit_delete_is_not_resurrected_on_the_next_start() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut first = recovery_session_for(CopyPlatform::Windows, api.clone(), None);
+    let job = first
+        .begin_startup_key_load()
+        .expect("first start loads the saved key");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    assert!(first.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert_eq!(first.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert!(first.can_remove_saved_key());
+    assert!(apply_remove(&mut first, &api));
+    assert_eq!(first.key_entry_status(), Some(&KeyEntryStatus::Missing));
+    assert_eq!(first.key_entry_mask(), None);
+    assert!(!first.key_entry_has_active());
+    assert!(!api.stored_is_some(), "the fixed item was deleted");
+
+    let mut reopened = recovery_session_for(CopyPlatform::Windows, api.clone(), None);
+    let job = reopened
+        .begin_startup_key_load()
+        .expect("the next normal start still checks the fixed item");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    assert!(reopened.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert_eq!(reopened.key_entry_status(), Some(&KeyEntryStatus::Missing));
+    assert_eq!(reopened.key_entry_mask(), None);
+    assert!(!reopened.key_entry_has_active());
+    assert!(!reopened.key_entry_has_draft());
+    assert_eq!(
+        api.calls(),
+        ["read_noninteractive", "remove", "read_noninteractive"],
+        "a deleted key is never rewritten or resurrected"
+    );
+    assert!(!api.calls().contains(&"store"));
+    let copy = reopened.copy();
+    let lines = reopened.text_snapshot();
+    assert!(lines.iter().any(|line| line.as_str()
+        == copy.key_entry_status_text(
+            &KeyEntryStatus::Missing,
+            false,
+            false,
+            CredentialAvailability::Persistent,
+        )));
+    assert!(!lines.iter().any(|line| line.contains("stored-secret-old")));
+}
+
+#[test]
+fn windows_startup_without_a_bound_or_readable_preference_store_still_loads_automatically() {
+    for unreadable_store in [false, true] {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+        let mut session = key_entry_session(api.clone()).with_platform(CopyPlatform::Windows);
+        if unreadable_store {
+            let preferences = Arc::new(SyntheticPreferences::default());
+            preferences.fail_next_load();
+            session = session.with_preferences(preferences);
+            assert!(session.preferences_available());
+            assert!(
+                !session.remember_key_available(),
+                "an unreadable preference record leaves the switch unavailable"
+            );
+        } else {
+            assert!(!session.preferences_available());
+        }
+        assert!(session.native_windows_storage_note());
+        let job = session
+            .begin_startup_key_load()
+            .expect("Windows still defaults to automatic load");
+        let CredentialJob::Load {
+            generation, read, ..
+        } = job
+        else {
+            panic!("expected a load job");
+        };
+        assert_eq!(read, RecoveryReadKind::WithoutPrompt);
+        assert!(session.apply_key_outcome(CredentialOutcome::Load {
+            generation,
+            result: api.read_noninteractive(),
+        }));
+        assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+        assert_eq!(api.calls(), ["read_noninteractive"]);
+        assert!(!api.calls().contains(&"store"));
+
+        let copy = session.copy();
+        let key_lines = session.text_snapshot();
+        assert!(
+            key_lines
+                .iter()
+                .any(|line| line == copy.windows_key_storage_note())
+        );
+        assert!(
+            !key_lines
+                .iter()
+                .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key"))
+        );
+
+        session.set_screen(Screen::Settings);
+        let lines = session.text_snapshot();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == copy.settings_native_windows_heading())
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == copy.windows_key_storage_note()),
+            "Settings uses the same exact Windows storage copy"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line == copy.settings_remember_unavailable()
+                    || line == copy.settings_remember_note())
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key")),
+            "the stale manual-load Settings note is gone"
+        );
+        assert_eq!(
+            api.calls(),
+            ["read_noninteractive"],
+            "Settings never reads the credential store"
+        );
+    }
+}
+
+#[test]
+fn windows_startup_missing_unreadable_or_invalid_leaves_the_key_blank_without_an_error() {
+    for (stored, failure) in [
+        (None, None),
+        (
+            Some("stored-secret-old"),
+            Some(CredentialError::AccessDenied),
+        ),
+        (
+            Some("stored-secret-old"),
+            Some(CredentialError::Unavailable),
+        ),
+        (
+            Some("stored-secret-old"),
+            Some(CredentialError::InvalidStoredValue),
+        ),
+        (
+            Some("stored-secret-old"),
+            Some(CredentialError::Platform { code: 5 }),
+        ),
+    ] {
+        let api = Arc::new(SyntheticCredentials::persistent(stored));
+        let mut session = recovery_session_for(CopyPlatform::Windows, api.clone(), None);
+        if let Some(error) = failure {
+            api.fail_next(error);
+        }
+        let job = session
+            .begin_startup_key_load()
+            .expect("Windows startup read starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        assert!(session.apply_key_outcome(CredentialOutcome::Load {
+            generation,
+            result: api.read_noninteractive(),
+        }));
+        assert_eq!(
+            session.key_entry_status(),
+            Some(&KeyEntryStatus::Missing),
+            "a missing, unreadable, or invalid saved key leaves the normal blank state"
+        );
+        assert_eq!(session.key_entry_mask(), None);
+        assert!(!session.key_entry_has_active());
+        assert!(!session.key_entry_has_draft());
+        assert_eq!(session.state.key_state, KeyState::Missing);
+        assert_eq!(api.calls(), ["read_noninteractive"]);
+        assert!(!api.calls().contains(&"store"));
+        assert!(!api.calls().contains(&"remove"));
+        if stored.is_some() {
+            assert!(
+                api.stored_matches("stored-secret-old"),
+                "a failed startup read never deletes the stored item"
+            );
+        }
+        assert!(
+            session.begin_startup_key_load().is_none(),
+            "a failed startup read never loops"
+        );
+
+        let copy = session.copy();
+        let lines = session.text_snapshot();
+        assert!(lines.iter().any(|line| line.as_str()
+            == copy.key_entry_status_text(
+                &KeyEntryStatus::Missing,
+                false,
+                false,
+                CredentialAvailability::Persistent,
+            )));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == copy.windows_key_storage_note())
+        );
+        for forbidden in [
+            "读取或保存系统凭据失败",
+            "系统拒绝访问",
+            "还需要你在系统中完成一步操作",
+            "无法使用系统凭据存储",
+            "The system credential operation failed",
+            "refused access",
+            "needs one more step",
+            "cannot use the system credential store",
+            "stored-secret-old",
+        ] {
+            assert!(
+                !lines.iter().any(|line| line.contains(forbidden)),
+                "quiet Windows startup must not show {forbidden:?}: {lines:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn windows_startup_result_never_overwrites_a_newer_user_edit() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session_for(CopyPlatform::Windows, api.clone(), None);
+    let job = session
+        .begin_startup_key_load()
+        .expect("Windows startup read starts");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    session.append_key_text("newer-user-draft");
+    assert!(session.key_entry_has_draft());
+    assert!(session.key_entry_is_pending());
+
+    assert!(!session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert!(!session.key_entry_is_pending());
+    assert!(session.key_entry_has_draft());
+    assert!(!session.key_entry_has_active());
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(api.stored_matches("stored-secret-old"));
+    let lines = session.text_snapshot();
+    assert!(!lines.iter().any(|line| line.contains("stored-secret-old")));
+    assert!(!lines.iter().any(|line| line.contains("newer-user-draft")));
+}
+
+#[test]
+fn macos_startup_policy_keeps_the_existing_noninteractive_statuses() {
+    for (error, expected) in [
+        (CredentialError::AccessDenied, KeyEntryStatus::Denied),
+        (
+            CredentialError::InteractionRequired,
+            KeyEntryStatus::InteractionRequired,
+        ),
+        (CredentialError::Unavailable, KeyEntryStatus::Unavailable),
+        (
+            CredentialError::InvalidStoredValue,
+            KeyEntryStatus::Failed(CredentialError::InvalidStoredValue),
+        ),
+    ] {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+        let mut session = recovery_session_for(CopyPlatform::MacOs, api.clone(), None);
+        api.fail_next(error);
+        let job = session
+            .begin_startup_key_load()
+            .expect("macOS startup read starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        assert!(session.apply_key_outcome(CredentialOutcome::Load {
+            generation,
+            result: api.read_noninteractive(),
+        }));
+        assert_eq!(session.key_entry_status(), Some(&expected));
+        assert!(api.stored_matches("stored-secret-old"));
+        assert!(!api.calls().contains(&"store"));
+    }
 }
 
 #[test]
@@ -5701,155 +6084,125 @@ fn about_version_is_the_built_package_version() {
     assert!(!copy.about_version().is_empty());
 }
 
-#[cfg(target_os = "windows")]
 #[test]
-fn windows_persistent_key_copy_names_credential_manager_scope_and_load() {
-    let english =
-        Copy::new(Language::English).key_entry_storage_note(CredentialAvailability::Persistent);
-    assert!(english.contains("Windows Credential Manager"));
-    assert!(english.contains("current Windows account"));
-    assert!(english.contains("not app-level isolation"));
-    assert!(english.contains("Load saved key"));
-
-    let chinese =
-        Copy::new(Language::Chinese).key_entry_storage_note(CredentialAvailability::Persistent);
-    assert!(chinese.contains("Windows 凭据管理器"));
-    assert!(chinese.contains("当前 Windows 账户"));
-    assert!(chinese.contains("不是应用级隔离"));
-    assert!(chinese.contains("载入已保存的 Key"));
+fn compiled_copy_platform_matches_the_target() {
+    let platform = CopyPlatform::current();
+    #[cfg(target_os = "windows")]
+    assert_eq!(platform, CopyPlatform::Windows);
+    #[cfg(not(target_os = "windows"))]
+    assert_eq!(platform, CopyPlatform::MacOs);
+    assert_eq!(Copy::new(Language::English).platform(), platform);
 }
 
-#[cfg(not(target_os = "windows"))]
 #[test]
-fn non_windows_persistent_key_copy_keeps_keychain_wording() {
-    let english =
-        Copy::new(Language::English).key_entry_storage_note(CredentialAvailability::Persistent);
+fn windows_persistent_key_copy_is_the_exact_approved_copy_on_key_and_settings() {
+    let english = "Your key is stored in Windows Credential Manager and loads automatically next time. Other programs running under this Windows account may be able to read it.";
+    let chinese = "Key 存在 Windows 凭据管理器里，下次打开会自动载入。用这个 Windows 账户运行的其他程序也可能读到。";
+    let windows_english = Copy::for_platform(Language::English, CopyPlatform::Windows);
+    let windows_chinese = Copy::for_platform(Language::Chinese, CopyPlatform::Windows);
+
+    assert_eq!(
+        windows_english.key_entry_storage_note(CredentialAvailability::Persistent),
+        english
+    );
+    assert_eq!(
+        windows_chinese.key_entry_storage_note(CredentialAvailability::Persistent),
+        chinese
+    );
+    assert_eq!(windows_english.windows_key_storage_note(), english);
+    assert_eq!(windows_chinese.windows_key_storage_note(), chinese);
+    assert!(
+        !windows_english
+            .settings_native_windows_heading()
+            .contains("Saved key")
+    );
+    assert!(
+        !windows_chinese
+            .settings_native_windows_heading()
+            .contains("已保存")
+    );
+    for note in [english, chinese] {
+        assert!(!note.contains("Load saved key"));
+        assert!(!note.contains("载入已保存的 Key"));
+        assert!(
+            !note
+                .to_lowercase()
+                .contains("does not load it automatically")
+        );
+    }
+}
+
+#[test]
+fn macos_persistent_key_copy_keeps_keychain_wording() {
+    let english = Copy::for_platform(Language::English, CopyPlatform::MacOs)
+        .key_entry_storage_note(CredentialAvailability::Persistent);
     assert!(english.contains("system keychain"));
     assert!(!english.contains("Windows Credential Manager"));
 
-    let chinese =
-        Copy::new(Language::Chinese).key_entry_storage_note(CredentialAvailability::Persistent);
+    let chinese = Copy::for_platform(Language::Chinese, CopyPlatform::MacOs)
+        .key_entry_storage_note(CredentialAvailability::Persistent);
     assert!(chinese.contains("系统钥匙串"));
     assert!(!chinese.contains("Windows 凭据管理器"));
 }
 
 #[test]
-fn native_windows_settings_storage_copy_does_not_assume_a_saved_key() {
-    let copy = Copy::new(Language::English);
-    let english = copy.settings_native_windows_load_note();
-    assert!(english.contains("Credential Manager"));
-    assert!(english.contains("current Windows account"));
-    assert!(
-        english.starts_with("If you saved a key, choose Load saved key"),
-        "manual Load must be conditional on a previously saved key"
-    );
-    assert!(!english.to_lowercase().contains("disabled"));
-    assert!(!copy.settings_native_windows_heading().contains("Saved key"));
-
-    let copy = Copy::new(Language::Chinese);
-    let chinese = copy.settings_native_windows_load_note();
-    assert!(chinese.contains("Windows 账户"));
-    assert!(chinese.contains("凭据管理器"));
-    assert!(
-        chinese.starts_with("如果已保存 Key，重启后请在连接页选择“载入已保存的 Key”"),
-        "只有已保存 Key 才需要手动载入"
-    );
-    assert!(!copy.settings_native_windows_heading().contains("已保存"));
-}
-
-#[cfg(target_os = "windows")]
-#[test]
-fn native_windows_settings_shows_manual_load_note_not_a_disabled_remember_switch() {
+fn windows_settings_with_bound_preferences_uses_exact_storage_copy_and_remember_switch() {
     for language in [Language::English, Language::Chinese] {
         let credentials = Arc::new(SyntheticCredentials::persistent(None));
         let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), language)
-            .with_key_entry(credentials.clone());
-        assert_eq!(
-            session.key_entry_availability(),
-            Some(CredentialAvailability::Persistent),
-            "native Windows has the Credential Manager store"
-        );
+            .with_platform(CopyPlatform::Windows)
+            .with_key_entry(credentials.clone())
+            .with_preferences(Arc::new(SyntheticPreferences::default()));
+        assert!(session.preferences_available());
+        assert!(!session.native_windows_storage_note());
         assert!(
-            !session.remember_key_available(),
-            "this test builder deliberately did not bind a preference provider"
+            session.remember_key_available(),
+            "a bound Windows preference store offers the same remember choice as macOS"
         );
-        assert!(session.native_windows_manual_load());
+        assert!(session.remember_key_on());
         session.set_screen(Screen::Settings);
         let copy = session.copy();
         let lines = session.text_snapshot();
         assert!(
             lines
                 .iter()
-                .any(|line| line == copy.settings_native_windows_heading())
+                .any(|line| line == copy.settings_remember_heading())
         );
         assert!(
             lines
                 .iter()
-                .any(|line| line == copy.settings_native_windows_load_note())
+                .any(|line| line == copy.windows_key_storage_note()),
+            "bound Windows Settings shows the exact approved storage copy"
         );
         assert!(
             !lines
                 .iter()
-                .any(|line| line == copy.settings_remember_unavailable()),
-            "the disabled-remember wording must not be shown on native Windows"
+                .any(|line| line == copy.settings_remember_note())
         );
         assert!(
             !lines
                 .iter()
-                .any(|line| line == copy.settings_remember_note()),
-            "there is no automatic remember choice to promise"
+                .any(|line| line == copy.settings_native_windows_heading())
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("Load saved key") || line.contains("载入已保存的 Key")),
+            "the stale manual-load instruction must not appear on Settings"
         );
         assert!(
             credentials.calls().is_empty(),
-            "Settings must not read the store"
+            "Settings must not read the credential store"
         );
     }
 }
 
-#[cfg(target_os = "windows")]
 #[test]
-fn native_windows_settings_uses_the_durable_remember_choice_when_bound() {
-    let credentials = Arc::new(SyntheticCredentials::persistent(None));
+fn macos_settings_keeps_the_remember_row_without_a_preference_store() {
     let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::English)
-        .with_preferences(Arc::new(SyntheticPreferences::default()))
-        .with_key_entry(credentials.clone());
-    assert!(session.preferences_available());
-    assert!(!session.native_windows_manual_load());
-    assert!(
-        session.remember_key_available(),
-        "a bound Windows preference store offers the same remember choice as macOS"
-    );
-    session.set_screen(Screen::Settings);
-    let copy = session.copy();
-    let lines = session.text_snapshot();
-    assert!(
-        lines
-            .iter()
-            .any(|line| line == copy.settings_remember_heading())
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line == copy.settings_remember_note())
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line == copy.settings_native_windows_load_note()),
-        "the manual Load fallback must not replace a bound remember choice"
-    );
-    assert!(
-        credentials.calls().is_empty(),
-        "Settings must not read the credential store"
-    );
-}
-
-#[cfg(not(target_os = "windows"))]
-#[test]
-fn non_windows_settings_keeps_the_remember_row_without_a_preference_store() {
-    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::English)
+        .with_platform(CopyPlatform::MacOs)
         .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)));
-    assert!(!session.native_windows_manual_load());
+    assert!(!session.native_windows_storage_note());
     assert!(!session.remember_key_available());
     session.set_screen(Screen::Settings);
     let copy = session.copy();
@@ -5867,7 +6220,8 @@ fn non_windows_settings_keeps_the_remember_row_without_a_preference_store() {
     assert!(
         !lines
             .iter()
-            .any(|line| line == copy.settings_native_windows_load_note())
+            .any(|line| line == copy.windows_key_storage_note()
+                || line == copy.settings_native_windows_heading())
     );
 }
 

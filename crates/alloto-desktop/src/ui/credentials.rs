@@ -1,14 +1,17 @@
 //! Explicit Key entry and credential status for the ordinary launch.
 //!
 //! On macOS, an ordinary window may attempt exactly one non-interactive read of
-//! the saved key at startup when the stored remember-key preference is on. That
-//! read asks the platform not to show a prompt. It never retries by itself;
-//! denial or required interaction leaves the stored item untouched and offers
-//! only an explicit retry or entering a new key. Reading interactively and
-//! saving remain explicit user actions. Startup read, explicit read, and save
-//! all run on the background executor through one reused store. Only one
-//! request is in flight at a time; a result that belongs to an older request is
-//! released without being applied.
+//! the saved key at startup when the stored remember-key preference is on. On
+//! Windows the same one startup read runs by default unless a readable
+//! remember-key preference explicitly turned it off. That read asks the
+//! platform not to show a prompt. It never retries by itself; on macOS denial
+//! or required interaction leaves the stored item untouched and offers only an
+//! explicit retry or entering a new key, while on Windows a missing, unreadable
+//! or invalid stored item leaves the key blank without a startup error.
+//! Reading interactively and saving remain explicit user actions. Startup
+//! read, explicit read, and save all run on the background executor through
+//! one reused store. Only one request is in flight at a time; a result that
+//! belongs to an older request is released without being applied.
 //!
 //! After a successful save or load, the ordinary session runs exactly one
 //! read-only model-list check off the UI thread. That check has its own request
@@ -37,8 +40,10 @@
 //! to the Windows account, not to the app, so it is not an isolation guarantee.
 //! Deleting the saved key is an explicit Settings action on both platforms; it
 //! calls only the same fixed item remove operation and never logs or prints the
-//! secret. When the loaded remember-key preference is on, a reopened window may
-//! perform the one non-interactive startup read described above.
+//! secret. A reopened window performs the one non-interactive startup read
+//! described above when its platform policy allows it: macOS needs the loaded
+//! remember-key preference on, while Windows defaults it on unless a readable
+//! preference explicitly disabled it.
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use std::sync::OnceLock;
@@ -677,10 +682,11 @@ impl KeyEntry {
 
     /// Start the one startup, non-interactive saved-key read for this window.
     ///
-    /// The caller decides whether the startup attempt is allowed (the ordinary
-    /// macOS session checks the remember-key preference first). This method
-    /// itself only enforces the credential rules: a persistent store, no draft,
-    /// and no read or write already in flight. A started read consumes the one
+    /// The caller decides whether the startup attempt is allowed (macOS checks
+    /// the loaded remember-key preference first; Windows defaults it on unless
+    /// a readable preference explicitly disabled it). This method itself only
+    /// enforces the credential rules: a persistent store, no draft, and no
+    /// read or write already in flight. A started read consumes the one
     /// automatic attempt; a failure or a stale completion never starts another.
     #[must_use = "the returned read must run and its completion must be applied; dropping it leaves the store occupied"]
     pub fn begin_startup_load(&mut self) -> Option<CredentialJob> {
@@ -783,6 +789,22 @@ impl KeyEntry {
     }
 
     pub fn apply(&mut self, outcome: CredentialOutcome) -> bool {
+        self.apply_with_quiet_startup(outcome, false)
+    }
+
+    /// Apply one background outcome, optionally treating a failed automatic
+    /// startup read as the normal blank state.
+    ///
+    /// Windows Credential Manager has no per-item prompt, so a missing,
+    /// unreadable, or invalid stored key during the one startup read must not
+    /// surface a startup error. The explicit Load action keeps reporting its
+    /// typed failure, and macOS keeps its existing Keychain statuses. A newer
+    /// edit still makes the startup result stale and is never overwritten.
+    pub fn apply_with_quiet_startup(
+        &mut self,
+        outcome: CredentialOutcome,
+        quiet_startup: bool,
+    ) -> bool {
         match outcome {
             CredentialOutcome::Load { generation, result } => {
                 let operation = match self.in_flight {
@@ -802,12 +824,17 @@ impl KeyEntry {
                     // Release only the pending slot; preserve newer UI state.
                     return false;
                 }
+                let quiet_startup =
+                    quiet_startup && operation.kind() == RecoveryReadKind::WithoutPrompt;
                 match result {
                     Ok(Some(key)) => {
                         self.active = Some(key);
                         self.status = KeyEntryStatus::Loaded;
                     }
                     Ok(None) => {
+                        self.status = KeyEntryStatus::Missing;
+                    }
+                    Err(_) if quiet_startup => {
                         self.status = KeyEntryStatus::Missing;
                     }
                     Err(CredentialError::AccessDenied) => {

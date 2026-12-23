@@ -37,6 +37,27 @@ impl Language {
     }
 }
 
+/// Which native credential store's wording and startup policy apply.
+///
+/// Production uses the compiled target. Tests may inject the other platform
+/// to cover both copies and policies without touching a native store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyPlatform {
+    #[default]
+    MacOs,
+    Windows,
+}
+
+impl CopyPlatform {
+    pub const fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::MacOs
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LanguageSetting {
     #[default]
@@ -185,11 +206,24 @@ impl ErrorText {
 #[derive(Clone, Copy)]
 pub struct Copy {
     pub language: Language,
+    platform: CopyPlatform,
 }
 
 impl Copy {
     pub fn new(language: Language) -> Self {
-        Self { language }
+        Self::for_platform(language, CopyPlatform::current())
+    }
+
+    pub fn for_platform(language: Language, platform: CopyPlatform) -> Self {
+        Self { language, platform }
+    }
+
+    pub fn platform(self) -> CopyPlatform {
+        self.platform
+    }
+
+    pub fn is_windows(self) -> bool {
+        self.platform == CopyPlatform::Windows
     }
 
     pub fn is_chinese(self) -> bool {
@@ -446,16 +480,22 @@ impl Copy {
         )
     }
 
+    /// The exact approved Windows Credential Manager notice used on both the
+    /// Key screen and Settings.
+    pub fn windows_key_storage_note(self) -> &'static str {
+        self.text(
+            "Key 存在 Windows 凭据管理器里，下次打开会自动载入。用这个 Windows 账户运行的其他程序也可能读到。",
+            "Your key is stored in Windows Credential Manager and loads automatically next time. Other programs running under this Windows account may be able to read it.",
+        )
+    }
+
     /// Storage explanation for the explicit credential lifecycle. The preview
     /// keeps the older session-only note through [`Copy::key_storage_note`].
     pub fn key_entry_storage_note(self, availability: CredentialAvailability) -> &'static str {
         match availability {
             CredentialAvailability::Persistent => {
-                if cfg!(target_os = "windows") {
-                    self.text(
-                        "Key 保存在 Windows 凭据管理器的 Alloto 专用条目中，属于当前 Windows 账户和本机。同一账户下的其他程序可能读取该条目，这不是应用级隔离。重启后仍需选择“载入已保存的 Key”。",
-                        "The key is saved in Windows Credential Manager under Alloto's fixed item, for the current Windows account on this computer. Other programs running as the same Windows user may read it; this is not app-level isolation. After a restart, choose Load saved key again.",
-                    )
+                if self.is_windows() {
+                    self.windows_key_storage_note()
                 } else {
                     self.text(
                         "Key 保存到系统钥匙串的 Alloto 专用条目；更新构建后可能需要重新授权或重新输入。",
@@ -1294,19 +1334,11 @@ impl Copy {
         self.text("在此设备上记住 API Key", "Remember API key on this device")
     }
 
-    /// Settings heading on native Windows when the preferences provider could
-    /// not be bound. Credential Manager still persists the key for the current
-    /// Windows account, so there is no automatic remember choice to show.
+    /// Settings heading on native Windows when no loaded preference store can
+    /// show the remember switch. Credential Manager still persists the key and
+    /// the normal start still tries the automatic load.
     pub fn settings_native_windows_heading(self) -> &'static str {
         self.text("Windows API Key 存储", "Windows API key storage")
-    }
-
-    /// Explains how to load a key after restart without assuming one exists.
-    pub fn settings_native_windows_load_note(self) -> &'static str {
-        self.text(
-            "如果已保存 Key，重启后请在连接页选择“载入已保存的 Key”，从当前 Windows 账户的凭据管理器中手动载入。此版本不会自动载入。",
-            "If you saved a key, choose Load saved key on the connect screen after restarting to load it from Credential Manager for the current Windows account. This build does not load it automatically.",
-        )
     }
 
     pub fn settings_remember_note(self) -> &'static str {
