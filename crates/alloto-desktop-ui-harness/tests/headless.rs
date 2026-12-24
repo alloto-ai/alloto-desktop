@@ -865,6 +865,11 @@ async fn earlier_codex_chats_change_once_codex_closes_them(cx: &mut TestAppConte
     draw(&window, cx);
     tab_to(cx, &window, "earlier-chats");
     press(cx, &window, "space");
+    press(cx, &window, "space");
+    click(cx, &window, "earlier-chats");
+    window
+        .read_with(cx, |app, _| assert!(app.session().earlier_chats_on()))
+        .expect("window read");
     click(cx, &window, "btn-configure");
     finish_write(cx, &window);
     let shows = |cx: &mut TestAppContext, moved, open| {
