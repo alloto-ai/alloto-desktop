@@ -578,6 +578,24 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(json.loads(harness.r2.objects[MODULE.DOWNLOADS_KEY]["body"])["version"], "0.4.0")
 
 
+@unittest.skipUnless(sys.platform == "darwin", "update signing runs on macOS")
+class SignerKeyTests(unittest.TestCase):
+    def test_a_key_the_app_does_not_trust_is_refused_before_anything_is_signed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            helper, calls = Path(tmp) / "helper", Path(tmp) / "calls"
+            for status in (0, 1):
+                helper.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\nexit {status}\n')
+                helper.chmod(0o755)
+                calls.unlink(missing_ok=True)
+                if status == 0:
+                    MODULE.Signer(str(helper), "/key")
+                else:
+                    with self.assertRaises(MODULE.PublishError) as caught:
+                        MODULE.Signer(str(helper), "/key")
+                    self.assertEqual(caught.exception.code, "sign_failed")
+                self.assertEqual(calls.read_text(), "check-key --key /key\n")
+
+
 class ConflictTests(unittest.TestCase):
     def test_modified_stage_conflicts_with_a_published_github_asset_before_r2_write(self):
         with tempfile.TemporaryDirectory() as tmp:

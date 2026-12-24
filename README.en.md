@@ -83,7 +83,8 @@ Backups are kept here. They may contain your original key or login, so don't sha
 
 ## Updating and uninstalling
 
-This version does not update itself. Install new versions from the download links above.
+New versions download in the background. When the bottom left says a new version is ready, click **Restart to update**.
+You can also install new versions from the download links above.
 
 Before you uninstall, undo every client you set up under **Clients**, then remove the saved key under **Connection**.
 Removing the app alone does not bring back the clients' original settings.

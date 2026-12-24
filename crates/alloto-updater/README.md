@@ -147,9 +147,8 @@ and on **Restart to update** replaces the installed app and opens the new one.
   release. Rolling back or discarding an install never clears the catalog
   acceptance record.
 - Update trust is available only from the crate's build-time production public
-  key constant. This trial ships none, so `trusted_update_key` reports updates
-  as unavailable. There is no runtime override from an environment variable,
-  file, argument, catalog field, or response.
+  key constant, read through `trusted_update_key`. There is no runtime override
+  from an environment variable, file, argument, catalog field, or response.
 
 The catalog itself is fetched from `https://dl.alloto.ai/desktop/latest.json`.
 Wire contract: [`WIRE_FORMAT.md`](WIRE_FORMAT.md). Inert examples:
@@ -220,6 +219,10 @@ commands open the key through the same verified descriptor and never echo the
 private path or seed. They validate their output bounds, write standard padded
 base64, and refuse to overwrite or follow a symlink. Signature and key files are
 one line each; the trailing newline is not part of the wire value.
+
+`check-key` succeeds only when the seed belongs to the public key built into the
+app. Publishing runs it before anything is signed or uploaded, because installed
+apps refuse updates signed by any other key.
 
 The local signer budgets are deliberately fixed: 128 bytes for the key text,
 512 KiB for the catalog payload, and 512 MiB for an artifact. The wire format

@@ -33,7 +33,8 @@ use std::{
 
 use alloto_updater::{
     CATALOG_SCHEMA, CATALOG_SIGNING_CONTEXT, CatalogPayload, ENVELOPE_SCHEMA, MAX_ARTIFACT_BYTES,
-    MAX_ENVELOPE_BYTES, MAX_PAYLOAD_BYTES, Sha256Digest, validate_payload,
+    MAX_ENVELOPE_BYTES, MAX_PAYLOAD_BYTES, Sha256Digest, UpdateAvailability, trusted_update_key,
+    validate_payload,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -103,6 +104,7 @@ Usage:
   alloto-update-sign keygen --private-key-out <ABSOLUTE_PATH>
   alloto-update-sign sign-catalog --key <PATH> --payload <PATH> --out <PATH>
   alloto-update-sign sign-artifact --key <PATH> --artifact <PATH> --out <PATH>
+  alloto-update-sign check-key --key <PATH>
   alloto-update-sign --help
 
 keygen generates a new Ed25519 seed with the OS CSPRNG and writes it as one
@@ -119,6 +121,9 @@ sign-catalog signs \"alloto-desktop-update-catalog/v1\\0\" followed by the exact
 payload bytes and writes a standard-base64 envelope. sign-artifact signs the
 exact artifact bytes with a raw detached signature and writes standard-base64
 64-byte output.
+
+check-key succeeds only when the seed belongs to the public key built into the
+app. Installed apps refuse updates signed by any other key.
 
 Private-key operations are supported only on macOS and fail closed elsewhere
 before any key file is read or created. This is a local, non-activating
@@ -151,6 +156,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<(), ToolError> {
         "keygen" => keygen(parse_flags(args, &["--private-key-out"])?),
         "sign-catalog" => sign_catalog(parse_flags(args, &["--key", "--payload", "--out"])?),
         "sign-artifact" => sign_artifact(parse_flags(args, &["--key", "--artifact", "--out"])?),
+        "check-key" => check_key(parse_flags(args, &["--key"])?),
         "-h" | "--help" | "help" => {
             if args.next().transpose()?.is_some() {
                 return Err(ToolError::usage("help does not accept arguments"));
@@ -308,6 +314,25 @@ fn sign_artifact(flags: Flags) -> Result<(), ToolError> {
     eprintln!("artifact sha256: {}", Sha256Digest::of(&artifact));
     eprintln!("wrote a detached Ed25519 signature");
     Ok(())
+}
+
+fn check_key(flags: Flags) -> Result<(), ToolError> {
+    ensure_secure_key_io_supported()?;
+    let key = load_signing_key(flags.required("--key")?)?;
+    ensure_app_trusts(&key, &trusted_update_key())?;
+    eprintln!("the key belongs to the public key built into the app");
+    Ok(())
+}
+
+fn ensure_app_trusts(key: &SigningKey, trust: &UpdateAvailability) -> Result<(), ToolError> {
+    let public_key = STANDARD.encode(key.verifying_key().to_bytes());
+    if trust.key().is_some_and(|key| key.to_base64() == public_key) {
+        Ok(())
+    } else {
+        Err(ToolError::message(
+            "the key does not belong to the public key built into the app",
+        ))
+    }
 }
 
 fn ensure_secure_key_io_supported() -> Result<(), ToolError> {
@@ -855,6 +880,7 @@ impl ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloto_updater::{UnavailableReason, UpdateKey};
     use std::io::Cursor;
     #[cfg(target_os = "macos")]
     use std::io::Write;
@@ -873,6 +899,25 @@ mod tests {
             read_bounded(&mut reader, 16),
             Err(BoundedReadError::TooLarge { limit: 16 })
         ));
+    }
+
+    #[test]
+    fn only_the_key_built_into_the_app_may_sign_a_release() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let trusts = |bytes: [u8; 32]| {
+            UpdateAvailability::Available(UpdateKey::from_bytes(bytes).expect("a public key"))
+        };
+        let own = trusts(key.verifying_key().to_bytes());
+        let other = trusts(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes());
+        let none = UpdateAvailability::Unavailable(UnavailableReason::ProductionKeyMissing);
+
+        assert!(ensure_app_trusts(&key, &own).is_ok());
+        assert!(ensure_app_trusts(&key, &other).is_err());
+        assert!(ensure_app_trusts(&key, &none).is_err());
+        assert!(
+            ensure_app_trusts(&key, &trusted_update_key()).is_err(),
+            "a test key must never be the released one"
+        );
     }
 
     #[test]
