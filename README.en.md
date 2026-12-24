@@ -67,6 +67,8 @@ Clients inside WSL are not supported yet.
   they return; nothing is deleted.
 - Codex now lives inside the ChatGPT app. Only Codex starts using Alloto: your ChatGPT login and chats stay as they are,
   and the login is never sent to Alloto.
+- A Codex session keeps the service it was started with: new sessions use Alloto, old ones keep their original service.
+  After Undo you can still read the sessions you had with Alloto; set Codex up again to continue them.
 - If the Codex profile you selected sets its own model or provider, the app leaves it alone and tells you why.
 
 Backups are kept here. They may contain your original key, so don't share them:

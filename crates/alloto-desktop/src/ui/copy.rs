@@ -600,10 +600,11 @@ impl Copy {
 
     pub fn restart_client(self, client: ClientId) -> &'static str {
         if client.as_str() == "codex" {
-            // The app and the command line share one configuration.
+            // The app and the command line share one configuration, and a chat
+            // keeps the provider it was started with.
             return self.text(
-                "ChatGPT 客户端要完全退出再打开，命令行重新打开就行。",
-                "Quit the ChatGPT app completely, then open it again. For the command line, start a new session.",
+                "完全退出 ChatGPT 客户端再打开。新会话才用 Alloto，旧会话仍用原来的服务。",
+                "Quit the ChatGPT app completely, then open it again. New sessions use Alloto; old ones keep their original service.",
             );
         }
         self.text(
