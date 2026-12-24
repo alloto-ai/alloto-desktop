@@ -731,10 +731,10 @@ jobs:
           setup::execute::tests::undo_after_signing_out_brings_the_official_sign_in_back
           setup::execute::tests::a_removed_client_folder_does_not_block_a_write_or_an_undo
           setup::execute::tests::undo_and_a_new_write_survive_new_disk_numbers_after_a_restart
-          setup::execute::tests::codex_moves_auth_without_reading_it
-          setup::execute::tests::reconfiguring_codex_keeps_the_original_official_auth
-          setup::execute::tests::reconfiguring_without_official_auth_does_not_invent_one
-          setup::execute::tests::new_auth_file_is_owner_private
+          setup::execute::tests::a_credential_file_is_moved_without_reading_it
+          setup::execute::tests::a_second_write_keeps_the_original_credential_file
+          setup::execute::tests::a_second_write_does_not_invent_a_credential_file
+          setup::execute::tests::a_new_credential_file_is_owner_private
           setup::execute::tests::recovery_finalizes_only_the_fully_written_state
           setup::execute::tests::recovery_aborts_when_nothing_was_written
           setup::execute::tests::recovery_refuses_an_unknown_partial_state
