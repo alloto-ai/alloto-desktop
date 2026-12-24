@@ -1232,8 +1232,10 @@ mod tests {
         let temp = test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
-        let fixture = include_str!("../../../tests/fixtures/codex-config.toml");
-        write_fixture(&home, ".codex/config.toml", fixture);
+        // A Windows checkout has CRLF, which the plan would rightly keep.
+        let fixture =
+            include_str!("../../../tests/fixtures/codex-config.toml").replace("\r\n", "\n");
+        write_fixture(&home, ".codex/config.toml", &fixture);
 
         let plan = plan_for("codex", &home, &state).unwrap();
         assert_eq!(
