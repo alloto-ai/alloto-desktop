@@ -90,6 +90,37 @@ fn support_parts(client: &ClientId, scope: &Scope) -> Result<(), Issue> {
     Ok(())
 }
 
+/// Codex chats from before Alloto, or `None` when there are none to move.
+pub fn codex_chats() -> Option<super::codex_chats::EarlierChats> {
+    super::codex_chats::survey(&codex_context().ok()?)
+}
+
+/// Remember whether earlier Codex chats follow Codex to Alloto, then act on it.
+/// Called with the write that sets Codex up.
+pub fn follow_codex_chats(
+    follow: bool,
+    catalog: &Catalog,
+) -> Result<super::codex_chats::ChatSync, Issue> {
+    let context = codex_context()?;
+    let models = catalog.models().iter().map(|model| model.id.clone());
+    super::codex_chats::set_follow(&context, follow, models.collect())?;
+    super::codex_chats::sync(&context)
+}
+
+/// Move or put back the chats an earlier call had to leave, and those of a
+/// Codex that has been undone or set up by hand since.
+pub fn sync_codex_chats() -> Result<super::codex_chats::ChatSync, Issue> {
+    super::codex_chats::sync(&codex_context()?)
+}
+
+fn codex_context() -> Result<TargetContext, Issue> {
+    if !SETUP_WRITES_AVAILABLE || !mutations_supported() {
+        return Err(Issue::code(ErrorCode::UnsupportedReplace));
+    }
+    hosted_root_guard()?;
+    TargetContext::resolve(&Target::native("codex")?)
+}
+
 /// Read-only state for the two clients this batch can configure.
 pub fn status() -> Report {
     let platform = Platform::current();
