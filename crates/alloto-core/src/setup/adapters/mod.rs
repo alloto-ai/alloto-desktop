@@ -1,13 +1,15 @@
 //! Client adapters for the setup core.
 //!
 //! Claude Code (JSONC settings), Codex (TOML config, shared by its command line
-//! and the ChatGPT app) and Claude Desktop (a connection profile plus the list
-//! that selects it). Adapters only produce desired file contents plus the
+//! and the ChatGPT app) and Claude Desktop (a connection profile, the list that
+//! selects it and the script that gives it the key). Adapters only produce desired file contents plus the
 //! managed-field record used by undo; the executor owns locking, baselines,
 //! backups, atomic replacement and recovery.
 //!
 //! Official credentials are never changed, copied or passed on. Codex's
 //! `auth.json` is only asked which kind of sign-in it holds.
+
+mod claude_key;
 
 use std::path::{Path, PathBuf};
 
@@ -274,6 +276,8 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
         "claude-desktop" => vec![
             claude_desktop_profile_path(context),
             claude_desktop_list_path(context),
+            claude_key::script_path(context),
+            claude_key::seen_path(context),
         ],
         _ => Vec::new(),
     }
@@ -353,6 +357,9 @@ fn claude_code(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> 
     for (key, value) in [
         ("ANTHROPIC_BASE_URL", base),
         ("ANTHROPIC_AUTH_TOKEN", token),
+        // Without it the model menu only has the names built into Claude Code.
+        // With it every new window asks Alloto for the list.
+        ("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1"),
         ("ALLOTO_MANAGED", marker),
     ] {
         doc.set(&["env", key], &json!(value))
@@ -361,6 +368,7 @@ fn claude_code(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> 
     let managed = vec![
         managed("env.ANTHROPIC_BASE_URL", base),
         managed("env.ANTHROPIC_AUTH_TOKEN", token),
+        managed("env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1"),
         managed("env.ALLOTO_MANAGED", marker),
     ];
     Ok(Plan::default().write_snapshot(
@@ -407,9 +415,9 @@ fn claude_desktop_address(context: &TargetContext) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Claude Desktop reads one profile, the one its list names. On its next start
-/// the app moves the key into the system's protected storage and rewrites the
-/// profile, so the profile is Alloto's as a whole and is never merged.
+/// Claude Desktop reads one profile, the one its list names. The app may rewrite
+/// that file in its own form, so the profile is Alloto's as a whole and is never
+/// merged. The key is not in it: see [`claude_key`].
 fn claude_desktop(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
     // The app only offers models it knows as Claude models.
     if !wire
@@ -425,18 +433,21 @@ fn claude_desktop(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issu
     let base = wire.anthropic_base();
     let profile_path = claude_desktop_profile_path(context);
     let profile_snapshot = load_snapshot(&profile_path, "")?;
-    let profile = json!({
+    let mut profile = json!({
         // The app keeps the sessions of a Claude account in another folder and
         // does not list them here. This shows its own import page, which copies
         // them and leaves the originals alone.
         "claudeAiImport": { "bannerBehavior": "detect", "enabled": true },
         // Without this the app asks at every start which login to use.
         "disableDeploymentModeChooser": true,
-        "inferenceGatewayApiKey": wire.key.expose(),
-        "inferenceGatewayAuthScheme": "bearer",
         "inferenceGatewayBaseUrl": base,
         "inferenceProvider": "gateway",
     });
+    if let (Some(profile), serde_json::Value::Object(key)) =
+        (profile.as_object_mut(), claude_key::settings(context))
+    {
+        profile.extend(key);
+    }
     let mut profile = serde_json::to_vec_pretty(&profile)
         .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
     profile.push(b'\n');
@@ -466,7 +477,28 @@ fn claude_desktop(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issu
     list.set(&["appliedId"], &json!(CLAUDE_DESKTOP_PROFILE))
         .map_err(|error| json_error(&list_path, error))?;
 
+    // The script comes first: the app must never see a profile without it.
+    let script_path = claude_key::script_path(context);
+    let script_snapshot = load_snapshot(&script_path, "")?;
+    let seen_path = claude_key::seen_path(context);
+    let seen_snapshot = load_snapshot(&seen_path, "")?;
     Ok(Plan::default()
+        .write_snapshot(
+            script_path,
+            claude_key::script(context, wire),
+            true,
+            &script_snapshot,
+            ManagedFormat::Own,
+            vec![managed("url", base)],
+        )
+        .write_snapshot(
+            seen_path,
+            Vec::new(),
+            true,
+            &seen_snapshot,
+            ManagedFormat::Own,
+            vec![managed("url", base)],
+        )
         .write_snapshot(
             profile_path,
             profile,
@@ -1118,12 +1150,22 @@ mod tests {
     fn claude_desktop_gets_a_profile_and_a_list_that_selects_it() {
         let temp = test_tempdir();
         let plan = desktop_plan(temp.path(), "claude-sonnet-5-5").unwrap();
-        assert_eq!(plan.writes.len(), 2);
         assert!(plan.writes.iter().all(|write| write.private));
-        let profile: serde_json::Value = serde_json::from_slice(&plan.writes[0].bytes).unwrap();
+        let names: Vec<_> = plan
+            .writes
+            .iter()
+            .map(|write| write.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        let profile_name = format!("{CLAUDE_DESKTOP_PROFILE}.json");
+        assert_eq!(names, ["key.sh", "key.seen", &profile_name, "_meta.json"]);
+        let profile: serde_json::Value = serde_json::from_slice(&plan.writes[2].bytes).unwrap();
         assert_eq!(profile["inferenceProvider"], "gateway");
         assert_eq!(profile["inferenceGatewayBaseUrl"], "https://api.alloto.ai");
-        assert_eq!(profile["inferenceGatewayApiKey"], key().expose());
+        // The key comes from the script and stays out of the profile.
+        assert_eq!(profile["inferenceCredentialKind"], "helper-script");
+        assert_eq!(profile["inferenceGatewayAuthScheme"], "x-api-key");
+        assert!(!plan_text(&plan, &profile_name).contains(key().expose()));
+        assert!(plan_text(&plan, "key.sh").contains(key().expose()));
         // Earlier sessions are only reachable through the app's import page.
         assert_eq!(
             profile["claudeAiImport"],
@@ -1238,6 +1280,7 @@ mod tests {
         assert!(text.contains("\"ANTHROPIC_MODEL\": \"old-model\""));
         assert!(text.contains("\"ANTHROPIC_BASE_URL\": \"https://api.alloto.ai\""));
         assert!(text.contains("\"ANTHROPIC_AUTH_TOKEN\": \"sk-test-synthetic-0123456789\""));
+        assert!(text.contains("\"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY\": \"1\""));
         assert!(text.contains("\"ALLOTO_MANAGED\": \"1\""));
         assert_eq!(write.format, ManagedFormat::Jsonc);
         assert_eq!(
@@ -1249,6 +1292,7 @@ mod tests {
             [
                 "env.ANTHROPIC_BASE_URL",
                 "env.ANTHROPIC_AUTH_TOKEN",
+                "env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
                 "env.ALLOTO_MANAGED"
             ]
         );

@@ -3903,11 +3903,12 @@ mod tests {
         }
     }
 
-    /// Claude Desktop rewrites the profile on its next start: a new file, with
-    /// the key sealed. Neither a second write nor any way back may mind.
+    /// Claude Desktop may rewrite the profile in its own form, and the script it
+    /// runs keeps the mark of the last list. Neither a second write nor any way
+    /// back may mind, and no copy of the key stays behind.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn claude_desktop_can_be_undone_after_the_app_sealed_the_key() {
+    fn claude_desktop_can_be_undone_after_the_app_changed_its_files() {
         let before = r#"{"appliedId":"work","entries":[{"id":"work","name":"Work"}]}"#;
         for original in [None, Some(before)] {
             for exact in [false, true] {
@@ -3916,7 +3917,7 @@ mod tests {
                 let state = temp.path().join("state");
                 let context = test_context("claude-desktop", &home, &state, Platform::MacOs);
                 let paths = adapters::potential_paths(&context);
-                let [profile, list] = paths.as_slice() else {
+                let [profile, list, script, seen] = paths.as_slice() else {
                     panic!("{paths:?}");
                 };
                 std::fs::create_dir_all(list.parent().unwrap()).unwrap();
@@ -3924,9 +3925,18 @@ mod tests {
                     write_private_fixture(list, original.as_bytes());
                 }
                 write_client(&context, "sk-first");
-                edit(profile, "sk-first", "__sealed__:v1:first");
+                edit(profile, "\"gateway\"", "\"gateway\", \"app\": 1");
+                write_private_fixture(seen, b"123-45");
                 let record = write_client(&context, "sk-second");
-                edit(profile, "sk-second", "__sealed__:v1:second");
+                let text = std::fs::read_to_string(script).unwrap();
+                assert!(text.contains("sk-second") && !text.contains("sk-first"));
+                assert_eq!(
+                    std::fs::read(seen).unwrap(),
+                    b"",
+                    "the list is asked for again"
+                );
+                edit(profile, "\"gateway\"", "\"gateway\", \"app\": 2");
+                write_private_fixture(seen, b"678-90");
 
                 let row = status_row(&context, &Store::for_context(&context));
                 assert!(matches!(row.state, RowState::Configured), "{row:?}");
@@ -3939,7 +3949,9 @@ mod tests {
                 } else {
                     undo_client(&context);
                 }
-                assert!(!profile.exists());
+                for gone in [profile, script, seen] {
+                    assert!(!gone.exists(), "{gone:?}");
+                }
                 assert_eq!(std::fs::read_to_string(list).ok().as_deref(), original);
             }
         }
