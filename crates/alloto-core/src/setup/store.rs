@@ -33,6 +33,12 @@ pub enum ManagedFormat {
     None,
     Jsonc,
     Toml,
+    /// The whole file is Alloto's. The client may rewrite it, and undo
+    /// deletes it whatever it holds by then.
+    Own,
+    /// Claude Desktop's list of connections. Alloto's part is its entry and
+    /// the choice of that entry; the managed fields only name the entry.
+    ProfileList,
 }
 
 /// One configuration field Alloto wrote. `path` is an adapter-defined locator
@@ -370,6 +376,15 @@ impl Record {
             &opaque.parents
         }
     }
+
+    /// Whether this very transaction moved the official sign-in aside. Later
+    /// writes only carry its backup forward.
+    fn moved_aside_here(&self, opaque: &OpaqueRecord) -> bool {
+        !self.is_v2()
+            || self.rollback_dir.as_deref().is_some_and(|directory| {
+                opaque.backup_path().parent() == Some(Path::new(directory))
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,7 +421,8 @@ impl Store {
             || !matches!(record.operation.as_str(), "configure" | "undo")
             || (record.operation == "undo" && !record.undo_of.as_deref().is_some_and(valid_id))
             || (record.operation == "configure" && record.undo_of.is_some())
-            || record.files.is_empty()
+            // An undo has nothing to write once the user removed every file.
+            || (record.files.is_empty() && record.operation != "undo")
             || !(record.is_applied()
                 || record.status == "pending"
                     && matches!(record.phase.as_str(), "staged" | "written"))
@@ -509,8 +525,13 @@ impl Store {
             if auth.as_ref() == Some(&path) {
                 let undo = record.operation == "undo";
                 let rollback = file.rollback_identity_value();
-                let had_official =
-                    !undo && record.opaque.iter().any(|opaque| opaque.path() == path);
+                // A sign-in carried from an earlier write says nothing about
+                // this one: the user may have signed out in between.
+                let had_official = !undo
+                    && record
+                        .opaque
+                        .iter()
+                        .any(|opaque| opaque.path() == path && record.moved_aside_here(opaque));
                 let valid_after = if undo || record.phase == "staged" {
                     file.after_identity.is_none()
                 } else {
@@ -661,7 +682,8 @@ impl Store {
                 true
             };
             if auth.as_ref() != Some(&path)
-                || !paths.contains(&path)
+                // An undo after signing out has no credential file to take away.
+                || (record.operation != "undo" && !paths.contains(&path))
                 || item.identity().is_none()
                 || item.parents.is_empty()
                 || (if record.is_v2() {
@@ -807,7 +829,7 @@ impl Store {
         let Some(bytes) = fsops::read_optional(&path)? else {
             return Ok(None);
         };
-        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+        read_record(&bytes).map(Some).map_err(|error| {
             Issue::new(
                 ErrorCode::RecoveryRequired,
                 format!("The target record cannot be read: {error}"),
@@ -829,7 +851,7 @@ impl Store {
                 continue;
             }
             let bytes = fsops::read_private(&path)?;
-            let record: Record = serde_json::from_slice(&bytes).map_err(|error| {
+            let record = read_record(&bytes).map_err(|error| {
                 Issue::new(
                     ErrorCode::RecoveryRequired,
                     format!("A target record cannot be read: {error}"),
@@ -861,7 +883,7 @@ impl Store {
                 continue;
             }
             let parsed = fsops::read_private(&path).and_then(|bytes| {
-                serde_json::from_slice(&bytes).map_err(|error| {
+                read_record(&bytes).map_err(|error| {
                     Issue::new(
                         ErrorCode::RecoveryRequired,
                         format!("A target record cannot be read: {error}"),
@@ -1426,7 +1448,90 @@ fn parse_journal(
         complete = index + 1;
         start = index + 1;
     }
+    for event in unfinished.values_mut() {
+        if let Some(record) = &mut event.record {
+            refresh_devices(record);
+        }
+    }
     Ok((unfinished, complete))
+}
+
+fn read_record(bytes: &[u8]) -> Result<Record, serde_json::Error> {
+    let mut record = serde_json::from_slice(bytes)?;
+    refresh_devices(&mut record);
+    Ok(record)
+}
+
+/// Replace every saved device number by the number the same disk has now.
+///
+/// macOS and Linux number disks in the order they appear, so a number saved
+/// before a restart may belong to another disk, or to none, afterwards. A disk
+/// is recognised by folders in the record that are still the same object at the
+/// same path. When folders disagree the saved number stays, and the ordinary
+/// identity checks then refuse as before.
+fn refresh_devices(record: &mut Record) {
+    let mut today = std::collections::BTreeMap::new();
+    let files = record.files.iter();
+    let chains = files
+        .flat_map(|file| [&file.parents, &file.displacement_parents])
+        .chain(
+            record
+                .opaque
+                .iter()
+                .flat_map(|item| [&item.parents, &item.backup_parents]),
+        );
+    let mut seen = std::collections::HashSet::new();
+    for chain in chains {
+        let Some(folder) = chain.last().filter(|last| seen.insert(last.path.clone())) else {
+            continue;
+        };
+        let Ok(live) = fsops::capture_directory_chain(Path::new(&folder.path)) else {
+            continue;
+        };
+        for (saved, live) in chain.iter().zip(&live) {
+            if saved.path == live.path && saved.inode == live.inode {
+                today
+                    .entry(saved.device)
+                    .and_modify(|known| {
+                        if *known != Some(live.device) {
+                            *known = None;
+                        }
+                    })
+                    .or_insert(Some(live.device));
+            }
+        }
+    }
+    let current = |device: u64| today.get(&device).copied().flatten().unwrap_or(device);
+    let refresh = |identity: &mut serde_json::Value| {
+        if let Some(device) = identity.get("device").and_then(serde_json::Value::as_u64) {
+            identity["device"] = current(device).into();
+        }
+    };
+    let refresh_chain = |chain: &mut Vec<fsops::DirectoryIdentity>| {
+        for folder in chain {
+            folder.device = current(folder.device);
+        }
+    };
+    for file in &mut record.files {
+        refresh_chain(&mut file.parents);
+        refresh_chain(&mut file.displacement_parents);
+        for identity in [
+            &mut file.after_identity,
+            &mut file.rollback_identity,
+            &mut file.before_identity,
+            &mut file.stage_identity,
+            &mut file.restore_stage_identity,
+            &mut file.backup_identity,
+            &mut file.rollback_backup_identity,
+        ] {
+            identity.iter_mut().for_each(refresh);
+        }
+    }
+    for item in &mut record.opaque {
+        refresh_chain(&mut item.parents);
+        refresh_chain(&mut item.backup_parents);
+        refresh(&mut item.identity);
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -1667,6 +1772,10 @@ pub(crate) fn rollback_record(record: &Record, credential: Option<&Path>) -> Res
             .files
             .iter()
             .any(|file| file.rollback_identity_value().is_some())
+        && record
+            .opaque
+            .iter()
+            .all(|opaque| record.moved_aside_here(opaque))
         && let Err(issue) = restore_official_auth(record)
     {
         first_error.get_or_insert(issue);
@@ -2383,6 +2492,45 @@ mod journal_tests {
     }
 
     #[test]
+    fn a_disk_number_is_only_replaced_when_the_folders_agree() {
+        let temp = super::super::execute::test_tempdir();
+        let live = fsops::capture_directory_chain(temp.path()).unwrap();
+        let saved = |devices: &[u64]| {
+            let mut chain = live.clone();
+            for (folder, device) in chain.iter_mut().zip(devices.iter().cycle()) {
+                folder.device = *device;
+            }
+            Record {
+                files: vec![FileRecord {
+                    before_identity: Some(serde_json::json!({ "device": 7, "inode": 1 })),
+                    parents: chain,
+                    ..FileRecord::default()
+                }],
+                ..Record::default()
+            }
+        };
+        let last = live.last().unwrap().device;
+
+        let mut record = saved(&[7]);
+        // Every folder said 7, so 7 is a disk only if they are all on one.
+        let one_disk = live.iter().all(|folder| folder.device == last);
+        refresh_devices(&mut record);
+        let device = record.files[0].before_identity.as_ref().unwrap()["device"].clone();
+        assert_eq!(device, if one_disk { last } else { 7 });
+
+        // A folder that is another object now says nothing about its disk.
+        let mut record = saved(&[7]);
+        for folder in &mut record.files[0].parents {
+            folder.inode += 1;
+        }
+        refresh_devices(&mut record);
+        assert_eq!(
+            record.files[0].before_identity.as_ref().unwrap()["device"],
+            7
+        );
+    }
+
+    #[test]
     fn managed_value_hashes_are_stable_and_domain_separated() {
         assert_eq!(managed_value_hash("model-a"), managed_value_hash("model-a"));
         assert_ne!(managed_value_hash("model-a"), managed_value_hash("model-b"));
@@ -2758,6 +2906,25 @@ mod validation_tests {
             ..Default::default()
         };
         store.validate_record(&context, &record).unwrap();
+
+        // Signed out, then written again: the sign-in an earlier write moved
+        // aside is still kept, and there was no credential file this time.
+        let mut signed_out = record.clone();
+        signed_out.files[0].source_absent = true;
+        assert!(store.validate_record(&context, &signed_out).is_err());
+        let earlier = store
+            .backup_dir(&context.key(), "m-earlier")
+            .join("rollback");
+        signed_out.opaque[0].backup = earlier.join("official-0").display().to_string();
+        signed_out.opaque[0].backup_parents[0].path = earlier.display().to_string();
+        store.validate_record(&context, &signed_out).unwrap();
+
+        // Undoing after signing out has no credential file to take away.
+        signed_out.files.clear();
+        assert!(store.validate_record(&context, &signed_out).is_err());
+        signed_out.operation = "undo".to_owned();
+        signed_out.undo_of = Some("m-earlier".to_owned());
+        store.validate_record(&context, &signed_out).unwrap();
 
         let mut legacy_sibling = record;
         legacy_sibling.opaque[0].backup = auth
@@ -3793,6 +3960,41 @@ mod validation_tests {
         assert!(!official.exists());
         assert_eq!(fsops::identity(&rollback).unwrap(), rollback_identity);
         assert!(store.undo_archived(&undo).unwrap());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_failed_write_after_signing_out_leaves_the_older_sign_in_aside() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = test_tempdir();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let live = temp.path().join("credential");
+        let earlier = temp.path().join("earlier");
+        fs::create_dir(&earlier).unwrap();
+        fs::set_permissions(&earlier, fs::Permissions::from_mode(0o700)).unwrap();
+        let official = earlier.join("official-0");
+        fsops::write_private_bytes(&official, b"synthetic official").unwrap();
+        let mut record = Record {
+            schema_version: 2,
+            operation: "configure".into(),
+            rollback_dir: Some(temp.path().join("now").display().to_string()),
+            opaque: vec![OpaqueRecord {
+                path: live.display().to_string(),
+                backup: official.display().to_string(),
+                identity: fsops::identity(&official).unwrap().to_json(),
+                restored: false,
+                parents: fsops::capture_parent_chain(&live).unwrap(),
+                backup_parents: fsops::capture_directory_chain(&earlier).unwrap(),
+            }],
+            ..Default::default()
+        };
+        rollback_record(&record, Some(&live)).unwrap();
+        assert!(official.exists() && !live.exists());
+
+        // The write that moved it aside does bring it back.
+        record.rollback_dir = Some(earlier.display().to_string());
+        rollback_record(&record, Some(&live)).unwrap();
+        assert!(!official.exists() && live.exists());
     }
 
     #[cfg(unix)]

@@ -529,11 +529,6 @@ pub struct UiSession {
     /// none, so no update action is reachable and no network or disk work can
     /// start.
     update_backend: Option<std::sync::Arc<dyn UpdateBackend>>,
-    /// Whether an accepted restart action exists. The product updater slice
-    /// stages verified bytes but has no product-owned handoff yet, so it sets
-    /// this to false: the staged state is reported honestly and no restart
-    /// control is offered.
-    update_restart_supported: bool,
     /// The selected release an explicit download may consume.
     update_available: Option<AvailableUpdate>,
     /// The verified staged release an explicit restart may consume.
@@ -660,7 +655,6 @@ impl UiSession {
             preferences_write_uncertain: false,
             remember_key_recorded: false,
             update_backend,
-            update_restart_supported: true,
             update_available: None,
             update_staged: None,
             update_retry: None,
@@ -685,22 +679,6 @@ impl UiSession {
         }
         self.update_backend = Some(backend);
         self
-    }
-
-    /// Report a verified staged download without offering a restart.
-    ///
-    /// The product updater slice stages into a scoped private root but has no
-    /// product-owned handoff to activate it. Keeping the staged state honest
-    /// and leaving the restart action off avoids claiming an install that does
-    /// not exist yet.
-    pub fn with_update_restart_deferred(mut self) -> Self {
-        self.update_restart_supported = false;
-        self
-    }
-
-    /// Whether this session may offer the explicit restart action.
-    pub fn update_restart_supported(&self) -> bool {
-        self.update_restart_supported
     }
 
     /// Attach the explicit Key entry lifecycle. The ordinary launch uses this
@@ -2528,9 +2506,7 @@ impl UiSession {
     /// Whether this session may persist the automatic-update switch and count
     /// as supporting automatic checks.
     ///
-    /// An attached backend must opt in explicitly. The product updater slice is
-    /// explicit-only, so it keeps the switch disabled and refuses an automatic
-    /// check even when a saved value is true. A preview keeps its switch tied
+    /// An attached backend must opt in explicitly. A preview keeps its switch tied
     /// to the loaded store, but its fixed inline check has no attached backend
     /// and stays manual-only at startup.
     fn automatic_update_supported(&self) -> bool {
@@ -2565,8 +2541,8 @@ impl UiSession {
     }
 
     /// Why a restart or retry must wait, if it must. Credential writes and
-    /// setup/rollback requests take priority over every new update step, and
-    /// an accepted restart is terminal for this session.
+    /// setup/rollback requests come first. A check and a download touch
+    /// nothing those use, so they wait only for a restart.
     pub fn update_gate(&self) -> Option<UpdateGate> {
         if self.key_entry_is_writing() {
             Some(UpdateGate::KeyWrite)
@@ -2637,7 +2613,7 @@ impl UiSession {
             self.state.settings.notice = Some(self.copy().update_busy().to_owned());
             return None;
         }
-        if let Some(gate) = self.update_gate() {
+        if let Some(gate) = self.restart_write_gate() {
             self.refuse_update_gate(gate);
             return None;
         }
@@ -2652,18 +2628,18 @@ impl UiSession {
         self.update_staged = None;
         self.update_retry = None;
         self.state.settings.update = UpdateState::Checking;
-        self.state.settings.notice = Some(self.copy().update_state(&UpdateState::Checking));
         Some(UpdateCheckJob { backend, attempt })
     }
 
     /// Start one automatic check only when an attached backend exists, the
-    /// saved opt-in is on, the preferences were loaded from a durable store,
-    /// and that backend explicitly supports automatic checks. This is the only
-    /// automatic update action; the preview's inline check stays manual-only.
+    /// switch is on, the preferences were loaded from a durable store, and
+    /// that backend explicitly supports automatic checks. A version that is
+    /// waiting for the restart is left alone. The preview's inline check stays
+    /// manual-only.
     pub fn begin_automatic_update_check(&mut self) -> Option<UpdateCheckJob> {
         if self.update_backend.is_none()
-            || !self.automatic_update_supported()
             || !self.auto_update_on()
+            || matches!(self.state.settings.update, UpdateState::Staged(_))
         {
             return None;
         }
@@ -2683,7 +2659,7 @@ impl UiSession {
             self.state.settings.notice = Some(self.copy().update_busy().to_owned());
             return None;
         }
-        if let Some(gate) = self.update_gate() {
+        if let Some(gate) = self.restart_write_gate() {
             self.refuse_update_gate(gate);
             return None;
         }
@@ -2701,7 +2677,6 @@ impl UiSession {
             version: update.version.clone(),
             progress: UpdateProgress::default(),
         };
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
         Some(UpdateDownloadJob {
             backend,
             update,
@@ -2731,7 +2706,6 @@ impl UiSession {
             return false;
         };
         *current = progress;
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
         true
     }
 
@@ -2776,11 +2750,6 @@ impl UiSession {
             self.mark_update_unavailable();
             return None;
         }
-        if !self.update_restart_supported {
-            self.state.settings.notice =
-                Some(self.copy().update_staged_handoff_pending().to_owned());
-            return None;
-        }
         if self.update_busy() {
             self.state.settings.notice = Some(self.copy().update_busy().to_owned());
             return None;
@@ -2800,7 +2769,6 @@ impl UiSession {
         let attempt = self.next_update_attempt(UpdateStep::Restart, Some(staged.version.clone()));
         self.update_retry = None;
         self.state.settings.update = UpdateState::Restarting;
-        self.state.settings.notice = Some(self.copy().update_state(&UpdateState::Restarting));
         Some(UpdateRestartJob {
             backend,
             staged,
@@ -2818,7 +2786,6 @@ impl UiSession {
         }
         self.update_pending = None;
         self.state.settings.update = UpdateState::Staged(job.staged.version);
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
         true
     }
 
@@ -2898,7 +2865,6 @@ impl UiSession {
                 self.state.settings.update = UpdateState::Failed(issue);
             }
         }
-        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
         true
     }
 
@@ -2932,13 +2898,6 @@ impl UiSession {
                 self.state.settings.update = UpdateState::Failed(issue);
             }
         }
-        let staged_without_restart = !self.update_restart_supported
-            && matches!(self.state.settings.update, UpdateState::Staged(_));
-        self.state.settings.notice = Some(if staged_without_restart {
-            self.copy().update_staged_handoff_pending().to_owned()
-        } else {
-            self.copy().update_state(&self.state.settings.update)
-        });
         true
     }
 
@@ -2960,14 +2919,10 @@ impl UiSession {
                 self.update_handed_off = true;
                 self.update_handoff_version = requested_version;
                 self.state.settings.update = UpdateState::RestartRequested;
-                self.state.settings.notice =
-                    Some(self.copy().update_restart_succeeded().to_owned());
             }
             Err(issue) => {
                 self.update_retry = Some(UpdateRetry::Restart);
                 self.state.settings.update = UpdateState::Failed(issue);
-                self.state.settings.notice =
-                    Some(self.copy().update_state(&self.state.settings.update));
             }
         }
         true
@@ -2990,8 +2945,6 @@ impl UiSession {
                 Ok(Some(version)) => UpdateState::Available(version),
                 Err(issue) => UpdateState::Failed(issue),
             };
-            self.state.settings.notice =
-                Some(self.copy().update_state(&self.state.settings.update));
             return;
         }
         self.mark_update_unavailable();
@@ -3272,18 +3225,13 @@ impl UiSession {
         self.state.steps_focus = Some(client);
     }
 
-    /// What a person should know before writing to a listed client.
-    pub fn visible_warnings(&self) -> Vec<(ClientId, String)> {
-        if self.state.screen != Screen::Clients {
-            return Vec::new();
-        }
-        self.writable_clients()
-            .into_iter()
-            .filter_map(|status| {
-                let warning = self.copy().client_warning(status.client)?;
-                Some((status.client, warning))
-            })
-            .collect()
+    /// What a person should know before writing to the listed clients.
+    pub fn session_warning(&self) -> Option<String> {
+        self.copy().session_warning(
+            self.writable_clients()
+                .into_iter()
+                .map(|status| status.client),
+        )
     }
 
     /// Every sentence and value on the current page, in reading order. The view
@@ -3405,7 +3353,9 @@ impl UiSession {
             RowState::Failed => self
                 .outcome(target)
                 .map(|outcome| (Tone::Bad, copy.write_failure(outcome.issue.as_ref()))),
-            RowState::NeedsRestart => Some((Tone::Warn, copy.restart_client().to_owned())),
+            RowState::NeedsRestart => {
+                Some((Tone::Warn, copy.restart_client(status.client).to_owned()))
+            }
             RowState::NeedsConfirmation => Some((Tone::Warn, copy.confirm_in_client().to_owned())),
             RowState::Written | RowState::NotWritten => status
                 .config_path
@@ -3446,7 +3396,7 @@ impl UiSession {
         if !self.writable_clients().is_empty() {
             notes.push(copy.backup_note().to_owned());
         }
-        notes.extend(self.visible_warnings().into_iter().map(|(_, text)| text));
+        notes.extend(self.session_warning());
         if self.has_wsl_scopes() {
             notes.push(copy.wsl_note(self.wsl_setup_selectable()).to_owned());
         }
@@ -3531,9 +3481,6 @@ impl UiSession {
                 .update_handoff_version()
                 .map(|version| copy.update_restart_requested_for(version))
                 .unwrap_or_else(|| copy.update_state(&self.state.settings.update)),
-            UpdateState::Staged(_) if !self.update_restart_supported() => {
-                copy.update_staged_handoff_pending().to_owned()
-            }
             state => copy.update_state(state),
         }
     }

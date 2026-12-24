@@ -1,7 +1,8 @@
 //! Client adapters for the setup core.
 //!
-//! This batch enables Claude Code (JSONC settings) and Codex (TOML config plus
-//! an opaque `auth.json`). Adapters only produce desired file contents plus the
+//! Claude Code (JSONC settings), Codex (TOML config plus an opaque
+//! `auth.json`; its command line and its app share both files) and Claude
+//! Desktop (a connection profile plus the list that selects it). Adapters only produce desired file contents plus the
 //! managed-field record used by undo; the executor owns locking, baselines,
 //! backups, atomic replacement and recovery.
 //!
@@ -14,14 +15,14 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::fsops::ContentHash;
-use super::jsonc::Doc;
-use super::paths::TargetContext;
+use super::jsonc::{Doc, Kind};
+use super::paths::{Platform, TargetContext};
 use super::store::{ManagedField, ManagedFormat, managed_value_hash};
 use super::text::TextStyle;
 use super::types::{ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, SetupMode};
 
 /// Clients with an adapter in this batch.
-pub const IMPLEMENTED: [&str; 2] = ["claude-code", "codex"];
+pub const IMPLEMENTED: [&str; 3] = ["claude-code", "claude-desktop", "codex"];
 
 pub struct Wire<'a> {
     pub key: &'a ApiKey,
@@ -156,13 +157,24 @@ pub fn implemented(client: &ClientId) -> bool {
 pub fn mode(client: &ClientId) -> SetupMode {
     match client.as_str() {
         "claude-code" | "codex" => SetupMode::Automatic,
+        "claude-desktop" => SetupMode::RestartRequired,
         _ => SetupMode::ManualSteps,
     }
 }
 
-/// No client in this batch needs a restart or an in-client confirmation.
-pub fn default_action(_client: &ClientId) -> Option<NextAction> {
-    None
+/// What is left to do after a write. Desktop apps read their settings when they
+/// start. The command-line tools do that on every run.
+pub fn default_action(context: &TargetContext) -> Option<NextAction> {
+    let restart = match context.client.as_str() {
+        "claude-desktop" => true,
+        // The app keeps this file next to the settings it shares with the
+        // command line.
+        "codex" => codex_home(context)
+            .join(".codex-global-state.json")
+            .is_file(),
+        _ => false,
+    };
+    restart.then_some(NextAction::Restart)
 }
 
 /// Read-only install evidence: the client's own directory, the default
@@ -181,6 +193,21 @@ fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
     match context.client.as_str() {
         "claude-code" => dedup(vec![claude_code_dir(context), context.home.join(".claude")]),
         "codex" => dedup(vec![codex_home(context), context.home.join(".codex")]),
+        // Only the app itself: its data folder outlives an uninstall.
+        "claude-desktop" => match context.platform {
+            Platform::MacOs => vec![
+                PathBuf::from("/Applications/Claude.app"),
+                context.home.join("Applications/Claude.app"),
+            ],
+            Platform::Windows => [
+                "AnthropicClaude/claude.exe",
+                "Packages/Claude_pzs8sxrjxfjjc",
+                "Packages/AnthropicPBC.Claude_fnn82j28hfe8t",
+            ]
+            .map(|path| context.local_app_data().join(path))
+            .to_vec(),
+            Platform::Linux => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }
@@ -229,6 +256,7 @@ pub fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
     match context.client.as_str() {
         "claude-code" => claude_code(context, wire),
         "codex" => codex(context, wire),
+        "claude-desktop" => claude_desktop(context, wire),
         other => Err(Issue::new(
             ErrorCode::InvalidConfig,
             format!("No adapter is enabled for client {other}."),
@@ -240,6 +268,10 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
     match context.client.as_str() {
         "claude-code" => vec![claude_code_path(context)],
         "codex" => vec![codex_config_path(context), codex_auth_path(context)],
+        "claude-desktop" => vec![
+            claude_desktop_profile_path(context),
+            claude_desktop_list_path(context),
+        ],
         _ => Vec::new(),
     }
 }
@@ -280,6 +312,8 @@ pub fn detect_configured(context: &TargetContext) -> bool {
                     .and_then(|item| item.as_str())
                     == Some(&Endpoint::production().v1())
             }),
+        "claude-desktop" => claude_desktop_address(context)
+            .is_some_and(|url| url.trim_end_matches('/') == Endpoint::PRODUCTION),
         _ => false,
     }
 }
@@ -289,6 +323,7 @@ pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
     match context.client.as_str() {
         "claude-code" => Some(claude_code_path(context)),
         "codex" => Some(codex_config_path(context)),
+        "claude-desktop" => Some(claude_desktop_list_path(context)),
         _ => None,
     }
 }
@@ -329,6 +364,170 @@ fn claude_code(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> 
         ManagedFormat::Jsonc,
         managed,
     ))
+}
+
+/// Alloto's own profile in Claude Desktop's list, in the shape the app gives
+/// its own.
+const CLAUDE_DESKTOP_PROFILE: &str = "616c6c6f-746f-4000-8000-6465736b746f";
+
+/// Where Claude Desktop keeps its connections other than a Claude account.
+fn claude_desktop_library(context: &TargetContext) -> PathBuf {
+    context.local_app_data().join("Claude-3p/configLibrary")
+}
+
+fn claude_desktop_profile_path(context: &TargetContext) -> PathBuf {
+    claude_desktop_library(context).join(format!("{CLAUDE_DESKTOP_PROFILE}.json"))
+}
+
+fn claude_desktop_list_path(context: &TargetContext) -> PathBuf {
+    claude_desktop_library(context).join("_meta.json")
+}
+
+/// The address of the connection Claude Desktop uses, whoever set it up.
+fn claude_desktop_address(context: &TargetContext) -> Option<String> {
+    let list = read_jsonc(&claude_desktop_list_path(context)).ok()?;
+    let applied = list.get_str(&["appliedId"])?;
+    if applied.is_empty()
+        || !applied
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    read_jsonc(&claude_desktop_library(context).join(format!("{applied}.json")))
+        .ok()?
+        .get_str(&["inferenceGatewayBaseUrl"])
+        .map(str::to_owned)
+}
+
+/// Claude Desktop reads one profile, the one its list names. On its next start
+/// the app moves the key into the system's protected storage and rewrites the
+/// profile, so the profile is Alloto's as a whole and is never merged.
+fn claude_desktop(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+    // The app only offers models it knows as Claude models.
+    if !wire
+        .models
+        .iter()
+        .any(|model| model.id.starts_with("claude-"))
+    {
+        return Err(Issue::new(
+            ErrorCode::NoModels,
+            "This key has no Claude model, and Claude Desktop offers no other. Nothing was changed.",
+        ));
+    }
+    let base = wire.anthropic_base();
+    let profile_path = claude_desktop_profile_path(context);
+    let profile_snapshot = load_snapshot(&profile_path, "")?;
+    let profile = json!({
+        // Without this the app asks at every start which login to use.
+        "disableDeploymentModeChooser": true,
+        "inferenceGatewayApiKey": wire.key.expose(),
+        "inferenceGatewayAuthScheme": "bearer",
+        "inferenceGatewayBaseUrl": base,
+        "inferenceProvider": "gateway",
+    });
+    let mut profile = serde_json::to_vec_pretty(&profile)
+        .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
+    profile.push(b'\n');
+
+    let list_path = claude_desktop_list_path(context);
+    let (list_snapshot, mut list) = load_jsonc_snapshot(&list_path)?;
+    let entry = json!({ "id": CLAUDE_DESKTOP_PROFILE, "name": "Alloto" });
+    if list.get(&["entries"]).is_none() {
+        list.set(&["entries"], &json!([]))
+            .map_err(|error| json_error(&list_path, error))?;
+    }
+    let place = list
+        .array_items(&["entries"])
+        .ok_or_else(|| {
+            Issue::new(
+                ErrorCode::InvalidConfig,
+                "Claude Desktop's list of connections has an unknown layout.",
+            )
+            .at_path(list_path.display().to_string())
+        })?
+        .iter()
+        .position(is_alloto_entry);
+    if place.is_none() {
+        list.push(&["entries"], &entry)
+            .map_err(|error| json_error(&list_path, error))?;
+    }
+    list.set(&["appliedId"], &json!(CLAUDE_DESKTOP_PROFILE))
+        .map_err(|error| json_error(&list_path, error))?;
+
+    Ok(Plan::default()
+        .write_snapshot(
+            profile_path,
+            profile,
+            true,
+            &profile_snapshot,
+            ManagedFormat::Own,
+            vec![managed("inferenceGatewayBaseUrl", base)],
+        )
+        .write_snapshot(
+            list_path,
+            encode(&list),
+            true,
+            &list_snapshot,
+            ManagedFormat::ProfileList,
+            vec![managed("appliedId", CLAUDE_DESKTOP_PROFILE)],
+        ))
+}
+
+fn is_alloto_entry(entry: &super::jsonc::Node) -> bool {
+    entry_id(entry) == Some(CLAUDE_DESKTOP_PROFILE)
+}
+
+fn entry_id(entry: &super::jsonc::Node) -> Option<&str> {
+    let Kind::Object(members) = &entry.kind else {
+        return None;
+    };
+    members.iter().find_map(|member| match &member.value.kind {
+        Kind::String(id) if member.key == "id" => Some(id.as_str()),
+        _ => None,
+    })
+}
+
+/// Take Alloto's entry out of Claude Desktop's list. The connection chosen
+/// before comes back if it is still listed. `None` when that leaves a list
+/// that did not exist before Alloto.
+fn restore_profile_list(current: &[u8], baseline: Option<&[u8]>) -> Result<Option<Vec<u8>>, Issue> {
+    let mut list = Doc::parse(&decode_text(current)?).map_err(jsonc_parse_issue)?;
+    let chosen = list.get_str(&["appliedId"]) == Some(CLAUDE_DESKTOP_PROFILE);
+    let listed = |list: &Doc| {
+        list.array_items(&["entries"])
+            .and_then(|entries| entries.iter().position(is_alloto_entry))
+    };
+    if !chosen && listed(&list).is_none() {
+        return Ok(Some(current.to_vec()));
+    }
+    let before = baseline
+        .map(|bytes| Doc::parse(&decode_text(bytes)?).map_err(jsonc_parse_issue))
+        .transpose()?;
+    while let Some(index) = listed(&list) {
+        list.remove_index(&["entries"], index)
+            .map_err(jsonc_parse_issue)?;
+    }
+    let entries = list.array_items(&["entries"]).unwrap_or_default();
+    if chosen {
+        let previous = before
+            .as_ref()
+            .and_then(|before| before.get_str(&["appliedId"]))
+            .filter(|id| entries.iter().any(|entry| entry_id(entry) == Some(id)))
+            .map(str::to_owned);
+        match previous {
+            Some(id) => list.set(&["appliedId"], &json!(id)),
+            None => list.remove(&["appliedId"]).map(|_| ()),
+        }
+        .map_err(jsonc_parse_issue)?;
+    }
+    let left = serde_json::from_str::<serde_json::Value>(list.source()).ok();
+    if before.is_none()
+        && left.is_some_and(|left| left == json!({}) || left == json!({ "entries": [] }))
+    {
+        return Ok(None);
+    }
+    Ok(Some(encode(&list)))
 }
 
 fn codex_home(context: &TargetContext) -> PathBuf {
@@ -584,33 +783,55 @@ fn line_from_span(text: &str, span: Option<std::ops::Range<usize>>) -> usize {
     text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1
 }
 
-/// Revert only the fields Alloto wrote, keeping every other later edit.
+/// Take Alloto's settings back out of a file, keeping every later edit.
 ///
-/// Each managed field must still hold exactly the value Alloto applied; a
-/// missing or changed managed field is a conflict and the caller changes
-/// nothing. The original value comes from the immutable baseline document:
-/// a field that existed before is restored to its original value and a field
-/// Alloto introduced is removed.
+/// The first managed field is the address. While it still holds Alloto's value
+/// the client is connected through Alloto, so every managed field goes back to
+/// its original value, including one changed since: Codex saves the model
+/// picked in its own menu, and that model only exists at Alloto. Once the
+/// address was changed the connection belongs to whoever changed it, and only
+/// values that are still exactly Alloto's are taken out.
+///
+/// The original value comes from the immutable baseline document: a field that
+/// existed before gets its original value back and any other field is removed.
+///
+/// `None` means the file goes away altogether.
 pub(crate) fn restore_managed(
     format: ManagedFormat,
     current: &[u8],
     baseline: Option<&[u8]>,
     managed: &[ManagedField],
-) -> Result<Vec<u8>, Issue> {
-    if managed.is_empty() || format == ManagedFormat::None {
-        return Err(conflict(
-            "The configuration changed after Alloto wrote it; nothing was changed.",
-        ));
+) -> Result<Option<Vec<u8>>, Issue> {
+    if managed.is_empty() {
+        return Err(whole_file_changed());
     }
     match format {
-        ManagedFormat::Jsonc => restore_jsonc(current, baseline, managed),
-        ManagedFormat::Toml => restore_toml(current, baseline, managed),
-        ManagedFormat::None => unreachable!("checked above"),
+        ManagedFormat::Jsonc => restore_jsonc(current, baseline, managed).map(Some),
+        ManagedFormat::Toml => restore_toml(current, baseline, managed).map(Some),
+        ManagedFormat::Own => Ok(None),
+        ManagedFormat::ProfileList => restore_profile_list(current, baseline),
+        ManagedFormat::None => Err(whole_file_changed()),
     }
 }
 
-fn conflict(message: &str) -> Issue {
-    Issue::new(ErrorCode::Conflict, message.to_owned())
+fn whole_file_changed() -> Issue {
+    Issue::new(
+        ErrorCode::Conflict,
+        "The configuration changed after Alloto wrote it; nothing was changed.",
+    )
+}
+
+/// The managed fields that go back to their original value; see
+/// [`restore_managed`].
+fn fields_to_restore(
+    managed: &[ManagedField],
+    holds: impl Fn(&ManagedField) -> bool,
+) -> Vec<&ManagedField> {
+    let connected = managed.first().is_some_and(&holds);
+    managed
+        .iter()
+        .filter(|field| connected || holds(field))
+        .collect()
 }
 
 fn restore_jsonc(
@@ -625,17 +846,15 @@ fn restore_jsonc(
         None => None,
     };
     for field in managed {
-        let path = field_path(&field.path)?;
-        let value = doc
-            .get_str(&path)
-            .ok_or_else(|| conflict("A managed setting was removed; nothing was changed."))?;
-        if managed_value_hash(value) != field.value_hash {
-            return Err(conflict(
-                "A managed setting changed after Alloto wrote it; nothing was changed.",
-            ));
-        }
+        field_path(&field.path)?;
     }
-    for field in managed {
+    let fields = fields_to_restore(managed, |field| {
+        field_path(&field.path)
+            .ok()
+            .and_then(|path| doc.get_str(&path).map(managed_value_hash))
+            .is_some_and(|hash| hash == field.value_hash)
+    });
+    for field in fields {
         let path = field_path(&field.path)?;
         match original.as_ref().and_then(|doc| doc.get_str(&path)) {
             Some(value) => doc.set(&path, &json!(value)).map_err(jsonc_parse_issue)?,
@@ -668,18 +887,15 @@ fn restore_toml(
         None => None,
     };
     for field in managed {
-        let key = field_key(&field.path)?;
-        let value = document
-            .get(key)
-            .and_then(|item| item.as_str())
-            .ok_or_else(|| conflict("A managed setting was removed; nothing was changed."))?;
-        if managed_value_hash(value) != field.value_hash {
-            return Err(conflict(
-                "A managed setting changed after Alloto wrote it; nothing was changed.",
-            ));
-        }
+        field_key(&field.path)?;
     }
-    for field in managed {
+    let fields = fields_to_restore(managed, |field| {
+        document
+            .get(&field.path)
+            .and_then(|item| item.as_str())
+            .is_some_and(|value| managed_value_hash(value) == field.value_hash)
+    });
+    for field in fields {
         let key = field_key(&field.path)?;
         match original.as_ref().and_then(|document| document.get(key)) {
             Some(item) => {
@@ -738,11 +954,21 @@ fn toml_issue(text: &str, span: Option<std::ops::Range<usize>>) -> Issue {
     .at_line(line_from_span(text, span))
 }
 
+/// A restore after which the file is still there.
+#[cfg(test)]
+pub(crate) fn restore(
+    format: ManagedFormat,
+    current: &[u8],
+    baseline: Option<&[u8]>,
+    managed: &[ManagedField],
+) -> Result<Vec<u8>, Issue> {
+    restore_managed(format, current, baseline, managed).map(|bytes| bytes.expect("the file stays"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::setup::execute::{test_context, test_tempdir};
-    use crate::setup::paths::Platform;
 
     fn key() -> ApiKey {
         ApiKey::parse("sk-test-synthetic-0123456789").unwrap()
@@ -798,6 +1024,127 @@ mod tests {
                 )
             });
         String::from_utf8(write.bytes.clone()).unwrap()
+    }
+
+    const DESKTOP: &str = "Library/Application Support/Claude-3p/configLibrary";
+
+    fn desktop_plan(home: &Path, model: &str) -> Result<Plan, Issue> {
+        let context = test_context("claude-desktop", home, &home.join("state"), Platform::MacOs);
+        let models = [Model {
+            id: model.to_owned(),
+            name: None,
+        }];
+        plan(
+            &context,
+            &Wire {
+                key: &key(),
+                endpoint: &Endpoint::production(),
+                models: &models,
+            },
+        )
+    }
+
+    #[test]
+    fn claude_desktop_gets_a_profile_and_a_list_that_selects_it() {
+        let temp = test_tempdir();
+        let plan = desktop_plan(temp.path(), "claude-sonnet-5-5").unwrap();
+        assert_eq!(plan.writes.len(), 2);
+        assert!(plan.writes.iter().all(|write| write.private));
+        let profile: serde_json::Value = serde_json::from_slice(&plan.writes[0].bytes).unwrap();
+        assert_eq!(profile["inferenceProvider"], "gateway");
+        assert_eq!(profile["inferenceGatewayBaseUrl"], "https://api.alloto.ai");
+        assert_eq!(profile["inferenceGatewayApiKey"], key().expose());
+        assert_eq!(
+            plan_text(&plan, "_meta.json"),
+            format!(
+                r#"{{
+  "entries": [
+    {{
+      "id": "{CLAUDE_DESKTOP_PROFILE}",
+      "name": "Alloto"
+    }}
+  ],
+  "appliedId": "{CLAUDE_DESKTOP_PROFILE}"
+}}
+"#
+            )
+        );
+    }
+
+    #[test]
+    fn claude_desktop_keeps_other_connections_and_never_lists_alloto_twice() {
+        let temp = test_tempdir();
+        let list = format!("{DESKTOP}/_meta.json");
+        write_fixture(
+            temp.path(),
+            &list,
+            r#"{"appliedId":"work","entries":[{"id":"work","name":"Work"}],"later":1}"#,
+        );
+        for _ in 0..2 {
+            let plan = desktop_plan(temp.path(), "claude-sonnet-5-5").unwrap();
+            let text = plan_text(&plan, "_meta.json");
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["appliedId"], CLAUDE_DESKTOP_PROFILE);
+            assert_eq!(value["later"], 1);
+            assert_eq!(value["entries"].as_array().unwrap().len(), 2);
+            assert_eq!(value["entries"][0]["name"], "Work");
+            write_fixture(temp.path(), &list, &text);
+        }
+    }
+
+    #[test]
+    fn claude_desktop_needs_a_claude_model_and_a_list_it_can_read() {
+        let temp = test_tempdir();
+        let error = desktop_plan(temp.path(), "other-model").unwrap_err();
+        assert_eq!(error.code, ErrorCode::NoModels);
+
+        write_fixture(
+            temp.path(),
+            &format!("{DESKTOP}/_meta.json"),
+            r#"{"entries":{}}"#,
+        );
+        let error = desktop_plan(temp.path(), "claude-sonnet-5-5").unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+    }
+
+    #[test]
+    fn claude_desktop_is_connected_only_through_the_chosen_profile() {
+        let temp = test_tempdir();
+        let home = temp.path();
+        let context = test_context("claude-desktop", home, &home.join("state"), Platform::MacOs);
+        assert!(!detect_configured(&context));
+        write_fixture(
+            home,
+            &format!("{DESKTOP}/by-hand.json"),
+            r#"{"inferenceGatewayBaseUrl":"https://api.alloto.ai/"}"#,
+        );
+        for (applied, connected) in [("by-hand", true), ("missing", false), ("../by-hand", false)] {
+            write_fixture(
+                home,
+                &format!("{DESKTOP}/_meta.json"),
+                &json!({ "appliedId": applied }).to_string(),
+            );
+            assert_eq!(detect_configured(&context), connected, "{applied}");
+        }
+    }
+
+    #[test]
+    fn only_apps_that_read_settings_at_start_ask_for_a_restart() {
+        let temp = test_tempdir();
+        let home = temp.path();
+        let action = |client: &str| {
+            default_action(&test_context(
+                client,
+                home,
+                &home.join("state"),
+                Platform::MacOs,
+            ))
+        };
+        assert_eq!(action("claude-code"), None);
+        assert_eq!(action("claude-desktop"), Some(NextAction::Restart));
+        assert_eq!(action("codex"), None, "command line only");
+        write_fixture(home, ".codex/.codex-global-state.json", "{}");
+        assert_eq!(action("codex"), Some(NextAction::Restart));
     }
 
     #[test]
@@ -1101,6 +1448,63 @@ mod tests {
 mod restore_tests {
     use super::*;
 
+    #[test]
+    fn a_file_that_is_all_alloto_goes_away_whatever_the_client_made_of_it() {
+        let restored = restore_managed(
+            ManagedFormat::Own,
+            br#"{"inferenceGatewayApiKey":"__sealed__:v1:x"}"#,
+            None,
+            &[managed("inferenceGatewayBaseUrl", "https://api.alloto.ai")],
+        );
+        assert_eq!(restored.unwrap(), None);
+    }
+
+    #[test]
+    fn the_claude_desktop_list_loses_only_alloto() {
+        let ours = format!(r#"{{"id":"{CLAUDE_DESKTOP_PROFILE}","name":"Alloto"}}"#);
+        let work = r#"{"id":"work","name":"Work"}"#;
+        let home = r#"{"id":"home","name":"Home"}"#;
+        let before = format!(r#"{{"appliedId":"work","entries":[{work}]}}"#);
+        let undo = |current: String, before: Option<&str>| {
+            restore_managed(
+                ManagedFormat::ProfileList,
+                current.as_bytes(),
+                before.map(str::as_bytes),
+                &[managed("appliedId", CLAUDE_DESKTOP_PROFILE)],
+            )
+            .unwrap()
+            .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+        };
+        let list = |applied: &str, entries: &[&str]| {
+            format!(
+                r#"{{"appliedId":"{applied}","entries":[{}]}}"#,
+                entries.join(",")
+            )
+        };
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+
+        // Nothing was there before, and nothing else is there now.
+        assert_eq!(undo(list(CLAUDE_DESKTOP_PROFILE, &[&ours]), None), None);
+        // The earlier connection is chosen again, and a new one stays.
+        assert_eq!(
+            undo(
+                list(CLAUDE_DESKTOP_PROFILE, &[work, &ours, home]),
+                Some(&before)
+            ),
+            Some(json(&list("work", &[work, home])))
+        );
+        // It was deleted in the meantime: nothing is chosen.
+        assert_eq!(
+            undo(list(CLAUDE_DESKTOP_PROFILE, &[&ours, home]), Some(&before)),
+            Some(json(&format!(r#"{{"entries":[{home}]}}"#)))
+        );
+        // Another one was chosen since: that choice stays.
+        assert_eq!(
+            undo(list("home", &[work, &ours, home]), Some(&before)),
+            Some(json(&list("home", &[work, home])))
+        );
+    }
+
     fn field(path: &str, value: &str) -> ManagedField {
         ManagedField {
             path: path.to_owned(),
@@ -1122,7 +1526,7 @@ mod restore_tests {
     #[test]
     fn jsonc_restores_managed_fields_and_keeps_later_edits() {
         let current = "{\n  // keep\n  \"editor\": { \"fontSize\": 14 },\n  \"env\": {\n    \"KEEP_ME\": \"1\",\n    \"ANTHROPIC_BASE_URL\": \"https://api.alloto.ai\",\n    \"ANTHROPIC_AUTH_TOKEN\": \"sk-test-synthetic-0123456789\",\n    \"ALLOTO_MANAGED\": \"1\"\n  }\n}\n";
-        let restored = restore_managed(
+        let restored = restore(
             ManagedFormat::Jsonc,
             current.as_bytes(),
             Some(JSON_BASELINE.as_bytes()),
@@ -1141,7 +1545,7 @@ mod restore_tests {
 
     #[test]
     fn jsonc_removes_introduced_fields_when_there_was_no_baseline() {
-        let restored = restore_managed(
+        let restored = restore(
             ManagedFormat::Jsonc,
             JSON_APPLIED.as_bytes(),
             None,
@@ -1156,32 +1560,44 @@ mod restore_tests {
     }
 
     #[test]
-    fn jsonc_stops_when_a_managed_field_was_changed_or_removed() {
+    fn jsonc_keeps_another_address_and_still_takes_the_key_out() {
         let changed = JSON_APPLIED.replace("https://api.alloto.ai", "https://elsewhere.example");
-        let error = restore_managed(
-            ManagedFormat::Jsonc,
-            changed.as_bytes(),
-            Some(JSON_BASELINE.as_bytes()),
-            &json_fields(),
+        let text = String::from_utf8(
+            restore(
+                ManagedFormat::Jsonc,
+                changed.as_bytes(),
+                Some(JSON_BASELINE.as_bytes()),
+                &json_fields(),
+            )
+            .unwrap(),
         )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Conflict);
-        assert!(!error.message.contains("elsewhere"));
+        .unwrap();
+        assert!(text.contains("https://elsewhere.example"), "{text}");
+        assert!(!text.contains("sk-test-synthetic-0123456789"), "{text}");
+        assert!(!text.contains("ALLOTO_MANAGED"), "{text}");
+    }
 
+    #[test]
+    fn jsonc_restores_the_rest_when_one_managed_field_was_removed() {
         let removed = JSON_APPLIED.replace("    \"ALLOTO_MANAGED\": \"1\"\n", "");
-        let error = restore_managed(
-            ManagedFormat::Jsonc,
-            removed.as_bytes(),
-            Some(JSON_BASELINE.as_bytes()),
-            &json_fields(),
+        assert_ne!(removed, JSON_APPLIED);
+        let text = String::from_utf8(
+            restore(
+                ManagedFormat::Jsonc,
+                removed.as_bytes(),
+                Some(JSON_BASELINE.as_bytes()),
+                &json_fields(),
+            )
+            .unwrap(),
         )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Conflict);
+        .unwrap();
+        assert!(text.contains("https://anthropic.example"), "{text}");
+        assert!(!text.contains("sk-test-synthetic-0123456789"), "{text}");
     }
 
     #[test]
     fn jsonc_requires_managed_metadata() {
-        let error = restore_managed(
+        let error = restore(
             ManagedFormat::None,
             JSON_APPLIED.as_bytes(),
             Some(JSON_BASELINE.as_bytes()),
@@ -1189,7 +1605,7 @@ mod restore_tests {
         )
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);
-        let error = restore_managed(
+        let error = restore(
             ManagedFormat::Jsonc,
             JSON_APPLIED.as_bytes(),
             Some(JSON_BASELINE.as_bytes()),
@@ -1205,15 +1621,15 @@ mod restore_tests {
 
     fn toml_fields() -> Vec<ManagedField> {
         vec![
-            field("model", "alloto-model-a"),
             field("openai_base_url", "https://api.alloto.ai/v1"),
+            field("model", "alloto-model-a"),
         ]
     }
 
     #[test]
     fn toml_restores_managed_keys_and_keeps_later_edits() {
         let current = "# user comment\nmodel = \"alloto-model-a\"\nopenai_base_url = \"https://api.alloto.ai/v1\"\napproval_policy = \"on-request\"\n\n# later user table\n[tools]\nx = 1\n";
-        let restored = restore_managed(
+        let restored = restore(
             ManagedFormat::Toml,
             current.as_bytes(),
             Some(TOML_BASELINE.as_bytes()),
@@ -1234,7 +1650,7 @@ mod restore_tests {
     fn jsonc_restore_keeps_the_byte_order_mark() {
         let current = format!("\u{feff}{}", JSON_APPLIED.replace("\n", "\r\n"));
         let baseline = format!("\u{feff}{}", JSON_BASELINE.replace("\n", "\r\n"));
-        let restored = restore_managed(
+        let restored = restore(
             ManagedFormat::Jsonc,
             current.as_bytes(),
             Some(baseline.as_bytes()),
@@ -1252,7 +1668,7 @@ mod restore_tests {
     fn toml_restore_keeps_bom_and_crlf() {
         let current = format!("\u{feff}{}", TOML_APPLIED.replace("\n", "\r\n"));
         let baseline = format!("\u{feff}{}", TOML_BASELINE.replace("\n", "\r\n"));
-        let restored = restore_managed(
+        let restored = restore(
             ManagedFormat::Toml,
             current.as_bytes(),
             Some(baseline.as_bytes()),
@@ -1266,15 +1682,35 @@ mod restore_tests {
     }
 
     #[test]
-    fn toml_stops_when_a_managed_key_was_changed() {
-        let changed = TOML_APPLIED.replace("alloto-model-a", "gpt-6");
-        let error = restore_managed(
+    fn toml_puts_the_original_model_back_after_another_was_picked() {
+        let picked = TOML_APPLIED.replace("alloto-model-a", "alloto-model-b");
+        assert_ne!(picked, TOML_APPLIED);
+        let text = String::from_utf8(
+            restore(
+                ManagedFormat::Toml,
+                picked.as_bytes(),
+                Some(TOML_BASELINE.as_bytes()),
+                &toml_fields(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("model = \"gpt-5\""), "{text}");
+        assert!(!text.contains("openai_base_url"), "{text}");
+    }
+
+    #[test]
+    fn toml_keeps_a_model_that_belongs_to_another_address() {
+        let moved = TOML_APPLIED
+            .replace("https://api.alloto.ai/v1", "https://elsewhere.example/v1")
+            .replace("alloto-model-a", "their-model");
+        let restored = restore(
             ManagedFormat::Toml,
-            changed.as_bytes(),
+            moved.as_bytes(),
             Some(TOML_BASELINE.as_bytes()),
             &toml_fields(),
         )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Conflict);
+        .unwrap();
+        assert_eq!(String::from_utf8(restored).unwrap(), moved);
     }
 }

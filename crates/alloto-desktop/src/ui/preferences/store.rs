@@ -270,10 +270,14 @@ impl Eq for StoredPreferences {}
 
 impl Default for StoredPreferences {
     fn default() -> Self {
+        let SettingsPreferences {
+            sync_new_models,
+            auto_update,
+        } = SettingsPreferences::default();
         Self {
             language: LanguageSetting::System,
-            sync_new_models: false,
-            auto_update: false,
+            sync_new_models,
+            auto_update,
             remember_key: false,
             selected_model: None,
             scope: Scope::Native,

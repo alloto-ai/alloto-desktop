@@ -227,17 +227,23 @@ fn default_supported_targets_match_rows_and_snapshot() {
             stats.manual,
             stats.awaiting,
         ),
-        (2, 2, 0, 0, 0)
+        (3, 3, 0, 0, 0)
     );
-    assert_eq!(stats.needs_restart, 0);
+    assert_eq!(stats.needs_restart, 1);
 
     let checked = assert_rows_and_report_agree(&session);
-    assert_eq!(checked.outcomes.len(), 2);
+    assert_eq!(checked.outcomes.len(), 3);
     assert_eq!(
         checked
             .outcome_for(&Target::native(ClientId::from_static("claude-code")))
             .map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
+    );
+    assert_eq!(
+        checked
+            .outcome_for(&Target::native(ClientId::from_static("claude-desktop")))
+            .map(|outcome| outcome.status),
+        Some(OutcomeStatus::NeedsRestart)
     );
     assert_eq!(
         checked
@@ -265,7 +271,7 @@ fn mixed_failure_keeps_each_failed_row_exclusive() {
             stats.manual,
             stats.awaiting,
         ),
-        (2, 1, 1, 0, 0)
+        (3, 2, 1, 0, 0)
     );
     assert_rows_and_report_agree(&session);
 }
@@ -287,12 +293,12 @@ fn retry_replaces_only_the_retried_row() {
         row.can_undo = false;
     }
     let failed_stats = session.state.results.as_ref().expect("results").stats();
-    assert_eq!((failed_stats.total(), failed_stats.failed), (2, 1));
+    assert_eq!((failed_stats.total(), failed_stats.failed), (3, 1));
     assert_rows_and_report_agree(&session);
 
     session.retry_target(codex.clone());
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.outcomes.len(), 2);
+    assert_eq!(report.outcomes.len(), 3);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
@@ -309,7 +315,7 @@ fn undo_moves_only_the_selected_row() {
 
     session.undo_target(codex.clone());
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.outcomes.len(), 2);
+    assert_eq!(report.outcomes.len(), 3);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Undone)

@@ -192,8 +192,7 @@ impl SyntheticUpdateBackend {
         }
     }
 
-    /// A supported backend that refuses the saved launch-time opt-in, like the
-    /// explicit-only product updater.
+    /// A supported backend that only works on a click.
     fn explicit_only() -> Self {
         Self {
             availability: UpdateAvailability::Supported,
@@ -444,7 +443,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
     }
     for client in ClientId::all() {
         strings.push(copy.client_name(client).to_owned());
-        strings.extend(copy.client_warning(client));
+        strings.extend(copy.session_warning([client].into_iter()));
         strings.push(copy.manual_title(client));
     }
     for scope in [Scope::Native, Scope::wsl("Ubuntu-22.04")] {
@@ -502,7 +501,10 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.models_heading(),
         copy.writing(),
         copy.all_written(),
-        copy.restart_client(),
+        copy.restart_client(ClientId::from_static("claude-desktop")),
+        copy.restart_client(ClientId::from_static("codex")),
+        copy.write_failure(Some(&Issue::new(ErrorCode::NoModels)))
+            .leak(),
         copy.confirm_in_client(),
         copy.by_hand(),
         copy.unsupported_heading(),
@@ -718,16 +720,10 @@ fn known_errors_are_chinese_only_and_always_have_a_next_step() {
 }
 
 #[test]
-fn warnings_name_only_the_clients_this_build_writes() {
+fn one_warning_names_every_desktop_app_this_build_writes() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    assert_eq!(session.state.screen, Screen::Clients);
-    // Claude Desktop is detected but not offered, so its warning would only
-    // be noise.
-    let warnings = session.visible_warnings();
-    assert_eq!(warnings.len(), 1);
-    let (client, text) = &warnings[0];
-    assert_eq!(client.as_str(), "codex");
-    assert!(text.starts_with("Codex："));
+    let text = session.session_warning().expect("two apps are listed");
+    assert!(text.starts_with("Claude 桌面端、Codex："), "{text}");
     assert!(text.contains("桌面端看不到原来账号下的会话"));
     assert!(text.contains("什么都不会删"));
 
@@ -742,7 +738,7 @@ fn warnings_name_only_the_clients_this_build_writes() {
         "the warning stays once after the write"
     );
     session.set_screen(Screen::Settings);
-    assert!(session.visible_warnings().is_empty());
+    assert!(!session.text_snapshot().contains(&text));
 }
 
 #[test]
@@ -754,17 +750,20 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
             .map(|status| status.client.as_str())
             .collect()
     };
-    assert_eq!(ids(session.writable_clients()), ["claude-code", "codex"]);
+    assert_eq!(
+        ids(session.writable_clients()),
+        ["claude-code", "claude-desktop", "codex"]
+    );
     assert_eq!(ids(session.manual_clients()), ["cursor", "cline"]);
-    assert_eq!(session.unsupported_clients().len(), 4);
+    assert_eq!(session.unsupported_clients().len(), 3);
     assert_eq!(session.uninstalled_count(), 5);
-    assert_eq!(session.others_count(), 9);
+    assert_eq!(session.others_count(), 8);
 
     let closed = session.text_snapshot();
     assert!(
         closed
             .iter()
-            .any(|line| line == "另外 4 个暂不支持，5 个没有检测到")
+            .any(|line| line == "另外 3 个暂不支持，5 个没有检测到")
     );
     assert!(closed.iter().any(|line| line == "Claude Code — 未配置"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
@@ -772,7 +771,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 
     session.toggle_others();
     let open = session.text_snapshot();
-    for name in ["OpenCode", "Claude 桌面端", "WorkBuddy"] {
+    for name in ["OpenCode", "Cherry Studio", "WorkBuddy"] {
         assert!(open.iter().any(|line| line == name), "missing {name}");
     }
 
@@ -924,7 +923,7 @@ fn results_show_only_the_supported_preview_rows() {
     let report = session.state.results.as_ref().expect("results");
     assert_eq!(report.failed_count(), 1);
     assert_eq!(report.manual_count(), 0);
-    assert_eq!(report.configured_count(), 1);
+    assert_eq!(report.configured_count(), 2);
     assert_eq!(report.stats().awaiting, 0);
 
     let codex = report
@@ -939,14 +938,7 @@ fn results_show_only_the_supported_preview_rows() {
         Some(ErrorCode::PermissionDenied)
     );
 
-    for client in [
-        "cursor",
-        "cline",
-        "claude-desktop",
-        "cherry-studio",
-        "opencode",
-        "kilo-code",
-    ] {
+    for client in ["cursor", "cline", "cherry-studio", "opencode", "kilo-code"] {
         assert!(
             report
                 .outcomes
@@ -1054,7 +1046,7 @@ fn screen_transitions_and_settings_language_work() {
     session.toggle_sync_new_models();
     assert!(session.state.settings.sync_new_models);
     session.toggle_auto_update();
-    assert!(session.state.settings.auto_update);
+    assert!(!session.state.settings.auto_update);
     let _ = session.sync_models_now();
     assert!(session.state.settings.last_sync.is_some());
 
@@ -1160,14 +1152,7 @@ fn settings_sync_and_update_only_show_real_results_and_trigger_requests() {
         session.state.settings.update,
         UpdateState::Available("0.5.1".to_owned())
     );
-    assert!(
-        session
-            .state
-            .settings
-            .notice
-            .as_deref()
-            .is_some_and(|notice| notice.contains("0.5.1"))
-    );
+    assert!(session.update_text().contains("0.5.1"));
 }
 
 #[test]
@@ -1296,10 +1281,12 @@ fn update_progress_is_always_bounded_by_the_signed_total() {
 }
 
 #[test]
-fn automatic_update_check_requires_opt_in_and_a_supported_backend() {
+fn automatic_update_check_requires_the_switch_and_a_supported_backend() {
     let backend = Arc::new(SyntheticUpdateBackend::supported());
     let mut session = update_session(Arc::clone(&backend));
-    assert!(!session.auto_update_on(), "no opt-in yet");
+    assert!(session.auto_update_on(), "on until it is turned off");
+    session.toggle_auto_update();
+    assert!(!session.auto_update_on());
     assert!(session.begin_automatic_update_check().is_none());
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 0);
 
@@ -1310,6 +1297,10 @@ fn automatic_update_check_requires_opt_in_and_a_supported_backend() {
         .expect("opt-in and support together allow one automatic check");
     assert!(session.apply_update_outcome(job.execute()));
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+
+    // What was downloaded is never thrown away by a later check.
+    session.state.settings.update = UpdateState::Staged("1.4.0".to_owned());
+    assert!(session.begin_automatic_update_check().is_none());
 
     // A saved opt-in cannot make an unavailable build check automatically.
     let preferences = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
@@ -1477,6 +1468,30 @@ fn automatic_check_needs_a_loaded_opt_in_and_a_supported_injected_backend() {
 }
 
 #[test]
+fn only_the_restart_waits_for_a_write() {
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.6.0".to_owned(),
+            })))
+            .with_download(Ok(StagedUpdate {
+                version: "1.6.0".to_owned(),
+            })),
+    );
+    let mut session = update_session(Arc::clone(&backend));
+    assert!(session.begin_setup_request());
+    let job = session.begin_automatic_update_check().expect("check");
+    assert!(session.apply_update_outcome(job.execute()));
+    // Refusing here would leave a found version waiting for a click that the
+    // automatic update promised to spare.
+    let job = session.begin_update_download().expect("download");
+    assert!(session.apply_update_outcome(job.execute()));
+    assert!(session.begin_update_restart().is_none());
+    session.finish_setup_request();
+    assert!(session.begin_update_restart().is_some());
+}
+
+#[test]
 fn update_restart_and_retry_wait_for_a_key_write_and_new_writes_stop_after_handoff() {
     let backend = Arc::new(
         SyntheticUpdateBackend::supported()
@@ -1630,8 +1645,7 @@ fn restart_dispatch_blocks_setup_and_preferences_until_its_own_failure() {
     assert_eq!(stats.borrow().configure_calls, 0);
     assert_eq!(stats.borrow().undo_calls, 0);
     let saved = preferences.load_full().unwrap();
-    assert!(!saved.settings.auto_update);
-    assert!(!saved.settings.sync_new_models);
+    assert_eq!(saved.settings, SettingsPreferences::default());
     assert_eq!(saved.language, LanguageSetting::System);
 
     let failure = restart.execute();
@@ -1641,7 +1655,7 @@ fn restart_dispatch_blocks_setup_and_preferences_until_its_own_failure() {
     session.toggle_auto_update();
     assert_eq!(stats.borrow().configure_calls, 1);
     assert_eq!(stats.borrow().undo_calls, 1);
-    assert!(preferences.load_full().unwrap().settings.auto_update);
+    assert!(!preferences.load_full().unwrap().settings.auto_update);
 
     let Some(UpdateJob::Restart(retry)) = session.retry_update() else {
         panic!("the failed restart can be retried");
@@ -1788,16 +1802,16 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
     // back in a new session, as after a restart.
     let mut first = make_session(preferences.clone());
     assert!(!first.sync_new_models_on());
-    assert!(!first.auto_update_on());
+    assert!(first.auto_update_on());
     first.toggle_sync_new_models();
     first.toggle_auto_update();
     assert!(first.sync_new_models_on());
-    assert!(first.auto_update_on());
+    assert!(!first.auto_update_on());
     assert_eq!(
         preferences.current(),
         SettingsPreferences {
             sync_new_models: true,
-            auto_update: true,
+            auto_update: false,
         }
     );
     assert_eq!(
@@ -1808,7 +1822,7 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
 
     let restarted = make_session(preferences.clone());
     assert!(restarted.sync_new_models_on());
-    assert!(restarted.auto_update_on());
+    assert!(!restarted.auto_update_on());
 
     // A failed write leaves the switch at its previous value.
     preferences.fail_next_save();
@@ -1934,7 +1948,7 @@ fn stale_first_launch_default_never_overwrites_another_windows_explicit_off() {
             assert_eq!(preferences.current_language(), LanguageSetting::English);
         } else {
             first.toggle_auto_update();
-            assert!(first.auto_update_on());
+            assert!(!first.auto_update_on());
         }
         assert_eq!(preferences.current_remember_key(), Some(false));
         assert!(first.remember_key_available());
@@ -2508,7 +2522,11 @@ fn unsupported_preview_targets_are_never_selected_or_routed() {
 
     assert_eq!(
         session.selected_targets(),
-        vec![claude.clone(), codex],
+        vec![
+            claude.clone(),
+            Target::native(ClientId::from_static("claude-desktop")),
+            codex
+        ],
         "only native supported clients are pre-selected"
     );
     assert!(!session.is_setup_supported(&Target::native(opencode)));
@@ -2739,9 +2757,10 @@ fn a_write_covers_only_what_is_still_to_be_done() {
     let codex = ClientId::from_static("codex");
     let claude_target = Target::native(ClientId::from_static("claude-code"));
     let codex_target = Target::native(codex);
-    assert_eq!(session.pending_targets().len(), 2);
+    assert_eq!(session.pending_targets().len(), 3);
     assert!(!session.all_written());
 
+    session.toggle_client(ClientId::from_static("claude-desktop"));
     session.toggle_client(codex);
     session.configure().expect("the first client is written");
     assert_eq!(
@@ -2781,9 +2800,9 @@ fn another_key_makes_every_selected_client_worth_writing_again() {
     session.submit_key().expect("the second key is valid");
     session.set_screen(Screen::Clients);
     assert!(!session.all_written(), "the files still hold the first key");
-    assert_eq!(session.pending_targets().len(), 2);
+    assert_eq!(session.pending_targets().len(), 3);
     session.configure().expect("written with the second key");
-    assert_eq!(stats.borrow().last_configure_targets.len(), 2);
+    assert_eq!(stats.borrow().last_configure_targets.len(), 3);
     assert!(session.all_written());
 }
 
@@ -2833,6 +2852,7 @@ fn undo_all_restores_only_successful_writes_across_configure_runs() {
     let claude = Target::native(ClientId::from_static("claude-code"));
     let codex_target = Target::native(codex);
 
+    session.toggle_client(ClientId::from_static("claude-desktop"));
     session.toggle_client(codex);
     let first = session.configure().expect("first report");
     assert_eq!(
@@ -2956,15 +2976,19 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (2, 2, 0, 0, 0)
+        (3, 3, 0, 0, 0)
     );
-    assert_eq!(stats.needs_restart, 0);
+    assert_eq!(stats.needs_restart, 1);
 
     let unique: BTreeSet<Target> = report.outcomes.iter().map(|o| o.target.clone()).collect();
-    assert_eq!(unique.len(), 2, "each client + scope appears once");
+    assert_eq!(unique.len(), 3, "each client + scope appears once");
 
     let lines = session.text_snapshot();
-    for line in ["Claude Code — 已写入", "Codex — 已写入"] {
+    for line in [
+        "Claude Code — 已写入",
+        "Claude 桌面端 — 需要重启",
+        "Codex — 已写入",
+    ] {
         assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }
     assert!(
@@ -2992,7 +3016,7 @@ fn partial_failure_summary_adds_up_for_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (2, 1, 1, 0, 0)
+        (3, 2, 1, 0, 0)
     );
 }
 
@@ -3025,9 +3049,9 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
 
     let report = session.state.results.as_ref().expect("results");
     let stats = report.stats();
-    assert_eq!(stats.total(), 2);
+    assert_eq!(stats.total(), 3);
     assert_eq!(stats.failed, 0);
-    assert_eq!(stats.configured, 2);
+    assert_eq!(stats.configured, 3);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
@@ -6840,14 +6864,14 @@ fn ordinary_file_preferences_restore_language_remember_and_independent_switches(
         "the first change records the effective remember default"
     );
     assert!(!saved.sync_new_models);
-    assert!(!saved.auto_update);
+    assert!(saved.auto_update, "updates are automatic unless turned off");
 
     // Each switch saves only its own field.
     first.toggle_sync_new_models();
     assert!(first.sync_new_models_on());
     let saved = store.load_record().expect("read the switch record");
     assert!(saved.sync_new_models);
-    assert!(!saved.auto_update, "the other switch stays off");
+    assert!(saved.auto_update, "the other switch stays as it was");
     assert!(saved.remember_key);
 
     first.toggle_remember_key();
@@ -6861,7 +6885,7 @@ fn ordinary_file_preferences_restore_language_remember_and_independent_switches(
     let restarted = make(store.clone());
     assert_eq!(restarted.state.language_setting, LanguageSetting::English);
     assert!(restarted.state.settings.sync_new_models);
-    assert!(!restarted.state.settings.auto_update);
+    assert!(restarted.state.settings.auto_update);
     assert!(!restarted.state.settings.remember_key);
     assert!(!restarted.remember_key_on());
 
@@ -6998,45 +7022,6 @@ fn without_a_preference_store_the_remember_choice_is_not_offered() {
 }
 
 #[test]
-fn deferred_restart_reports_the_staged_state_without_offering_restart() {
-    let backend = Arc::new(
-        SyntheticUpdateBackend::supported()
-            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
-                version: "1.4.0".to_owned(),
-            })))
-            .with_download(Ok(StagedUpdate {
-                version: "1.4.0".to_owned(),
-            })),
-    );
-    let mut session = update_session(Arc::clone(&backend)).with_update_restart_deferred();
-    session.set_screen(Screen::Settings);
-    assert!(!session.update_restart_supported());
-
-    let check = session.begin_update_check().expect("check starts");
-    assert!(session.apply_update_outcome(check.execute()));
-    let download = session.begin_update_download().expect("download starts");
-    assert!(session.apply_update_outcome(download.execute()));
-
-    // The verified download is reported as safely staged, but the restart
-    // action is not offered and the backend is never asked to restart.
-    assert_eq!(
-        session.state.settings.update,
-        UpdateState::Staged("1.4.0".to_owned())
-    );
-    assert!(session.begin_update_restart().is_none());
-    assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        session.state.settings.update,
-        UpdateState::Staged("1.4.0".to_owned())
-    );
-    let notice = session.state.settings.notice.clone().unwrap_or_default();
-    assert!(
-        notice.contains("暂存") || notice.contains("staged"),
-        "staged copy must not promise a restart: {notice}"
-    );
-}
-
-#[test]
 fn explicit_only_backend_blocks_launch_check_and_auto_update_writes() {
     let preferences = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
         sync_new_models: false,
@@ -7049,7 +7034,7 @@ fn explicit_only_backend_blocks_launch_check_and_auto_update_writes() {
         .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
 
     // The saved opt-in is visible but cannot enable either the switch or an
-    // automatic check for this explicit-only backend.
+    // automatic check for a backend that only works on a click.
     assert!(session.state.settings.auto_update);
     assert!(!session.auto_update_toggle_available());
     assert!(!session.auto_update_on());

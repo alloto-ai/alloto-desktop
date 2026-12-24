@@ -133,9 +133,9 @@ fn disabled_switches_are_written_explicitly_and_survive_a_restart() {
     let path = tree.file();
     let store = FilePreferences::new(&path);
 
-    store
-        .update(PreferenceChanges::default())
-        .expect("save defaults");
+    let mut changes = PreferenceChanges::default();
+    changes.auto_update = Some(false);
+    store.update(changes).expect("save switches");
     let contents = fs::read_to_string(&path).expect("read raw record");
     assert!(
         contents.contains("sync_new_models = false\n"),
@@ -166,7 +166,10 @@ fn partial_older_record_defaults_every_missing_field() {
         .expect("older record still loads");
 
     assert!(record.sync_new_models);
-    assert!(!record.auto_update, "missing switch defaults to off");
+    assert!(
+        record.auto_update,
+        "updates are automatic unless turned off"
+    );
     assert!(!record.remember_key, "missing choice defaults to off");
     assert_eq!(record.language, LanguageSetting::System);
     assert_eq!(record.selected_model, None);
@@ -917,6 +920,10 @@ fn the_full_snapshot_reports_an_absent_record_without_writing_one() {
 
     let loaded = store.load_full().expect("missing file is a first launch");
     assert_eq!(loaded.settings, SettingsPreferences::default());
+    assert!(
+        loaded.settings.auto_update,
+        "a new installation updates itself"
+    );
     assert_eq!(loaded.language, LanguageSetting::System);
     assert_eq!(
         loaded.remember_key, None,

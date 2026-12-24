@@ -486,16 +486,14 @@ pub enum UpdateCheck {
 /// The injectable signed-update boundary used by the settings screen.
 ///
 /// Every method is synchronous so it can run on the background executor; no
-/// implementation may touch the UI thread. This slice ships no implementation
-/// in the ordinary launch, so the product stays disabled and performs no
-/// network or disk work. Tests attach a fixture through
-/// [`super::model::UiSession::with_update_backend`].
+/// implementation may touch the UI thread. A build without the release public
+/// key attaches none, and then no update control is shown.
 ///
 /// * `check` may contact the trusted catalog and must not download an artifact.
-/// * `download` is only called after an explicit confirmed action, reports
-///   bounded progress, verifies the bytes, and returns a staged handoff.
+/// * `download` follows a click, or a check when automatic updates are on. It
+///   reports bounded progress, verifies the bytes, and returns a staged handoff.
 /// * `restart` is only called after an explicit restart action. It must not run
-///   by itself.
+///   by itself. Once it succeeds the new version is opening and the app quits.
 pub trait UpdateBackend: Send + Sync {
     fn availability(&self) -> UpdateAvailability;
     fn check(&self) -> Result<UpdateCheck, Issue>;
@@ -506,11 +504,8 @@ pub trait UpdateBackend: Send + Sync {
     ) -> Result<StagedUpdate, Issue>;
     fn restart(&self, staged: &StagedUpdate) -> Result<(), Issue>;
 
-    /// Whether this backend may be driven by the saved launch-time opt-in.
-    ///
-    /// The default is `false`: an explicit-only backend must not start a check
-    /// or write an automatic-update preference merely because a stored value
-    /// says so. The preview/test fixture opts in explicitly.
+    /// Whether this backend may work without a click while the automatic-update
+    /// switch is on. Without it the switch is not shown.
     fn automatic_checks_supported(&self) -> bool {
         false
     }
@@ -693,13 +688,6 @@ impl Report {
 
     pub fn manual_count(&self) -> usize {
         self.stats().manual
-    }
-
-    pub fn warning_clients(&self) -> impl Iterator<Item = ClientId> + '_ {
-        self.outcomes
-            .iter()
-            .map(|outcome| outcome.target.client)
-            .filter(|client| matches!(client.as_str(), "claude-desktop" | "codex"))
     }
 
     pub fn outcome_for(&self, target: &Target) -> Option<&TargetOutcome> {

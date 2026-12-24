@@ -14,7 +14,7 @@
 # valid capture; every other check stays strict there.
 #
 # `macos_suites` (default false) adds the two suites that run once, on the
-# required `macos-15-intel` lane: the headless UI harness and the 25 config-write
+# required `macos-15-intel` lane: the headless UI harness and the 30 config-write
 # cases. They share this machine because hosted macOS runners are the scarce
 # resource. The config-write steps come last: they redirect HOME for the rest of
 # the job.
@@ -56,7 +56,7 @@ on:
         type: boolean
         default: false
       macos_suites:
-        description: Also run the headless UI harness and the 25 config-write cases (required macos-15-intel lane).
+        description: Also run the headless UI harness and the 30 config-write cases (required macos-15-intel lane).
         required: false
         type: boolean
         default: false
@@ -68,7 +68,7 @@ on:
         description: "`success` only when the headless UI harness ran and passed."
         value: ${{ jobs.probe.outputs.ui-harness }}
       hosted-writes:
-        description: "`success` only when all 25 config-write cases ran and passed."
+        description: "`success` only when all 30 config-write cases ran and passed."
         value: ${{ jobs.probe.outputs.hosted-writes }}
   workflow_dispatch:
     inputs:
@@ -96,7 +96,7 @@ on:
         type: boolean
         default: false
       macos_suites:
-        description: Also run the headless UI harness and the 25 config-write cases (required macos-15-intel lane).
+        description: Also run the headless UI harness and the 30 config-write cases (required macos-15-intel lane).
         required: false
         type: boolean
         default: false
@@ -497,7 +497,7 @@ jobs:
           cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml
           native_platform_tests -- --nocapture --test-threads=1
 
-      # The 25 config-write cases are ignored everywhere except here. A hosted
+      # The 30 config-write cases are ignored everywhere except here. A hosted
       # runner is a disposable virtual machine with no user configuration, so it
       # is the isolation boundary. The helper `isolated_mutation_test_tempdir`
       # refuses to run unless GITHUB_ACTIONS=true and
@@ -510,8 +510,8 @@ jobs:
       # and only the SHA-256 digest is printed. No configuration contents are
       # printed.
       #
-      # Windows is intentionally not added yet: seven of the 25 cases are
-      # `#[cfg(unix)]`, so a Windows job would only compile and run 18. macOS 15
+      # Windows is intentionally not added yet: seven of the 30 cases are
+      # `#[cfg(unix)]`, so a Windows job would only compile and run 23. macOS 15
       # Intel is the complete suite and the required run for this standard.
       - name: Verify the hosted runner and isolate every synthetic root
         id: isolate-writes
@@ -671,7 +671,7 @@ jobs:
           echo "hosted runner verified; synthetic roots under RUNNER_TEMP"
           echo "original home pre-hash: $pre_hash"
 
-      - name: Run the 25 config-write cases
+      - name: Run the 30 config-write cases
         if: inputs.macos_suites
         shell: bash
         run: |
@@ -725,7 +725,12 @@ jobs:
           cat > "$expected" <<'EXPECTED'
           setup::execute::tests::configure_and_undo_claude_code_preserves_other_keys
           setup::execute::tests::undo_preserves_later_user_edits_and_only_reverts_managed_settings
-          setup::execute::tests::undo_stops_without_writing_when_a_managed_setting_changed
+          setup::execute::tests::undo_keeps_an_address_someone_else_set
+          setup::execute::tests::a_client_may_save_its_own_file_between_writes
+          setup::execute::tests::a_newer_official_sign_in_is_kept
+          setup::execute::tests::undo_after_signing_out_brings_the_official_sign_in_back
+          setup::execute::tests::a_removed_client_folder_does_not_block_a_write_or_an_undo
+          setup::execute::tests::undo_and_a_new_write_survive_new_disk_numbers_after_a_restart
           setup::execute::tests::codex_moves_auth_without_reading_it
           setup::execute::tests::reconfiguring_codex_keeps_the_original_official_auth
           setup::execute::tests::reconfiguring_without_official_auth_does_not_invent_one
@@ -790,7 +795,7 @@ jobs:
           not_run_total=0
           ignored_total=0
 
-          for spec in "execute|Execute|20" "fsops|File operations|3" "store|Recovery record|2"; do
+          for spec in "execute|Execute|25" "fsops|File operations|3" "store|Recovery record|2"; do
             prefix=${spec%%|*}
             rest=${spec#*|}
             label=${rest%%|*}
@@ -874,13 +879,13 @@ jobs:
             } >> "$summary"
           done
 
-          if [ "$expected_total" -ne 25 ]; then
-            echo "::error::expected 25 cases, found $expected_total"
+          if [ "$expected_total" -ne 30 ]; then
+            echo "::error::expected 30 cases, found $expected_total"
             problems=1
           fi
 
           {
-            echo "Overall: $passed_total/25 passed, $executed_total/25 executed, $failed_total failed, $not_run_total not run, $ignored_total ignored."
+            echo "Overall: $passed_total/30 passed, $executed_total/30 executed, $failed_total failed, $not_run_total not run, $ignored_total ignored."
           } >> "$summary"
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
 

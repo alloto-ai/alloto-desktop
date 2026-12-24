@@ -1,0 +1,100 @@
+# Alloto Desktop
+
+English | [简体中文](README.md)
+
+Puts your Alloto API key into Claude Code, Claude Desktop and Codex, so you don't edit their settings by hand. For macOS
+and Windows.
+
+## Download
+
+Get it from [alloto.ai](https://alloto.ai/desktop) or
+[GitHub Releases](https://github.com/alloto-ai/alloto-desktop/releases). Don't use installers from anywhere else.
+
+| System | Chip | File |
+| --- | --- | --- |
+| macOS 12 or later | Apple silicon | `Alloto-<version>-aarch64.dmg` |
+| macOS 12 or later | Intel | `Alloto-<version>-x86_64.dmg` |
+| Windows 10 1903 or later | x64 | `Alloto-<version>-x86_64-setup.exe` |
+| Windows 10 1903 or later | ARM64 | `Alloto-<version>-aarch64-setup.exe` |
+
+The macOS app is signed and notarized by Apple.
+
+**The Windows installer is not code-signed yet**, so Windows may say "Windows protected your PC" the first time.
+Check the file before you decide to run it:
+
+1. In PowerShell, run `Get-FileHash <downloaded file> -Algorithm SHA256`.
+2. Compare the result with this file's SHA-256 in [downloads.json](https://dl.alloto.ai/desktop/downloads.json).
+3. If they match, choose **More info**, then **Run anyway**. If they don't, delete the file and download it again.
+
+You don't need to turn off SmartScreen or Defender.
+
+## Use
+
+1. Open Alloto, paste your API key and press **Continue**. If you don't have a key, create one in the
+   [console](https://alloto.ai/console/keys).
+2. The app finds the clients on your computer and selects them. Check the list, then press **Set up**.
+3. Reopen the client to start using Alloto.
+
+To go back to your original settings, press **Undo**.
+
+The app is in English and Chinese. It follows your system, or you can pick a language in **Settings**.
+
+## Supported clients
+
+| Client | How it is set up |
+| --- | --- |
+| Claude Code, Claude Desktop, Codex (command line and desktop app) | Written for you, with Undo |
+| Cursor, Cline | By hand, following the steps in the app |
+| Others | Not supported yet; the app only shows whether they are installed |
+
+Others: OpenCode, Kilo Code, Roo Code, Cherry Studio, OpenClaw, Hermes Agent, CodeBuddy and WorkBuddy.
+
+Clients inside WSL are not supported yet.
+
+## What it changes
+
+| Client | File | Change |
+| --- | --- | --- |
+| Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env` |
+| Claude Desktop | `configLibrary` in its settings folder | Adds a connection named Alloto, with the service address and your key, and selects it |
+| Codex | `~/.codex/config.toml` | Sets the service address and the model |
+| Codex | `~/.codex/auth.json` | Replaced with your Alloto key; your original login is moved to the backup first |
+
+- Every write makes a backup first. Your other settings stay as they are.
+- If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
+- Claude Desktop's settings folder is `~/Library/Application Support/Claude-3p` on macOS and `%LOCALAPPDATA%\Claude-3p` on
+  Windows. The app works with Claude models only, so nothing is written if your plan has none.
+- If Codex is already set to use another model provider, the app leaves it alone and tells you why.
+- After switching, Claude Desktop and the Codex desktop app can't see sessions from your original account. Switch back
+  to the original login and they return; nothing is deleted.
+
+Backups are kept here. They may contain your original key or login, so don't share them:
+
+- macOS: `~/Library/Application Support/Alloto/desktop`
+- Windows: `%LOCALAPPDATA%\Alloto\desktop`
+
+## Where your key is kept
+
+- With **Remember on this computer** on, the key is kept in the macOS Keychain or Windows Credential Manager. With it
+  off, the key is used only until you quit.
+- On Windows, other programs running under the same Windows account may be able to read it.
+- After setup, the key is also in the client files listed above, in plain text. The clients need it to connect to
+  Alloto. Claude Desktop encrypts its copy the next time it starts.
+
+## Updating and uninstalling
+
+This version does not update itself. Install new versions from the download links above.
+
+Before you uninstall, undo every client you set up under **Clients**, then remove the saved key under **Connection**.
+Removing the app alone does not bring back the clients' original settings.
+
+## Feedback
+
+Please [open an issue](https://github.com/alloto-ai/alloto-desktop/issues) if something goes wrong. Don't paste your
+API key or whole settings files into it.
+
+To work on the code, see [CONTRIBUTING.md](CONTRIBUTING.md) (in Chinese).
+
+## License
+
+[Apache-2.0](LICENSE). Third-party material is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
