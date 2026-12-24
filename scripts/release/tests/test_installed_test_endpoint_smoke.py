@@ -305,7 +305,7 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
         self.assertIn("the window exited abnormally", lane)
         self.assertIn("not executed or failed", lane)
         self.assertIn('import tomllib', text)
-        for label in ("Paste", "Continue", "Clients", "Set up 2", "Undo all"):
+        for label in ("Paste", "Continue", "Clients", "Set up, on the Claude Code row", "Set up, on the Codex row", "Undo all"):
             self.assertIn(label, lane)
         self.assertIn('"RUNNER_TEMP=$parent"', lane)
         self.assertNotIn("ALLOTO_TEST_ENDPOINT_PORT", lane)

@@ -26,7 +26,8 @@ use gpui::{
     Animation, AnimationElement, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent,
     ClipboardItem, Context, Div, ElementId, FocusHandle, Font, FontFallbacks, KeyDownEvent, Pixels,
     Point, Rgba, ScrollHandle, SharedString, Stateful, Subscription, TimedTransformation,
-    TitlebarOptions, Transformation, Window, WindowAppearance, canvas, div, point, px, size, svg,
+    TitlebarOptions, Transformation, Window, WindowAppearance, canvas, div, img, point, px, size,
+    svg,
 };
 use zeroize::Zeroizing;
 
@@ -147,8 +148,8 @@ pub struct AllotoApp {
     activation_subscription: Option<Subscription>,
     /// Controls under the pointer, by element id.
     hovered: RefCell<HashSet<SharedString>>,
-    /// Rows shown as being written until the write that was asked for runs.
-    writing: Vec<Target>,
+    /// The row shown as being written until the write that was asked for runs.
+    writing: Option<Target>,
     /// Whether the app looks again and again for chats Codex has closed.
     following_chats: bool,
     /// The value whose copy button says so at the moment.
@@ -186,7 +187,7 @@ impl AllotoApp {
             sidebar_moves: Cell::new(false),
             activation_subscription: None,
             hovered: RefCell::new(HashSet::new()),
-            writing: Vec::new(),
+            writing: None,
             following_chats: false,
             copied: None,
             copies: 0,
@@ -234,7 +235,7 @@ impl AllotoApp {
             .map(|(key, _)| key.clone())
     }
 
-    #[cfg(test)]
+    /// The focus of a control, for tests and pictures.
     pub fn focus_handle_for(&self, key: &str) -> Option<FocusHandle> {
         self.focus_handles.borrow().get(key).cloned()
     }
@@ -592,7 +593,7 @@ impl AllotoApp {
     }
 
     fn sync_earlier_chats(&mut self, cx: &mut Context<Self>) {
-        if self.writing.is_empty() && self.session.sync_earlier_chats() {
+        if self.writing.is_none() && self.session.sync_earlier_chats() {
             cx.notify();
         }
         self.follow_earlier_chats(cx);

@@ -18,6 +18,29 @@ use ui::copy::Language;
 use ui::mock::{FakeCore, FakeStats, Scenario};
 use ui::model::{RowState, Screen, UiSession};
 
+/// Press the button of every client this build writes, from top to bottom.
+fn write_all(session: &mut UiSession) -> Option<&Report> {
+    let mut routed = false;
+    for target in writable_targets(session) {
+        routed |= session.write_target(&target).is_some();
+    }
+    session.state.results.as_ref().filter(|_| routed)
+}
+
+fn writable_targets(session: &UiSession) -> Vec<Target> {
+    session
+        .writable_clients()
+        .into_iter()
+        .flat_map(|status| {
+            status.scopes.iter().map(|scope| Target {
+                client: status.client,
+                scope: scope.clone(),
+            })
+        })
+        .filter(|target| session.is_setup_supported(target))
+        .collect()
+}
+
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(scenario, stats.clone());
@@ -155,10 +178,19 @@ fn assert_rows_and_report_agree(session: &UiSession) -> Report {
             }
         };
         assert_eq!(session.row_state(&outcome.target), expected);
+        let words: Vec<&str> = copy
+            .row_state(expected)
+            .into_iter()
+            .chain(
+                session
+                    .write_label(&outcome.target)
+                    .map(|label| label.text(copy.language)),
+            )
+            .collect();
         let row = format!(
             "{} — {}",
-            copy.backup_target_label(&outcome.target),
-            copy.row_state(expected)
+            session.target_label(&outcome.target),
+            words.join(" · ")
         );
         assert_eq!(
             snapshot.iter().filter(|line| **line == row).count(),
@@ -171,21 +203,12 @@ fn assert_rows_and_report_agree(session: &UiSession) -> Report {
 }
 
 #[test]
-fn unsupported_cherry_only_selection_cannot_fabricate_an_awaiting_report() {
+fn an_unsupported_client_cannot_fabricate_an_awaiting_report() {
     let (mut session, stats) = session_with_key(Scenario::Full);
-    let cherry = ClientId::from_static("cherry-studio");
-
-    session.clear_selection();
-    session.toggle_client(cherry);
-    assert_eq!(
-        session.selected_target_count(),
-        0,
-        "Cherry Studio is not a supported write target"
-    );
-
+    let cherry = Target::native(ClientId::from_static("cherry-studio"));
     assert!(
-        session.configure().is_none(),
-        "an unsupported selection must not produce a report"
+        session.write_target(&cherry).is_none(),
+        "Cherry Studio is not a supported write target"
     );
     assert_eq!(stats.borrow().configure_calls, 0);
     assert!(session.state.results.is_none());
@@ -193,31 +216,9 @@ fn unsupported_cherry_only_selection_cannot_fabricate_an_awaiting_report() {
 }
 
 #[test]
-fn empty_selection_never_fabricates_a_zero_result_report() {
-    let (mut session, _) = session_with_key(Scenario::Full);
-    session.clear_selection();
-    assert_eq!(session.selected_target_count(), 0);
-
-    assert!(session.configure().is_none(), "empty selection cannot run");
-    assert!(
-        session.state.results.is_none(),
-        "a refused action must not create result rows"
-    );
-    assert_eq!(session.state.screen, Screen::Clients);
-
-    let clients = session.text_snapshot();
-    assert!(
-        clients
-            .iter()
-            .any(|line| line == session.copy().no_selection_guidance()),
-        "the client screen must say what to select: {clients:?}"
-    );
-}
-
-#[test]
 fn default_supported_targets_match_rows_and_snapshot() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    let report = session.configure().expect("full report").clone();
+    let report = write_all(&mut session).expect("full report").clone();
     let stats = report.stats();
     assert_eq!(
         (
@@ -261,7 +262,7 @@ fn default_supported_targets_match_rows_and_snapshot() {
 #[test]
 fn mixed_failure_keeps_each_failed_row_exclusive() {
     let (mut session, _) = session_with_key(Scenario::PartialFailure);
-    session.configure().expect("partial-failure report");
+    write_all(&mut session).expect("partial-failure report");
     let stats = session.state.results.as_ref().expect("results").stats();
     assert_eq!(
         (
@@ -279,7 +280,7 @@ fn mixed_failure_keeps_each_failed_row_exclusive() {
 #[test]
 fn retry_replaces_only_the_retried_row() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    session.configure().expect("full report");
+    write_all(&mut session).expect("full report");
     let codex = Target::native(ClientId::from_static("codex"));
 
     {
@@ -296,7 +297,7 @@ fn retry_replaces_only_the_retried_row() {
     assert_eq!((failed_stats.total(), failed_stats.failed), (3, 1));
     assert_rows_and_report_agree(&session);
 
-    session.retry_target(codex.clone());
+    session.write_target(&codex).expect("a report");
     let report = session.state.results.as_ref().expect("results");
     assert_eq!(report.outcomes.len(), 3);
     assert_eq!(
@@ -309,7 +310,7 @@ fn retry_replaces_only_the_retried_row() {
 #[test]
 fn undo_moves_only_the_selected_row() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    session.configure().expect("full report");
+    write_all(&mut session).expect("full report");
     let codex = Target::native(ClientId::from_static("codex"));
     let before = session.state.results.as_ref().expect("results").stats();
 

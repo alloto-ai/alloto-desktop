@@ -49,7 +49,7 @@
 # fixed literal loopback port, seeds one owned synthetic root under the system
 # temporary directory, and launches the ordinary window with
 # `--manual-synthetic-home R`. The person copies the printed public fixture
-# key and clicks Paste -> Continue -> select Claude Code and Codex -> Set up 2
+# key and clicks Paste -> Continue -> Set up on Claude Code -> Set up on Codex
 # -> Undo all (wait for the UI result) -> close the window
 # normally. The script never touches the clipboard or closes the window on
 # success; it waits for the authenticated Models request and the parsed managed
@@ -149,7 +149,7 @@ Modes:
             only the public fixture key for you to copy. The window refuses
             other pasted keys without retaining them and only uses the pinned
             fixture key. You click Paste -> Continue ->
-            tick Claude Code and Codex -> Set up 2 -> wait for the check ->
+            Set up on the Claude Code row, then on the Codex row -> wait for the check ->
             Undo all (wait for the UI Undo result) -> close
             the window normally. The script waits for the authenticated Models
             request, parses the managed files (Codex TOML with tomllib) with
@@ -1076,7 +1076,7 @@ import time
 WAIT_SECONDS = 90
 PASTE = ["Paste", "粘贴"]
 CONTINUE = ["Continue", "继续"]
-SET_UP = ["Set up", "写入配置"]
+SET_UP = ["Set up", "替换"]
 UNDO = ["Undo", "撤销"]
 
 
@@ -1253,8 +1253,8 @@ if stage == "configure":
         raise SystemExit(
             "the private fixture did not record the authenticated Models request; "
             "the Continue result is not claimed")
-    # A verified key opens the client list by itself, with every client this
-    # build can write already selected.
+    # A verified key opens the client list by itself. Claude Code is the only
+    # client here, so the only Set up button is the one in its row.
     page = wait_for(lambda current: find(current, ["Claude Code"]) is not None
                     and find(current, SET_UP) is not None,
                     "the client list with the installed Claude Code row")
@@ -1903,7 +1903,7 @@ if not alive():
 wait("authenticated Models request from the exact fixture key (Paste, then Continue)",
      lambda: models_requests() >= 1, MODEL_TIMEOUT)
 print("PHASE ok: the fixture recorded an authenticated GET /v1/models for the synthetic key", flush=True)
-wait("configure (tick Claude Code and Codex, then Set up 2)",
+wait("configure (Set up on Claude Code, then on Codex)",
      lambda: claude_configured() and codex_configured(), CONFIGURE_TIMEOUT)
 print("PHASE ok: both managed files parsed (TOML via tomllib), unrelated values preserved, mode 600", flush=True)
 PY
@@ -2001,9 +2001,9 @@ run_local_window_setup() {
 The ordinary window is open. In this order, using the visible buttons:
   1. Copy the public fixture key printed above, then click Paste
   2. Continue         (success opens Clients; a refused key stays here and shows the reason)
-  3. Make sure Claude Code and Codex are both ticked
-  4. Set up 2         (wait until both rows say Written)
-  5. Undo all         (wait until both rows say Not set up)
+  3. Set up, on the Claude Code row  (wait until the row says Written)
+  4. Set up, on the Codex row        (wait until the row says Written)
+  5. Undo all         (wait until both rows show Set up again)
   6. Close the window normally (Command-Q or close the last window)
 
 This script waits for the authenticated Models request and the parsed managed

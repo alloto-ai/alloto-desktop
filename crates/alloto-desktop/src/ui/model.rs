@@ -4,7 +4,7 @@
 //! integration tests and by the GPUI view, so the transitions can be checked
 //! without opening a window.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloto_core::models as model_api;
@@ -15,7 +15,7 @@ use super::contract::{
     Report, Scope, Selection, StagedUpdate, Target, TargetOutcome, UpdateAvailability,
     UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
-use super::copy::{Copy, CopyPlatform, ErrorText, Language, LanguageSetting};
+use super::copy::{ButtonLabel, Copy, CopyPlatform, ErrorText, Language, LanguageSetting};
 use super::credentials::{
     CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
     KeyEditError, KeyEntry, KeyEntryStatus, KeyValidationJob, KeyValidationOutcome,
@@ -433,7 +433,6 @@ pub struct UiState {
     /// What each write, retry, and undo of this run reported, one outcome per
     /// client and scope.
     pub results: Option<Report>,
-    pub selected: BTreeSet<Target>,
     pub show_others: bool,
     pub steps_focus: Option<ClientId>,
     pub settings: SettingsState,
@@ -451,8 +450,6 @@ pub struct UiState {
 struct PendingContinue {
     /// Advance to Clients on success unless the user left the Key screen.
     advance: bool,
-    /// The user changed the selection during this Continue; keep it as-is.
-    selection_touched: bool,
 }
 
 /// Intent for the one save started by Continue after the current Key was
@@ -513,8 +510,8 @@ pub struct UiSession {
     pending_continue_save_job: Option<CredentialJob>,
     key_continue_unsaved: bool,
     evidence_request: u64,
-    /// The accepted Test whose key the rows in `results` were written with.
-    results_request: u64,
+    /// The accepted Test whose key and models each client got in this run.
+    written_with: BTreeMap<Target, u64>,
     preferences: Option<std::sync::Arc<dyn PreferenceApi>>,
     /// True only after a durable read succeeded. A failed read keeps the store
     /// attached but leaves every switch non-interactive, so a blank default can
@@ -552,7 +549,7 @@ pub struct UiSession {
     /// The choice made in this run; until then the one the core remembers.
     earlier_chats_choice: Option<bool>,
     earlier_chats_failed: bool,
-    /// How many of them the last undo put back, for its notice.
+    /// How many of them were put back since Codex itself last changed.
     earlier_chats_restored: usize,
     core: Box<dyn CoreApi>,
 }
@@ -634,7 +631,6 @@ impl UiSession {
             catalog: None,
             status,
             results: None,
-            selected: BTreeSet::new(),
             show_others: false,
             steps_focus: None,
             settings: SettingsState {
@@ -657,7 +653,7 @@ impl UiSession {
             pending_continue_save_job: None,
             key_continue_unsaved: false,
             evidence_request: 0,
-            results_request: 0,
+            written_with: BTreeMap::new(),
             preferences: None,
             preferences_loaded: false,
             preferences_write_uncertain: false,
@@ -1646,14 +1642,11 @@ impl UiSession {
         Some(job)
     }
 
-    /// Start the same explicit Test for Continue and arm its advance/selection
+    /// Start the same explicit Test for Continue and arm its advance
     /// intent only when the request is actually accepted.
     pub fn begin_key_continue(&mut self) -> Option<KeyValidationJob> {
         let job = self.begin_key_test_request()?;
-        self.pending_continue = Some(PendingContinue {
-            advance: true,
-            selection_touched: false,
-        });
+        self.pending_continue = Some(PendingContinue { advance: true });
         Some(job)
     }
 
@@ -1685,9 +1678,7 @@ impl UiSession {
                 });
                 self.state.catalog = Some(catalog);
                 self.state.key_state = KeyState::Valid;
-                if !pending.is_some_and(|pending| pending.selection_touched) {
-                    self.init_selection_from_status();
-                }
+                self.forget_failed_writes();
                 self.state.notice = None;
             }
             Err(issue) => {
@@ -1736,7 +1727,7 @@ impl UiSession {
             }) => {
                 // A number of its own, so rows written with an earlier key are
                 // not taken for rows written with this one.
-                self.evidence_request = self.results_request.wrapping_add(1);
+                self.evidence_request = self.written_with.values().max().map_or(1, |last| last + 1);
                 self.manual = Some(ManualEvidence {
                     endpoint,
                     model: catalog.first_model_id().map(str::to_owned),
@@ -1747,7 +1738,7 @@ impl UiSession {
                 self.state.catalog = Some(catalog);
                 self.state.key_state = KeyState::Valid;
                 self.state.key_input.clear();
-                self.init_selection_from_status();
+                self.forget_failed_writes();
                 self.state.screen = Screen::Clients;
                 self.state.notice = None;
                 Ok(())
@@ -1772,33 +1763,19 @@ impl UiSession {
         }
     }
 
-    fn init_selection_from_status(&mut self) {
-        self.state.selected.clear();
-        // Default selection and Select All use the same capability predicate as
-        // direct toggles and submission. Each core answers for its own exact
-        // client + scope; the UI keeps no second allowlist.
-        for client in self
-            .state
-            .status
-            .clients
-            .iter()
-            .filter(|client| client.installed)
-        {
-            for scope in &client.scopes {
-                let target = Target {
-                    client: client.client,
-                    scope: scope.clone(),
-                };
-                if self.is_setup_supported(&target) {
-                    self.state.selected.insert(target);
-                }
-            }
+    /// What failed with the last key or models may work with these.
+    fn forget_failed_writes(&mut self) {
+        if let Some(results) = self.state.results.as_mut() {
+            results
+                .outcomes
+                .retain(|outcome| outcome.status != OutcomeStatus::Failed);
+            results.issue = None;
         }
     }
 
-    /// Whether this exact installed client + scope may be selected and sent to
-    /// a write. The core owns the support policy; the contract's manual-steps
-    /// method is also never an automatic target.
+    /// Whether this exact installed client + scope may be sent to a write. The
+    /// core owns the support policy; the contract's manual-steps method is also
+    /// never an automatic target.
     pub fn is_setup_supported(&self, target: &Target) -> bool {
         self.capabilities().configure
             && self.status_for(target.client).is_some_and(|status| {
@@ -1822,7 +1799,7 @@ impl UiSession {
     /// Whether any listed WSL2 scope is a real write target. The footer and
     /// row notes use this to promise a write only when the same policy would
     /// actually allow one.
-    pub fn wsl_setup_selectable(&self) -> bool {
+    pub fn wsl_setup_supported(&self) -> bool {
         self.installed_clients().iter().any(|status| {
             status.scopes.iter().any(|scope| {
                 matches!(scope, Scope::Wsl { .. })
@@ -1834,8 +1811,8 @@ impl UiSession {
         })
     }
 
-    /// Whether the client row has at least one selectable scope. A row with
-    /// only unsupported/WSL/manual scopes must not mount a checkbox or toggle.
+    /// Whether the client row has at least one scope this build writes. A row
+    /// with only unsupported/WSL/manual scopes must not mount a write button.
     pub fn client_has_setup_supported(&self, client: ClientId) -> bool {
         self.status_for(client).is_some_and(|status| {
             status.scopes.iter().any(|scope| {
@@ -1849,7 +1826,7 @@ impl UiSession {
 
     /// The method badge for a client row after the live write capability is
     /// applied. Cursor and Cline keep their manual-steps label; every other row
-    /// says "not supported yet" unless one of its scopes is selectable.
+    /// says "not supported yet" unless one of its scopes can be written.
     pub fn client_method(&self, status: &ClientStatus) -> ConfigureMethod {
         if status.method == ConfigureMethod::Steps {
             return ConfigureMethod::Steps;
@@ -1956,84 +1933,6 @@ impl UiSession {
             .find(|status| status.client == client)
     }
 
-    pub fn is_client_selected(&self, client: ClientId) -> bool {
-        self.state
-            .selected
-            .iter()
-            .any(|target| target.client == client)
-    }
-
-    pub fn is_scope_selected(&self, target: &Target) -> bool {
-        self.state.selected.contains(target)
-    }
-
-    fn mark_selection_touched(&mut self) {
-        if let Some(pending) = self.pending_continue.as_mut() {
-            pending.selection_touched = true;
-        }
-    }
-
-    pub fn toggle_client(&mut self, client: ClientId) {
-        if self.is_client_selected(client) {
-            self.state.selected.retain(|target| target.client != client);
-            self.mark_selection_touched();
-            return;
-        }
-        let scopes = self
-            .status_for(client)
-            .filter(|status| status.installed)
-            .map(|status| status.scopes.clone())
-            .unwrap_or_default();
-        let mut changed = false;
-        for scope in scopes {
-            let target = Target { client, scope };
-            if self.is_setup_supported(&target) {
-                changed |= self.state.selected.insert(target);
-            }
-        }
-        if changed {
-            self.mark_selection_touched();
-        }
-    }
-
-    pub fn toggle_scope(&mut self, target: Target) {
-        if self.state.selected.remove(&target) {
-            self.mark_selection_touched();
-            return;
-        }
-        if self.is_setup_supported(&target) && self.state.selected.insert(target) {
-            self.mark_selection_touched();
-        }
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.state.selected.clear();
-        self.mark_selection_touched();
-    }
-
-    pub fn select_all_installed(&mut self) {
-        self.mark_selection_touched();
-        self.init_selection_from_status();
-    }
-
-    pub fn selected_targets(&self) -> Vec<Target> {
-        self.state.selected.iter().cloned().collect()
-    }
-
-    pub fn selected_target_count(&self) -> usize {
-        self.state.selected.len()
-    }
-
-    /// How the notice on the client list is meant. It reports either the undo
-    /// that just worked or a reason nothing happened.
-    pub fn notice_tone(&self) -> Tone {
-        if self.state.notice.as_ref() == Some(&self.undo_done_text()) {
-            Tone::Good
-        } else {
-            Tone::Warn
-        }
-    }
-
     /// What this run reported for one client and scope.
     pub fn outcome(&self, target: &Target) -> Option<&TargetOutcome> {
         self.state.results.as_ref()?.outcome_for(target)
@@ -2078,38 +1977,49 @@ impl UiSession {
                     .any(|backup| backup.reference.target == *target))
     }
 
-    /// Selected targets the next write covers: everything selected except what
-    /// this run already wrote with the key in use.
-    pub fn pending_targets(&self) -> Vec<Target> {
-        let same_key = self.results_request == self.evidence_request;
+    /// Whether a write to this client may start now.
+    pub fn can_write(&self, target: &Target) -> bool {
+        self.connected() && self.is_setup_supported(target)
+    }
+
+    /// Whether this run gave the client an earlier key or model list.
+    fn is_out_of_date(&self, target: &Target) -> bool {
+        self.connected()
+            && self
+                .written_with
+                .get(target)
+                .is_some_and(|request| *request != self.evidence_request)
+    }
+
+    /// The button that writes a client, unless it already has the key and the
+    /// models in use. What an earlier run wrote may be older, so it can be
+    /// written again.
+    pub fn write_label(&self, target: &Target) -> Option<ButtonLabel> {
+        match self.row_state(target) {
+            RowState::NotWritten => Some(ButtonLabel::Replace),
+            RowState::Failed => Some(ButtonLabel::Retry),
+            RowState::Written | RowState::NeedsRestart | RowState::NeedsConfirmation => {
+                (self.connected() && self.written_with.get(target) != Some(&self.evidence_request))
+                    .then_some(ButtonLabel::ReplaceAgain)
+            }
+        }
+    }
+
+    /// Whether there is more than one write to undo.
+    pub fn can_undo_all(&self) -> bool {
         self.state
-            .selected
+            .status
+            .clients
             .iter()
-            .filter(|target| {
-                !(same_key
-                    && self.outcome(target).is_some_and(|outcome| {
-                        matches!(
-                            outcome.status,
-                            OutcomeStatus::Configured
-                                | OutcomeStatus::NeedsRestart
-                                | OutcomeStatus::AwaitingConfirmation
-                        )
-                    }))
+            .flat_map(|status| {
+                status.scopes.iter().map(|scope| Target {
+                    client: status.client,
+                    scope: scope.clone(),
+                })
             })
-            .cloned()
-            .collect()
-    }
-
-    /// Whether the write button may act. The reason it may not is on the page.
-    pub fn can_write(&self) -> bool {
-        self.capabilities().configure && self.connected() && !self.pending_targets().is_empty()
-    }
-
-    /// Whether everything selected has been written in this run.
-    pub fn all_written(&self) -> bool {
-        self.state.results.is_some()
-            && !self.state.selected.is_empty()
-            && self.pending_targets().is_empty()
+            .filter(|target| self.can_undo(target))
+            .count()
+            > 1
     }
 
     /// The exact key/catalog pair an accepted explicit Test left for
@@ -2138,12 +2048,13 @@ impl UiSession {
         Some((key, catalog.clone()))
     }
 
-    pub fn configure(&mut self) -> Option<&Report> {
-        let routed = self.configure_requested();
+    /// Write one client, also after a failure or with a newer key.
+    pub fn write_target(&mut self, target: &Target) -> Option<&Report> {
+        let routed = self.write_target_requested(target);
         self.state.results.as_ref().filter(|_| routed)
     }
 
-    fn configure_requested(&mut self) -> bool {
+    fn write_target_requested(&mut self, target: &Target) -> bool {
         if !self.capabilities().configure {
             self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
             return false;
@@ -2161,12 +2072,12 @@ impl UiSession {
         if !self.begin_setup_request() {
             return false;
         }
-        let routed = self.configure_inner();
+        let routed = self.write_target_inner(target);
         self.finish_setup_request();
         routed
     }
 
-    fn configure_inner(&mut self) -> bool {
+    fn write_target_inner(&mut self, target: &Target) -> bool {
         let handoff = self.verified_handoff();
         // Only the explicit preview fake may fall back to its fixed token and
         // presentation catalog. A real ordinary core never configures from
@@ -2176,37 +2087,28 @@ impl UiSession {
             .catalog
             .clone()
             .filter(|_| self.capabilities().demo_token && self.manual.is_some());
-        if handoff.is_none() && preview.is_none() {
-            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+        // The client may have changed since its button was drawn, so it is
+        // checked again before any route is reached.
+        if (handoff.is_some() || preview.is_some()) && !self.is_setup_supported(target) {
+            self.state.notice = Some(self.copy().client_changed_guidance().to_owned());
             return false;
         }
-        let targets = self.pending_targets();
-        if targets.is_empty() {
-            self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
-            return false;
-        }
-        let rejected = self.reject_stale_selection(&targets);
-        let selection_changed = rejected.is_some();
-        let report = if let Some(report) = rejected {
-            report
-        } else if let Some((key, catalog)) = handoff {
-            let Some(report) = self.core.configure_validated(&key, &catalog, &targets) else {
-                self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-                return false;
-            };
-            report
-        } else if let Some(catalog) = preview {
-            // Preview and test cores ignore the key value.
-            let key = ApiKey::new(super::mock::DEMO_TOKEN);
-            self.core.configure(&key, &catalog, &targets)
+        let targets = std::slice::from_ref(target);
+        let report = if let Some((key, catalog)) = handoff {
+            self.core.configure_validated(&key, &catalog, targets)
         } else {
+            preview.map(|catalog| {
+                // Preview and test cores ignore the key value.
+                let key = ApiKey::new(super::mock::DEMO_TOKEN);
+                self.core.configure(&key, &catalog, targets)
+            })
+        };
+        let Some(report) = report else {
+            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return false;
         };
         self.record_write(report);
-        // The target that changed may have left the list, so the reason that
-        // nothing was written cannot stay in its row.
-        self.state.notice =
-            selection_changed.then(|| self.copy().selection_changed_guidance().to_owned());
+        self.state.notice = None;
         true
     }
 
@@ -2216,16 +2118,21 @@ impl UiSession {
         // One row per client + scope keeps the summary and the detail equal.
         report.dedupe_outcomes();
         self.observe_network(report.network);
+        for outcome in &report.outcomes {
+            self.written_with
+                .insert(outcome.target.clone(), self.evidence_request);
+            if outcome.target == Self::codex() {
+                self.earlier_chats_restored = 0;
+            }
+        }
         let issue = report.issue.clone();
         match self.state.results.as_mut() {
-            Some(results) if self.results_request == self.evidence_request => {
+            Some(results) => {
                 results.replace_outcomes(report);
                 results.issue = issue;
             }
-            // Rows written with another key say nothing about this one.
-            _ => self.state.results = Some(report),
+            None => self.state.results = Some(report),
         }
-        self.results_request = self.evidence_request;
         self.refresh_status();
         if self.codex_on_alloto() {
             self.change_earlier_chats(Some(self.earlier_chats_on()));
@@ -2250,27 +2157,28 @@ impl UiSession {
     }
 
     /// The option under the Codex row: how many chats it is about, and what it
-    /// does or did. Shown while Codex is part of the write or on Alloto.
+    /// does or did.
     pub fn earlier_chats_option(&self) -> Option<(usize, Tone, String)> {
         let copy = self.copy();
         let chats = self.earlier_chats?;
         let total = chats.original + chats.moved;
         let codex = Self::codex();
         let on_alloto = self.codex_on_alloto();
-        if total == 0
-            || !self.is_setup_supported(&codex)
-            || !(on_alloto || chats.moved > 0 || self.is_scope_selected(&codex))
-        {
+        if total == 0 || !self.is_setup_supported(&codex) {
             return None;
         }
         let on = self.earlier_chats_on();
         let (tone, text) = if self.earlier_chats_failed {
             (Tone::Bad, copy.earlier_chats_failed().to_owned())
         } else if on && on_alloto {
-            let text = copy.earlier_chats_moved(chats.moved, chats.original);
+            let text =
+                copy.earlier_chats_moved(chats.moved, chats.original, self.has_chatgpt_app());
             (Tone::Quiet, text)
         } else if chats.moved > 0 {
-            (Tone::Quiet, copy.earlier_chats_still_moved(chats.moved))
+            (
+                Tone::Quiet,
+                copy.earlier_chats_still_moved(chats.moved, self.has_chatgpt_app()),
+            )
         } else if on {
             (Tone::Quiet, copy.earlier_chats_move().to_owned())
         } else {
@@ -2321,115 +2229,59 @@ impl UiSession {
         let catalog = self.verified_handoff().map(|(_, catalog)| catalog);
         let result = self.core.sync_earlier_chats(choice, catalog.as_ref());
         self.earlier_chats_failed = result.is_err();
-        self.earlier_chats_restored = result.map_or(0, |done| done.restored);
+        self.earlier_chats_restored += result.map_or(0, |done| done.restored);
         self.earlier_chats = self.core.earlier_chats();
     }
 
-    fn undo_done_text(&self) -> String {
+    /// What is left to do after an undo, in the row it was for.
+    fn undone_text(&self, target: &Target) -> String {
         match self.earlier_chats_restored {
-            0 => self.copy().undo_next_step().to_owned(),
-            restored => self.copy().undo_next_step_with_chats(restored),
+            restored if restored > 0 && *target == Self::codex() => {
+                self.copy().undo_next_step_with_chats(restored)
+            }
+            _ => self.copy().undo_next_step().to_owned(),
         }
     }
 
-    /// A selection may become stale between a toggle and submit. Recheck every
-    /// target before any route is reached. If any target is no longer
-    /// supported, return a failed report for the whole batch without asking the
-    /// core to write the still-valid subset.
-    fn reject_stale_selection(&mut self, targets: &[Target]) -> Option<Report> {
-        let stale: Vec<Target> = targets
-            .iter()
-            .filter(|target| !self.is_setup_supported(target))
-            .cloned()
-            .collect();
-        if stale.is_empty() {
-            return None;
+    /// Whether Codex may be in the ChatGPT app here, and not only on the
+    /// command line.
+    fn has_chatgpt_app(&self) -> bool {
+        !self
+            .status_for(ClientId::from_static("codex"))
+            .is_some_and(|status| status.command_line_only)
+    }
+
+    /// Whether this row is about Codex alone. There is no ChatGPT app inside
+    /// WSL either.
+    pub fn is_codex_alone(&self, target: &Target) -> bool {
+        target.client.as_str() == "codex" && !(target.scope.is_native() && self.has_chatgpt_app())
+    }
+
+    /// The name of a client and the place it is in.
+    pub fn target_label(&self, target: &Target) -> String {
+        if target.scope.is_native() && self.is_codex_alone(target) {
+            "Codex".to_owned()
+        } else {
+            self.copy().backup_target_label(target)
         }
-        let mut report = self.core.status();
-        report.outcomes = stale
-            .into_iter()
-            .map(|target| TargetOutcome {
-                target,
-                status: OutcomeStatus::Failed,
-                issue: Some(Issue::new(super::contract::ErrorCode::UnsupportedReplace)),
-                backup: None,
-                note: None,
-                can_undo: false,
-            })
-            .collect();
-        report.issue = None;
-        self.observe_network(report.network);
-        Some(report)
+    }
+
+    /// Clients that were just undone hold whatever they held before.
+    fn forget_undone(&mut self, report: &Report) {
+        for outcome in &report.outcomes {
+            if outcome.status == OutcomeStatus::Undone {
+                self.written_with.remove(&outcome.target);
+                if outcome.target == Self::codex() {
+                    self.earlier_chats_restored = 0;
+                }
+            }
+        }
     }
 
     pub fn open_steps(&mut self, client: ClientId) {
         self.state.steps_focus = Some(client);
         self.state.screen = Screen::Steps;
         self.state.notice = None;
-    }
-
-    pub fn retry_target(&mut self, target: Target) {
-        if !self.capabilities().configure {
-            self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
-            return;
-        }
-        if let Some(gate) = self.update_gate() {
-            let notice = match gate {
-                UpdateGate::RestartInProgress | UpdateGate::RestartAlreadyRequested => {
-                    self.update_gate_notice(gate)
-                }
-                _ => self.copy().wait_for_pending_request(),
-            };
-            self.state.notice = Some(notice.to_owned());
-            return;
-        }
-        if !self.begin_setup_request() {
-            return;
-        }
-        self.retry_target_inner(target);
-        self.finish_setup_request();
-    }
-
-    fn retry_target_inner(&mut self, target: Target) {
-        if let Some(report) = self.reject_stale_selection(std::slice::from_ref(&target)) {
-            self.apply_retry_report(report);
-            return;
-        }
-        if let Some((key, catalog)) = self.verified_handoff() {
-            let Some(report) =
-                self.core
-                    .configure_validated(&key, &catalog, std::slice::from_ref(&target))
-            else {
-                self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-                return;
-            };
-            self.apply_retry_report(report);
-            return;
-        }
-
-        if !self.capabilities().demo_token {
-            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-            return;
-        }
-        let Some(catalog) = self.state.catalog.as_ref() else {
-            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-            return;
-        };
-        if self.manual.is_none() {
-            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-            return;
-        }
-        let key = ApiKey::new(super::mock::DEMO_TOKEN);
-        let report = self.core.configure(&key, catalog, &[target]);
-        self.apply_retry_report(report);
-    }
-
-    /// Replace only the retried rows and keep a request-level failure in one
-    /// notice, as the existing retry contract requires.
-    fn apply_retry_report(&mut self, mut report: Report) {
-        let issue = report.issue.take();
-        self.record_write(report);
-        self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
     }
 
     pub fn back_to_clients(&mut self) {
@@ -2452,6 +2304,7 @@ impl UiSession {
     fn undo_target_inner(&mut self, target: Target) {
         let report = self.core.undo(Selection::new([target.clone()]));
         self.observe_network(report.network);
+        self.forget_undone(&report);
         let issue = report.issue.clone();
         let undone = report
             .outcome_for(&target)
@@ -2478,7 +2331,8 @@ impl UiSession {
         self.change_earlier_chats(None);
         self.state.notice = match issue {
             Some(issue) => Some(self.copy().error(&issue).combined()),
-            None if changed => Some(self.undo_done_text()),
+            // The row says it.
+            None if changed => None,
             None => Some(self.copy().undo_nothing_changed().to_owned()),
         };
     }
@@ -2506,6 +2360,7 @@ impl UiSession {
         let target = reference.target.clone();
         let report = self.core.undo(Selection::for_backups([reference]));
         self.observe_network(report.network);
+        self.forget_undone(&report);
         let issue = report.issue.clone().or_else(|| {
             report
                 .outcome_for(&target)
@@ -2528,7 +2383,7 @@ impl UiSession {
         self.refresh_status();
         self.change_earlier_chats(None);
         let refresh_issue = self.state.status.issue.clone();
-        let label = self.copy().backup_target_label(&target);
+        let label = self.target_label(&target);
         let mut message = match (issue, restored) {
             (Some(issue), _) => self.copy().backup_restore_failed(&label, &issue),
             (None, true) => self.copy().backup_restored(&label),
@@ -2561,6 +2416,7 @@ impl UiSession {
         // currently rendered. The adapter owns that lookup.
         let report = self.core.undo(Selection::all_recorded());
         self.observe_network(report.network);
+        self.forget_undone(&report);
         let issue = report.issue.clone();
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
@@ -2569,22 +2425,14 @@ impl UiSession {
         }
         self.refresh_status();
         self.change_earlier_chats(None);
-        self.state.notice = match issue {
-            Some(issue) => Some(self.copy().error(&issue).combined()),
-            None => Some(self.undo_done_text()),
-        };
+        self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
     }
 
     pub fn refresh_status(&mut self) {
-        let previous = self.state.selected.clone();
         let status = self.core.status();
         self.observe_network(status.network);
         self.state.status = status;
         self.earlier_chats = self.core.earlier_chats();
-        self.state.selected = previous
-            .into_iter()
-            .filter(|target| self.is_setup_supported(target))
-            .collect();
     }
 
     /// The user asked to look again: read everything, and stop calling a file
@@ -3352,7 +3200,7 @@ impl UiSession {
             .into_iter()
             .filter_map(move |status| match status.client.as_str() {
                 "claude-desktop" => Some(copy.claude_desktop_note().to_owned()),
-                "codex" => Some(copy.codex_note().to_owned()),
+                "codex" if self.has_chatgpt_app() => Some(copy.codex_note().to_owned()),
                 _ => None,
             })
     }
@@ -3424,20 +3272,20 @@ impl UiSession {
         if let Some(issue) = self.state.results.as_ref().and_then(|r| r.issue.as_ref()) {
             lines.push(self.error_text(issue).combined());
         }
-        if self.all_written() && self.state.notice.is_none() {
-            lines.push(copy.all_written().to_owned());
-        }
         for status in self.writable_clients() {
             for scope in &status.scopes {
                 let target = Target {
                     client: status.client,
                     scope: scope.clone(),
                 };
-                let name = copy.backup_target_label(&target);
+                let name = self.target_label(&target);
                 if self.is_setup_supported(&target) {
+                    let state = copy.row_state(self.row_state(&target)).into_iter();
+                    let button = self.write_label(&target);
+                    let words = state.chain(button.map(|button| button.text(copy.language)));
                     lines.push(format!(
                         "{name} — {}",
-                        copy.row_state(self.row_state(&target))
+                        words.collect::<Vec<_>>().join(" · ")
                     ));
                 } else {
                     lines.push(format!("{name} — {}", copy.unsupported_heading()));
@@ -3482,23 +3330,36 @@ impl UiSession {
     /// do, or the file a write changes.
     pub fn row_detail(&self, status: &ClientStatus, target: &Target) -> Option<(Tone, String)> {
         let copy = self.copy();
-        match self.row_state(target) {
-            RowState::Failed => self
+        let state = self.row_state(target);
+        let written = matches!(state, RowState::Written | RowState::NeedsRestart);
+        if written && self.is_out_of_date(target) {
+            return Some((Tone::Warn, copy.write_again().to_owned()));
+        }
+        match (state, self.outcome(target).map(|outcome| outcome.status)) {
+            (RowState::Failed, _) => self
                 .outcome(target)
                 .map(|outcome| (Tone::Bad, copy.write_failure(outcome.issue.as_ref()))),
-            RowState::NeedsRestart => {
+            (RowState::NeedsRestart, _) => {
                 let moved = *target == Self::codex()
                     && self.earlier_chats_on()
                     && self.earlier_chats.is_some_and(|chats| chats.moved > 0);
                 let text = if moved {
-                    copy.restart_with_earlier_chats()
+                    copy.restart_with_earlier_chats(self.has_chatgpt_app())
                 } else {
-                    copy.restart_client(status.client)
+                    copy.restart_client(status.client, self.has_chatgpt_app())
                 };
                 Some((Tone::Warn, text.to_owned()))
             }
-            RowState::NeedsConfirmation => Some((Tone::Warn, copy.confirm_in_client().to_owned())),
-            RowState::Written | RowState::NotWritten => status
+            (RowState::NeedsConfirmation, _) => {
+                Some((Tone::Warn, copy.confirm_in_client().to_owned()))
+            }
+            (RowState::Written, Some(OutcomeStatus::Configured)) => {
+                Some((Tone::Warn, copy.reopen_client().to_owned()))
+            }
+            (RowState::NotWritten, Some(OutcomeStatus::Undone)) => {
+                Some((Tone::Warn, self.undone_text(target)))
+            }
+            (RowState::Written | RowState::NotWritten, _) => status
                 .config_path
                 .clone()
                 .filter(|_| target.scope.is_native())
@@ -3526,8 +3387,7 @@ impl UiSession {
         if !self.connected() {
             return Some((Tone::Warn, copy.not_connected_guidance().to_owned()));
         }
-        (self.state.selected.is_empty() && !self.writable_clients().is_empty())
-            .then(|| (Tone::Quiet, copy.no_selection_guidance().to_owned()))
+        None
     }
 
     /// The quiet notes under the list.
@@ -3539,7 +3399,7 @@ impl UiSession {
         }
         notes.extend(self.client_notes());
         if self.has_wsl_scopes() {
-            notes.push(copy.wsl_note(self.wsl_setup_selectable()).to_owned());
+            notes.push(copy.wsl_note(self.wsl_setup_supported()).to_owned());
         }
         if self.state.status.install_detection == super::contract::InstallDetection::Partial {
             notes.push(copy.clients_partial().to_owned());
@@ -3607,7 +3467,7 @@ impl UiSession {
         for backup in &self.state.status.backups {
             lines.push(format!(
                 "{} · {} · {}",
-                copy.backup_target_label(&backup.reference.target),
+                self.target_label(&backup.reference.target),
                 backup.created_at,
                 backup.path
             ));

@@ -316,6 +316,7 @@ fn ordinary_key_session(api: Arc<SyntheticCredentials>) -> UiSession {
             inner: ui::ordinary::OrdinaryCore::with_detection(Detection {
                 rows: Vec::new(),
                 issues: Vec::new(),
+                chatgpt_app: None,
             }),
         }),
         Language::Chinese,
@@ -510,7 +511,10 @@ async fn key_validation_and_configure_rerender_without_refetching(cx: &mut TestA
 
     window
         .update(cx, |app, _window, cx| {
-            app.session_mut().configure().expect("fake configuration");
+            let claude = Target::native(ui::ClientId::from_static("claude-code"));
+            app.session_mut()
+                .write_target(&claude)
+                .expect("fake configuration");
             cx.notify();
         })
         .expect("window update/read");
@@ -518,7 +522,7 @@ async fn key_validation_and_configure_rerender_without_refetching(cx: &mut TestA
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
-            assert!(app.session().all_written());
+            assert!(app.session().state.results.is_some());
             assert_eq!(stats.borrow().fetch_calls, 1);
             assert_eq!(stats.borrow().configure_calls, 1);
             assert!(!app.session().clients_notes().is_empty());
@@ -758,11 +762,11 @@ async fn each_result_is_shown_in_its_own_row(cx: &mut TestAppContext) {
         .read_with(cx, |app, _| {
             let snapshot = app.session().text_snapshot();
             let copy = app.session().copy();
-            let restart = copy.restart_client(ui::ClientId::from_static("claude-desktop"));
+            let restart = copy.restart_client(ui::ClientId::from_static("claude-desktop"), true);
             assert!(snapshot.iter().any(|line| line == restart));
             assert!(app.is_focus_mounted("btn-undo-claude-desktop"));
-            assert!(!app.is_focus_mounted("btn-retry-claude-desktop"));
-            assert!(app.is_focus_mounted("btn-retry-codex"));
+            assert!(app.is_focus_mounted("btn-write-claude-code"));
+            assert!(app.is_focus_mounted("btn-write-codex"));
             assert!(!app.is_focus_mounted("btn-undo-codex"));
         })
         .expect("window update/read");
@@ -772,13 +776,6 @@ async fn each_result_is_shown_in_its_own_row(cx: &mut TestAppContext) {
 async fn unsupported_preview_client_stays_inert(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
-    window
-        .update(cx, |app, _window, cx| {
-            app.session_mut().clear_selection();
-            cx.notify();
-        })
-        .expect("window update/read");
     draw(&window, cx);
 
     window
@@ -791,21 +788,12 @@ async fn unsupported_preview_client_stays_inert(cx: &mut TestAppContext) {
     settle(cx, &window);
     click(cx, &window, "other-client-opencode");
     draw(&window, cx);
-    window
-        .update(cx, |app, _window, cx| {
-            assert!(app.session().selected_targets().is_empty());
-            assert!(app.session_mut().configure().is_none());
-            cx.notify();
-        })
-        .expect("window update/read");
-    draw(&window, cx);
 
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
             assert!(app.session().state.results.is_none());
-            assert!(app.session().selected_targets().is_empty());
-            assert!(app.focus_handle_for("client-row-opencode").is_none());
+            assert!(app.focus_handle_for("btn-write-opencode").is_none());
         })
         .expect("window update/read");
 }
@@ -860,34 +848,6 @@ async fn tab_leaves_the_key_field_and_reaches_continue(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-async fn tab_and_space_toggle_a_client_row(cx: &mut TestAppContext) {
-    let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
-    let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
-    let claude_code = ui::ClientId::from_static("claude-code");
-    window
-        .read_with(cx, |app, _| {
-            assert!(app.session().is_client_selected(claude_code))
-        })
-        .expect("window update/read");
-
-    tab_to(cx, &window, "client-row-claude-code");
-    press(cx, &window, "space");
-    window
-        .read_with(cx, |app, _| {
-            assert!(!app.session().is_client_selected(claude_code))
-        })
-        .expect("window update/read");
-
-    press(cx, &window, "space");
-    window
-        .read_with(cx, |app, _| {
-            assert!(app.session().is_client_selected(claude_code))
-        })
-        .expect("window update/read");
-}
-
-#[gpui::test]
 async fn earlier_codex_chats_change_once_codex_closes_them(cx: &mut TestAppContext) {
     let open = Rc::new(std::cell::Cell::new(2));
     let core = FakeCore::new(Scenario::Full).with_earlier_chats(5, open.clone());
@@ -903,13 +863,13 @@ async fn earlier_codex_chats_change_once_codex_closes_them(cx: &mut TestAppConte
     window
         .read_with(cx, |app, _| assert!(app.session().earlier_chats_on()))
         .expect("window read");
-    click(cx, &window, "btn-configure");
+    click(cx, &window, "btn-write-codex");
     finish_write(cx, &window);
     let shows = |cx: &mut TestAppContext, moved, open| {
         draw(&window, cx);
         window
             .read_with(cx, |app, _| {
-                let text = app.session().copy().earlier_chats_moved(moved, open);
+                let text = app.session().copy().earlier_chats_moved(moved, open, true);
                 assert!(snapshot_contains(app.session(), &text), "{text}");
             })
             .expect("window read");
@@ -924,63 +884,89 @@ async fn earlier_codex_chats_change_once_codex_closes_them(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-async fn tab_reaches_the_last_supported_client_row(cx: &mut TestAppContext) {
+async fn tab_reaches_the_button_of_every_supported_client(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    tab_to(cx, &window, "client-row-codex");
+    for client in ["claude-code", "claude-desktop", "codex"] {
+        tab_to(cx, &window, &format!("btn-write-{client}"));
+    }
     window
         .read_with(cx, |app, _| {
             // Clients this build does not write are listed but are no targets.
             for client in ["cherry-studio", "cursor", "opencode"] {
                 assert!(
-                    app.focus_handle_for(&format!("client-row-{client}"))
+                    app.focus_handle_for(&format!("btn-write-{client}"))
                         .is_none(),
                     "{client}"
                 );
             }
-            assert!(app.is_focus_mounted("client-row-codex"));
         })
         .expect("window update/read");
 }
 
+/// Opening the list writes nothing. One press writes one client, and the
+/// others keep their buttons where they are.
 #[gpui::test]
-async fn configure_button_keyboard_action_uses_its_stable_handle(cx: &mut TestAppContext) {
+async fn one_press_writes_one_client(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
+    settle(cx, &window);
+    #[cfg(target_os = "macos")]
+    let place = |cx: &mut TestAppContext| debug_bounds(cx, &window, "btn-write-codex");
+    #[cfg(target_os = "macos")]
+    let before = place(cx);
 
-    let button = window
-        .update(cx, |app, window, cx| {
-            let button = app
-                .focus_handle_for("btn-configure")
-                .expect("configure button has a focus handle");
-            assert!(button.tab_stop);
-            window.focus(&button, cx);
-            button
-        })
-        .expect("window update/read");
-    draw(&window, cx);
-    assert_eq!(focused(cx, &window), Some(button));
-
+    tab_to(cx, &window, "btn-write-claude-code");
     press(cx, &window, "enter");
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
             assert!(
                 app.session().state.results.is_none(),
-                "one frame shows the rows as being written first"
+                "one frame shows the row as being written first"
             );
-            assert!(!app.is_focus_mounted("btn-configure"));
+            for client in ["claude-code", "claude-desktop", "codex"] {
+                assert!(
+                    !app.is_focus_mounted(&format!("btn-write-{client}")),
+                    "{client} waits for the write that is running"
+                );
+            }
         })
         .expect("window update/read");
     finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Clients);
-            assert!(app.session().all_written());
+            let report = app.session().state.results.as_ref().expect("results");
+            assert_eq!(report.outcomes.len(), 1);
+            assert_eq!(report.outcomes[0].target.client.as_str(), "claude-code");
+            assert!(!app.is_focus_mounted("btn-write-claude-code"));
+            assert!(app.is_focus_mounted("btn-undo-claude-code"));
+            assert!(app.is_focus_mounted("btn-write-claude-desktop"));
+            assert!(app.is_focus_mounted("btn-write-codex"));
+            assert!(!app.is_focus_mounted("btn-undo-all"));
+        })
+        .expect("window update/read");
+    #[cfg(target_os = "macos")]
+    assert_eq!(place(cx), before, "the next button does not move");
+
+    click(cx, &window, "btn-write-codex");
+    finish_write(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.is_focus_mounted("btn-undo-codex"));
             assert!(app.is_focus_mounted("btn-undo-all"));
+        })
+        .expect("window update/read");
+    click(cx, &window, "btn-undo-all");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.is_focus_mounted("btn-write-claude-code"));
+            assert!(app.is_focus_mounted("btn-write-codex"));
+            assert!(!app.is_focus_mounted("btn-undo-all"));
         })
         .expect("window update/read");
 }
@@ -1311,62 +1297,6 @@ async fn leaving_connect_cancels_validation_without_affecting_a_retry(cx: &mut T
             .expect("test window is open");
         assert_eq!(stats.borrow().fetch_calls, 1, "only the retry may dispatch");
     }
-}
-
-#[gpui::test]
-async fn empty_selection_disables_configure_and_shows_next_step(cx: &mut TestAppContext) {
-    let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
-    let window = cx.add_window(|_, _| AllotoApp::new(session));
-    draw(&window, cx);
-
-    let guidance = window
-        .read_with(cx, |app, _| app.session().copy().no_selection_guidance())
-        .expect("window update/read");
-
-    window
-        .update(cx, |app, _window, cx| {
-            app.session_mut().clear_selection();
-            cx.notify();
-        })
-        .expect("window update/read");
-    draw(&window, cx);
-
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().selected_target_count(), 0);
-            assert!(
-                !app.is_focus_mounted("btn-configure"),
-                "configure must not be a tab stop with an empty selection"
-            );
-            assert!(
-                app.session()
-                    .text_snapshot()
-                    .iter()
-                    .any(|line| line.as_str() == guidance)
-            );
-        })
-        .expect("window update/read");
-    #[cfg(target_os = "macos")]
-    {
-        assert!(has_debug_bounds(cx, &window, "btn-configure-disabled"));
-        assert!(has_debug_bounds(cx, &window, "clients-guidance"));
-    }
-
-    window
-        .update(cx, |app, _window, cx| {
-            app.session_mut().select_all_installed();
-            cx.notify();
-        })
-        .expect("window update/read");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert!(
-                app.is_focus_mounted("btn-configure"),
-                "configure returns once a target is selected"
-            );
-        })
-        .expect("window update/read");
 }
 
 // ---------------------------------------------------------------------------
@@ -2038,6 +1968,7 @@ fn harness_detection(installed: &[&str]) -> Detection {
             })
             .collect(),
         issues: Vec::new(),
+        chatgpt_app: None,
     }
 }
 
@@ -2153,35 +2084,11 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
     ));
     assert_eq!(count.load(Ordering::SeqCst), 1);
 
-    // Client selection uses the visible row/checkbox action.
     let target = Target::native(ui::ClientId::from_static("claude-code"));
     settle(cx, &window);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().selected_targets(), vec![target.clone()]);
-            assert!(app.is_focus_mounted("btn-configure"));
-        })
-        .expect("window read");
-    click(cx, &window, "client-claude-code-check");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert!(app.session().selected_targets().is_empty());
-            assert!(!app.is_focus_mounted("btn-configure"));
-        })
-        .expect("window read");
-    assert!(has_debug_bounds(cx, &window, "btn-configure-disabled"));
-    click(cx, &window, "client-claude-code-check");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().selected_targets(), vec![target.clone()]);
-            assert!(app.is_focus_mounted("btn-configure"));
-        })
-        .expect("window read");
 
     // Visible write action reaches the validated setup boundary.
-    click(cx, &window, "btn-configure");
+    click(cx, &window, "btn-write-claude-code");
     finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
@@ -2192,7 +2099,7 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
                 Some(OutcomeStatus::Configured)
             );
             let snapshot = app.session().text_snapshot();
-            assert!(snapshot.iter().any(|line| line.contains("已写入")));
+            assert!(snapshot.iter().any(|line| line.contains("已替换")));
             assert!(
                 !snapshot
                     .iter()
@@ -2446,7 +2353,7 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
     click(cx, &window, "btn-paste-key");
     draw(&window, cx);
 
-    // Start Continue, switch to Clients, and manually select Claude only.
+    // Start Continue, and switch to Clients before the key is checked.
     click_without_parking(cx, &window, "btn-continue-key");
     draw_without_parking(&window, cx);
     click_without_parking(cx, &window, "nav-settings");
@@ -2460,36 +2367,27 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
             assert!(app.session().key_entry_is_validating());
-            assert!(app.session().selected_targets().is_empty());
-            assert!(app.is_focus_mounted("client-row-claude-code"));
-            assert!(app.is_focus_mounted("client-row-codex"));
+            assert!(!app.is_focus_mounted("btn-write-claude-code"));
+            assert!(!app.is_focus_mounted("btn-write-codex"));
         })
         .expect("window read");
 
-    click_without_parking(cx, &window, "client-claude-code-check");
-    draw_without_parking(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert_eq!(app.session().selected_targets(), vec![claude.clone()]);
-        })
-        .expect("window read");
+    assert!(has_debug_bounds(
+        cx,
+        &window,
+        "btn-write-claude-code-disabled"
+    ));
 
-    // Delayed success must preserve the user's exact selection.
+    // Success writes nothing by itself. It only turns the buttons on.
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
             assert_eq!(app.session().state.key_state, KeyState::Valid);
             assert!(app.session().key_entry_current_verified());
-            assert_eq!(
-                app.session().selected_targets(),
-                vec![claude.clone()],
-                "a touched selection must not reset to the default all-clients set"
-            );
-            assert!(
-                !app.session()
-                    .is_client_selected(ui::ClientId::from_static("codex"))
-            );
+            assert!(app.session().state.results.is_none());
+            assert!(app.is_focus_mounted("btn-write-claude-code"));
+            assert!(app.is_focus_mounted("btn-write-codex"));
             assert_eq!(api.calls(), ["read_noninteractive", "store"]);
             assert!(
                 !app.session()
@@ -2502,7 +2400,7 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
 
     // The visible write action receives only Claude Code, not Codex.
     settle(cx, &window);
-    click(cx, &window, "btn-configure");
+    click(cx, &window, "btn-write-claude-code");
     finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
@@ -2599,8 +2497,8 @@ async fn ordinary_key_continue_save_failure_enters_clients_with_visible_warning(
     // draft even though the Key was not saved for next time.
     let target = Target::native(ui::ClientId::from_static("claude-code"));
     settle(cx, &window);
-    assert!(has_debug_bounds(cx, &window, "btn-configure"));
-    click(cx, &window, "btn-configure");
+    assert!(has_debug_bounds(cx, &window, "btn-write-claude-code"));
+    click(cx, &window, "btn-write-claude-code");
     finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
@@ -3027,6 +2925,7 @@ async fn ordinary_settings_abandoned_sync_then_replacement_clears_the_running_no
         Detection {
             rows: Vec::new(),
             issues: Vec::new(),
+            chatgpt_app: None,
         },
         port,
     )
@@ -3570,7 +3469,8 @@ async fn narrow_windows_have_no_horizontal_overflow(cx: &mut TestAppContext) {
             Screen::Clients,
             &[
                 "btn-refresh-clients",
-                "btn-configure",
+                "btn-write-claude-code",
+                "btn-write-codex",
                 "client-row-codex",
                 "btn-view-steps-cursor",
                 "btn-other-clients",
@@ -3719,6 +3619,7 @@ async fn the_key_storage_note_fits_the_window_in_every_case(cx: &mut TestAppCont
                             inner: ui::ordinary::OrdinaryCore::with_detection(Detection {
                                 rows: Vec::new(),
                                 issues: Vec::new(),
+                                chatgpt_app: None,
                             }),
                         }),
                         language,
@@ -3775,7 +3676,11 @@ async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppCo
         Screen::Clients,
         LanguageSetting::Chinese,
     );
-    session.configure().expect("the first write works");
+    for client in ["claude-code", "claude-desktop", "codex"] {
+        session
+            .write_target(&Target::native(ui::ClientId::from_static(client)))
+            .expect("the first write works");
+    }
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
@@ -3797,7 +3702,7 @@ async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppCo
     window
         .update(cx, |app, _window, cx| {
             app.session_mut()
-                .retry_target(ui::Target::native(ui::ClientId::from_static("codex")));
+                .write_target(&ui::Target::native(ui::ClientId::from_static("codex")));
             cx.notify();
         })
         .expect("window update");
@@ -3819,7 +3724,7 @@ async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppCo
 
     #[cfg(target_os = "macos")]
     {
-        assert!(has_debug_bounds(cx, &window, "clients-notice"));
+        assert!(has_debug_bounds(cx, &window, "write-issue"));
     }
 }
 
@@ -3846,6 +3751,7 @@ fn loopback_key_session(port: u16, api: Arc<SyntheticCredentials>) -> UiSession 
         Detection {
             rows: Vec::new(),
             issues: Vec::new(),
+            chatgpt_app: None,
         },
         port,
     )
@@ -3925,18 +3831,13 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
     draw(&window, cx);
     settle(cx, &window);
 
-    let claude = ui::ClientId::from_static("claude-code");
     let opencode = ui::ClientId::from_static("opencode");
-    let claude_target = Target::native(claude);
+    let claude_target = Target::native(ui::ClientId::from_static("claude-code"));
     window
         .read_with(cx, |app, _| {
-            assert_eq!(
-                app.session().selected_targets(),
-                vec![claude_target.clone()]
-            );
-            assert!(app.is_focus_mounted("client-row-claude-code"));
-            assert!(app.focus_handle_for("client-row-opencode").is_none());
-            assert!(snapshot_contains(app.session(), "Claude Code — 未配置"));
+            assert!(app.is_focus_mounted("btn-write-claude-code"));
+            assert!(app.focus_handle_for("btn-write-opencode").is_none());
+            assert!(snapshot_contains(app.session(), "Claude Code — 替换"));
             assert!(snapshot_contains(app.session(), "1 个暂不支持"));
         })
         .expect("window read");
@@ -3949,41 +3850,15 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(
-                app.session().selected_targets(),
-                vec![claude_target.clone()]
-            );
-            assert!(!app.session().is_client_selected(opencode));
+            assert!(app.session().state.results.is_none());
+            assert!(app.focus_handle_for("btn-write-opencode").is_none());
         })
         .expect("window read");
-
-    // The pointer and the keyboard both toggle the one supported row.
-    click(cx, &window, "client-claude-code-check");
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert!(!app.session().is_client_selected(claude))
-        })
-        .expect("window read");
-    let row = window
-        .read_with(cx, |app, _| app.focus_handle_for("client-row-claude-code"))
-        .expect("window read");
-    if focused(cx, &window) != row {
-        tab_to(cx, &window, "client-row-claude-code");
-    }
-    for (key, selected) in [("space", true), ("enter", false), ("space", true)] {
-        press(cx, &window, key);
-        window
-            .read_with(cx, |app, _| {
-                assert_eq!(app.session().is_client_selected(claude), selected);
-            })
-            .expect("window read");
-    }
 
     // The same mixed list reaches a successful Claude Code write boundary.
     draw(&window, cx);
     settle(cx, &window);
-    click(cx, &window, "btn-configure");
+    click(cx, &window, "btn-write-claude-code");
     finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
@@ -4007,7 +3882,7 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn wsl_and_manual_rows_have_no_checkbox_and_manual_ones_open_their_steps(
+async fn wsl_and_manual_rows_have_no_button_and_manual_ones_open_their_steps(
     cx: &mut TestAppContext,
 ) {
     let mut rows: Vec<alloto_core::install::ClientInstall> = alloto_core::CLIENTS
@@ -4038,12 +3913,12 @@ async fn wsl_and_manual_rows_have_no_checkbox_and_manual_ones_open_their_steps(
     let detection = Detection {
         rows,
         issues: Vec::new(),
+        chatgpt_app: None,
     };
     let configured = Rc::new(RefCell::new(Vec::new()));
     let core = MixedSetupCore::new(47831, detection, configured);
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
     session.set_screen(Screen::Clients);
-    session.select_all_installed();
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     resize(cx, &window, 1180., 820.);
     draw(&window, cx);
@@ -4053,7 +3928,7 @@ async fn wsl_and_manual_rows_have_no_checkbox_and_manual_ones_open_their_steps(
         .read_with(cx, |app, _| {
             let snapshot = app.session().text_snapshot();
             for line in [
-                "Claude Code — 未配置",
+                "Claude Code — 替换",
                 "Claude Code · WSL · Ubuntu-22.04 — 暂不支持",
                 "Cursor — 需要手动填写",
                 "Cline — 需要手动填写",
@@ -4068,20 +3943,16 @@ async fn wsl_and_manual_rows_have_no_checkbox_and_manual_ones_open_their_steps(
                 "no unsupported WSL row may promise a write: {snapshot:?}"
             );
             for id in [
-                "client-row-claude-code-Ubuntu-22-04",
-                "client-row-cursor",
-                "client-row-cline",
-                "client-row-opencode",
+                "btn-write-claude-code-Ubuntu-22-04",
+                "btn-write-cursor",
+                "btn-write-cline",
+                "btn-write-opencode",
             ] {
                 assert!(
                     app.focus_handle_for(id).is_none(),
                     "{id} must not be a focus target"
                 );
             }
-            assert_eq!(
-                app.session().selected_targets(),
-                vec![Target::native(ui::ClientId::from_static("claude-code"))]
-            );
         })
         .expect("window read");
 
@@ -4090,7 +3961,7 @@ async fn wsl_and_manual_rows_have_no_checkbox_and_manual_ones_open_their_steps(
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().selected_targets().len(), 1);
+            assert!(app.session().state.results.is_none());
         })
         .expect("window read");
 
@@ -4132,6 +4003,7 @@ async fn manual_values_copy_for_the_verified_key_and_go_with_a_replacement(
         Detection {
             rows: Vec::new(),
             issues: Vec::new(),
+            chatgpt_app: None,
         },
         port,
     )

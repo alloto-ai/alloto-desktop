@@ -32,7 +32,7 @@ You don't need to turn off SmartScreen or Defender.
 
 1. Open Alloto, paste your API key and press **Continue**. If you don't have a key, create one in the
    [console](https://alloto.ai/console/keys).
-2. The app finds the clients on your computer and selects them. Check the list, then press **Set up**.
+2. The app lists the clients on your computer. Press **Set up** next to each one you want to use with Alloto.
 3. Reopen the client to start using Alloto.
 
 To go back to your original settings, press **Undo**.

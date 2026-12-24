@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, HeadlessAppContext, InputEvent as _, MouseMoveEvent, ScrollDelta, ScrollEvent,
-    WindowAppearance, WindowHandle, point, px, size,
+    AppContext as _, HeadlessAppContext, InputEvent as _, Keystroke, MouseMoveEvent, ScrollDelta,
+    ScrollEvent, WindowAppearance, WindowHandle, point, px, size,
 };
 use ui::contract::{ApiKey, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Report};
 use ui::contract::{
@@ -43,6 +43,7 @@ use ui::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, assets::UiAssets};
 struct PictureCore {
     inner: FakeCore,
     accepts: bool,
+    codex_alone: bool,
 }
 
 struct PictureValidator {
@@ -64,7 +65,11 @@ impl KeyValidator for PictureValidator {
 
 impl CoreApi for PictureCore {
     fn status(&self) -> Report {
-        self.inner.status()
+        let mut report = self.inner.status();
+        for status in &mut report.clients {
+            status.command_line_only = self.codex_alone && status.client.as_str() == "codex";
+        }
+        report
     }
 
     fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
@@ -159,6 +164,14 @@ enum Shot {
     /// The client list after a write.
     Written,
     PartlyWritten,
+    /// After a write, and then another key.
+    OtherKey,
+    /// Codex without the ChatGPT app, before and after a write.
+    CodexAlone,
+    CodexAloneWritten,
+    /// The button of a client with the pointer on it, and reached by keyboard.
+    ButtonHovered,
+    ButtonFocused,
     /// The choice to take earlier Codex chats along, before a write, after one
     /// that had to leave two of them, and after an undo.
     Chats,
@@ -191,6 +204,7 @@ fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
                 _ => FakeCore::new(scenario).with_earlier_chats(696, Rc::default()),
             },
             accepts: !matches!(shot, Shot::Refused),
+            codex_alone: matches!(shot, Shot::CodexAlone | Shot::CodexAloneWritten),
         }),
         Language::Chinese,
     )
@@ -203,6 +217,25 @@ fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
     session
 }
 
+/// Press the button of every client the list offers one for.
+fn write_all(session: &mut UiSession) {
+    for client in ["claude-code", "claude-desktop", "codex"] {
+        let _ = session.write_target(&Target::native(ui::ClientId::from_static(client)));
+    }
+}
+
+/// Check a key and save it, as Continue does.
+fn connect(session: &mut UiSession, key: &str) {
+    session
+        .paste_key_text(key)
+        .expect("the picture key is well formed");
+    let job = session.begin_key_continue().expect("the check starts");
+    session.apply_key_test(job.execute());
+    if let Some(save) = session.take_key_continue_save_job() {
+        session.apply_key_outcome(gpui::block_on(save.execute()));
+    }
+}
+
 /// Take the steps a person would take to get to the picture.
 fn prepare(session: &mut UiSession, shot: Shot) {
     if matches!(
@@ -211,28 +244,30 @@ fn prepare(session: &mut UiSession, shot: Shot) {
     ) {
         return;
     }
-    session
-        .paste_key_text("sk-alloto-picture-only-not-a-real-key")
-        .expect("the picture key is well formed");
     if matches!(shot, Shot::Typed) {
+        session
+            .paste_key_text("sk-alloto-picture-only-not-a-real-key")
+            .expect("the picture key is well formed");
         return;
     }
-    let job = session.begin_key_continue().expect("the check starts");
-    session.apply_key_test(job.execute());
-    if let Some(save) = session.take_key_continue_save_job() {
-        session.apply_key_outcome(gpui::block_on(save.execute()));
-    }
+    connect(session, "sk-alloto-picture-only-not-a-real-key");
     match shot {
         Shot::Page(screen) | Shot::Update(screen) => session.set_screen(screen),
-        Shot::Written | Shot::PartlyWritten => {
+        Shot::Written | Shot::PartlyWritten | Shot::CodexAloneWritten => {
             session.set_screen(Screen::Clients);
-            let _ = session.configure();
+            write_all(session);
+        }
+        Shot::OtherKey => {
+            session.set_screen(Screen::Clients);
+            write_all(session);
+            connect(session, "sk-alloto-picture-only-another-one");
+            session.set_screen(Screen::Clients);
         }
         Shot::Chats | Shot::ChatsWritten | Shot::ChatsUndone => {
             session.set_screen(Screen::Clients);
             session.toggle_earlier_chats();
             if !matches!(shot, Shot::Chats) {
-                let _ = session.configure();
+                write_all(session);
             }
             if matches!(shot, Shot::ChatsUndone) {
                 session.undo_all();
@@ -260,12 +295,9 @@ fn finish_transitions(
     Ok(())
 }
 
-/// Scroll the page to its end, then move the pointer down the middle of it
-/// until it is over a control.
-fn point_at(
+fn scroll_to_the_end(
     cx: &mut HeadlessAppContext,
     window: WindowHandle<AllotoApp>,
-    control: &str,
     (width, height): (f32, f32),
 ) -> Result<(), Box<dyn std::error::Error>> {
     cx.update_window(window.into(), |_, window, cx| {
@@ -276,9 +308,19 @@ fn point_at(
         };
         window.dispatch_event(scrolled.to_platform_input(), cx);
     })?;
-    finish_transitions(cx, window)?;
+    finish_transitions(cx, window)
+}
+
+/// Move the pointer down the page at `x` until it is over a control.
+fn point_at(
+    cx: &mut HeadlessAppContext,
+    window: WindowHandle<AllotoApp>,
+    control: &str,
+    x: f32,
+    height: f32,
+) -> Result<(), Box<dyn std::error::Error>> {
     for step in 0..(height as usize / 8) {
-        let position = point(px(width * 0.6), px(step as f32 * 8.));
+        let position = point(px(x), px(step as f32 * 8.));
         cx.update_window(window.into(), |_, window, cx| {
             let moved = MouseMoveEvent {
                 position,
@@ -292,6 +334,33 @@ fn point_at(
         }
     }
     Err(format!("{control} is not under the pointer anywhere").into())
+}
+
+/// Press Tab until a control has the focus.
+fn tab_to(
+    cx: &mut HeadlessAppContext,
+    window: WindowHandle<AllotoApp>,
+    control: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tab = Keystroke::parse("tab")?;
+    for _ in 0..40 {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_keystroke(tab.clone(), cx);
+        })?;
+        cx.run_until_parked();
+        let focused = cx.update_window(window.into(), |_, window, cx| {
+            window.focused(cx).is_some_and(|focused| {
+                window
+                    .root::<AllotoApp>()
+                    .flatten()
+                    .is_some_and(|app| app.read(cx).focus_handle_for(control) == Some(focused))
+            })
+        })?;
+        if focused {
+            return Ok(());
+        }
+    }
+    Err(format!("Tab does not reach {control}").into())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -314,6 +383,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("clients", Shot::Page(Screen::Clients)),
         ("clients-written", Shot::Written),
         ("clients-partly", Shot::PartlyWritten),
+        ("clients-other-key", Shot::OtherKey),
+        ("clients-codex-alone", Shot::CodexAlone),
+        ("clients-codex-alone-written", Shot::CodexAloneWritten),
+        ("clients-button-hovered", Shot::ButtonHovered),
+        ("clients-button-focused", Shot::ButtonFocused),
         ("clients-chats", Shot::Chats),
         ("clients-chats-written", Shot::ChatsWritten),
         ("clients-chats-undone", Shot::ChatsUndone),
@@ -362,7 +436,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     })?;
                     finish_transitions(&mut cx, window)?;
                     if matches!(shot, Shot::OthersHovered) {
-                        point_at(&mut cx, window, "btn-other-clients", (width, height))?;
+                        scroll_to_the_end(&mut cx, window, (width, height))?;
+                        point_at(&mut cx, window, "btn-other-clients", width * 0.6, height)?;
+                        finish_transitions(&mut cx, window)?;
+                    }
+                    if matches!(shot, Shot::ButtonHovered) {
+                        let button = "btn-write-claude-code";
+                        point_at(&mut cx, window, button, width - 80., height)?;
+                        finish_transitions(&mut cx, window)?;
+                    }
+                    if matches!(shot, Shot::ButtonFocused) {
+                        tab_to(&mut cx, window, "btn-write-claude-code")?;
                         finish_transitions(&mut cx, window)?;
                     }
                     let path = out.join(format!("{name}.png"));

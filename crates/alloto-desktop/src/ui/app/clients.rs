@@ -5,7 +5,6 @@ use super::*;
 
 impl AllotoApp {
     pub(super) fn clients_page(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
-        let copy = look.copy;
         let session = &self.session;
         let mut page = page_column().child(self.clients_header(look, cx));
 
@@ -30,19 +29,7 @@ impl AllotoApp {
             page = page.child(notice_bar(Tone::Bad, text, "write-issue", look));
         }
         if let Some(text) = &session.state.notice {
-            page = page.child(notice_bar(
-                session.notice_tone(),
-                text.clone(),
-                "clients-notice",
-                look,
-            ));
-        } else if session.all_written() {
-            page = page.child(notice_bar(
-                Tone::Good,
-                copy.all_written(),
-                "clients-written",
-                look,
-            ));
+            page = page.child(notice_bar(Tone::Warn, text.clone(), "clients-notice", look));
         }
 
         page.children(self.writable_card(look, cx))
@@ -63,11 +50,12 @@ impl AllotoApp {
 
     fn clients_header(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
         let session = &self.session;
-        let action = if session.all_written() && session.capabilities().undo {
+        let undo_all = session.can_undo_all().then(|| {
             self.button(
                 Button::outline("btn-undo-all", look.label(ButtonLabel::UndoAll))
                     .icon(assets::ICON_UNDO)
-                    .large(),
+                    .large()
+                    .enabled(self.writing.is_none()),
                 look,
                 cx,
                 |this, _, cx| {
@@ -76,25 +64,7 @@ impl AllotoApp {
                     cx.notify();
                 },
             )
-        } else {
-            let pending = session.pending_targets();
-            let again = !pending.is_empty()
-                && pending
-                    .iter()
-                    .all(|target| session.row_state(target) == RowState::Written);
-            self.button(
-                Button::primary(
-                    "btn-configure",
-                    look.copy.write_button(pending.len(), again),
-                )
-                .enabled(session.can_write() && self.writing.is_empty()),
-                look,
-                cx,
-                |this, window, cx| {
-                    this.start_write(this.session.pending_targets(), window, cx);
-                },
-            )
-        };
+        });
         page_header(look.copy.screen_title(Screen::Clients))
             .child(self.icon_button(
                 "btn-refresh-clients",
@@ -110,7 +80,7 @@ impl AllotoApp {
                 },
             ))
             .child(div().flex_1())
-            .child(action)
+            .children(undo_all)
             .into_any_element()
     }
 
@@ -183,25 +153,15 @@ impl AllotoApp {
         let Look { copy, theme } = look;
         let session = &self.session;
         let key = target_key(&target);
-        let selectable = session.is_setup_supported(&target);
-        let detail = session.row_detail(status, &target).or_else(|| {
-            (!selectable).then(|| (Tone::Quiet, copy.unsupported_heading().to_owned()))
-        });
+        let row_id = format!("client-row-{key}");
+        let supported = session.is_setup_supported(&target);
+        let detail = session
+            .row_detail(status, &target)
+            .or_else(|| (!supported).then(|| (Tone::Quiet, copy.unsupported_heading().to_owned())));
 
-        let identity = div()
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .child(if selectable {
-                checkbox(
-                    session.is_scope_selected(&target),
-                    &format!("client-{key}-check"),
-                    theme,
-                )
-            } else {
-                div().size(px(18.)).flex_none().into_any_element()
-            })
-            .child(logo(target.client, theme))
+        row(theme, index == 0, 68.)
+            .debug_selector(move || row_id)
+            .child(logo(target.client, session.is_codex_alone(&target), theme))
             .child(
                 div()
                     .flex_1()
@@ -213,7 +173,7 @@ impl AllotoApp {
                         div()
                             .truncate()
                             .font_weight(WEIGHT_MEDIUM)
-                            .child(copy.backup_target_label(&target)),
+                            .child(session.target_label(&target)),
                     )
                     .children(detail.map(|(tone, text)| {
                         let quiet = tone == Tone::Quiet;
@@ -231,41 +191,10 @@ impl AllotoApp {
                             0.,
                         )
                     })),
-            );
-
-        let row_id = format!("client-row-{key}");
-        let left = if selectable {
-            let target = target.clone();
-            self.tap(row_id, cx)
-                .surface(
-                    theme,
-                    6.,
-                    None,
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.session.toggle_scope(target.clone());
-                        cx.notify();
-                    }),
-                )
-                .flex_1()
-                .min_w(px(0.))
-                .py(px(4.))
-                .child(identity)
-                .into_any_element()
-        } else {
-            div()
-                .debug_selector(move || row_id)
-                .flex_1()
-                .min_w(px(0.))
-                .py(px(4.))
-                .child(identity)
-                .into_any_element()
-        };
-
-        row(theme, index == 0, 68.)
-            .child(left)
-            .when(selectable, |this| {
-                this.child(self.row_state_chip(index, &target, &key, look))
-                    .children(self.row_action(target, &key, look, cx))
+            )
+            .when(supported, |this| {
+                this.children(self.row_state_chip(index, &target, &key, look))
+                    .children(self.row_actions(&target, &key, look, cx))
             })
             .into_any_element()
     }
@@ -311,7 +240,7 @@ impl AllotoApp {
                 6.,
                 None,
                 cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if this.writing.is_empty() {
+                    if this.writing.is_none() {
                         this.session.toggle_earlier_chats();
                         this.follow_earlier_chats(cx);
                         cx.notify();
@@ -329,7 +258,7 @@ impl AllotoApp {
         // The box starts where the client's name does.
         Some(
             div()
-                .pl(px(96.))
+                .pl(px(64.))
                 .pr(px(18.))
                 .pb(px(16.))
                 .child(option)
@@ -348,7 +277,7 @@ impl AllotoApp {
             loop {
                 cx.background_executor().timer(CHATS_INTERVAL).await;
                 let more = this.update(cx, |this, cx| {
-                    if this.writing.is_empty() && this.session.sync_earlier_chats() {
+                    if this.writing.is_none() && this.session.sync_earlier_chats() {
                         cx.notify();
                     }
                     this.following_chats = this.session.earlier_chats_waiting();
@@ -362,60 +291,76 @@ impl AllotoApp {
         .detach();
     }
 
-    fn row_state_chip(&self, index: usize, target: &Target, key: &str, look: Look) -> AnyElement {
+    fn row_state_chip(
+        &self,
+        index: usize,
+        target: &Target,
+        key: &str,
+        look: Look,
+    ) -> Option<AnyElement> {
         let copy = look.copy;
         let wait = (index as u64).min(6) * motion::ROW_STAGGER_MS;
-        if self.writing.contains(target) {
-            return chip(
+        if self.writing.as_ref() == Some(target) {
+            return Some(chip(
                 copy.writing(),
                 None,
                 format!("{key}-writing"),
                 Some(spinner(14., color(look.theme.muted))),
                 0,
                 look,
-            );
+            ));
         }
         let state = self.session.row_state(target);
         let tone = match state {
             RowState::NotWritten => Tone::Quiet,
-            RowState::Written => Tone::Good,
-            RowState::NeedsRestart | RowState::NeedsConfirmation => Tone::Warn,
+            RowState::Written | RowState::NeedsRestart => Tone::Good,
+            RowState::NeedsConfirmation => Tone::Warn,
             RowState::Failed => Tone::Bad,
         };
-        chip(
-            copy.row_state(state),
-            Some(tone),
-            format!("{key}-{state:?}"),
-            None,
-            wait,
-            look,
-        )
+        copy.row_state(state).map(|label| {
+            chip(
+                label,
+                Some(tone),
+                format!("{key}-{state:?}"),
+                None,
+                wait,
+                look,
+            )
+        })
     }
 
-    fn row_action(
+    /// Write this client, take the write back, or both.
+    fn row_actions(
         &self,
-        target: Target,
+        target: &Target,
         key: &str,
         look: Look,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.writing.contains(&target) {
-            return None;
+    ) -> Vec<AnyElement> {
+        if self.writing.as_ref() == Some(target) {
+            return Vec::new();
         }
-        if self.session.row_state(&target) == RowState::Failed {
-            return Some(
-                self.button(
-                    Button::outline(format!("btn-retry-{key}"), look.label(ButtonLabel::Retry))
-                        .enabled(self.writing.is_empty()),
-                    look,
-                    cx,
-                    move |this, window, cx| this.start_write(vec![target.clone()], window, cx),
-                ),
-            );
-        }
-        self.session.can_undo(&target).then(|| {
+        let idle = self.writing.is_none();
+        let write = self.session.write_label(target).map(|label| {
+            let id = format!("btn-write-{key}");
+            let button = if label == ButtonLabel::Replace {
+                Button::primary(id, look.label(label))
+            } else {
+                Button::outline(id, look.label(label))
+            };
+            let target = target.clone();
             self.button(
-                Button::outline(format!("btn-undo-{key}"), look.label(ButtonLabel::Undo)),
+                button.enabled(idle && self.session.can_write(&target)),
+                look,
+                cx,
+                move |this, window, cx| this.start_write(target.clone(), window, cx),
+            )
+        });
+        let undo = self.session.can_undo(target).then(|| {
+            let target = target.clone();
+            self.button(
+                Button::outline(format!("btn-undo-{key}"), look.label(ButtonLabel::Undo))
+                    .enabled(idle),
                 look,
                 cx,
                 move |this, _, cx| {
@@ -424,7 +369,8 @@ impl AllotoApp {
                     cx.notify();
                 },
             )
-        })
+        });
+        write.into_iter().chain(undo).collect()
     }
 
     /// Clients the user fills in by hand, then the ones that are not offered.
@@ -448,7 +394,7 @@ impl AllotoApp {
             list = list.child(
                 row(theme, index == 0, 60.)
                     .debug_selector(move || format!("client-row-{name}"))
-                    .child(logo(client, theme))
+                    .child(logo(client, false, theme))
                     .child(
                         div()
                             .flex_1()
@@ -577,29 +523,23 @@ impl AllotoApp {
             .into_any_element()
     }
 
-    /// Show the rows as being written, let that frame reach the screen, and
-    /// then run the synchronous write.
+    /// Show the row as being written, let that frame reach the screen, and then
+    /// run the synchronous write.
     pub(super) fn start_write(
         &mut self,
-        targets: Vec<Target>,
+        target: Target,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if targets.is_empty() || !self.writing.is_empty() {
+        if self.writing.is_some() {
             return;
         }
-        self.writing = targets;
+        self.writing = Some(target);
         cx.notify();
         cx.on_next_frame(window, |_, window, cx| {
             cx.on_next_frame(window, |this, _, cx| {
-                let targets = std::mem::take(&mut this.writing);
-                match targets.as_slice() {
-                    [target] if this.session.row_state(target) == RowState::Failed => {
-                        this.session.retry_target(target.clone());
-                    }
-                    _ => {
-                        let _ = this.session.configure();
-                    }
+                if let Some(target) = this.writing.take() {
+                    let _ = this.session.write_target(&target);
                 }
                 this.follow_earlier_chats(cx);
                 cx.notify();

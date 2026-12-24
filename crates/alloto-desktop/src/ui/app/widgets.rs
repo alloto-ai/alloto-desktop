@@ -866,9 +866,14 @@ pub(super) fn client_mark(client: ClientId, size: f32, theme: Theme) -> Option<g
     assets::logo_path(id).map(|path| icon(path, size, color(tone)))
 }
 
-/// A client's mark in a tile, or two letters for a client without one.
-pub(super) fn logo(client: ClientId, theme: Theme) -> AnyElement {
+/// A client's mark in a tile, or two letters for a client without one. Codex
+/// has the ChatGPT mark, and its own in color where it is `codex_alone`.
+pub(super) fn logo(client: ClientId, codex_alone: bool, theme: Theme) -> AnyElement {
     let mark = match client_mark(client, 17., theme) {
+        _ if codex_alone => img(assets::LOGO_CODEX)
+            .size(px(18.))
+            .flex_none()
+            .into_any_element(),
         Some(mark) => mark.into_any_element(),
         None => div()
             .text_size(px(12.))

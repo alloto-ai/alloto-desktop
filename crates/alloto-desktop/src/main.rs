@@ -411,7 +411,7 @@ fn main() {
 mod tests {
     use super::*;
     use alloto_core::install::{ClientInstall, Detection, SCOPE_NATIVE};
-    use alloto_desktop::ui::contract::InstallDetection;
+    use alloto_desktop::ui::contract::{ClientId, InstallDetection, Target};
     use alloto_desktop::ui::{KeyState, Language, LanguageSetting, Scope, Screen, UpdateState};
 
     fn fixture_detection() -> Detection {
@@ -426,6 +426,7 @@ mod tests {
                 })
                 .collect(),
             issues: Vec::new(),
+            chatgpt_app: None,
         }
     }
 
@@ -474,7 +475,11 @@ mod tests {
         let session = app.session_mut();
         assert!(session.use_demo_token().is_err());
         assert!(session.masked_key().is_none());
-        assert!(session.configure().is_none());
+        assert!(
+            session
+                .write_target(&Target::native(ClientId::from_static("claude-code")))
+                .is_none()
+        );
         assert!(session.state.results.is_none());
         session.undo_all();
         assert!(session.state.results.is_none());
