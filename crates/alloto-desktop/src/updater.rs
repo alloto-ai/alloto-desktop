@@ -17,6 +17,7 @@ mod platform;
 
 use std::{
     fs, io,
+    mem::ManuallyDrop,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -48,7 +49,9 @@ struct Updater {
     sources: ReleaseSources,
     target: Target,
     store: CatalogStateStore,
-    transport: Arc<dyn HttpTransport + Send + Sync>,
+    /// Kept until the process ends. Dropping the last one waits for a name lookup
+    /// that is still running, and the app could not quit until that gave up.
+    transport: ManuallyDrop<Arc<dyn HttpTransport + Send + Sync>>,
     config: TransportConfig,
     /// Holds the one downloaded package. Its parent is private to the account.
     downloads: PathBuf,
@@ -70,7 +73,7 @@ impl Updater {
             sources: ReleaseSources::new(GITHUB.0, GITHUB.1).expect("fixed repository name"),
             target,
             store: CatalogStateStore::new_private(folder.join("catalog-state.json")),
-            transport,
+            transport: ManuallyDrop::new(transport),
             config: TransportConfig::default(),
             downloads: folder.join("download"),
             offer: Mutex::new(None),

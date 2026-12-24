@@ -126,6 +126,36 @@ fn a_new_version_is_checked_then_downloaded_then_installed() {
     assert_eq!(fs::read(package).unwrap(), PACKAGE);
 }
 
+/// Letting go of the real connection waits for a name lookup that is still
+/// running, which takes many seconds when no name server answers.
+#[test]
+fn closing_the_app_does_not_wait_for_the_connection() {
+    struct Connection(Arc<AtomicBool>);
+    impl HttpTransport for Connection {
+        fn get(&self, _: HttpRequest) -> Result<HttpResponse, TransportFailure> {
+            Err(TransportFailure::new("offline"))
+        }
+    }
+    impl Drop for Connection {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let folder = Folder::new();
+    let waited = Arc::new(AtomicBool::new(false));
+    let updater = Updater::new(
+        UpdateKey::from_base64(KEY.trim()).unwrap(),
+        Target::new(Os::Macos, ARCH, MACOS_MINIMUM),
+        &folder.0.join("updater"),
+        Arc::new(Connection(waited.clone())),
+        Box::new(|_, _| Ok(())),
+    );
+    assert!(updater.check().is_err());
+    drop(updater);
+    assert!(!waited.load(Ordering::Relaxed));
+}
+
 #[test]
 fn a_changed_package_is_neither_kept_nor_installed() {
     let folder = Folder::new();
