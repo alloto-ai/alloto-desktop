@@ -104,7 +104,7 @@
       },
       "reload_expectation": {
         "text": "Third-party inference changes end in a Save & Restart prompt; the app relaunches to apply them.",
-        "source": "Prior public GUI check in reports/Alloto-KS-V-Claude桌面端核对-2026-12-15.md; not re-verified by this slice"
+        "source": "Prior public GUI check on 2026-12-15; not re-verified by this slice"
       },
       "interactive_gaps": [
         "Developer Mode, Configure Third-Party Inference, Apply Changes and Save & Restart require GUI interaction.",
