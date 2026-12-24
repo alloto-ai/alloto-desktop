@@ -401,9 +401,8 @@ Still open:
   disabled); not part of this slice.
 - WSL2 provisioning and client installation inside a distribution. This slice
   only counts distributions and never claims WSL2 is verified.
-- No observation pack is committed here. Results from a future manual run are
-  written to the outer `reports/` directory by the coordinator; the existing
-  `reports/Alloto-桌面端逐家核对-2026-12-19.md` is kept as the slice-1 record.
+- No observation pack is committed here. Results from manual runs are kept
+  outside this repository.
 
 ## Provenance
 
