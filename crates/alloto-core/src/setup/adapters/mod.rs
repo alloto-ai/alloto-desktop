@@ -419,6 +419,10 @@ fn claude_desktop(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issu
     let profile_path = claude_desktop_profile_path(context);
     let profile_snapshot = load_snapshot(&profile_path, "")?;
     let profile = json!({
+        // The app keeps the sessions of a Claude account in another folder and
+        // does not list them here. This shows its own import page, which copies
+        // them and leaves the originals alone.
+        "claudeAiImport": { "bannerBehavior": "detect", "enabled": true },
         // Without this the app asks at every start which login to use.
         "disableDeploymentModeChooser": true,
         "inferenceGatewayApiKey": wire.key.expose(),
@@ -1054,6 +1058,11 @@ mod tests {
         assert_eq!(profile["inferenceProvider"], "gateway");
         assert_eq!(profile["inferenceGatewayBaseUrl"], "https://api.alloto.ai");
         assert_eq!(profile["inferenceGatewayApiKey"], key().expose());
+        // Earlier sessions are only reachable through the app's import page.
+        assert_eq!(
+            profile["claudeAiImport"],
+            json!({ "enabled": true, "bannerBehavior": "detect" })
+        );
         assert_eq!(
             plan_text(&plan, "_meta.json"),
             format!(
