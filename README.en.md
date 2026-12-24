@@ -55,14 +55,17 @@ Clients inside WSL are not supported yet.
 
 | Client | File | Change |
 | --- | --- | --- |
-| Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env` |
-| Claude Desktop | `configLibrary` in its settings folder | Adds a connection named Alloto, with the service address and your key, and selects it |
+| Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env`, and turns on reading the model list from Alloto |
+| Claude Desktop | `configLibrary` in its settings folder, `claude-desktop` in the Alloto folder | Adds a connection named Alloto and selects it. The key is in a small script in `claude-desktop`, and Claude gets it from there |
 | ChatGPT app / Codex | `~/.codex/config.toml` | Adds a model provider named Alloto, with the service address and your key, and selects it and a model |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
 - Claude Desktop's settings folder is `~/Library/Application Support/Claude-3p` on macOS and `%LOCALAPPDATA%\Claude-3p` on
   Windows. The app works with Claude models only, so nothing is written if your plan has none.
+- Claude Desktop runs that script about every two minutes. When the models in your plan change, its menu follows without a
+  restart. Alloto does not have to be open, or even installed, but do not delete the `claude-desktop` folder before Undo:
+  Claude could no longer get the key. Claude Code reads the current models each time you open a new window.
 - After switching, Claude Desktop does not show sessions from your original account. To go on with them, import a copy in
   its Settings → Import & export. Nothing is deleted; switch back to the original login and they are still there.
 - Codex in the ChatGPT app and the Codex command line share one set of settings, so both start using Alloto. Your ChatGPT
@@ -74,7 +77,7 @@ Clients inside WSL are not supported yet.
   parts Codex compacted earlier do not carry over, so the model forgets them.
 - If the Codex profile you selected sets its own model or provider, the app leaves it alone and tells you why.
 
-Backups are kept here. They may contain your original key, so don't share them:
+The Alloto folder holds the backups and the `claude-desktop` folder above. There are keys in both, so don't share them:
 
 - macOS: `~/Library/Application Support/Alloto/desktop`
 - Windows: `%LOCALAPPDATA%\Alloto\desktop`
@@ -84,8 +87,8 @@ Backups are kept here. They may contain your original key, so don't share them:
 - With **Remember on this computer** on, the key is kept in the macOS Keychain or Windows Credential Manager. With it
   off, the key is used only until you quit.
 - On Windows, other programs running under the same Windows account may be able to read it.
-- After setup, the key is also in the client files listed above, in plain text. The clients need it to connect to
-  Alloto. Claude Desktop encrypts its copy the next time it starts.
+- After setup, the key is also in the files listed above, in plain text. The clients need it to connect to Alloto. Only
+  your account on this computer can read those files.
 
 ## Updating and uninstalling
 

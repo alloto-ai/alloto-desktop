@@ -72,14 +72,16 @@ macOS 版已签名，并通过了 Apple 公证。
 
 | 客户端 | 文件 | 改动 |
 | --- | --- | --- |
-| Claude Code | `~/.claude/settings.json` | 在 `env` 里写入服务地址和 Key |
-| Claude 桌面端 | 配置文件夹里的 `configLibrary` | 加一条名叫 Alloto 的连接并选中它，里面有服务地址和 Key |
+| Claude Code | `~/.claude/settings.json` | 在 `env` 里写入服务地址和 Key，并打开从 Alloto 读取模型列表的开关 |
+| Claude 桌面端 | 配置文件夹里的 `configLibrary`，Alloto 文件夹里的 `claude-desktop` | 加一条名叫 Alloto 的连接并选中它；Key 放在 `claude-desktop` 的小脚本里，由 Claude 自己来取 |
 | ChatGPT 客户端 / Codex | `~/.codex/config.toml` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型 |
 
 - 每次写入前都会先备份，其他设置保持不变。
 - 写入后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
 - Claude 桌面端的配置文件夹：macOS 是 `~/Library/Application Support/Claude-3p`，Windows 是 `%LOCALAPPDATA%\Claude-3p`。
   它只能用 Claude 模型，套餐里没有 Claude 模型时不会写入。
+- Claude 桌面端大约每两分钟运行一次这个小脚本。套餐里的模型变了，菜单会自己更新，不用重启。Alloto 不用开着，删掉 Alloto 也能用；
+  但撤销前不要删 `claude-desktop` 文件夹，否则 Claude 拿不到 Key。Claude Code 在每次新开窗口时读取最新的模型。
 - Claude 桌面端切换后，看不到原来账号下的会话。要接着用，在它的 Settings → Import & export 里导入一份；
   原来的会话不会删，切回原来的登录还在。
 - ChatGPT 客户端里的 Codex 和 Codex 命令行共用一份设置，会一起改用 Alloto。ChatGPT 的登录和聊天不受影响，登录信息也不会发给 Alloto。
@@ -89,7 +91,7 @@ macOS 版已签名，并通过了 Apple 公证。
   ChatGPT 客户端退出后再改。很长的会话里，早先被 Codex 压缩掉的部分带不过来，模型会忘记。
 - Codex 选中的配置档（profile）自己指定了模型或服务时，程序不会改它，会告诉你原因。
 
-备份在这里，里面可能有你原来的 Key，不要发给别人：
+备份和上面说的 `claude-desktop` 都在 Alloto 文件夹里，里面有 Key，不要发给别人：
 
 - macOS：`~/Library/Application Support/Alloto/desktop`
 - Windows：`%LOCALAPPDATA%\Alloto\desktop`
@@ -98,8 +100,7 @@ macOS 版已签名，并通过了 Apple 公证。
 
 - 勾选「在这台电脑上记住」时，Key 存在 macOS 钥匙串或 Windows 凭据管理器里。不勾选就只在这次运行中使用。
 - Windows 上，用同一个 Windows 账户运行的其他程序也可能读到它。
-- 写入配置后，Key 也会以明文出现在上面列出的客户端配置文件里，客户端要靠它连接 Alloto。
-  Claude 桌面端下次打开时会自己把它加密保存。
+- 写入配置后，Key 也会以明文出现在上面列出的文件里，客户端要靠它连接 Alloto。这些文件只有你的系统账户能读。
 
 ## 更新和卸载
 
