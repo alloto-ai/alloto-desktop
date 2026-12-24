@@ -236,7 +236,9 @@ impl CredentialStore {
     /// returns a typed error and never writes a file, an environment variable,
     /// or another store. An unconfirmed create may leave a non-secret
     /// placeholder, but never triggers a delete or writes the API key to an
-    /// unverified item. A failed replace does not delete the previous item.
+    /// unverified item. A failed replace does not delete the previous item. On
+    /// macOS, an item that this build updated but still cannot read, because a
+    /// differently signed build created it, is deleted and created again.
     ///
     /// This does not validate the key against a server and does not write any
     /// user or client configuration.

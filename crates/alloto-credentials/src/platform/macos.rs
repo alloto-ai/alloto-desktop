@@ -10,7 +10,8 @@
 //! key, while a different build is denied or requires reauthorization. This
 //! crate does not create an "allow any application" ACL and does not claim a
 //! seamless cross-build upgrade: after an update the user may need to
-//! reauthorize or re-enter the key.
+//! reauthorize or re-enter the key. Saving the key again makes the item anew
+//! when this build cannot read the one it just updated.
 //!
 //! A first save creates a non-secret placeholder with the explicit keychain
 //! reference. Only after verifying the returned item's owning keychain do we
@@ -372,7 +373,20 @@ impl<K: KeychainInteraction> Backend for NativeBackend<K> {
     }
 
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
-        self.0.store(key)
+        self.0.store(key)?;
+        // Replacing the content keeps the item's access list. An item created
+        // by a differently signed build does not list this one, so the key just
+        // saved could never be loaded at startup. The save above succeeded, so
+        // the keychain is unlocked and a refusal here is about that list: make
+        // the item again, now owned by this build.
+        if matches!(
+            self.read_noninteractive(),
+            Err(CredentialError::AccessDenied | CredentialError::InteractionRequired)
+        ) {
+            self.0.remove()?;
+            self.0.store(key)?;
+        }
+        Ok(())
     }
 
     fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
@@ -497,6 +511,92 @@ mod tests {
         ));
         assert!(!keychain.interaction_allowed.load(Relaxed));
         assert_eq!(*keychain.queries.lock().unwrap(), [false, true, false]);
+    }
+
+    /// One item with an access list, as another build may have left it.
+    #[derive(Clone)]
+    struct OwnedItem {
+        item: Arc<Mutex<Option<(String, bool)>>>,
+        locked: bool,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl OwnedItem {
+        fn by_another_build(locked: bool) -> Self {
+            Self {
+                item: Arc::new(Mutex::new(Some(("old".to_owned(), false)))),
+                locked,
+                calls: Arc::default(),
+            }
+        }
+    }
+
+    impl KeychainInteraction for OwnedItem {
+        type Guard = ();
+
+        fn interaction_allowed(&self) -> Result<bool, CredentialError> {
+            Ok(true)
+        }
+
+        fn disable_interaction(&self) -> Result<(), CredentialError> {
+            Ok(())
+        }
+    }
+
+    impl Backend for OwnedItem {
+        fn read(&self) -> Result<ReadOutcome, CredentialError> {
+            match &*self.item.lock().unwrap() {
+                None => Ok(ReadOutcome::Missing),
+                Some((_, false)) => Err(CredentialError::AccessDenied),
+                Some((value, true)) => ApiKey::from_stored(value.clone()).map(ReadOutcome::Found),
+            }
+        }
+
+        fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
+            self.calls.lock().unwrap().push("store");
+            if self.locked {
+                return Err(CredentialError::InteractionRequired);
+            }
+            let mut item = self.item.lock().unwrap();
+            let readable = item.as_ref().is_none_or(|(_, readable)| *readable);
+            *item = Some((key.expose().to_owned(), readable));
+            Ok(())
+        }
+
+        fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
+            self.calls.lock().unwrap().push("remove");
+            self.item.lock().unwrap().take();
+            Ok(RemoveOutcome::Removed)
+        }
+    }
+
+    #[test]
+    fn saving_over_another_builds_item_leaves_a_key_this_build_can_load() {
+        let item = OwnedItem::by_another_build(false);
+        let store = CredentialStore::with_backend(NativeBackend(item.clone()));
+        let key = ApiKey::parse("sk-synthetic-new-key".to_owned()).unwrap();
+        for _ in 0..2 {
+            store.store(&key).unwrap();
+            let Ok(ReadOutcome::Found(found)) = store.read_noninteractive() else {
+                panic!("the saved key must load without a prompt");
+            };
+            assert_eq!(found.expose(), key.expose());
+        }
+        // Only the first save had to make the item again.
+        assert_eq!(
+            *item.calls.lock().unwrap(),
+            ["store", "remove", "store", "store"]
+        );
+    }
+
+    #[test]
+    fn a_failed_save_never_removes_the_existing_item() {
+        let item = OwnedItem::by_another_build(true);
+        let store = CredentialStore::with_backend(NativeBackend(item.clone()));
+        let key = ApiKey::parse("sk-synthetic-new-key".to_owned()).unwrap();
+        assert!(store.store(&key).is_err());
+        assert_eq!(*item.calls.lock().unwrap(), ["store"]);
+        assert!(item.item.lock().unwrap().is_some());
     }
 
     #[test]

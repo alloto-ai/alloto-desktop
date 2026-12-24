@@ -526,6 +526,39 @@ async fn key_validation_and_configure_rerender_without_refetching(cx: &mut TestA
         .expect("window update/read");
 }
 
+/// The ring must be a stroke around the control. A filled one covers the label
+/// of every control that has no background, which is most of them.
+#[gpui::test]
+async fn the_keyboard_ring_is_a_stroke_around_the_control(cx: &mut TestAppContext) {
+    let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    tab_to(cx, &window, "nav-settings");
+    let control = debug_bounds(cx, &window, "nav-settings");
+    let handle: gpui::AnyWindowHandle = window.into();
+    let rings = cx
+        .update_window(handle, |_, window, _| {
+            let scale = window.scale_factor();
+            let around = control.dilate(gpui::px(4.)).scale(scale);
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.bounds == around)
+                .map(|quad| {
+                    (
+                        quad.background,
+                        quad.border_widths.top == gpui::px(2.).scale(scale),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .expect("test window is open");
+    // GPUI paints a stroke in pieces; none of them may have a filling.
+    assert!(!rings.is_empty(), "no ring around the focused control");
+    let stroke = (gpui::transparent_black().into(), true);
+    assert!(rings.iter().all(|ring| *ring == stroke), "{rings:?}");
+}
+
 #[gpui::test]
 async fn language_switch_rerenders_the_whole_view(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Settings, LanguageSetting::Chinese);

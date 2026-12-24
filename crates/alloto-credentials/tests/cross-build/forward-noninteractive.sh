@@ -148,5 +148,16 @@ if [[ "$old_read" != "MATCH" ]]; then
   exit 1
 fi
 
+# Saving the key again in the new build must make it loadable without a prompt.
+new_key="$synthetic_key-saved-again"
+new_save="$(printf '%s' "$new_key" | env "${helper_env[@]}" "$new_bin" replace | tr '\n' ' ')"
+printf 'new_build_save=%s\n' "$new_save"
+new_reload="$(printf '%s' "$new_key" | env "${helper_env[@]}" "$new_bin" read-noninteractive)"
+printf 'new_build_noninteractive_read_after_save=%s\n' "$new_reload"
+if [[ "$new_reload" != "MATCH" ]]; then
+  echo "the new build cannot load the key it saved over the old item" >&2
+  exit 1
+fi
+
 printf 'forward_noninteractive_reauthorization_required=true\n'
 printf 'result=passed\n'
