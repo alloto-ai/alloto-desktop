@@ -380,11 +380,16 @@ read -r _
         good_config = (
             "# synthetic local acceptance fixture\n"
             f'model = "{model}"\n'
-            f'openai_base_url = "{origin}/v1"\n'
+            'model_provider = "alloto"\n'
             'approval_policy = "on-request"\n\n'
             "[model_providers.keep]\n"
             'name = "Keep"\n'
-            'base_url = "https://keep.example/v1"\n'
+            'base_url = "https://keep.example/v1"\n\n'
+            "[model_providers.alloto]\n"
+            'name = "Alloto"\n'
+            f'base_url = "{origin}/v1"\n'
+            'wire_api = "responses"\n'
+            f'experimental_bearer_token = "{key}"\n'
         )
         good_claude = json.dumps({
             "env": {
@@ -395,7 +400,9 @@ read -r _
             },
             "permissions": {"allow": ["Read"]},
         })
-        good_auth = json.dumps({"OPENAI_API_KEY": key}) + "\n"
+        # Codex keeps whatever sign-in it had.
+        good_auth = originals["codex-auth.json"]
+        other_auth = '{"OPENAI_API_KEY":"other"}\n'
 
         def run_probe(mode: str, config: str, auth: str, claude=good_claude) -> subprocess.CompletedProcess:
             with tempfile.TemporaryDirectory(prefix="alloto-manual-probe-") as temp:
@@ -429,30 +436,22 @@ read -r _
                 )
 
         self.assertEqual(run_probe("probe-configured", good_config, good_auth).returncode, 0)
-        # A nested `openai_base_url` under the preserved table must not stand in
-        # for the true top-level managed field (the old line search accepted it).
-        nested = (
-            "# synthetic local acceptance fixture\n"
-            f'model = "{model}"\n'
-            'approval_policy = "on-request"\n\n'
-            "[model_providers.keep]\n"
-            'name = "Keep"\n'
-            'base_url = "https://keep.example/v1"\n'
-            f'openai_base_url = "{origin}/v1"\n'
-        )
+        # A nested `model_provider` must not stand in for the top-level field.
+        nested = good_config.replace('model_provider = "alloto"\n', "")
+        nested += 'model_provider = "alloto"\n'
         self.assertEqual(run_probe("probe-configured", nested, good_auth).returncode, 1)
         # Removed preserved key in model_providers.keep fails.
         removed = good_config.replace('name = "Keep"\n', "")
         self.assertEqual(run_probe("probe-configured", removed, good_auth).returncode, 1)
         # Changed auth fixture semantics fails.
         self.assertEqual(
-            run_probe("probe-configured", good_config, '{"OPENAI_API_KEY":"other"}\n').returncode,
+            run_probe("probe-configured", good_config, other_auth).returncode,
             1,
         )
         # Restored probe requires original bytes and modes (the synthetic good
         # state is configured, not restored).
         self.assertEqual(run_probe("probe-restored", good_config, good_auth).returncode, 1)
-        self.assertEqual(run_probe("probe-restored", originals["codex-config.toml"], good_auth, claude=originals["claude-settings.json"]).returncode, 1)
+        self.assertEqual(run_probe("probe-restored", originals["codex-config.toml"], other_auth, claude=originals["claude-settings.json"]).returncode, 1)
         self.assertEqual(
             run_probe(
                 "probe-restored",
