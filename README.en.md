@@ -69,6 +69,9 @@ Clients inside WSL are not supported yet.
   login and chats stay as they are, and the login is never sent to Alloto.
 - A Codex session keeps the service it was started with: new sessions use Alloto, old ones keep their original service.
   After Undo you can still read the sessions you had with Alloto; set Codex up again to continue them.
+- To use Alloto for old sessions too, turn on "Use Alloto for old sessions too" under Codex. What you see in them stays the
+  same, and Undo puts them back. Sessions that are open change after you quit the ChatGPT app. In very long sessions, the
+  parts Codex compacted earlier do not carry over, so the model forgets them.
 - If the Codex profile you selected sets its own model or provider, the app leaves it alone and tells you why.
 
 Backups are kept here. They may contain your original key, so don't share them:

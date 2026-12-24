@@ -541,7 +541,7 @@ fn restore_profile_list(current: &[u8], baseline: Option<&[u8]>) -> Result<Optio
     Ok(Some(encode(&list)))
 }
 
-fn codex_home(context: &TargetContext) -> PathBuf {
+pub(super) fn codex_home(context: &TargetContext) -> PathBuf {
     context.client_dir(|| context.home.join(".codex"))
 }
 
@@ -559,7 +559,7 @@ fn codex_auth_path(context: &TargetContext) -> PathBuf {
 /// ChatGPT sign-in in `auth.json` neither has to make room for the key nor
 /// reaches Alloto. That sign-in belongs to the whole ChatGPT app, which Codex is
 /// a part of: without it the app loses its chats as well.
-const CODEX_PROVIDER: &str = "alloto";
+pub(super) const CODEX_PROVIDER: &str = "alloto";
 const CODEX_PROVIDER_TABLE: &str = "model_providers.alloto";
 
 /// Codex layers `[profiles.<profile>]` over the top-level keys Alloto writes. A
@@ -675,6 +675,38 @@ fn codex(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
         managed("model", model),
     ];
     Ok(Plan::default().write_snapshot(path, bytes, true, &snapshot, ManagedFormat::Toml, managed))
+}
+
+/// What Codex's configuration selects now.
+#[derive(Default)]
+pub(super) struct CodexSelection {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// Where Codex keeps its databases, when not in its home.
+    pub database_home: Option<PathBuf>,
+}
+
+pub(super) fn codex_selection(context: &TargetContext) -> Result<CodexSelection, Issue> {
+    let path = codex_config_path(context);
+    let document = read_text(&path)?
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| {
+            Issue::new(
+                ErrorCode::InvalidConfig,
+                "The existing Codex config.toml is not valid TOML.",
+            )
+            .at_path(path.display().to_string())
+        })?;
+    let value = |name: &str| toml_str(&document, name).map(str::to_owned);
+    let profile = value("profile").and_then(|name| {
+        let profile = document.get("profiles")?.get(&name)?;
+        Some(profile.get("model_provider")?.as_str()?.to_owned())
+    });
+    Ok(CodexSelection {
+        provider: profile.or_else(|| value("model_provider")),
+        model: value("model"),
+        database_home: value("sqlite_home").map(PathBuf::from),
+    })
 }
 
 fn toml_item<'a>(document: &'a toml_edit::DocumentMut, path: &str) -> Option<&'a toml_edit::Item> {

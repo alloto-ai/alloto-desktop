@@ -90,6 +90,50 @@ fn support_parts(client: &ClientId, scope: &Scope) -> Result<(), Issue> {
     Ok(())
 }
 
+/// Codex chats from before Alloto, or `None` when there are none to move.
+pub fn codex_chats() -> Option<super::codex_chats::EarlierChats> {
+    super::codex_chats::survey(&codex_context().ok()?)
+}
+
+/// Bring the earlier Codex chats in line with the service Codex uses now.
+///
+/// `follow` is the user's choice, given with the write that sets Codex up and
+/// remembered from then on, so a later call also covers the chats this one had
+/// to leave, and a Codex that was undone. Without a choice nothing ever moves.
+pub fn sync_codex_chats(
+    follow: Option<bool>,
+    catalog: Option<&Catalog>,
+) -> Result<super::codex_chats::ChatSync, Issue> {
+    let context = codex_context()?;
+    if let Some(follow) = follow {
+        let ids = |catalog: &Catalog| {
+            catalog
+                .models()
+                .iter()
+                .map(|model| model.id.clone())
+                .collect()
+        };
+        super::codex_chats::set_follow(&context, follow, catalog.map(ids))?;
+    }
+    super::codex_chats::sync(&context)
+}
+
+fn codex_context() -> Result<TargetContext, Issue> {
+    if !SETUP_WRITES_AVAILABLE || !mutations_supported() {
+        return Err(Issue::code(ErrorCode::UnsupportedReplace));
+    }
+    let target = Target::native("codex")?;
+    // The acceptance build proves its synthetic root and stays inside it.
+    #[cfg(all(feature = "test-endpoint", not(test)))]
+    {
+        let root = super::hosted::HostedRoot::validate()?;
+        let state = root.core_state().to_path_buf();
+        TargetContext::resolve_hosted(&target, root.home(), state, root.platform())
+    }
+    #[cfg(not(all(feature = "test-endpoint", not(test))))]
+    TargetContext::resolve(&target)
+}
+
 /// Read-only state for the two clients this batch can configure.
 pub fn status() -> Report {
     let platform = Platform::current();

@@ -613,6 +613,73 @@ impl Copy {
         )
     }
 
+    /// The same, when the earlier sessions use Alloto too.
+    pub fn restart_with_earlier_chats(self) -> &'static str {
+        self.text(
+            "完全退出 ChatGPT 客户端再打开，新旧会话都用 Alloto。",
+            "Quit the ChatGPT app completely, then open it again. New and old sessions use Alloto.",
+        )
+    }
+
+    pub fn earlier_chats(self) -> &'static str {
+        self.text("旧会话也改用 Alloto", "Use Alloto for old sessions too")
+    }
+
+    pub fn earlier_chats_count(self, count: usize) -> String {
+        match self.language {
+            Language::Chinese => format!("{count} 个"),
+            Language::English => count.to_string(),
+        }
+    }
+
+    pub fn earlier_chats_stay(self) -> &'static str {
+        self.text(
+            "不勾选时，旧会话仍走原来的服务，用 ChatGPT 的额度。",
+            "If this is off, old sessions stay on their original service and use your ChatGPT plan.",
+        )
+    }
+
+    /// Codex replaces the early part of a long session with a summary only the
+    /// service that wrote it can read.
+    pub fn earlier_chats_move(self) -> &'static str {
+        self.text(
+            "聊天内容不动，撤销时放回原来的服务。很长的会话里，早先被 Codex 压缩掉的部分带不过来，模型会忘记。",
+            "What you see in them stays the same, and Undo puts them back. In very long sessions, the parts Codex compacted earlier do not carry over, so the model forgets them.",
+        )
+    }
+
+    /// `open` sessions are left until the ChatGPT app no longer has them open.
+    pub fn earlier_chats_moved(self, moved: usize, open: usize) -> String {
+        match (self.language, open) {
+            (Language::Chinese, 0) => format!("已改 {moved} 个。"),
+            (Language::Chinese, _) => format!(
+                "已改 {moved} 个。还有 {open} 个正开着，退出 ChatGPT 客户端后会自动接着改。"
+            ),
+            (Language::English, 0) => format!("Changed: {moved}."),
+            (Language::English, _) => format!(
+                "Changed: {moved}. Still open: {open}. Quit the ChatGPT app and they change too."
+            ),
+        }
+    }
+
+    pub fn earlier_chats_still_moved(self, open: usize) -> String {
+        match self.language {
+            Language::Chinese => {
+                format!("还有 {open} 个正开着，退出 ChatGPT 客户端后会自动放回原来的服务。")
+            }
+            Language::English => format!(
+                "Still open: {open}. Quit the ChatGPT app and they go back to their original service."
+            ),
+        }
+    }
+
+    pub fn earlier_chats_failed(self) -> &'static str {
+        self.text(
+            "旧会话这次没改成。回到 Alloto 窗口时会再试。",
+            "Old sessions could not be changed this time. Alloto tries again when you return to its window.",
+        )
+    }
+
     pub fn confirm_in_client(self) -> &'static str {
         self.text(
             "在这个客户端里确认导入后生效。",
@@ -745,6 +812,18 @@ impl Copy {
             "已换回原来的配置。客户端开着的话，重新打开后生效。",
             "The original configuration is back. Reopen the client if it is running.",
         )
+    }
+
+    /// The same, when old Codex sessions went back too.
+    pub fn undo_next_step_with_chats(self, restored: usize) -> String {
+        match self.language {
+            Language::Chinese => format!(
+                "已换回原来的配置，{restored} 个旧会话也放回了原来的服务。客户端开着的话，重新打开后生效。"
+            ),
+            Language::English => format!(
+                "The original configuration is back, and so are your old sessions ({restored}). Reopen the client if it is running."
+            ),
+        }
     }
 
     /// The adapter did not report the requested target as undone.

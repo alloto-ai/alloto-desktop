@@ -855,6 +855,42 @@ async fn tab_and_space_toggle_a_client_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn earlier_codex_chats_change_once_codex_closes_them(cx: &mut TestAppContext) {
+    let open = Rc::new(std::cell::Cell::new(2));
+    let core = FakeCore::new(Scenario::Full).with_earlier_chats(5, open.clone());
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.use_demo_token().expect("demo token");
+    session.set_screen(Screen::Clients);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    tab_to(cx, &window, "earlier-chats");
+    press(cx, &window, "space");
+    press(cx, &window, "space");
+    click(cx, &window, "earlier-chats");
+    window
+        .read_with(cx, |app, _| assert!(app.session().earlier_chats_on()))
+        .expect("window read");
+    click(cx, &window, "btn-configure");
+    finish_write(cx, &window);
+    let shows = |cx: &mut TestAppContext, moved, open| {
+        draw(&window, cx);
+        window
+            .read_with(cx, |app, _| {
+                let text = app.session().copy().earlier_chats_moved(moved, open);
+                assert!(snapshot_contains(app.session(), &text), "{text}");
+            })
+            .expect("window read");
+    };
+    shows(cx, 3, 2);
+    // Nobody touches Alloto; it notices by itself.
+    open.set(0);
+    cx.background_executor
+        .advance_clock(StdDuration::from_secs(6));
+    cx.background_executor.run_until_parked();
+    shows(cx, 5, 0);
+}
+
+#[gpui::test]
 async fn tab_reaches_the_last_supported_client_row(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
     let window = cx.add_window(|_, _| AllotoApp::new(session));

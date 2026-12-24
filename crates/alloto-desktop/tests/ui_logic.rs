@@ -532,6 +532,16 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.configure_unavailable_guidance(),
         copy.undo_unavailable_guidance(),
         copy.undo_next_step(),
+        copy.undo_next_step_with_chats(2).leak(),
+        copy.restart_with_earlier_chats(),
+        copy.earlier_chats(),
+        copy.earlier_chats_count(2).leak(),
+        copy.earlier_chats_stay(),
+        copy.earlier_chats_move(),
+        copy.earlier_chats_moved(3, 0).leak(),
+        copy.earlier_chats_moved(3, 2).leak(),
+        copy.earlier_chats_still_moved(2).leak(),
+        copy.earlier_chats_failed(),
         copy.undo_nothing_changed(),
         copy.sync_unavailable_guidance(),
         copy.settings_sync_failed(),
@@ -994,6 +1004,85 @@ fn undo_restores_the_target_without_another_fetch() {
         .expect("outcome");
     assert_eq!(outcome.status, OutcomeStatus::Undone);
     assert!(session.state.notice.as_deref() == Some(session.copy().undo_next_step()));
+}
+
+/// A connected session on a computer with five earlier Codex chats, and the
+/// number of them Codex has open.
+fn session_with_earlier_chats(open: usize) -> (UiSession, Rc<Cell<usize>>) {
+    let open = Rc::new(Cell::new(open));
+    let core = FakeCore::new(Scenario::Full).with_earlier_chats(5, open.clone());
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.use_demo_token().expect("demo token");
+    (session, open)
+}
+
+fn earlier_chats_text(session: &UiSession) -> String {
+    let (count, _, text) = session.earlier_chats_option().expect("the option is shown");
+    assert_eq!(count, 5);
+    text
+}
+
+#[test]
+fn earlier_codex_chats_stay_unless_the_user_asks() {
+    let (mut session, _) = session_with_earlier_chats(0);
+    let copy = session.copy();
+    assert!(!session.earlier_chats_on());
+    session.configure().expect("report");
+    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_stay());
+    session.undo_all();
+    assert_eq!(session.state.notice.as_deref(), Some(copy.undo_next_step()));
+
+    // Without a write to Codex there is nothing to choose.
+    session.toggle_scope(Target::native(ClientId::from_static("codex")));
+    assert!(session.earlier_chats_option().is_none());
+    let (session, _) = session_with_key(Scenario::Full);
+    assert!(session.earlier_chats_option().is_none());
+}
+
+#[test]
+fn earlier_codex_chats_follow_a_write_and_its_undo() {
+    let (mut session, open) = session_with_earlier_chats(2);
+    let copy = session.copy();
+    session.toggle_earlier_chats();
+    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_move());
+    assert!(
+        !session.earlier_chats_waiting(),
+        "nothing moves before a write"
+    );
+
+    session.configure().expect("report");
+    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_moved(3, 2));
+    assert!(session.earlier_chats_waiting());
+    assert!(!session.sync_earlier_chats(), "they are still open");
+    open.set(0);
+    assert!(session.sync_earlier_chats());
+    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_moved(5, 0));
+    assert!(!session.earlier_chats_waiting());
+
+    open.set(1);
+    session.undo_target(Target::native(ClientId::from_static("codex")));
+    let notice = copy.undo_next_step_with_chats(4);
+    assert_eq!(session.state.notice.as_ref(), Some(&notice));
+    assert_eq!(session.notice_tone(), ui::model::Tone::Good);
+    assert_eq!(
+        earlier_chats_text(&session),
+        copy.earlier_chats_still_moved(1)
+    );
+    open.set(0);
+    assert!(session.sync_earlier_chats());
+    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_move());
+}
+
+#[test]
+fn earlier_codex_chats_change_at_once_while_codex_is_on_alloto() {
+    let (mut session, _) = session_with_earlier_chats(0);
+    let copy = session.copy();
+    session.configure().expect("report");
+    session.toggle_earlier_chats();
+    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_moved(5, 0));
+    assert!(session.all_written(), "it is not another write");
+    session.toggle_earlier_chats();
+    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_stay());
 }
 
 #[test]

@@ -11,9 +11,9 @@ use alloto_core::models as model_api;
 
 use super::contract::{
     ApiKey, AvailableUpdate, Backup, Capabilities, Catalog, ClientId, ClientStatus,
-    ConfigureMethod, CoreApi, Issue, KeyValidation, NetworkState, OutcomeStatus, Report, Scope,
-    Selection, StagedUpdate, Target, TargetOutcome, UpdateAvailability, UpdateBackend, UpdateCheck,
-    UpdateProgress, ValidatedEndpoint,
+    ConfigureMethod, CoreApi, EarlierChats, Issue, KeyValidation, NetworkState, OutcomeStatus,
+    Report, Scope, Selection, StagedUpdate, Target, TargetOutcome, UpdateAvailability,
+    UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
 use super::copy::{Copy, CopyPlatform, ErrorText, Language, LanguageSetting};
 use super::credentials::{
@@ -547,6 +547,13 @@ pub struct UiSession {
     /// re-entrant from this model today, but a pending request is still tracked
     /// so no update restart/retry can overlap one.
     setup_in_flight: bool,
+    /// Codex chats from before Alloto, as last read from the core.
+    earlier_chats: Option<EarlierChats>,
+    /// The choice made in this run; until then the one the core remembers.
+    earlier_chats_choice: Option<bool>,
+    earlier_chats_failed: bool,
+    /// How many of them the last undo put back, for its notice.
+    earlier_chats_restored: usize,
     core: Box<dyn CoreApi>,
 }
 
@@ -606,6 +613,7 @@ fn startup_key_load_allowed(
 impl UiSession {
     pub fn new(core: Box<dyn CoreApi>, system_language: Language) -> Self {
         let status = core.status();
+        let earlier_chats = core.earlier_chats();
         let validator = core.key_validator();
         let update_backend = core.update_backend();
         let initial_update = match update_backend.as_ref() {
@@ -662,6 +670,10 @@ impl UiSession {
             update_handed_off: false,
             update_handoff_version: None,
             setup_in_flight: false,
+            earlier_chats,
+            earlier_chats_choice: None,
+            earlier_chats_failed: false,
+            earlier_chats_restored: 0,
             core,
         }
     }
@@ -2015,7 +2027,7 @@ impl UiSession {
     /// How the notice on the client list is meant. It reports either the undo
     /// that just worked or a reason nothing happened.
     pub fn notice_tone(&self) -> Tone {
-        if self.state.notice.as_deref() == Some(self.copy().undo_next_step()) {
+        if self.state.notice.as_ref() == Some(&self.undo_done_text()) {
             Tone::Good
         } else {
             Tone::Warn
@@ -2215,6 +2227,109 @@ impl UiSession {
         }
         self.results_request = self.evidence_request;
         self.refresh_status();
+        if self.codex_on_alloto() {
+            self.change_earlier_chats(Some(self.earlier_chats_on()));
+        }
+    }
+
+    fn codex() -> Target {
+        Target::native(ClientId::from_static("codex"))
+    }
+
+    fn codex_on_alloto(&self) -> bool {
+        matches!(
+            self.row_state(&Self::codex()),
+            RowState::Written | RowState::NeedsRestart
+        )
+    }
+
+    /// Whether earlier Codex chats are to use Alloto too. Off until chosen.
+    pub fn earlier_chats_on(&self) -> bool {
+        self.earlier_chats_choice
+            .unwrap_or_else(|| self.earlier_chats.is_some_and(|chats| chats.follow))
+    }
+
+    /// The option under the Codex row: how many chats it is about, and what it
+    /// does or did. Shown while Codex is part of the write or on Alloto.
+    pub fn earlier_chats_option(&self) -> Option<(usize, Tone, String)> {
+        let copy = self.copy();
+        let chats = self.earlier_chats?;
+        let total = chats.original + chats.moved;
+        let codex = Self::codex();
+        let on_alloto = self.codex_on_alloto();
+        if total == 0
+            || !self.is_setup_supported(&codex)
+            || !(on_alloto || chats.moved > 0 || self.is_scope_selected(&codex))
+        {
+            return None;
+        }
+        let on = self.earlier_chats_on();
+        let (tone, text) = if self.earlier_chats_failed {
+            (Tone::Bad, copy.earlier_chats_failed().to_owned())
+        } else if on && on_alloto {
+            let text = copy.earlier_chats_moved(chats.moved, chats.original);
+            (Tone::Quiet, text)
+        } else if chats.moved > 0 {
+            (Tone::Quiet, copy.earlier_chats_still_moved(chats.moved))
+        } else if on {
+            (Tone::Quiet, copy.earlier_chats_move().to_owned())
+        } else {
+            (Tone::Quiet, copy.earlier_chats_stay().to_owned())
+        };
+        Some((total, tone, text))
+    }
+
+    /// Before a write this only keeps the choice; the write acts on it. Once
+    /// Codex is on Alloto the chats change at once.
+    pub fn toggle_earlier_chats(&mut self) {
+        let on = !self.earlier_chats_on();
+        if !self.codex_on_alloto() {
+            self.earlier_chats_choice = Some(on);
+        } else if self.begin_setup_request() {
+            self.earlier_chats_choice = Some(on);
+            self.change_earlier_chats(Some(on));
+            self.finish_setup_request();
+        }
+    }
+
+    /// Change the chats that had to wait, and those of a Codex that was undone
+    /// or set up elsewhere since. Says whether the page changed.
+    pub fn sync_earlier_chats(&mut self) -> bool {
+        if !self.capabilities().configure
+            || self.setup_in_flight
+            || self.restart_write_gate().is_some()
+        {
+            return false;
+        }
+        let before = (self.earlier_chats, self.earlier_chats_failed);
+        self.change_earlier_chats(None);
+        before != (self.earlier_chats, self.earlier_chats_failed)
+    }
+
+    /// Whether some chats are still to change, because Codex has them open.
+    pub fn earlier_chats_waiting(&self) -> bool {
+        self.earlier_chats.is_some_and(|chats| {
+            if self.earlier_chats_on() && self.codex_on_alloto() {
+                chats.original > 0
+            } else {
+                chats.moved > 0
+            }
+        })
+    }
+
+    fn change_earlier_chats(&mut self, choice: Option<bool>) {
+        let catalog = self.verified_handoff().map(|(_, catalog)| catalog);
+        let result = self.core.sync_earlier_chats(choice, catalog.as_ref());
+        self.earlier_chats_failed = result.is_err();
+        self.earlier_chats_restored = result.map_or(0, |done| done.restored);
+        self.earlier_chats = self.core.earlier_chats();
+    }
+
+    fn undo_done_text(&self) -> String {
+        match self.earlier_chats_restored {
+            0 => self.copy().undo_next_step().to_owned(),
+            restored => self.copy().undo_next_step_with_chats(restored),
+        }
     }
 
     /// A selection may become stale between a toggle and submit. Recheck every
@@ -2360,9 +2475,10 @@ impl UiSession {
         // is claimed only when the adapter explicitly reported this target as
         // undone.
         self.refresh_status();
+        self.change_earlier_chats(None);
         self.state.notice = match issue {
             Some(issue) => Some(self.copy().error(&issue).combined()),
-            None if changed => Some(self.copy().undo_next_step().to_owned()),
+            None if changed => Some(self.undo_done_text()),
             None => Some(self.copy().undo_nothing_changed().to_owned()),
         };
     }
@@ -2410,6 +2526,7 @@ impl UiSession {
         }
 
         self.refresh_status();
+        self.change_earlier_chats(None);
         let refresh_issue = self.state.status.issue.clone();
         let label = self.copy().backup_target_label(&target);
         let mut message = match (issue, restored) {
@@ -2451,9 +2568,10 @@ impl UiSession {
             self.state.results = Some(report);
         }
         self.refresh_status();
+        self.change_earlier_chats(None);
         self.state.notice = match issue {
             Some(issue) => Some(self.copy().error(&issue).combined()),
-            None => Some(self.copy().undo_next_step().to_owned()),
+            None => Some(self.undo_done_text()),
         };
     }
 
@@ -2462,6 +2580,7 @@ impl UiSession {
         let status = self.core.status();
         self.observe_network(status.network);
         self.state.status = status;
+        self.earlier_chats = self.core.earlier_chats();
         self.state.selected = previous
             .into_iter()
             .filter(|target| self.is_setup_supported(target))
@@ -2472,6 +2591,7 @@ impl UiSession {
     /// written once someone has changed it back.
     pub fn rescan(&mut self) {
         self.refresh_status();
+        self.sync_earlier_chats();
         let Some(results) = self.state.results.as_mut() else {
             return;
         };
@@ -3323,6 +3443,16 @@ impl UiSession {
                     lines.push(format!("{name} — {}", copy.unsupported_heading()));
                 }
                 lines.extend(self.row_detail(status, &target).map(|(_, text)| text));
+                if target == Self::codex()
+                    && let Some((count, _, text)) = self.earlier_chats_option()
+                {
+                    lines.push(format!(
+                        "{} · {}",
+                        copy.earlier_chats(),
+                        copy.earlier_chats_count(count)
+                    ));
+                    lines.push(text);
+                }
             }
         }
         for status in self.manual_clients() {
@@ -3357,7 +3487,15 @@ impl UiSession {
                 .outcome(target)
                 .map(|outcome| (Tone::Bad, copy.write_failure(outcome.issue.as_ref()))),
             RowState::NeedsRestart => {
-                Some((Tone::Warn, copy.restart_client(status.client).to_owned()))
+                let moved = *target == Self::codex()
+                    && self.earlier_chats_on()
+                    && self.earlier_chats.is_some_and(|chats| chats.moved > 0);
+                let text = if moved {
+                    copy.restart_with_earlier_chats()
+                } else {
+                    copy.restart_client(status.client)
+                };
+                Some((Tone::Warn, text.to_owned()))
             }
             RowState::NeedsConfirmation => Some((Tone::Warn, copy.confirm_in_client().to_owned())),
             RowState::Written | RowState::NotWritten => status

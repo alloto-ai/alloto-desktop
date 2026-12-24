@@ -15,7 +15,9 @@
 #[path = "../../alloto-desktop/src/ui/mod.rs"]
 mod ui;
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,8 +27,8 @@ use gpui::{
 };
 use ui::contract::{ApiKey, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Report};
 use ui::contract::{
-    AvailableUpdate, Selection, StagedUpdate, Target, UpdateAvailability, UpdateBackend,
-    UpdateCheck, UpdateProgress,
+    AvailableUpdate, ChatSync, EarlierChats, Selection, StagedUpdate, Target, UpdateAvailability,
+    UpdateBackend, UpdateCheck, UpdateProgress,
 };
 use ui::copy::Language;
 use ui::credentials::SyntheticCredentials;
@@ -78,6 +80,18 @@ impl CoreApi for PictureCore {
 
     fn undo(&mut self, selection: Selection) -> Report {
         self.inner.undo(selection)
+    }
+
+    fn earlier_chats(&self) -> Option<EarlierChats> {
+        self.inner.earlier_chats()
+    }
+
+    fn sync_earlier_chats(
+        &mut self,
+        follow: Option<bool>,
+        catalog: Option<&alloto_core::models::Catalog>,
+    ) -> Result<ChatSync, Issue> {
+        self.inner.sync_earlier_chats(follow, catalog)
     }
 
     fn setup_supported(&self, target: &Target) -> bool {
@@ -145,6 +159,11 @@ enum Shot {
     /// The client list after a write.
     Written,
     PartlyWritten,
+    /// The choice to take earlier Codex chats along, before a write, after one
+    /// that had to leave two of them, and after an undo.
+    Chats,
+    ChatsWritten,
+    ChatsUndone,
     /// The client list with the clients that are not offered.
     Others,
     /// The same, with the pointer on the row that opens them.
@@ -165,7 +184,12 @@ fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
     }
     let mut session = UiSession::new(
         Box::new(PictureCore {
-            inner: FakeCore::new(scenario),
+            inner: match shot {
+                Shot::ChatsWritten => {
+                    FakeCore::new(scenario).with_earlier_chats(696, Rc::new(Cell::new(2)))
+                }
+                _ => FakeCore::new(scenario).with_earlier_chats(696, Rc::default()),
+            },
             accepts: !matches!(shot, Shot::Refused),
         }),
         Language::Chinese,
@@ -203,6 +227,16 @@ fn prepare(session: &mut UiSession, shot: Shot) {
         Shot::Written | Shot::PartlyWritten => {
             session.set_screen(Screen::Clients);
             let _ = session.configure();
+        }
+        Shot::Chats | Shot::ChatsWritten | Shot::ChatsUndone => {
+            session.set_screen(Screen::Clients);
+            session.toggle_earlier_chats();
+            if !matches!(shot, Shot::Chats) {
+                let _ = session.configure();
+            }
+            if matches!(shot, Shot::ChatsUndone) {
+                session.undo_all();
+            }
         }
         Shot::Others | Shot::OthersHovered => {
             session.set_screen(Screen::Clients);
@@ -280,6 +314,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("clients", Shot::Page(Screen::Clients)),
         ("clients-written", Shot::Written),
         ("clients-partly", Shot::PartlyWritten),
+        ("clients-chats", Shot::Chats),
+        ("clients-chats-written", Shot::ChatsWritten),
+        ("clients-chats-undone", Shot::ChatsUndone),
         ("clients-others", Shot::Others),
         ("clients-others-hovered", Shot::OthersHovered),
         ("steps", Shot::Page(Screen::Steps)),

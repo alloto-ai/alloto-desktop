@@ -72,6 +72,7 @@ impl AllotoApp {
                 cx,
                 |this, _, cx| {
                     this.session.undo_all();
+                    this.follow_earlier_chats(cx);
                     cx.notify();
                 },
             )
@@ -103,6 +104,7 @@ impl AllotoApp {
                 cx,
                 |this, _, cx| {
                     this.session.rescan();
+                    this.follow_earlier_chats(cx);
                     this.refreshes += 1;
                     cx.notify();
                 },
@@ -158,8 +160,12 @@ impl AllotoApp {
                 .children(
                     rows.into_iter()
                         .enumerate()
-                        .map(|(index, (status, target))| {
-                            self.writable_row(index, &status, target, look, cx)
+                        .flat_map(|(index, (status, target))| {
+                            let codex =
+                                target.client.as_str() == "codex" && target.scope.is_native();
+                            let row = self.writable_row(index, &status, target, look, cx);
+                            let option = codex.then(|| self.earlier_chats_option(look, cx));
+                            [Some(row), option.flatten()].into_iter().flatten()
                         }),
                 )
                 .into_any_element(),
@@ -264,6 +270,98 @@ impl AllotoApp {
             .into_any_element()
     }
 
+    /// The choice to take earlier Codex chats along, under the name it is about.
+    fn earlier_chats_option(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Look { copy, theme } = look;
+        let (count, tone, text) = self.session.earlier_chats_option()?;
+        let label = div()
+            .flex()
+            .flex_wrap()
+            .gap_x(px(5.))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .text_color(color(theme.soft))
+            .child(copy.earlier_chats())
+            .child(
+                div()
+                    .text_color(color(theme.muted))
+                    .child(format!("· {}", copy.earlier_chats_count(count))),
+            );
+        let words = div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(label)
+            .child(enter(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(color(look.tone(tone)))
+                    .child(text.clone()),
+                text,
+                motion::SWAP_MS,
+                0.,
+            ));
+        let option = self
+            .tap("earlier-chats", cx)
+            .surface(
+                theme,
+                6.,
+                None,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.writing.is_empty() {
+                        this.session.toggle_earlier_chats();
+                        this.follow_earlier_chats(cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .flex()
+            .gap(px(10.))
+            .child(checkbox(
+                self.session.earlier_chats_on(),
+                "earlier-chats-check",
+                theme,
+            ))
+            .child(words);
+        // The box starts where the client's name does.
+        Some(
+            div()
+                .pl(px(96.))
+                .pr(px(18.))
+                .pb(px(16.))
+                .child(option)
+                .into_any_element(),
+        )
+    }
+
+    /// Chats that Codex has open change once it closes them. Look every few
+    /// seconds while there are any.
+    pub(super) fn follow_earlier_chats(&mut self, cx: &mut Context<Self>) {
+        if self.following_chats || !self.session.earlier_chats_waiting() {
+            return;
+        }
+        self.following_chats = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CHATS_INTERVAL).await;
+                let more = this.update(cx, |this, cx| {
+                    if this.writing.is_empty() && this.session.sync_earlier_chats() {
+                        cx.notify();
+                    }
+                    this.following_chats = this.session.earlier_chats_waiting();
+                    this.following_chats
+                });
+                if !more.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn row_state_chip(&self, index: usize, target: &Target, key: &str, look: Look) -> AnyElement {
         let copy = look.copy;
         let wait = (index as u64).min(6) * motion::ROW_STAGGER_MS;
@@ -322,6 +420,7 @@ impl AllotoApp {
                 cx,
                 move |this, _, cx| {
                     this.session.undo_target(target.clone());
+                    this.follow_earlier_chats(cx);
                     cx.notify();
                 },
             )
@@ -502,6 +601,7 @@ impl AllotoApp {
                         let _ = this.session.configure();
                     }
                 }
+                this.follow_earlier_chats(cx);
                 cx.notify();
             });
             cx.notify();

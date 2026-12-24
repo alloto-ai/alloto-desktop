@@ -15,6 +15,7 @@
 //! configuration.
 
 mod adapters;
+mod codex_chats;
 mod execute;
 mod fsops;
 #[cfg(feature = "test-endpoint")]
@@ -26,9 +27,10 @@ mod store;
 mod text;
 mod types;
 
+pub use codex_chats::{ChatSync, EarlierChats};
 pub use execute::{
-    ClientFile, backup_inventory, client_file, configure, fetch_models, mutations_supported,
-    restore_selected, status, supported, undo,
+    ClientFile, backup_inventory, client_file, codex_chats, configure, fetch_models,
+    mutations_supported, restore_selected, status, supported, sync_codex_chats, undo,
 };
 #[cfg(feature = "test-endpoint")]
 pub use execute::{configure_hosted, undo_hosted};

@@ -250,6 +250,7 @@ impl AllotoApp {
                         cx,
                         move |this, _, cx| {
                             this.session.restore_backup(backup.clone());
+                            this.follow_earlier_chats(cx);
                             cx.notify();
                         },
                     )),
