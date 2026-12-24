@@ -63,8 +63,8 @@ Clients inside WSL are not supported yet.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
 - Claude Desktop's settings folder is `~/Library/Application Support/Claude-3p` on macOS and `%LOCALAPPDATA%\Claude-3p` on
   Windows. The app works with Claude models only, so nothing is written if your plan has none.
-- After switching, Claude Desktop can't see sessions from your original account. Switch back to the original login and
-  they return; nothing is deleted.
+- After switching, Claude Desktop does not show sessions from your original account. To go on with them, import a copy in
+  its Settings → Import & export. Nothing is deleted; switch back to the original login and they are still there.
 - Codex in the ChatGPT app and the Codex command line share one set of settings, so both start using Alloto. Your ChatGPT
   login and chats stay as they are, and the login is never sent to Alloto.
 - A Codex session keeps the service it was started with: new sessions use Alloto, old ones keep their original service.
