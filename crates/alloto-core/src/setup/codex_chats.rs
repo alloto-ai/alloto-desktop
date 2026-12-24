@@ -150,11 +150,15 @@ fn move_over(
     stored: Option<fsops::ContentHash>,
     selected_model: Option<String>,
 ) -> Result<ChatSync, Issue> {
-    let chats = chats_on(database, ORIGINAL).map_err(|error| failed(context, &error))?;
-    if chats.is_empty() {
+    let read = |database: &Connection| {
+        chats_on(database, ORIGINAL).map_err(|error| failed(context, &error))
+    };
+    if read(database)?.is_empty() {
         return Ok(ChatSync::default());
     }
+    // Read again once no chat can go on in between.
     let writers = Writers::hold(&adapters::codex_home(context))?;
+    let chats = read(database)?;
     let mut done = ChatSync::default();
     let moved_at = now_millis();
     let mut changes = Vec::new();
@@ -198,11 +202,11 @@ fn put_back(
         return Ok(ChatSync::default());
     }
     let home = adapters::codex_home(context);
+    let writers = Writers::hold(&home)?;
     let on_alloto = chats_on(database, ALLOTO).map_err(|error| failed(context, &error))?;
     let mut left = BTreeMap::new();
     let mut done = ChatSync::default();
     let mut unreadable = None;
-    let writers = Writers::hold(&home)?;
     let mut changes = Vec::new();
     for chat in on_alloto {
         let Some(moved) = ledger.chats.get(&chat.id) else {
