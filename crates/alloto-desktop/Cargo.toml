@@ -59,6 +59,10 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# Puts the app icon in the Windows executable. Already in Cargo.lock through GPUI.
+embed-resource = "3.0.12"
+
 [dev-dependencies]
 # The ordinary UI tests need the literal loopback model endpoint. Enabling the
 # feature here applies only to test/example targets; production builds keep the

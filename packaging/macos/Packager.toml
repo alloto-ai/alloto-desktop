@@ -6,8 +6,8 @@
 # `app` produces Alloto.app and `dmg` wraps it as Alloto_<version>_<arch>.dmg.
 # scripts/release/package-macos.sh then derives the architecture-specific
 # updater payload Alloto_<version>_<arch>.app.tar.gz from the same Alloto.app,
-# unsigned. No signing identity, notarization credentials, icons, hooks, or
-# resources are configured in this prototype.
+# unsigned. No signing identity, notarization credentials, hooks, or resources
+# are configured in this prototype.
 #
 # `version` must stay identical to [workspace.package].version in the root
 # Cargo.toml; scripts/release/check-packaging-config.py enforces that. The
@@ -21,6 +21,8 @@ publisher = "Alloto"
 name = "alloto-desktop"
 
 binaries = [{ path = "alloto-desktop", main = true }]
+# Copied from packaging/icons next to this file for every attempt.
+icons = ["Alloto.icns"]
 
 outDir = "out"
 binariesDir = "bin"

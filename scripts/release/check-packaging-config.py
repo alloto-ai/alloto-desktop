@@ -10,7 +10,8 @@ make the prototype unsafe or surprising:
 * output/binary paths outside the fresh packaging attempt,
 * a macOS minimum other than 12.0, or a non-`app`+`dmg` format set,
 * a non-per-user NSIS installer, or a non-`nsis` Windows format set,
-* signing/notarization/hook/icon/resource settings in the prototype,
+* signing/notarization/hook/resource settings in the prototype,
+* an app or installer icon other than the committed one,
 * obviously secret-looking keys or values.
 
 After a native package run, `--verify-payload <matrix-target>` finds that one
@@ -70,6 +71,11 @@ WORKSPACE_MANIFEST = REPO_ROOT / "Cargo.toml"
 CONFIGS = {
     "macos": REPO_ROOT / "packaging" / "macos" / "Packager.toml",
     "windows": REPO_ROOT / "packaging" / "windows" / "Packager.toml",
+}
+# The one icon file each config names, copied next to it for every attempt.
+ICONS = {
+    "macos": REPO_ROOT / "packaging" / "icons" / "Alloto.icns",
+    "windows": REPO_ROOT / "packaging" / "icons" / "Alloto.ico",
 }
 PACKAGER_VERSION = "0.11.8"
 STAGE_ROOT = REPO_ROOT / "target" / "packager"
@@ -175,13 +181,11 @@ NSIS_KEYS = {
 
 # Deliberately not allowed in this prototype. Signing and notarization need a
 # key/certificate and belong to the user-run release path, hooks would execute
-# arbitrary commands during a prototype build, and icons/resources need assets
-# that do not exist yet.
+# arbitrary commands during a prototype build, and there are no extra resources.
 FORBIDDEN_KEYS = {
     "beforePackagingCommand",
     "beforeEachPackageCommand",
     "targetTriple",
-    "icons",
     "fileAssociations",
     "deepLinkProtocols",
     "resources",
@@ -278,7 +282,7 @@ def check_common(label: str, cfg: dict[str, Any], workspace_version: str, result
     reject_unknown(label, cfg, TOP_LEVEL_KEYS, result)
     require_exact_keys(label, cfg, {
         "name", "productName", "identifier", "publisher", "version", "binaries", "formats", "outDir", "binariesDir",
-        *(("macos", "dmg") if label == "macos" else ("nsis",)),
+        *(("icons", "macos", "dmg") if label == "macos" else ("nsis",)),
     }, result)
     binaries_table = cfg.get("binaries")
     if isinstance(binaries_table, list):
@@ -327,6 +331,7 @@ def check_common(label: str, cfg: dict[str, Any], workspace_version: str, result
 
 def check_macos(cfg: dict[str, Any], result: Result) -> None:
     result.check(cfg.get("formats") == ["app", "dmg"], "macos.formats must be exactly ['app', 'dmg']")
+    result.check(cfg.get("icons") == [ICONS["macos"].name], f"macos.icons must be exactly ['{ICONS['macos'].name}']")
     if "windows" in cfg or "nsis" in cfg:
         result.errors.append("macos: Windows-only tables must not appear")
 
@@ -376,7 +381,11 @@ def check_windows(cfg: dict[str, Any], result: Result) -> None:
         result.errors.append("windows: [nsis] table is required")
         return
     reject_unknown("windows.nsis", nsis, NSIS_KEYS, result)
-    require_exact_keys("windows.nsis", nsis, {"installMode", "compression"}, result)
+    require_exact_keys("windows.nsis", nsis, {"installMode", "compression", "installerIcon"}, result)
+    result.check(
+        nsis.get("installerIcon") == ICONS["windows"].name,
+        f"windows.nsis.installerIcon must be '{ICONS['windows'].name}'",
+    )
     result.check(
         nsis.get("installMode") == "currentUser",
         "windows.nsis.installMode must be 'currentUser' (per-user, no elevation)",
@@ -634,6 +643,9 @@ def stage_inputs(label: str, attempt: Path, built_exe: Path) -> tuple[Path, Path
     binaries.mkdir(mode=0o700)
     with config.open("xb") as stream:
         stream.write(source)
+    icon = checked_path(ICONS[label], directory=False)
+    with icon.open("rb") as src, (attempt / icon.name).open("xb") as dst:
+        shutil.copyfileobj(src, dst)
     exe = binaries / built_exe.name
     with checked_path(built_exe, directory=False).open("rb") as src, exe.open("xb") as dst:
         shutil.copyfileobj(src, dst)

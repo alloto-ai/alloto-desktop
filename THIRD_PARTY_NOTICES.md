@@ -56,29 +56,34 @@ Copyright 2026 The Geist Project Authors
 
 ## Client logos (trademarks)
 
-The SVG marks under `crates/alloto-desktop/assets/logos/` were supplied by the
-project owner from the local `3rd-cc-switch` checkout (the upstream project is
-MIT-licensed at <https://github.com/farion1231/cc-switch>). The MIT license
-covers that project's code, not the brand marks. The supplied files are:
+The SVG marks under `crates/alloto-desktop/assets/logos/` come from two
+MIT-licensed projects. The MIT license covers those projects' files, not the
+brand marks.
+
+From the local `3rd-cc-switch` checkout
+(<https://github.com/farion1231/cc-switch>), supplied by the project owner:
 
 - `claude.svg` (Anthropic Claude; used for Claude Code and Claude Desktop)
 - `opencode.svg` (OpenCode; recolored for the Alloto light/dark themes)
 - `openclaw.svg` (OpenClaw)
-- `tencent.svg` (Tencent; used for CodeBuddy and WorkBuddy)
 
 From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 `@lobehub/icons-static-svg` 1.107.0:
 
 - `codex.svg` (OpenAI Codex)
+- `cursor.svg` (Cursor)
+- `cline.svg` (Cline)
+- `kilocode.svg` (Kilo Code)
+- `roocode.svg` (Roo Code)
+- `cherrystudio.svg` (Cherry Studio)
+- `hermes.svg` (Hermes Agent)
+- `codebuddy.svg` (Tencent CodeBuddy; also used for WorkBuddy, which has the
+  same mark. The mark is cut out of the tile of the color version.)
 
 These marks remain the trademarks of their respective owners. They are used
 here only to identify the third-party clients Alloto can configure, which is a
-nominative use. The project owner must confirm that the intended distribution
-and branding use are acceptable before a public release.
-
-Cursor, Cline, Kilo Code, Roo Code, Cherry Studio, and Hermes Agent are shown
-with two-letter placeholder squares; no third-party logo is bundled for them
-until its license and trademark conditions are reviewed.
+nominative use. The project owner approved this use for public releases on
+2026-12-24.
 
 Lobe Icons is distributed under the MIT License:
 

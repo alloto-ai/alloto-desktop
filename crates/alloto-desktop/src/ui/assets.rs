@@ -2,7 +2,7 @@
 //! and the headless harness.
 //!
 //! Everything is compiled into the executable: the Geist fonts the website
-//! uses, the 24px icon set, the Alloto mark, and the official client marks. No runtime
+//! uses, the 24px icon set, the Alloto mark, and the client marks. No runtime
 //! file lookup or download is involved, so the same asset paths work in a
 //! packaged app and in a `cargo test` build.
 
@@ -41,7 +41,13 @@ pub const LOGO_CLAUDE: &str = "logos/claude.svg";
 pub const LOGO_CODEX: &str = "logos/codex.svg";
 pub const LOGO_OPENCODE: &str = "logos/opencode.svg";
 pub const LOGO_OPENCLAW: &str = "logos/openclaw.svg";
-pub const LOGO_TENCENT: &str = "logos/tencent.svg";
+pub const LOGO_CURSOR: &str = "logos/cursor.svg";
+pub const LOGO_CLINE: &str = "logos/cline.svg";
+pub const LOGO_KILO_CODE: &str = "logos/kilocode.svg";
+pub const LOGO_ROO_CODE: &str = "logos/roocode.svg";
+pub const LOGO_CHERRY_STUDIO: &str = "logos/cherrystudio.svg";
+pub const LOGO_HERMES: &str = "logos/hermes.svg";
+pub const LOGO_CODEBUDDY: &str = "logos/codebuddy.svg";
 
 const ICONS: &[&str] = &[
     ICON_CLIENTS,
@@ -67,7 +73,13 @@ const LOGOS: &[&str] = &[
     LOGO_CODEX,
     LOGO_OPENCODE,
     LOGO_OPENCLAW,
-    LOGO_TENCENT,
+    LOGO_CURSOR,
+    LOGO_CLINE,
+    LOGO_KILO_CODE,
+    LOGO_ROO_CODE,
+    LOGO_CHERRY_STUDIO,
+    LOGO_HERMES,
+    LOGO_CODEBUDDY,
 ];
 const BRAND: &[&str] = &[BRAND_RING, BRAND_SAIL, BRAND_SAIL_SMALL];
 const FONTS: &[&str] = &[
@@ -78,15 +90,22 @@ const FONTS: &[&str] = &[
 ];
 const FONT_LICENSE: &str = "fonts/OFL.txt";
 
-/// The bundled mark for a client, if an official asset is available. Clients
-/// without one use a two-letter placeholder square (see `app.rs`).
+/// The bundled mark for a client. Every client in the registry has one; an
+/// unknown id falls back to two letters (see `widgets::logo`).
 pub fn logo_path(client_id: &str) -> Option<&'static str> {
     match client_id {
         "claude-code" | "claude-desktop" => Some(LOGO_CLAUDE),
         "codex" => Some(LOGO_CODEX),
         "opencode" => Some(LOGO_OPENCODE),
         "openclaw" => Some(LOGO_OPENCLAW),
-        "codebuddy" | "workbuddy" => Some(LOGO_TENCENT),
+        "cursor" => Some(LOGO_CURSOR),
+        "cline" => Some(LOGO_CLINE),
+        "kilo-code" => Some(LOGO_KILO_CODE),
+        "roo-code" => Some(LOGO_ROO_CODE),
+        "cherry-studio" => Some(LOGO_CHERRY_STUDIO),
+        "hermes-agent" => Some(LOGO_HERMES),
+        // Tencent ships both products with the same mark.
+        "codebuddy" | "workbuddy" => Some(LOGO_CODEBUDDY),
         _ => None,
     }
 }
@@ -116,7 +135,13 @@ impl AssetSource for UiAssets {
             LOGO_CODEX => include_bytes!("../../assets/logos/codex.svg"),
             LOGO_OPENCODE => include_bytes!("../../assets/logos/opencode.svg"),
             LOGO_OPENCLAW => include_bytes!("../../assets/logos/openclaw.svg"),
-            LOGO_TENCENT => include_bytes!("../../assets/logos/tencent.svg"),
+            LOGO_CURSOR => include_bytes!("../../assets/logos/cursor.svg"),
+            LOGO_CLINE => include_bytes!("../../assets/logos/cline.svg"),
+            LOGO_KILO_CODE => include_bytes!("../../assets/logos/kilocode.svg"),
+            LOGO_ROO_CODE => include_bytes!("../../assets/logos/roocode.svg"),
+            LOGO_CHERRY_STUDIO => include_bytes!("../../assets/logos/cherrystudio.svg"),
+            LOGO_HERMES => include_bytes!("../../assets/logos/hermes.svg"),
+            LOGO_CODEBUDDY => include_bytes!("../../assets/logos/codebuddy.svg"),
             BRAND_RING => include_bytes!("../../assets/brand/ring.svg"),
             BRAND_SAIL => include_bytes!("../../assets/brand/sail.svg"),
             BRAND_SAIL_SMALL => include_bytes!("../../assets/brand/sail-small.svg"),
@@ -179,6 +204,18 @@ mod tests {
         for path in ICONS.iter().chain(LOGOS).chain(BRAND).chain(FONTS) {
             let loaded = source.load(path).expect("asset source read").is_some();
             assert!(loaded, "{path} must be embedded");
+        }
+    }
+
+    #[test]
+    fn every_client_has_a_bundled_mark() {
+        for client in alloto_core::CLIENTS {
+            let path = logo_path(client.id);
+            assert!(
+                path.is_some_and(|path| LOGOS.contains(&path)),
+                "{} has no mark",
+                client.id
+            );
         }
     }
 
