@@ -299,9 +299,10 @@ real profile. It supplies the pieces the workflow calls:
 - `verify_configured` checks the exact managed values. Claude Code must have
   `env.ANTHROPIC_BASE_URL = http://127.0.0.1:<port>`,
   `env.ANTHROPIC_AUTH_TOKEN = <synthetic key>`, `env.ALLOTO_MANAGED = 1`, and
-  the original model. Codex must have the top-level
-  `openai_base_url = http://127.0.0.1:<port>/v1`, `model = <fixture model>`,
-  the unrelated `approval_policy`, and `auth.json == {"OPENAI_API_KEY": ...}`.
+  the original model. Codex must have `model_provider = alloto` with
+  `http://127.0.0.1:<port>/v1` and the synthetic key in that provider's table,
+  `model = <fixture model>`, the unrelated `approval_policy`, and an unchanged
+  `auth.json`.
   No production origin may appear.
 - `assert_phase_requests` consumes the existing `loopback_server.py` evidence
   ledger (`request_id`, method/path, authenticated, model, status, rejected,

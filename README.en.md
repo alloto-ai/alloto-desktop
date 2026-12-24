@@ -43,7 +43,7 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 
 | Client | How it is set up |
 | --- | --- |
-| Claude Code, Claude Desktop, Codex (command line and desktop app) | Written for you, with Undo |
+| Claude Code, Claude Desktop, Codex (command line and the ChatGPT app) | Written for you, with Undo |
 | Cursor, Cline | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
@@ -57,18 +57,19 @@ Clients inside WSL are not supported yet.
 | --- | --- | --- |
 | Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env` |
 | Claude Desktop | `configLibrary` in its settings folder | Adds a connection named Alloto, with the service address and your key, and selects it |
-| Codex | `~/.codex/config.toml` | Sets the service address and the model |
-| Codex | `~/.codex/auth.json` | Replaced with your Alloto key; your original login is moved to the backup first |
+| Codex | `~/.codex/config.toml` | Adds a model provider named Alloto, with the service address and your key, and selects it and a model |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
 - Claude Desktop's settings folder is `~/Library/Application Support/Claude-3p` on macOS and `%LOCALAPPDATA%\Claude-3p` on
   Windows. The app works with Claude models only, so nothing is written if your plan has none.
-- If Codex is already set to use another model provider, the app leaves it alone and tells you why.
-- After switching, Claude Desktop and the Codex desktop app can't see sessions from your original account. Switch back
-  to the original login and they return; nothing is deleted.
+- After switching, Claude Desktop can't see sessions from your original account. Switch back to the original login and
+  they return; nothing is deleted.
+- Codex now lives inside the ChatGPT app. Only Codex starts using Alloto: your ChatGPT login and chats stay as they are,
+  and the login is never sent to Alloto.
+- If the Codex profile you selected sets its own model or provider, the app leaves it alone and tells you why.
 
-Backups are kept here. They may contain your original key or login, so don't share them:
+Backups are kept here. They may contain your original key, so don't share them:
 
 - macOS: `~/Library/Application Support/Alloto/desktop`
 - Windows: `%LOCALAPPDATA%\Alloto\desktop`

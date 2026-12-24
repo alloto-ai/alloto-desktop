@@ -1731,8 +1731,8 @@ TOML
 #                       Codex auth, and no leftover sibling in .codex.
 #   probe-configured / probe-restored are non-waiting modes for offline tests.
 # The Codex TOML is parsed with the standard tomllib, so a nested counterfeit
-# `openai_base_url`/`model` or a missing preserved `[model_providers.keep]` key
-# fails. Managed credentials must match the pinned public fixture key, not a
+# `model_provider`/`model` or a missing preserved `[model_providers.keep]` key
+# fails, and so does any change to the Codex sign-in. Managed credentials must match the pinned public fixture key, not a
 # value read from the run root.
 local_monitor() {
   local mode=$1 home=$2 origin=$3 model=$4 evidence=$5 originals=$6 pid=$7
@@ -1831,20 +1831,24 @@ def codex_configured():
         # is checked separately from the parsed top-level fields and table.
         with open(codex_config, encoding="utf-8") as stream:
             comment = "# synthetic local acceptance fixture" in stream.read()
-        with open(codex_auth, encoding="utf-8") as stream:
-            auth = json.load(stream)
     except (OSError, ValueError, tomllib.TOMLDecodeError):
         return False
     return (
         isinstance(document, dict)
-        and document.get("openai_base_url") == origin + "/v1"
+        and document.get("model_provider") == "alloto"
         and document.get("model") == model
         and document.get("approval_policy") == "on-request"
         and document.get("model_providers") == {
-            "keep": {"name": "Keep", "base_url": "https://keep.example/v1"}
+            "keep": {"name": "Keep", "base_url": "https://keep.example/v1"},
+            "alloto": {
+                "name": "Alloto",
+                "base_url": origin + "/v1",
+                "wire_api": "responses",
+                "experimental_bearer_token": key,
+            },
         }
         and comment
-        and auth == {"OPENAI_API_KEY": key}
+        and same_bytes(codex_auth, original_auth)
     )
 
 

@@ -51,7 +51,12 @@ impl AllotoApp {
                 session
                     .clients_notes()
                     .into_iter()
-                    .map(|note| hint(note, look.theme)),
+                    .enumerate()
+                    .map(|(index, note)| {
+                        div()
+                            .debug_selector(move || format!("clients-note-{index}"))
+                            .child(hint(note, look.theme))
+                    }),
             )
             .into_any_element()
     }

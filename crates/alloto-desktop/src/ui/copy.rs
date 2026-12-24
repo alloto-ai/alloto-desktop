@@ -602,8 +602,8 @@ impl Copy {
         if client.as_str() == "codex" {
             // The app and the command line share one configuration.
             return self.text(
-                "桌面端要重启后生效，命令行重新打开就行。",
-                "Restart the desktop app to apply it. For the command line, start a new session.",
+                "ChatGPT 客户端要完全退出再打开，命令行重新打开就行。",
+                "Quit the ChatGPT app completely, then open it again. For the command line, start a new session.",
             );
         }
         self.text(
@@ -650,26 +650,20 @@ impl Copy {
         )
     }
 
-    /// Desktop apps list the sessions of the account they are signed in to.
-    /// One sentence for all of them; `None` when no such app is listed.
-    pub fn session_warning(self, clients: impl Iterator<Item = ClientId>) -> Option<String> {
-        let names: Vec<_> = clients
-            .filter(|client| matches!(client.as_str(), "claude-desktop" | "codex"))
-            .map(|client| self.client_name(client))
-            .collect();
-        if names.is_empty() {
-            return None;
-        }
-        Some(match self.language {
-            Language::Chinese => format!(
-                "{}：切换后，桌面端看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。",
-                names.join("、")
-            ),
-            Language::English => format!(
-                "{}: after switching, the desktop app cannot see sessions from the original account. Switch back to the original login and they return; nothing is deleted.",
-                names.join(", ")
-            ),
-        })
+    /// Claude Desktop lists the sessions of the account it is signed in to.
+    pub fn claude_desktop_note(self) -> &'static str {
+        self.text(
+            "Claude 桌面端切换后，看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。",
+            "After switching, Claude Desktop cannot see sessions from the original account. Switch back to the original login and they return; nothing is deleted.",
+        )
+    }
+
+    /// Codex has no desktop app of its own any more.
+    pub fn codex_note(self) -> &'static str {
+        self.text(
+            "Codex 包括命令行和 ChatGPT 客户端里的 Codex；ChatGPT 的登录和聊天不变。",
+            "Codex covers the command line and the ChatGPT app. Your ChatGPT login and chats stay as they are.",
+        )
     }
 
     pub fn wsl_note(self, selectable: bool) -> &'static str {

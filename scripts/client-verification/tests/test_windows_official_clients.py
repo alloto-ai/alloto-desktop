@@ -854,12 +854,13 @@ class FixtureTests(unittest.TestCase):
             config = root.home / ".codex/config.toml"
             config.write_text(
                 'approval_policy = "never"\n'
-                'openai_base_url = "http://127.0.0.1:43123/v1"\n'
-                f'model = "{windows.EXPECTED_MODEL}"\n',
-                encoding="utf-8",
-            )
-            (root.home / ".codex/auth.json").write_text(
-                json.dumps({"OPENAI_API_KEY": "synthetic-key"}) + "\n",
+                'model_provider = "alloto"\n'
+                f'model = "{windows.EXPECTED_MODEL}"\n\n'
+                "[model_providers.alloto]\n"
+                'name = "Alloto"\n'
+                'base_url = "http://127.0.0.1:43123/v1"\n'
+                'wire_api = "responses"\n'
+                'experimental_bearer_token = "synthetic-key"\n',
                 encoding="utf-8",
             )
             for path in (config, root.home / ".codex/auth.json"):
@@ -1419,23 +1420,24 @@ if command == "configure":
         path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     else:
         config = home / ".codex/config.toml"
-        auth = home / ".codex/auth.json"
         shutil.copy2(config, backup / "config.toml")
-        shutil.copy2(auth, backup / "auth.json")
         config.write_text(
             config.read_text(encoding="utf-8")
-            + f'openai_base_url = "http://127.0.0.1:{port}/v1"\n'
-            + 'model = "alloto-loopback-fixture-model"\n',
+            + 'model_provider = "alloto"\n'
+            + 'model = "alloto-loopback-fixture-model"\n\n'
+            + "[model_providers.alloto]\n"
+            + 'name = "Alloto"\n'
+            + f'base_url = "http://127.0.0.1:{port}/v1"\n'
+            + 'wire_api = "responses"\n'
+            + f'experimental_bearer_token = "{key}"\n',
             encoding="utf-8",
         )
-        auth.write_text(json.dumps({"OPENAI_API_KEY": key}) + "\n", encoding="utf-8")
     report("configured")
 elif command == "undo":
     if client == "claude-code":
         shutil.copy2(backup / "settings.json", home / ".claude/settings.json")
     else:
         shutil.copy2(backup / "config.toml", home / ".codex/config.toml")
-        shutil.copy2(backup / "auth.json", home / ".codex/auth.json")
     report("not_configured")
 else:
     raise SystemExit(2)
@@ -1465,7 +1467,7 @@ if claude:
 else:
     prompt = sys.argv[-1]
     config = tomllib.loads((home / ".codex/config.toml").read_text(encoding="utf-8"))
-    key = json.loads((home / ".codex/auth.json").read_text(encoding="utf-8"))["OPENAI_API_KEY"]
+    key = config["model_providers"]["alloto"]["experimental_bearer_token"]
     model = config["model"]
     path = "/v1/responses"
     body = {"model": model, "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}], "stream": True}
@@ -1673,7 +1675,7 @@ class AcceptanceOrchestrationTests(unittest.TestCase):
             proof = fixture_root / "proof"
             expected_codex_home = str(proof / "client-home" / ".codex")
             self.assertTrue((Path(expected_codex_home) / "config.toml").is_file())
-            self.assertTrue((Path(expected_codex_home) / "auth.json").is_file())
+            self.assertFalse((Path(expected_codex_home) / "auth.json").exists())
             for label in ("first", "restarted"):
                 self.assertEqual(
                     client_envs[label].get("CODEX_HOME"), expected_codex_home

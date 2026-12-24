@@ -444,7 +444,6 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
     }
     for client in ClientId::all() {
         strings.push(copy.client_name(client).to_owned());
-        strings.extend(copy.session_warning([client].into_iter()));
         strings.push(copy.manual_title(client));
     }
     for scope in [Scope::Native, Scope::wsl("Ubuntu-22.04")] {
@@ -510,6 +509,8 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.by_hand(),
         copy.unsupported_heading(),
         copy.backup_note(),
+        copy.claude_desktop_note(),
+        copy.codex_note(),
         copy.not_connected_guidance(),
         copy.no_selection_guidance(),
         copy.configure_unavailable_guidance(),
@@ -721,25 +722,25 @@ fn known_errors_are_chinese_only_and_always_have_a_next_step() {
 }
 
 #[test]
-fn one_warning_names_every_desktop_app_this_build_writes() {
+fn each_app_with_an_account_of_its_own_gets_one_note() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    let text = session.session_warning().expect("two apps are listed");
-    assert!(text.starts_with("Claude 桌面端、Codex："), "{text}");
-    assert!(text.contains("桌面端看不到原来账号下的会话"));
-    assert!(text.contains("什么都不会删"));
-
-    session.configure().expect("configuration report");
-    assert_eq!(
+    let copy = session.copy();
+    let count = |session: &UiSession, note: &str| {
         session
             .text_snapshot()
             .iter()
-            .filter(|line| line.contains("什么都不会删"))
-            .count(),
-        1,
-        "the warning stays once after the write"
-    );
+            .filter(|line| line.as_str() == note)
+            .count()
+    };
+    for note in [copy.claude_desktop_note(), copy.codex_note()] {
+        assert_eq!(count(&session, note), 1, "{note}");
+    }
+    session.configure().expect("configuration report");
+    for note in [copy.claude_desktop_note(), copy.codex_note()] {
+        assert_eq!(count(&session, note), 1, "it stays after the write: {note}");
+    }
     session.set_screen(Screen::Settings);
-    assert!(!session.text_snapshot().contains(&text));
+    assert_eq!(count(&session, copy.codex_note()), 0);
 }
 
 #[test]

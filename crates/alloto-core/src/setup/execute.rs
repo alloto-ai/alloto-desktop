@@ -2366,6 +2366,15 @@ mod tests {
         adapters::plan(context, &wire(key, &catalog)).unwrap()
     }
 
+    /// A plan that also replaces the credential file, as Codex once needed.
+    fn credential_plan(context: &TargetContext, key: &ApiKey) -> Plan {
+        let path = adapters::credential_path(context).unwrap();
+        let exists = path.exists();
+        let plan =
+            configure_plan(context, key).write_opaque(path.clone(), key.expose().into(), true);
+        if exists { plan.opaque(path) } else { plan }
+    }
+
     /// One configured existing file in an owned `0755` client directory. Both
     /// modes travel through the private rollback directory and return exactly.
     #[cfg(unix)]
@@ -2434,7 +2443,7 @@ mod tests {
         if client == "claude-code" {
             assert!(live.contains("sk-test"), "{live}");
         } else {
-            assert!(live.contains("openai_base_url"), "{live}");
+            assert!(live.contains("model_provider = \"alloto\""), "{live}");
         }
         assert!(live.contains("alloto"), "{live}");
 
@@ -2456,12 +2465,10 @@ mod tests {
             "the retained original keeps its exact mode"
         );
         if let Some(expected) = &auth {
-            let official = Path::new(directory_state).join("official-0");
-            assert_eq!(&std::fs::read(&official).unwrap(), expected);
             assert_eq!(
-                std::fs::metadata(&official).unwrap().permissions().mode() & 0o777,
-                0o600,
-                "an opaque credential is moved, never chmodded"
+                &std::fs::read(directory.join("auth.json")).unwrap(),
+                expected,
+                "the sign-in is left alone"
             );
         }
         let public: Vec<_> = std::fs::read_dir(&directory)
@@ -2686,7 +2693,7 @@ mod tests {
             text.contains("model = \"gpt-5\"") && text.contains("/work"),
             "{text}"
         );
-        assert!(!text.contains("openai_base_url"), "{text}");
+        assert!(!text.contains("alloto"), "{text}");
     }
 
     #[test]
@@ -2697,7 +2704,8 @@ mod tests {
         let auth = home.join(".codex/auth.json");
         write_private_fixture(&auth, b"first sign-in");
         let context = test_context("codex", &home, &temp.path().join("state"), Platform::MacOs);
-        let record = write_client(&context, "sk-test");
+        let key = ApiKey::parse("sk-test").unwrap();
+        let record = execute_plan(&context, credential_plan(&context, &key)).unwrap();
 
         // The user signs in again: Codex replaces Alloto's file.
         std::fs::remove_file(&auth).unwrap();
@@ -2709,14 +2717,6 @@ mod tests {
             std::fs::read(record.opaque[0].backup_path()).unwrap(),
             b"first sign-in"
         );
-
-        // The same after another write: that write keeps the newer one aside.
-        write_client(&context, "sk-test");
-        std::fs::remove_file(&auth).unwrap();
-        write_private_fixture(&auth, b"third sign-in");
-        write_client(&context, "sk-test");
-        undo_client(&context);
-        assert_eq!(std::fs::read(&auth).unwrap(), b"third sign-in");
     }
 
     #[test]
@@ -2727,9 +2727,8 @@ mod tests {
         let auth = home.join(".codex/auth.json");
         write_private_fixture(&auth, b"official");
         let context = test_context("codex", &home, &temp.path().join("state"), Platform::MacOs);
-        write_client(&context, "sk-test");
-        std::fs::remove_file(&auth).unwrap();
-        write_client(&context, "sk-test");
+        let key = ApiKey::parse("sk-test").unwrap();
+        execute_plan(&context, credential_plan(&context, &key)).unwrap();
         std::fs::remove_file(&auth).unwrap();
         std::fs::remove_file(home.join(".codex/config.toml")).unwrap();
         undo_client(&context);
@@ -2802,7 +2801,7 @@ mod tests {
 
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
-    fn codex_moves_auth_without_reading_it() {
+    fn a_credential_file_is_moved_without_reading_it() {
         let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
@@ -2810,8 +2809,7 @@ mod tests {
         write_private_fixture(&home.join(".codex/auth.json"), b"\x00official-bytes\xff");
         let context = test_context("codex", &home, &state, Platform::MacOs);
         let key = ApiKey::parse("sk-test").unwrap();
-        let plan = configure_plan(&context, &key);
-        let record = execute_plan(&context, plan).unwrap();
+        let record = execute_plan(&context, credential_plan(&context, &key)).unwrap();
         assert_eq!(record.opaque.len(), 1);
         // Status/reconfigure must inspect the retained official auth through
         // its private rollback chain, not the live client directory.
@@ -2837,7 +2835,7 @@ mod tests {
 
     #[test]
     #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
-    fn reconfiguring_codex_keeps_the_original_official_auth() {
+    fn a_second_write_keeps_the_original_credential_file() {
         let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
@@ -2845,15 +2843,8 @@ mod tests {
         write_private_fixture(&home.join(".codex/auth.json"), b"official-auth");
         let context = test_context("codex", &home, &state, Platform::MacOs);
         let key = ApiKey::parse("sk-test").unwrap();
-        let catalog = catalog(&key);
-        let first = configure_one_at(&key, &catalog, &context);
-        assert!(matches!(first.state, RowState::Configured), "{first:?}");
-        let second = configure_one_at(&key, &catalog, &context);
-        assert!(matches!(second.state, RowState::Configured), "{second:?}");
-        let record = Store::for_context(&context)
-            .load_record(&context.key())
-            .unwrap()
-            .expect("active record");
+        execute_plan(&context, credential_plan(&context, &key)).unwrap();
+        let record = execute_plan(&context, credential_plan(&context, &key)).unwrap();
         let undo = undo_one_with_context(&record, &context);
         assert!(matches!(undo.state, RowState::NotConfigured), "{undo:?}");
         assert_eq!(
@@ -2873,22 +2864,15 @@ mod tests {
 
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
-    fn reconfiguring_without_official_auth_does_not_invent_one() {
+    fn a_second_write_does_not_invent_a_credential_file() {
         let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         let context = test_context("codex", &home, &state, Platform::MacOs);
         let key = ApiKey::parse("sk-test").unwrap();
-        let catalog = catalog(&key);
-        let first = configure_one_at(&key, &catalog, &context);
-        assert!(matches!(first.state, RowState::Configured), "{first:?}");
-        let second = configure_one_at(&key, &catalog, &context);
-        assert!(matches!(second.state, RowState::Configured), "{second:?}");
-        let record = Store::for_context(&context)
-            .load_record(&context.key())
-            .unwrap()
-            .expect("active record");
+        execute_plan(&context, credential_plan(&context, &key)).unwrap();
+        let record = execute_plan(&context, credential_plan(&context, &key)).unwrap();
         assert!(
             record.opaque.is_empty(),
             "Alloto's own auth must not be recorded as official auth"
@@ -2901,7 +2885,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
-    fn new_auth_file_is_owner_private() {
+    fn a_new_credential_file_is_owner_private() {
         use std::os::unix::fs::PermissionsExt;
         let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
@@ -2909,9 +2893,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         let context = test_context("codex", &home, &state, Platform::MacOs);
         let key = ApiKey::parse("sk-test").unwrap();
-        let catalog = catalog(&key);
-        let row = configure_one_at(&key, &catalog, &context);
-        assert!(matches!(row.state, RowState::Configured), "{row:?}");
+        execute_plan(&context, credential_plan(&context, &key)).unwrap();
         let mode = std::fs::metadata(home.join(".codex/auth.json"))
             .unwrap()
             .permissions()
@@ -3846,6 +3828,37 @@ mod tests {
             .expect("applied record")
     }
 
+    /// The ChatGPT app shares the sign-in: it is the same file, byte for byte,
+    /// before, during and after, whatever happens to it in between.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn codex_leaves_the_sign_in_alone() {
+        let chatgpt = br#"{"auth_mode":"chatgpt","tokens":{"id_token":"x"}}"#;
+        for sign_in in [None, Some(chatgpt.as_slice()), Some(b"\x00opaque\xff")] {
+            let temp = test_tempdir();
+            let context = synthetic_context(temp.path(), "codex");
+            let config = context.home.join(".codex/config.toml");
+            let auth = context.home.join(".codex/auth.json");
+            if let Some(bytes) = sign_in {
+                write_private_fixture(&auth, bytes);
+            }
+            let now = || std::fs::read(&auth).ok();
+            let record = configure_temp(&context);
+            assert_eq!(now().as_deref(), sign_in);
+            assert_eq!(record.files.len(), 1);
+            assert!(record.opaque.is_empty());
+
+            // Signing in to ChatGPT or out of it does not disconnect Alloto.
+            write_private_fixture(&auth, b"another sign-in");
+            assert!(client_file_in(&context).unwrap().points_at_alloto);
+            let record = configure_temp(&context);
+            let undo = undo_one_with_context(&record, &context);
+            assert_eq!(undo.state, RowState::NotConfigured, "{undo:?}");
+            assert_eq!(now().as_deref(), Some(b"another sign-in".as_slice()));
+            assert_eq!(std::fs::read(&config).unwrap(), b"model = \"old\"\n");
+        }
+    }
+
     /// Claude Desktop rewrites the profile on its next start: a new file, with
     /// the key sealed. Neither a second write nor any way back may mind.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4048,11 +4061,7 @@ mod tests {
             .unwrap();
         let claude_path = claude.home.join(".claude/settings.json");
         let codex_config = codex.home.join(".codex/config.toml");
-        let codex_auth = codex.home.join(".codex/auth.json");
-        let codex_before = (
-            std::fs::read(&codex_config).unwrap(),
-            std::fs::read(&codex_auth).unwrap(),
-        );
+        let codex_before = std::fs::read(&codex_config).unwrap();
 
         let report = restore_for(&claude, &[backup_ref(&current)]);
 
@@ -4077,10 +4086,7 @@ mod tests {
             "the restored generation is archived, not still current"
         );
         assert_eq!(
-            (
-                std::fs::read(&codex_config).unwrap(),
-                std::fs::read(&codex_auth).unwrap(),
-            ),
+            std::fs::read(&codex_config).unwrap(),
             codex_before,
             "an unselected client record is untouched"
         );
@@ -4151,10 +4157,8 @@ mod tests {
         let context = synthetic_context(temp.path(), "codex");
         let record = configure_temp(&context);
         let config = context.home.join(".codex/config.toml");
-        let auth = context.home.join(".codex/auth.json");
         let mut edited = std::fs::read(&config).unwrap();
-        edited.extend_from_slice(b"unrelated_edit = \"kept\"\n");
-        let auth_before = std::fs::read(&auth).unwrap();
+        edited.extend_from_slice(b"\n[later]\nunrelated_edit = \"kept\"\n");
         let store = Store::for_context(&context);
         let journal_before = std::fs::read(store.journal_path()).unwrap();
         let generations = store.backup_dir(&context.key(), &record.mutation_id);
@@ -4186,11 +4190,6 @@ mod tests {
             std::fs::read(&config).unwrap(),
             edited,
             "the edited config is untouched"
-        );
-        assert_eq!(
-            std::fs::read(&auth).unwrap(),
-            auth_before,
-            "the credential is untouched by a refused merge"
         );
         assert_eq!(
             std::fs::read(store.journal_path()).unwrap(),

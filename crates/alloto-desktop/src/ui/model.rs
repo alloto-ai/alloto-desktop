@@ -3273,12 +3273,15 @@ impl UiSession {
     }
 
     /// What a person should know before writing to the listed clients.
-    pub fn session_warning(&self) -> Option<String> {
-        self.copy().session_warning(
-            self.writable_clients()
-                .into_iter()
-                .map(|status| status.client),
-        )
+    fn client_notes(&self) -> impl Iterator<Item = String> {
+        let copy = self.copy();
+        self.writable_clients()
+            .into_iter()
+            .filter_map(move |status| match status.client.as_str() {
+                "claude-desktop" => Some(copy.claude_desktop_note().to_owned()),
+                "codex" => Some(copy.codex_note().to_owned()),
+                _ => None,
+            })
     }
 
     /// Every sentence and value on the current page, in reading order. The view
@@ -3443,7 +3446,7 @@ impl UiSession {
         if !self.writable_clients().is_empty() {
             notes.push(copy.backup_note().to_owned());
         }
-        notes.extend(self.session_warning());
+        notes.extend(self.client_notes());
         if self.has_wsl_scopes() {
             notes.push(copy.wsl_note(self.wsl_setup_selectable()).to_owned());
         }
