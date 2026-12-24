@@ -4271,6 +4271,39 @@ async fn the_other_clients_open_and_close_completely(cx: &mut TestAppContext) {
     assert!(!has_debug_bounds(cx, &window, "other-client-opencode"));
 }
 
+/// The pointer fills the disclosure's row. The card does not cut that fill to
+/// its round corners, so the fill keeps clear of them, and of the names below.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn the_other_clients_row_keeps_clear_of_the_card_and_the_names(cx: &mut TestAppContext) {
+    // Nothing is above the row on an empty machine, so it has the top corners.
+    let session = preview_session(
+        Scenario::EmptyMachine,
+        Screen::Clients,
+        LanguageSetting::Chinese,
+    );
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    settle(cx, &window);
+    click(cx, &window, "btn-other-clients");
+    draw(&window, cx);
+    settle(cx, &window);
+
+    let card = painted(cx, &window, "other-clients-card");
+    let row = painted(cx, &window, "btn-other-clients");
+    let names = painted(cx, &window, "other-clients-names");
+    let name = painted(cx, &window, "other-client-opencode");
+    let clear = gpui::px(4.);
+    assert!(row.top() - card.top() >= clear, "{row:?} in {card:?}");
+    assert!(row.left() - card.left() >= clear, "{row:?} in {card:?}");
+    assert!(card.right() - row.right() >= clear, "{row:?} in {card:?}");
+    assert!(names.top() >= row.bottom(), "{names:?} under {row:?}");
+    assert!(
+        name.top() - row.bottom() >= gpui::px(8.),
+        "{name:?} under {row:?}"
+    );
+}
+
 /// The controls in the corner of the first page lie over the strip that moves
 /// the window. The test window panics when a press reaches that strip.
 #[cfg(target_os = "macos")]

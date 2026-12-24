@@ -1523,9 +1523,6 @@ fn verified_download_stages_exact_bytes_and_the_catalog_record_survives_rollback
     let store = trial.store();
     let staging_root = trial.dir.join("install-trial");
 
-    // This trial build still ships no production trust.
-    assert!(PRODUCTION_UPDATE_PUBLIC_KEY.is_none());
-
     // The manual check records the accepted manifest and requests no artifact.
     let check = check_update_persisted(
         &trial.transport(),
@@ -1925,10 +1922,6 @@ fn signed_real_dmg_trial_stages_a_verified_update_for_the_installer() {
     );
     let expected = inputs.expected.to_string();
 
-    // The ephemeral loopback key is minted in process. This build still ships
-    // no production trust, so production updates remain disabled.
-    assert!(PRODUCTION_UPDATE_PUBLIC_KEY.is_none());
-
     // The test owns a fresh private child of the approved scratch parent. Only
     // that child is written and reported; the caller-owned parent is untouched.
     use std::os::unix::fs::PermissionsExt as _;
@@ -2264,10 +2257,6 @@ fn signed_real_archive_trial_stages_the_trusted_newer_archive_for_the_installer(
     );
     let expected = inputs.expected.to_string();
 
-    // This build still ships no production trust, so production updates remain
-    // disabled. The loopback key is minted only in this process.
-    assert!(PRODUCTION_UPDATE_PUBLIC_KEY.is_none());
-
     use std::os::unix::fs::PermissionsExt as _;
     let workspace_mode = fs::symlink_metadata(&inputs.workspace)
         .expect("inspect the fresh workspace")
@@ -2501,9 +2490,6 @@ fn signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer() {
     );
     let expected = inputs.version.to_string();
 
-    // This build ships no production trust; the loopback key is transient and
-    // minted only in this process.
-    assert!(PRODUCTION_UPDATE_PUBLIC_KEY.is_none());
     assert_eq!(
         fs::read_dir(&inputs.workspace)
             .expect("read the fresh workspace")

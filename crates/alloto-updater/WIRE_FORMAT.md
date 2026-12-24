@@ -451,8 +451,6 @@ This slice deliberately leaves these unclaimed:
   does not render them;
 - app wiring of the durable catalog state and the install trial (the APIs exist
   but `main.rs` and the UI do not call them);
-- production key provisioning; `PRODUCTION_UPDATE_PUBLIC_KEY` is empty and is
-  the only accepted trust source (no runtime override);
 - publish automation for the local signing helper, including release-workflow
   and CI wiring;
 - packaging (`cargo-packager`), release workflow, R2/GitHub upload;
