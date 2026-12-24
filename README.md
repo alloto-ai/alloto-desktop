@@ -80,7 +80,8 @@ macOS 版已签名，并通过了 Apple 公证。
 - 写入后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
 - Claude 桌面端的配置文件夹：macOS 是 `~/Library/Application Support/Claude-3p`，Windows 是 `%LOCALAPPDATA%\Claude-3p`。
   它只能用 Claude 模型，套餐里没有 Claude 模型时不会写入。
-- Claude 桌面端切换后，看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。
+- Claude 桌面端切换后，看不到原来账号下的会话。要接着用，在它的 Settings → Import & export 里导入一份；
+  原来的会话不会删，切回原来的登录还在。
 - ChatGPT 客户端里的 Codex 和 Codex 命令行共用一份设置，会一起改用 Alloto。ChatGPT 的登录和聊天不受影响，登录信息也不会发给 Alloto。
 - Codex 的会话一直用它创建时的服务：写入后新开的会话用 Alloto，旧会话仍用原来的服务。撤销后，用 Alloto 聊的会话还能看，
   要接着聊得重新写入。

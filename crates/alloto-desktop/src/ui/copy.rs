@@ -651,11 +651,12 @@ impl Copy {
         )
     }
 
-    /// Claude Desktop lists the sessions of the account it is signed in to.
+    /// Claude Desktop lists the sessions of the account it is signed in to. It
+    /// has no Chinese interface, so the Chinese text names its page in English.
     pub fn claude_desktop_note(self) -> &'static str {
         self.text(
-            "Claude 桌面端切换后，看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。",
-            "After switching, Claude Desktop cannot see sessions from the original account. Switch back to the original login and they return; nothing is deleted.",
+            "Claude 桌面端切换后，看不到原来账号下的会话。要接着用，在它的 Settings → Import & export 里导入一份；原来的会话不会删，切回原来的登录还在。",
+            "After switching, Claude Desktop does not show sessions from your original account. To go on with them, import a copy in its Settings → Import & export. Nothing is deleted; switch back to the original login and they are still there.",
         )
     }
 
