@@ -21,9 +21,10 @@
 //!   never overwritten.
 //!
 //! On Unix the replacement and its directory entry are flushed. Storage runs
-//! relative to an open directory handle without following symlinks. Hosts
-//! without this backend (including Windows) return an unsupported I/O error;
-//! they must not treat the catalog as accepted or the state as missing.
+//! relative to an open directory handle without following symlinks. Windows
+//! supports the private product store only ([`CatalogStateStore::new_private`]),
+//! inside the account's own local application data; every other use there
+//! returns an unsupported I/O error.
 //!
 //! V1 has no expiry, "not after", or wall-clock freshness field. Staleness is
 //! decided only by the generation and identity above; this crate makes no
@@ -168,8 +169,9 @@ impl CatalogStateStore {
     }
 
     /// Product storage at an absolute, canonical path. On macOS, every open
-    /// verifies the directory and its ancestors before reading or writing.
-    /// Other hosts do not support private product storage.
+    /// verifies the directory and its ancestors before reading or writing. On
+    /// Windows the path lies in the account's own local application data.
+    /// Linux does not support private product storage.
     pub fn new_private(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),

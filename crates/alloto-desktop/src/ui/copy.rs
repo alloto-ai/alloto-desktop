@@ -1017,7 +1017,37 @@ impl Copy {
     }
 
     pub fn settings_auto_update(self) -> &'static str {
-        self.text("自动检查更新", "Check for updates automatically")
+        self.text("自动更新", "Automatic updates")
+    }
+
+    pub fn settings_auto_update_note(self) -> &'static str {
+        self.text(
+            "新版本在后台下载，重启后生效。",
+            "New versions download in the background and apply after a restart.",
+        )
+    }
+
+    /// Above the restart button in the sidebar.
+    pub fn update_ready(self) -> &'static str {
+        self.text("新版本已就绪", "A new version is ready")
+    }
+
+    /// The installed version never changes when a step fails.
+    fn update_failed(self, issue: &Issue) -> &'static str {
+        match issue.code {
+            ErrorCode::Network => self.text(
+                "连不上下载服务器。检查网络后重试。",
+                "Could not reach the download server. Check your connection, then try again.",
+            ),
+            ErrorCode::PermissionDenied => self.text(
+                "没有权限替换 Alloto。请到下载页下载新版本，手动装上。",
+                "Alloto could not be replaced without permission. Install the new version from the downloads page.",
+            ),
+            _ => self.text(
+                "更新没有完成，现在的版本没有变。重试一次，或到下载页下载。",
+                "The update did not finish and nothing changed. Try again, or use the downloads page.",
+            ),
+        }
     }
 
     pub fn update_state(self, state: &super::model::UpdateState) -> String {
@@ -1034,43 +1064,27 @@ impl Copy {
                 )
                 .to_owned(),
             UpdateState::Available(version) => match self.language {
-                Language::Chinese => format!("发现新版本 {version}，确认后才会下载。"),
-                Language::English => {
-                    format!("Version {version} is available; it downloads only after you confirm.")
-                }
+                Language::Chinese => format!("发现新版本 {version}。"),
+                Language::English => format!("Version {version} is available."),
             },
             UpdateState::Downloading { version, progress } => {
                 self.update_downloading(version, *progress)
             }
             UpdateState::Staged(version) => match self.language {
-                Language::Chinese => {
-                    format!("已下载并验证 {version}，重启后才会应用。")
-                }
+                Language::Chinese => format!("新版本 {version} 已就绪，重启后生效。"),
                 Language::English => {
-                    format!(
-                        "Version {version} is downloaded and verified; it applies after you restart."
-                    )
+                    format!("Version {version} is ready and applies after a restart.")
                 }
             },
             UpdateState::Restarting => self
                 .text(
-                    "正在请求重启以应用更新…",
-                    "Requesting a restart to apply the update…",
+                    "正在换成新版本，马上重新打开…",
+                    "Installing the new version; Alloto reopens in a moment…",
                 )
                 .to_owned(),
             UpdateState::RestartRequested => self.update_restart_succeeded().to_owned(),
-            UpdateState::Failed(issue) => self.error(issue).combined(),
+            UpdateState::Failed(issue) => self.update_failed(issue).to_owned(),
         }
-    }
-
-    /// Shown when a verified update is staged in the updater's private root but
-    /// this build has no product-owned handoff to activate it. It never claims
-    /// the update applies after a restart.
-    pub fn update_staged_handoff_pending(self) -> &'static str {
-        self.text(
-            "已下载并验证，安全暂存；此版本尚未启用安装或重启。",
-            "Downloaded, verified, and staged safely; installing or restarting is not enabled in this build.",
-        )
     }
 
     fn update_downloading(
@@ -1084,18 +1098,12 @@ impl Copy {
                 Language::English => format!("Downloading {version}…"),
             };
         }
-        let downloaded = progress.downloaded();
-        let total = progress.total();
         // Truncate: a rounded 99.6% must not paint as a completed 100% before
-        // the verified staged handoff lands.
+        // the verified package is ready.
         let percent = ((progress.fraction() * 100.0) as u32).min(100);
         match self.language {
-            Language::Chinese => {
-                format!("正在下载 {version}：{downloaded}/{total} 字节（{percent}%）。")
-            }
-            Language::English => {
-                format!("Downloading {version}: {downloaded}/{total} bytes ({percent}%).")
-            }
+            Language::Chinese => format!("正在下载 {version}（{percent}%）…"),
+            Language::English => format!("Downloading {version} ({percent}%)…"),
         }
     }
 
@@ -1123,25 +1131,17 @@ impl Copy {
         )
     }
 
-    /// Text for a restart request the backend accepted for `version`. This
-    /// never claims the app is already on that release.
+    /// Shown for the moment between the replacement and this window closing.
     pub fn update_restart_requested_for(self, version: &str) -> String {
         match self.language {
-            Language::Chinese => {
-                format!("已请求重启：{version} 会在应用重新启动后应用。")
-            }
-            Language::English => {
-                format!("Restart requested; version {version} applies after the app starts again.")
-            }
+            Language::Chinese => format!("正在重新打开 {version}…"),
+            Language::English => format!("Reopening as version {version}…"),
         }
     }
 
     /// Shown after a requested restart is accepted by the backend.
     pub fn update_restart_succeeded(self) -> &'static str {
-        self.text(
-            "重启请求已发出；更新会在应用重新启动后应用。",
-            "The restart was requested; the update applies after the app starts again.",
-        )
+        self.text("正在重新打开 Alloto…", "Alloto is reopening…")
     }
 
     /// Shown when Restart or Retry is pressed while a credential write is pending.
