@@ -640,6 +640,11 @@ fn codex(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
         // Keeps the account, its chats and its projects in the ChatGPT app.
         // Without a ChatGPT sign-in this would make the app ask for one.
         provider["requires_openai_auth"] = toml_edit::value(true);
+        // Left by the website's old steps. Chats from before Alloto still use
+        // OpenAI's own provider, and would send this account's sign-in here.
+        if toml_str(&document, "openai_base_url") == Some(base.as_str()) {
+            document.remove("openai_base_url");
+        }
     }
     let providers = document.entry("model_providers").or_insert_with(|| {
         let mut table = toml_edit::Table::new();
@@ -1347,6 +1352,33 @@ experimental_bearer_token = "sk-test-synthetic-0123456789"
             .unwrap();
             let restored = String::from_utf8(restored).unwrap();
             assert_eq!(restored.trim_end(), fixture.trim_end());
+        }
+    }
+
+    #[test]
+    fn a_chatgpt_sign_in_is_never_left_pointing_at_alloto() {
+        const ACCOUNT: &str = r#"{"auth_mode":"chatgpt","tokens":{"id_token":"x"}}"#;
+        const KEY: &str = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-other"}"#;
+        const OURS: &str = "https://api.alloto.ai/v1";
+        const OTHER: &str = "https://other.example/v1";
+        for (sign_in, address, stays) in [
+            (ACCOUNT, OURS, false),
+            // Someone else's address is not ours to remove.
+            (ACCOUNT, OTHER, true),
+            // Signed in with a key, older chats still work through it.
+            (KEY, OURS, true),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            write_fixture(&home, ".codex/auth.json", sign_in);
+            write_fixture(
+                &home,
+                ".codex/config.toml",
+                &format!("openai_base_url = \"{address}\"\nmodel = \"x\"\n"),
+            );
+            let plan = plan_for("codex", &home, &temp.path().join("state")).unwrap();
+            let text = plan_text(&plan, ".codex/config.toml");
+            assert_eq!(text.contains("openai_base_url"), stays, "{text}");
         }
     }
 
