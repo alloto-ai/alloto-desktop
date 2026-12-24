@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code、Claude 桌面端和 ChatGPT 客户端/Codex，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端和 ChatGPT 客户端 / Codex，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -41,7 +41,7 @@ macOS 版已签名，并通过了 Apple 公证。
 
 | 客户端 | 怎么配置 |
 | --- | --- |
-| Claude Code、Claude 桌面端、ChatGPT 客户端/Codex | 一键写入，可以撤销 |
+| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex | 一键写入，可以撤销 |
 | Cursor、Cline | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
@@ -53,7 +53,7 @@ macOS 版已签名，并通过了 Apple 公证。
 <!-- clients:start -->
 - Claude Code
 - Claude 桌面端
-- ChatGPT 客户端/Codex
+- ChatGPT 客户端 / Codex
 - OpenCode
 - Kilo Code
 - Cline
@@ -74,7 +74,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | --- | --- | --- |
 | Claude Code | `~/.claude/settings.json` | 在 `env` 里写入服务地址和 Key |
 | Claude 桌面端 | 配置文件夹里的 `configLibrary` | 加一条名叫 Alloto 的连接并选中它，里面有服务地址和 Key |
-| ChatGPT 客户端/Codex | `~/.codex/config.toml` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型 |
+| ChatGPT 客户端 / Codex | `~/.codex/config.toml` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型 |
 
 - 每次写入前都会先备份，其他设置保持不变。
 - 写入后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。

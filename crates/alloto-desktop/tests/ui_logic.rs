@@ -437,8 +437,8 @@ fn chinese_buttons_are_chinese_only_and_english_buttons_are_english_only() {
         scope,
     };
     for (copy, name) in [
-        (copy, "ChatGPT 客户端/Codex"),
-        (english, "ChatGPT app/Codex"),
+        (copy, "ChatGPT 客户端 / Codex"),
+        (english, "ChatGPT app / Codex"),
     ] {
         assert_eq!(copy.backup_target_label(&codex(Scope::Native)), name);
         assert_eq!(
@@ -847,7 +847,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
     for client in [
         "Claude Code",
         "Claude 桌面端",
-        "ChatGPT 客户端/Codex",
+        "ChatGPT 客户端 / Codex",
         "OpenCode",
         "Kilo Code",
         "Cline",
@@ -3005,7 +3005,7 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
     for line in [
         "Claude Code — 已写入",
         "Claude 桌面端 — 需要重启",
-        "ChatGPT 客户端/Codex — 已写入",
+        "ChatGPT 客户端 / Codex — 已写入",
     ] {
         assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }

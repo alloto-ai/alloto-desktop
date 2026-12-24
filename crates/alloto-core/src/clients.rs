@@ -25,7 +25,7 @@ pub const CLIENTS: [ClientSpec; 13] = [
     },
     ClientSpec {
         id: "codex",
-        display_name: "ChatGPT 客户端/Codex",
+        display_name: "ChatGPT 客户端 / Codex",
     },
     ClientSpec {
         id: "opencode",

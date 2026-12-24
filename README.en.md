@@ -2,7 +2,7 @@
 
 English | [简体中文](README.md)
 
-Puts your Alloto API key into Claude Code, Claude Desktop and the ChatGPT app/Codex, so you don't edit their settings by
+Puts your Alloto API key into Claude Code, Claude Desktop and the ChatGPT app / Codex, so you don't edit their settings by
 hand. For macOS and Windows.
 
 ## Download
@@ -43,7 +43,7 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 
 | Client | How it is set up |
 | --- | --- |
-| Claude Code, Claude Desktop, ChatGPT app/Codex | Written for you, with Undo |
+| Claude Code, Claude Desktop, ChatGPT app / Codex | Written for you, with Undo |
 | Cursor, Cline | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
@@ -57,7 +57,7 @@ Clients inside WSL are not supported yet.
 | --- | --- | --- |
 | Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env` |
 | Claude Desktop | `configLibrary` in its settings folder | Adds a connection named Alloto, with the service address and your key, and selects it |
-| ChatGPT app/Codex | `~/.codex/config.toml` | Adds a model provider named Alloto, with the service address and your key, and selects it and a model |
+| ChatGPT app / Codex | `~/.codex/config.toml` | Adds a model provider named Alloto, with the service address and your key, and selects it and a model |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.

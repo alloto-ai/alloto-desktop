@@ -529,7 +529,7 @@ impl Copy {
             // The registry holds the Chinese names of these two.
             (Language::English, "claude-desktop") => "Claude Desktop",
             // The app and the command line read one file, so they are one row.
-            (Language::English, "codex") => "ChatGPT app/Codex",
+            (Language::English, "codex") => "ChatGPT app / Codex",
             _ => client.display_name(),
         }
     }
@@ -662,8 +662,8 @@ impl Copy {
     /// Codex lives in the ChatGPT app, which keeps its own account.
     pub fn codex_note(self) -> &'static str {
         self.text(
-            "ChatGPT 客户端/Codex：只有 Codex 改用 Alloto，ChatGPT 的登录和聊天不变。",
-            "ChatGPT app/Codex: only Codex uses Alloto. Your ChatGPT login and chats stay as they are.",
+            "ChatGPT 客户端 / Codex：只有 Codex 改用 Alloto，ChatGPT 的登录和聊天不变。",
+            "ChatGPT app / Codex: only Codex uses Alloto. Your ChatGPT login and chats stay as they are.",
         )
     }
 
