@@ -14,7 +14,7 @@ profile when imported. It provides the testable pieces the future
   official win32 x64/arm64 releases, verified against public registry metadata
   and a PE machine check instead of a shell shim;
 * the managed-value and auth assertions for ``claude-code`` (settings JSONC
-  ``env`` object) and ``codex`` (top-level TOML keys plus opaque ``auth.json``);
+  ``env`` object) and ``codex`` (its own TOML provider; ``auth.json`` untouched);
 * the #74 loopback evidence checks for one first and one fresh restarted client
   process, each with the fixed synthetic key and expected model;
 * the byte-exact restore assertions used after ``undo`` even when the client
@@ -629,14 +629,23 @@ def verify_configured(
         text = config_path.read_text(encoding="utf-8")
         document = tomllib.loads(text)
         _require(
-            document.get("openai_base_url") == f"http://127.0.0.1:{port}/v1",
-            "codex_base_url",
+            document.get("model_provider") == "alloto"
+            and document.get("model_providers", {}).get("alloto")
+            == {
+                "name": "Alloto",
+                "base_url": f"http://127.0.0.1:{port}/v1",
+                "wire_api": "responses",
+                "experimental_bearer_token": key,
+            },
+            "codex_provider",
         )
         _require(document.get("model") == model, "codex_model")
         _require(document.get("approval_policy") == "never", "codex_unrelated_lost")
         _require(PRODUCTION_ORIGIN not in text, "codex_production_origin")
-        auth = json.loads(auth_path.read_text(encoding="utf-8"))
-        _require(auth == {"OPENAI_API_KEY": key}, "codex_auth")
+        _require(
+            auth_path.read_bytes() == fixture_files("codex")[".codex/auth.json"],
+            "codex_sign_in_changed",
+        )
         return
     raise AcceptanceError("unsupported_client")
 
@@ -1050,16 +1059,9 @@ def _copy_client_state(root: HostedRoot, client_id: str, client_home: Path) -> N
         source = root.home / ".claude/settings.json"
         destination = client_home / ".claude/settings.json"
     else:
-        source_config = root.home / ".codex/config.toml"
-        source_auth = root.home / ".codex/auth.json"
-        destination_dir = client_home / ".codex"
-        _make_private_dir(destination_dir)
-        for source in (source_config, source_auth):
-            target = destination_dir / source.name
-            shutil.copy2(source, target)
-            if os.name != "nt":
-                os.chmod(target, 0o600)
-        return
+        # The settings alone must do: Codex runs without any sign-in here.
+        source = root.home / ".codex/config.toml"
+        destination = client_home / ".codex/config.toml"
     _make_private_dir(destination.parent)
     shutil.copy2(source, destination)
     if os.name != "nt":

@@ -1,14 +1,13 @@
 //! Client adapters for the setup core.
 //!
-//! Claude Code (JSONC settings), Codex (TOML config plus an opaque
-//! `auth.json`; its command line and its app share both files) and Claude
-//! Desktop (a connection profile plus the list that selects it). Adapters only produce desired file contents plus the
+//! Claude Code (JSONC settings), Codex (TOML config, shared by its command line
+//! and the ChatGPT app) and Claude Desktop (a connection profile plus the list
+//! that selects it). Adapters only produce desired file contents plus the
 //! managed-field record used by undo; the executor owns locking, baselines,
 //! backups, atomic replacement and recovery.
 //!
-//! Nothing here reads official credentials. Codex's `auth.json` is only moved
-//! and replaced by name; its bytes are never opened except when the file is
-//! Alloto's own staged copy.
+//! Official credentials are never changed, copied or passed on. Codex's
+//! `auth.json` is only asked which kind of sign-in it holds.
 
 use std::path::{Path, PathBuf};
 
@@ -72,8 +71,7 @@ pub struct PlannedWrite {
     /// Retained descriptor for the exact source object captured above.
     pub source: Option<std::sync::Arc<std::fs::File>>,
     pub input: Option<Vec<u8>>,
-    /// Sensitive credential content (Codex's new `auth.json`). The executor
-    /// stages it and records an inode identity instead of ever hashing the
+    /// Sensitive credential content. The executor stages it and records an inode identity instead of ever hashing the
     /// destination.
     pub opaque: bool,
     pub format: ManagedFormat,
@@ -122,6 +120,10 @@ impl Plan {
         self
     }
 
+    /// Replace a client's own credential file. No client needs that any more:
+    /// Codex takes the key in its settings. Records written this way can still
+    /// be undone.
+    #[allow(dead_code)]
     pub fn write_opaque(mut self, path: PathBuf, bytes: Vec<u8>, private: bool) -> Self {
         self.writes.push(PlannedWrite {
             path,
@@ -138,6 +140,7 @@ impl Plan {
         self
     }
 
+    #[allow(dead_code)]
     pub fn opaque(mut self, path: PathBuf) -> Self {
         self.opaque_moves.push(path);
         self
@@ -307,10 +310,14 @@ pub fn detect_configured(context: &TargetContext) -> bool {
             .ok()
             .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
             .is_some_and(|document| {
-                document
-                    .get("openai_base_url")
-                    .and_then(|item| item.as_str())
-                    == Some(&Endpoint::production().v1())
+                let address = match toml_str(&document, "model_provider") {
+                    // Set up by hand, the way the website describes it.
+                    None | Some("openai") => toml_str(&document, "openai_base_url"),
+                    Some(CODEX_PROVIDER) => toml_item(&document, CODEX_PROVIDER_TABLE)
+                        .and_then(|table| table.get("base_url")?.as_str()),
+                    Some(_) => None,
+                };
+                address == Some(&Endpoint::production().v1())
             }),
         "claude-desktop" => claude_desktop_address(context)
             .is_some_and(|url| url.trim_end_matches('/') == Endpoint::PRODUCTION),
@@ -542,86 +549,70 @@ fn codex_auth_path(context: &TargetContext) -> PathBuf {
     codex_home(context).join("auth.json")
 }
 
-/// Resolve the provider Codex will actually use. Codex layers
-/// `[profiles.<profile>]` over top-level keys, so a selected profile can
-/// change both the provider and the model. Alloto only writes the built-in
-/// `openai` provider's top-level `openai_base_url` and `model`; anything that
-/// would make those ineffective or ambiguous is refused before a byte is
-/// written.
-fn check_codex_selection(document: &toml_edit::DocumentMut, path: &Path) -> Result<(), Issue> {
+/// The provider Alloto adds to Codex.
+///
+/// Codex sends a provider's own token to that provider and nothing else, so the
+/// ChatGPT sign-in in `auth.json` neither has to make room for the key nor
+/// reaches Alloto. That sign-in belongs to the whole ChatGPT app, which Codex is
+/// a part of: without it the app loses its chats as well.
+const CODEX_PROVIDER: &str = "alloto";
+const CODEX_PROVIDER_TABLE: &str = "model_providers.alloto";
+
+/// Codex layers `[profiles.<profile>]` over the top-level keys Alloto writes. A
+/// selected profile that would make them ineffective is refused before a byte
+/// is written.
+fn check_codex_profile(document: &toml_edit::DocumentMut, path: &Path) -> Result<(), Issue> {
     let conflict = |message: &str| {
         Issue::new(ErrorCode::Conflict, message.to_owned()).at_path(path.display().to_string())
     };
-    // A user-defined `[model_providers.openai]` can replace the built-in
-    // provider's endpoint, so Alloto cannot prove which URL is effective.
-    if document
-        .get("model_providers")
-        .and_then(|item| item.as_table())
-        .is_some_and(|table| table.contains_key("openai"))
-    {
-        return Err(conflict(
-            "Codex defines its own openai provider; Alloto cannot verify the effective endpoint. Nothing was changed.",
-        ));
-    }
-    let top_level = match document.get("model_provider") {
-        None => None,
-        Some(item) => Some(item.as_str().ok_or_else(|| {
-            conflict("Codex has an unsupported model provider setting; nothing was changed.")
-        })?),
+    let Some(profile) = document.get("profile") else {
+        return Ok(());
     };
-
-    let mut profile_provider = None;
-    if let Some(profile_item) = document.get("profile") {
-        let name = profile_item.as_str().ok_or_else(|| {
-            conflict("Codex has an unsupported profile setting; nothing was changed.")
+    let name = profile.as_str().ok_or_else(|| {
+        conflict("Codex has an unsupported profile setting; nothing was changed.")
+    })?;
+    let profile = document
+        .get("profiles")
+        .and_then(|item| item.get(name))
+        .and_then(|item| item.as_table_like())
+        .ok_or_else(|| {
+            conflict("The selected Codex profile is missing or unsupported; nothing was changed.")
         })?;
-        let profile = document
-            .get("profiles")
-            .and_then(|item| item.as_table())
-            .and_then(|table| table.get(name))
-            .and_then(|item| item.as_table());
-        let Some(profile) = profile else {
-            return Err(conflict(
-                "The selected Codex profile is missing or unsupported; nothing was changed.",
-            ));
-        };
-        if let Some(item) = profile.get("model_provider") {
-            let provider = item.as_str().ok_or_else(|| {
-                conflict(
-                    "The selected Codex profile has an unsupported model provider setting; nothing was changed.",
-                )
-            })?;
-            profile_provider = Some(provider);
-        }
-        if profile.contains_key("model") {
-            return Err(conflict(
-                "The selected Codex profile sets its own model; Alloto cannot manage that profile yet.",
-            ));
-        }
-    }
-
-    // Codex precedence: the selected profile wins over the top-level default.
-    let effective = profile_provider.or(top_level).unwrap_or("openai");
-    if effective != "openai" {
+    if profile.contains_key("model") || profile.contains_key("model_provider") {
         return Err(conflict(
-            "The effective Codex model provider is not openai; Alloto did not change anything.",
-        ));
-    }
-    // The top-level default is still part of the file Alloto manages: a
-    // non-openai default would take over as soon as the profile is cleared.
-    if top_level.is_some_and(|provider| provider != "openai") {
-        return Err(conflict(
-            "Codex's default model provider is not openai; Alloto did not change anything.",
+            "The selected Codex profile sets its own model or provider; Alloto cannot manage that profile yet.",
         ));
     }
     Ok(())
 }
 
+/// Whether Codex is signed in with a ChatGPT account, decided the way Codex
+/// does. Only the kind of sign-in is looked at.
+fn codex_has_chatgpt_account(context: &TargetContext) -> bool {
+    #[derive(serde::Deserialize)]
+    struct SignIn {
+        auth_mode: Option<String>,
+        #[serde(rename = "OPENAI_API_KEY")]
+        api_key: Option<serde::de::IgnoredAny>,
+        tokens: Option<serde::de::IgnoredAny>,
+    }
+    let Ok(Some(bytes)) = super::fsops::read_optional(&codex_auth_path(context)) else {
+        return false;
+    };
+    let bytes = zeroize::Zeroizing::new(bytes);
+    let Ok(sign_in) = serde_json::from_slice::<SignIn>(&bytes) else {
+        return false;
+    };
+    match sign_in.auth_mode {
+        Some(mode) => mode.starts_with("chatgpt"),
+        None => sign_in.api_key.is_none() && sign_in.tokens.is_some(),
+    }
+}
+
 fn codex(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
-    let config_path = codex_config_path(context);
-    let auth_path = codex_auth_path(context);
-    let config_snapshot = load_snapshot(&config_path, "")?;
-    let text = &config_snapshot.text;
+    let path = codex_config_path(context);
+    let snapshot = load_snapshot(&path, "")?;
+    let text = &snapshot.text;
     let mut document = if text.trim().is_empty() {
         toml_edit::DocumentMut::new()
     } else {
@@ -632,41 +623,63 @@ fn codex(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
                 ErrorCode::InvalidConfig,
                 "The existing Codex config.toml is not valid TOML.",
             )
-            .at_path(config_path.display().to_string())
+            .at_path(path.display().to_string())
             .at_line(line_from_span(text, error.span()))
         })?
     };
-    check_codex_selection(&document, &config_path)?;
-    // Only these two top-level keys. Existing [model_providers.*] tables and
-    // every other key stay untouched.
+    check_codex_profile(&document, &path)?;
     let base = wire.openai_base();
     let model = wire.primary_model()?;
-    document["openai_base_url"] = toml_edit::value(base.clone());
-    document["model"] = toml_edit::value(model);
-    let config_bytes = config_snapshot.style.encode(&document.to_string());
-    let managed = vec![managed("openai_base_url", &base), managed("model", model)];
 
-    let auth = json!({ "OPENAI_API_KEY": wire.key.expose() });
-    let mut auth_bytes = serde_json::to_vec_pretty(&auth)
-        .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
-    auth_bytes.push(b'\n');
-
-    let mut plan = Plan::default()
-        .write_snapshot(
-            config_path,
-            config_bytes,
-            true,
-            &config_snapshot,
-            ManagedFormat::Toml,
-            managed,
-        )
-        .write_opaque(auth_path.clone(), auth_bytes, true);
-    // Codex official auth is opaque: move it aside before writing the
-    // endpoint. The executor never reads it.
-    if auth_path.exists() {
-        plan = plan.opaque(auth_path);
+    let mut provider = toml_edit::Table::new();
+    provider["name"] = toml_edit::value("Alloto");
+    provider["base_url"] = toml_edit::value(&base);
+    provider["wire_api"] = toml_edit::value("responses");
+    provider["experimental_bearer_token"] = toml_edit::value(wire.key.expose());
+    if codex_has_chatgpt_account(context) {
+        // Keeps the account, its chats and its projects in the ChatGPT app.
+        // Without a ChatGPT sign-in this would make the app ask for one.
+        provider["requires_openai_auth"] = toml_edit::value(true);
+        // Left by the website's old steps. Chats from before Alloto still use
+        // OpenAI's own provider, and would send this account's sign-in here.
+        if toml_str(&document, "openai_base_url") == Some(base.as_str()) {
+            document.remove("openai_base_url");
+        }
     }
-    Ok(plan)
+    let providers = document.entry("model_providers").or_insert_with(|| {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        toml_edit::Item::Table(table)
+    });
+    providers
+        .as_table_like_mut()
+        .ok_or_else(|| {
+            Issue::new(
+                ErrorCode::Conflict,
+                "Codex has an unsupported model provider list; nothing was changed.",
+            )
+            .at_path(path.display().to_string())
+        })?
+        .insert(CODEX_PROVIDER, toml_edit::Item::Table(provider));
+    document["model_provider"] = toml_edit::value(CODEX_PROVIDER);
+    document["model"] = toml_edit::value(model);
+
+    let bytes = snapshot.style.encode(&document.to_string());
+    let managed = vec![
+        managed("model_provider", CODEX_PROVIDER),
+        managed(CODEX_PROVIDER_TABLE, &base),
+        managed("model", model),
+    ];
+    Ok(Plan::default().write_snapshot(path, bytes, true, &snapshot, ManagedFormat::Toml, managed))
+}
+
+fn toml_item<'a>(document: &'a toml_edit::DocumentMut, path: &str) -> Option<&'a toml_edit::Item> {
+    path.split('.')
+        .try_fold(document.as_item(), |item, key| item.get(key))
+}
+
+fn toml_str<'a>(document: &'a toml_edit::DocumentMut, path: &str) -> Option<&'a str> {
+    toml_item(document, path)?.as_str()
 }
 
 fn managed(path: &str, value: &str) -> ManagedField {
@@ -785,7 +798,8 @@ fn line_from_span(text: &str, span: Option<std::ops::Range<usize>>) -> usize {
 
 /// Take Alloto's settings back out of a file, keeping every later edit.
 ///
-/// The first managed field is the address. While it still holds Alloto's value
+/// The first managed field is the address, or in Codex the provider in use.
+/// While it still holds Alloto's value
 /// the client is connected through Alloto, so every managed field goes back to
 /// its original value, including one changed since: Codex saves the model
 /// picked in its own menu, and that model only exists at Alloto. Once the
@@ -887,23 +901,50 @@ fn restore_toml(
         None => None,
     };
     for field in managed {
-        field_key(&field.path)?;
+        if field_path(&field.path)?.len() > 2 {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
     }
     let fields = fields_to_restore(managed, |field| {
-        document
-            .get(&field.path)
-            .and_then(|item| item.as_str())
+        // A provider table goes as a whole and is told by its address.
+        toml_item(&document, &field.path)
+            .and_then(|item| item.as_str().or_else(|| item.get("base_url")?.as_str()))
             .is_some_and(|value| managed_value_hash(value) == field.value_hash)
     });
     for field in fields {
-        let key = field_key(&field.path)?;
-        match original.as_ref().and_then(|document| document.get(key)) {
-            Some(item) => {
-                document[key] = item.clone();
-            }
+        let original = |path| {
+            original
+                .as_ref()
+                .and_then(|document| toml_item(document, path))
+        };
+        let (parent, key) = match field.path.split_once('.') {
+            Some((parent, key)) => (Some(parent), key),
+            None => (None, field.path.as_str()),
+        };
+        let table: Option<&mut dyn toml_edit::TableLike> = match parent {
+            Some(parent) => document
+                .get_mut(parent)
+                .and_then(|item| item.as_table_like_mut()),
+            None => Some(document.as_table_mut()),
+        };
+        let Some(table) = table else { continue };
+        match original(&field.path) {
+            Some(item) => match table.get_mut(key) {
+                // Not `insert`: that drops the comment above the key.
+                Some(current) => *current = item.clone(),
+                None => {
+                    table.insert(key, item.clone());
+                }
+            },
             None => {
-                document.remove(key);
+                table.remove(key);
             }
+        }
+        if let Some(parent) = parent
+            && table.is_empty()
+            && original(parent).is_none()
+        {
+            document.remove(parent);
         }
     }
     Ok(style.encode(&document.to_string()))
@@ -915,13 +956,6 @@ fn field_path(path: &str) -> Result<Vec<&str>, Issue> {
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     }
     Ok(parts)
-}
-
-fn field_key(path: &str) -> Result<&str, Issue> {
-    if path.is_empty() || path.contains('.') {
-        return Err(Issue::code(ErrorCode::RecoveryRequired));
-    }
-    Ok(path)
 }
 
 fn decode_text(bytes: &[u8]) -> Result<String, Issue> {
@@ -1148,27 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_config_and_auth_are_planned_owner_private() {
-        let temp = test_tempdir();
-        let home = temp.path().join("home");
-        let state = temp.path().join("state");
-        let plan = plan_for("codex", &home, &state).unwrap();
-        let config = plan
-            .writes
-            .iter()
-            .find(|write| write.path.ends_with("config.toml"))
-            .expect("config write");
-        let auth = plan
-            .writes
-            .iter()
-            .find(|write| write.path.ends_with("auth.json"))
-            .expect("auth write");
-        assert!(config.private);
-        assert!(auth.private);
-        assert!(auth.opaque);
-    }
-
-    #[test]
     fn claude_code_plan_keeps_comments_and_only_manages_env_values() {
         let temp = test_tempdir();
         let home = temp.path().join("home");
@@ -1224,36 +1237,33 @@ mod tests {
         let temp = test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
-        let fixture = include_str!("../../../tests/fixtures/codex-config.toml");
-        write_fixture(&home, ".codex/config.toml", fixture);
+        // A Windows checkout has CRLF, which the plan would rightly keep.
+        let fixture =
+            include_str!("../../../tests/fixtures/codex-config.toml").replace("\r\n", "\n");
+        write_fixture(&home, ".codex/config.toml", &fixture);
 
         let plan = plan_for("codex", &home, &state).unwrap();
-        let text = plan_text(&plan, ".codex/config.toml");
-        assert!(text.contains("# user comment"));
-        assert!(text.contains("[model_providers.keep]"));
-        assert!(text.contains("approval_policy = \"on-request\""));
-        assert!(text.contains("model = \"alloto-model-a\""));
-        assert!(text.contains("openai_base_url = \"https://api.alloto.ai/v1\""));
-        let config = &plan.writes[0];
-        assert_eq!(config.format, ManagedFormat::Toml);
-        assert!(config.managed.iter().any(|field| field.path == "model"));
-        assert!(
-            config
-                .managed
-                .iter()
-                .any(|field| field.path == "openai_base_url")
+        assert_eq!(
+            plan_text(&plan, ".codex/config.toml"),
+            r#"# user comment
+model = "alloto-model-a"
+approval_policy = "on-request"
+model_provider = "alloto"
+
+[model_providers.keep]
+name = "Keep"
+base_url = "https://keep.example/v1"
+
+[model_providers.alloto]
+name = "Alloto"
+base_url = "https://api.alloto.ai/v1"
+wire_api = "responses"
+experimental_bearer_token = "sk-test-synthetic-0123456789"
+"#
         );
-        let auth = &plan.writes[1];
-        assert!(auth.opaque);
-        assert!(
-            String::from_utf8(auth.bytes.clone())
-                .unwrap()
-                .contains("sk-test-synthetic-0123456789")
-        );
-        assert!(
-            plan.opaque_moves.is_empty(),
-            "no official auth exists yet, so nothing is moved aside"
-        );
+        assert_eq!(plan.writes.len(), 1);
+        assert!(plan.writes[0].private, "the file holds the key");
+        assert_eq!(plan.writes[0].format, ManagedFormat::Toml);
         assert_eq!(
             std::fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
             fixture,
@@ -1262,45 +1272,114 @@ mod tests {
     }
 
     #[test]
-    fn codex_declares_existing_official_auth_as_an_opaque_move() {
-        let temp = test_tempdir();
-        let home = temp.path().join("home");
-        let state = temp.path().join("state");
-        write_fixture(&home, ".codex/auth.json", "{}");
-        let plan = plan_for("codex", &home, &state).unwrap();
-        assert_eq!(plan.opaque_moves, vec![home.join(".codex/auth.json")]);
+    fn codex_keeps_the_chatgpt_account_and_asks_nobody_else_for_one() {
+        for (sign_in, account) in [
+            (None, false),
+            (Some("{}"), false),
+            (Some("not json"), false),
+            (Some(r#"{"OPENAI_API_KEY":"sk-other"}"#), false),
+            (
+                Some(r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-other","tokens":null}"#),
+                false,
+            ),
+            (
+                Some(r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"id_token":"x"}}"#),
+                true,
+            ),
+            // Written before Codex had `auth_mode`.
+            (
+                Some(r#"{"OPENAI_API_KEY":null,"tokens":{"id_token":"x"}}"#),
+                true,
+            ),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            if let Some(sign_in) = sign_in {
+                write_fixture(&home, ".codex/auth.json", sign_in);
+            }
+            let plan = plan_for("codex", &home, &temp.path().join("state")).unwrap();
+            assert_eq!(plan.writes.len(), 1, "the sign-in is not written to");
+            assert!(plan.opaque_moves.is_empty(), "nor moved");
+            assert_eq!(
+                plan_text(&plan, ".codex/config.toml").contains("requires_openai_auth = true"),
+                account,
+                "{sign_in:?}"
+            );
+        }
     }
 
     #[test]
-    fn codex_refuses_an_explicit_different_provider_before_mutation() {
-        let temp = test_tempdir();
-        let home = temp.path().join("home");
-        let state = temp.path().join("state");
-        let fixture = "model_provider = \"azure\"\nmodel = \"gpt-5\"\n";
-        write_fixture(&home, ".codex/config.toml", fixture);
-        let error = plan_for("codex", &home, &state).unwrap_err();
-        assert_eq!(error.code, ErrorCode::Conflict);
-        assert!(!error.message.contains("azure"));
-        assert_eq!(
-            std::fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
-            fixture
-        );
+    fn codex_can_be_taken_over_from_another_service() {
+        for (fixture, kept) in [
+            (
+                "model_provider = \"other\"\nmodel = \"x\"\n\n[model_providers.other]\nbase_url = \"https://other.example/v1\"\n",
+                "https://other.example/v1",
+            ),
+            (
+                "model_provider = \"other\"\nmodel_providers = { other = { base_url = \"https://other.example/v1\" } }\n",
+                "https://other.example/v1",
+            ),
+            (
+                "model_provider = \"openai\"\nopenai_base_url = \"https://other.example/v1\"\n",
+                "openai_base_url",
+            ),
+            // An entry of the same name is replaced as a whole.
+            (
+                "# mine\n[model_providers.alloto]\nbase_url = \"https://old.example/v1\"\nenv_key = \"OLD\"\n",
+                "https://api.alloto.ai/v1",
+            ),
+        ] {
+            let (result, on_disk) = plan_with_codex_fixture(fixture);
+            let plan = result.unwrap();
+            assert_eq!(on_disk, fixture, "planning must not write the target");
+            let text = plan_text(&plan, ".codex/config.toml");
+            assert!(text.contains(kept), "{text}");
+            assert!(!text.contains("env_key"), "{text}");
+            let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(toml_str(&document, "model_provider"), Some("alloto"));
+            assert_eq!(
+                toml_str(&document, "model_providers.alloto.base_url"),
+                Some("https://api.alloto.ai/v1"),
+                "{text}"
+            );
+            // And back again.
+            let restored = restore(
+                ManagedFormat::Toml,
+                text.as_bytes(),
+                Some(fixture.as_bytes()),
+                &plan.writes[0].managed,
+            )
+            .unwrap();
+            let restored = String::from_utf8(restored).unwrap();
+            assert_eq!(restored.trim_end(), fixture.trim_end());
+        }
     }
 
     #[test]
-    fn codex_keeps_an_explicit_openai_provider() {
-        let temp = test_tempdir();
-        let home = temp.path().join("home");
-        let state = temp.path().join("state");
-        write_fixture(
-            &home,
-            ".codex/config.toml",
-            "model_provider = \"openai\"\nmodel = \"gpt-5\"\n",
-        );
-        let plan = plan_for("codex", &home, &state).unwrap();
-        let text = plan_text(&plan, ".codex/config.toml");
-        assert!(text.contains("model_provider = \"openai\""));
-        assert!(text.contains("openai_base_url = \"https://api.alloto.ai/v1\""));
+    fn a_chatgpt_sign_in_is_never_left_pointing_at_alloto() {
+        const ACCOUNT: &str = r#"{"auth_mode":"chatgpt","tokens":{"id_token":"x"}}"#;
+        const KEY: &str = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-other"}"#;
+        const OURS: &str = "https://api.alloto.ai/v1";
+        const OTHER: &str = "https://other.example/v1";
+        for (sign_in, address, stays) in [
+            (ACCOUNT, OURS, false),
+            // Someone else's address is not ours to remove.
+            (ACCOUNT, OTHER, true),
+            // Signed in with a key, older chats still work through it.
+            (KEY, OURS, true),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            write_fixture(&home, ".codex/auth.json", sign_in);
+            write_fixture(
+                &home,
+                ".codex/config.toml",
+                &format!("openai_base_url = \"{address}\"\nmodel = \"x\"\n"),
+            );
+            let plan = plan_for("codex", &home, &temp.path().join("state")).unwrap();
+            let text = plan_text(&plan, ".codex/config.toml");
+            assert_eq!(text.contains("openai_base_url"), stays, "{text}");
+        }
     }
 
     fn plan_with_codex_fixture(fixture: &str) -> (Result<Plan, Issue>, String) {
@@ -1314,54 +1393,34 @@ mod tests {
     }
 
     #[test]
-    fn codex_refuses_a_selected_profile_with_another_provider() {
+    fn codex_refuses_a_selected_profile_that_would_take_over() {
         for fixture in [
             "profile = \"work\"\n\n[profiles.work]\nmodel_provider = \"azure\"\n",
-            "model_provider = \"openai\"\nprofile = \"work\"\n\n[profiles.work]\nmodel_provider = \"azure\"\n",
+            "profile = \"work\"\n\n[profiles.work]\nmodel = \"gpt-5-mini\"\n",
+            // Selected but not defined.
+            "profile = \"work\"\nmodel = \"gpt-5\"\n",
+            "profile = 1\n",
+            "model_providers = 1\n",
         ] {
             let (result, on_disk) = plan_with_codex_fixture(fixture);
             let error = result.unwrap_err();
-            assert_eq!(error.code, ErrorCode::Conflict);
+            assert_eq!(error.code, ErrorCode::Conflict, "{fixture}");
             assert!(!error.message.contains("azure"));
             assert_eq!(on_disk, fixture, "nothing may be written");
         }
     }
 
     #[test]
-    fn codex_refuses_a_missing_or_ambiguous_selected_profile() {
-        for fixture in [
-            // Profile selected but not defined.
-            "profile = \"work\"\nmodel = \"gpt-5\"\n",
-            // Profile key is not a string.
-            "profile = 1\n",
-            // Selected profile overrides the model Alloto would write.
-            "profile = \"work\"\n\n[profiles.work]\nmodel = \"gpt-5-mini\"\n",
-            // Top-level provider is not a string.
-            "model_provider = 1\n",
-            // The user redefines the built-in provider endpoint.
-            "[model_providers.openai]\nbase_url = \"https://example.invalid/v1\"\n",
-            // The profile is openai but the top-level default would take over
-            // as soon as the profile is cleared.
-            "model_provider = \"azure\"\nprofile = \"work\"\n\n[profiles.work]\nmodel_provider = \"openai\"\n",
-        ] {
-            let (result, on_disk) = plan_with_codex_fixture(fixture);
-            let error = result.unwrap_err();
-            assert_eq!(error.code, ErrorCode::Conflict, "{fixture}");
-            assert_eq!(on_disk, fixture, "nothing may be written");
-        }
-    }
-
-    #[test]
-    fn codex_accepts_a_selected_openai_profile_and_keeps_it_untouched() {
-        let fixture = "profile = \"work\"\nmodel = \"gpt-5\"\n\n[profiles.work]\nmodel_provider = \"openai\"\napproval_policy = \"never\"\n";
-        let (result, on_disk) = plan_with_codex_fixture(fixture);
-        let plan = result.unwrap();
-        let text = plan_text(&plan, ".codex/config.toml");
-        assert!(text.contains("profile = \"work\""));
-        assert!(text.contains("[profiles.work]"));
-        assert!(text.contains("approval_policy = \"never\""));
-        assert!(text.contains("openai_base_url = \"https://api.alloto.ai/v1\""));
-        assert_eq!(on_disk, fixture);
+    fn codex_keeps_a_selected_profile_that_sets_other_things() {
+        let fixture = "profile = \"work\"\nmodel = \"gpt-5\"\n\n[profiles.work]\napproval_policy = \"never\"\n";
+        let (result, _) = plan_with_codex_fixture(fixture);
+        let text = plan_text(&result.unwrap(), ".codex/config.toml");
+        assert!(text.contains("profile = \"work\""), "{text}");
+        assert!(
+            text.contains("[profiles.work]\napproval_policy = \"never\""),
+            "{text}"
+        );
+        assert!(text.contains("model_provider = \"alloto\""), "{text}");
     }
 
     #[test]
@@ -1662,6 +1721,46 @@ mod restore_tests {
         assert!(text.contains("\r\n"));
         assert!(!text.replace("\r\n", "").contains('\n'));
         assert!(text.contains("https://anthropic.example"));
+    }
+
+    #[test]
+    fn the_codex_provider_goes_with_the_key_even_after_another_was_chosen() {
+        let fields = [
+            field("model_provider", "alloto"),
+            field("model_providers.alloto", "https://api.alloto.ai/v1"),
+            field("model", "alloto-model-a"),
+        ];
+        let ours = "[model_providers.alloto]\nbase_url = \"https://api.alloto.ai/v1\"\nexperimental_bearer_token = \"sk-test\"\nrequires_openai_auth = true\n";
+        let undo = |current: String, before: &str| {
+            let bytes = restore(
+                ManagedFormat::Toml,
+                current.as_bytes(),
+                Some(before.as_bytes()),
+                &fields,
+            )
+            .unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        // Codex saved another model and a folder since.
+        assert_eq!(
+            undo(
+                format!(
+                    "model = \"alloto-model-b\"\nmodel_provider = \"alloto\"\n\n{ours}\n[projects.\"/work\"]\ntrust_level = \"trusted\"\n"
+                ),
+                "model = \"gpt-5\"\n",
+            ),
+            "model = \"gpt-5\"\n\n[projects.\"/work\"]\ntrust_level = \"trusted\"\n"
+        );
+        // Another provider was chosen since: it stays, and the key still goes.
+        assert_eq!(
+            undo(
+                format!(
+                    "model = \"x\"\nmodel_provider = \"other\"\n\n[model_providers.other]\nname = \"Other\"\n\n{ours}"
+                ),
+                "",
+            ),
+            "model = \"x\"\nmodel_provider = \"other\"\n\n[model_providers.other]\nname = \"Other\"\n"
+        );
     }
 
     #[test]

@@ -521,7 +521,7 @@ async fn key_validation_and_configure_rerender_without_refetching(cx: &mut TestA
             assert!(app.session().all_written());
             assert_eq!(stats.borrow().fetch_calls, 1);
             assert_eq!(stats.borrow().configure_calls, 1);
-            assert!(app.session().session_warning().is_some());
+            assert!(!app.session().clients_notes().is_empty());
         })
         .expect("window update/read");
 }
@@ -3447,9 +3447,15 @@ async fn scrolling_to_bottom_reveals_the_last_control_on_every_page(cx: &mut Tes
         format!("btn-restore-{}", last.reference.mutation_id)
     };
     let backup: &'static str = Box::leak(backup.into_boxed_str());
+    // The notes are the end of the client list.
+    let last_note = {
+        let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
+        format!("clients-note-{}", session.clients_notes().len() - 1)
+    };
+    let last_note: &'static str = Box::leak(last_note.into_boxed_str());
     let cases = [
         (Scenario::Full, Screen::Key, "key-storage-note"),
-        (Scenario::Full, Screen::Clients, "btn-other-clients"),
+        (Scenario::Full, Screen::Clients, last_note),
         (Scenario::EmptyMachine, Screen::Clients, "btn-other-clients"),
         (Scenario::Full, Screen::Steps, "btn-steps-done"),
         (Scenario::Full, Screen::Settings, backup),

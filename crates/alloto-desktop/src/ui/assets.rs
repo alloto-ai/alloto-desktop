@@ -38,7 +38,7 @@ pub const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const ICON_SPINNER: &str = "icons/spinner.svg";
 
 pub const LOGO_CLAUDE: &str = "logos/claude.svg";
-pub const LOGO_OPENAI: &str = "logos/openai.svg";
+pub const LOGO_CODEX: &str = "logos/codex.svg";
 pub const LOGO_OPENCODE: &str = "logos/opencode.svg";
 pub const LOGO_OPENCLAW: &str = "logos/openclaw.svg";
 pub const LOGO_CURSOR: &str = "logos/cursor.svg";
@@ -70,7 +70,7 @@ const ICONS: &[&str] = &[
 
 const LOGOS: &[&str] = &[
     LOGO_CLAUDE,
-    LOGO_OPENAI,
+    LOGO_CODEX,
     LOGO_OPENCODE,
     LOGO_OPENCLAW,
     LOGO_CURSOR,
@@ -95,7 +95,7 @@ const FONT_LICENSE: &str = "fonts/OFL.txt";
 pub fn logo_path(client_id: &str) -> Option<&'static str> {
     match client_id {
         "claude-code" | "claude-desktop" => Some(LOGO_CLAUDE),
-        "codex" => Some(LOGO_OPENAI),
+        "codex" => Some(LOGO_CODEX),
         "opencode" => Some(LOGO_OPENCODE),
         "openclaw" => Some(LOGO_OPENCLAW),
         "cursor" => Some(LOGO_CURSOR),
@@ -132,7 +132,7 @@ impl AssetSource for UiAssets {
             ICON_CHEVRON_DOWN => include_bytes!("../../assets/icons/chevron-down.svg"),
             ICON_SPINNER => include_bytes!("../../assets/icons/spinner.svg"),
             LOGO_CLAUDE => include_bytes!("../../assets/logos/claude.svg"),
-            LOGO_OPENAI => include_bytes!("../../assets/logos/openai.svg"),
+            LOGO_CODEX => include_bytes!("../../assets/logos/codex.svg"),
             LOGO_OPENCODE => include_bytes!("../../assets/logos/opencode.svg"),
             LOGO_OPENCLAW => include_bytes!("../../assets/logos/openclaw.svg"),
             LOGO_CURSOR => include_bytes!("../../assets/logos/cursor.svg"),

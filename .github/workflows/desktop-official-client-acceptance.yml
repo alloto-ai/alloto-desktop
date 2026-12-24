@@ -725,24 +725,27 @@ jobs:
           print("claude-code config is loopback-only")
           PY
           else
-            /usr/bin/python3 - "$codex" "$auth" "$c/key" "$port" <<'PY'
-          import json
+            cmp -s "$auth" "$c/auth.original"
+            /usr/bin/python3 - "$codex" "$c/key" "$port" <<'PY'
           import sys
 
-          config_path, auth_path, key_path, port = sys.argv[1:5]
+          config_path, key_path, port = sys.argv[1:4]
           config = open(config_path, encoding="utf-8").read()
           key = open(key_path, encoding="utf-8").read().strip()
-          if f'openai_base_url = "http://127.0.0.1:{port}/v1"' not in config:
-              raise SystemExit("::error::codex is not on the loopback fixture")
+          for line in (
+              'model_provider = "alloto"',
+              f'base_url = "http://127.0.0.1:{port}/v1"',
+              f'experimental_bearer_token = "{key}"',
+          ):
+              if line not in config:
+                  raise SystemExit("::error::codex is not on the loopback fixture")
           if 'model = "alloto-loopback-fixture-model"' not in config:
               raise SystemExit("::error::codex did not select the fixture model")
           if 'approval_policy = "never"' not in config:
               raise SystemExit("::error::codex configure dropped an unrelated setting")
           if "api.alloto.ai" in config:
               raise SystemExit("::error::codex reached the production origin")
-          if json.load(open(auth_path, encoding="utf-8")) != {"OPENAI_API_KEY": key}:
-              raise SystemExit("::error::codex auth is not the synthetic key")
-          print("codex config and auth are loopback-only")
+          print("codex config is loopback-only and the sign-in is untouched")
           PY
           fi
           printf '%s\t0\n' "$phase" >>"$log"
@@ -753,7 +756,8 @@ jobs:
             cp -p "$claude" "$client_state/home/.claude/settings.json"
           else
             mkdir -m 700 "$client_state/home/.codex"
-            cp -p "$codex" "$auth" "$client_state/home/.codex/"
+            # The settings alone must do: Codex runs without any sign-in here.
+            cp -p "$codex" "$client_state/home/.codex/"
           fi
           printf '%s\t0\n' "$phase" >>"$log"
           trap - ERR
