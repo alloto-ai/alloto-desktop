@@ -80,37 +80,10 @@ From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 - `codebuddy.svg` (Tencent CodeBuddy; also used for WorkBuddy, which has the
   same mark. The mark is cut out of the tile of the color version.)
 
-From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
-`@lobehub/icons-static-svg` 1.107.0:
-
-- `codex.svg` (OpenAI Codex)
-
 These marks remain the trademarks of their respective owners. They are used
 here only to identify the third-party clients Alloto can configure, which is a
 nominative use. The project owner approved this use for public releases on
 2026-12-24.
-
-Lobe Icons is distributed under the MIT License:
-
-Copyright (c) 2023 LobeHub
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 Lobe Icons is distributed under the MIT License:
 
