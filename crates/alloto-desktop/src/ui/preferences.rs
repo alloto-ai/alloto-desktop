@@ -40,12 +40,23 @@ use std::sync::{Arc, Mutex};
 use super::copy::LanguageSetting;
 
 /// The two persisted settings switches.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettingsPreferences {
     /// Check for new models automatically at launch.
     pub sync_new_models: bool,
-    /// Check for signed updates automatically.
+    /// Check for signed updates automatically, and download them.
     pub auto_update: bool,
+}
+
+/// What a person who never touched the switches has. The store uses the same
+/// values for a missing file and for a missing line.
+impl Default for SettingsPreferences {
+    fn default() -> Self {
+        Self {
+            sync_new_models: false,
+            auto_update: true,
+        }
+    }
 }
 
 /// A secret-free preferences failure.

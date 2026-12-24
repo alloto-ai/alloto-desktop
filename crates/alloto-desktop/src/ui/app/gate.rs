@@ -41,6 +41,7 @@ impl AllotoApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .children(self.update_button(look, cx))
                     .child(
                         self.button(
                             Button::quiet("nav-settings", look.copy.screen_title(Screen::Settings))

@@ -192,8 +192,7 @@ impl SyntheticUpdateBackend {
         }
     }
 
-    /// A supported backend that refuses the saved launch-time opt-in, like the
-    /// explicit-only product updater.
+    /// A supported backend that only works on a click.
     fn explicit_only() -> Self {
         Self {
             availability: UpdateAvailability::Supported,
@@ -1048,7 +1047,7 @@ fn screen_transitions_and_settings_language_work() {
     session.toggle_sync_new_models();
     assert!(session.state.settings.sync_new_models);
     session.toggle_auto_update();
-    assert!(session.state.settings.auto_update);
+    assert!(!session.state.settings.auto_update);
     let _ = session.sync_models_now();
     assert!(session.state.settings.last_sync.is_some());
 
@@ -1154,14 +1153,7 @@ fn settings_sync_and_update_only_show_real_results_and_trigger_requests() {
         session.state.settings.update,
         UpdateState::Available("0.5.1".to_owned())
     );
-    assert!(
-        session
-            .state
-            .settings
-            .notice
-            .as_deref()
-            .is_some_and(|notice| notice.contains("0.5.1"))
-    );
+    assert!(session.update_text().contains("0.5.1"));
 }
 
 #[test]
@@ -1290,10 +1282,12 @@ fn update_progress_is_always_bounded_by_the_signed_total() {
 }
 
 #[test]
-fn automatic_update_check_requires_opt_in_and_a_supported_backend() {
+fn automatic_update_check_requires_the_switch_and_a_supported_backend() {
     let backend = Arc::new(SyntheticUpdateBackend::supported());
     let mut session = update_session(Arc::clone(&backend));
-    assert!(!session.auto_update_on(), "no opt-in yet");
+    assert!(session.auto_update_on(), "on until it is turned off");
+    session.toggle_auto_update();
+    assert!(!session.auto_update_on());
     assert!(session.begin_automatic_update_check().is_none());
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 0);
 
@@ -1304,6 +1298,10 @@ fn automatic_update_check_requires_opt_in_and_a_supported_backend() {
         .expect("opt-in and support together allow one automatic check");
     assert!(session.apply_update_outcome(job.execute()));
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+
+    // What was downloaded is never thrown away by a later check.
+    session.state.settings.update = UpdateState::Staged("1.4.0".to_owned());
+    assert!(session.begin_automatic_update_check().is_none());
 
     // A saved opt-in cannot make an unavailable build check automatically.
     let preferences = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
@@ -1471,6 +1469,30 @@ fn automatic_check_needs_a_loaded_opt_in_and_a_supported_injected_backend() {
 }
 
 #[test]
+fn only_the_restart_waits_for_a_write() {
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.6.0".to_owned(),
+            })))
+            .with_download(Ok(StagedUpdate {
+                version: "1.6.0".to_owned(),
+            })),
+    );
+    let mut session = update_session(Arc::clone(&backend));
+    assert!(session.begin_setup_request());
+    let job = session.begin_automatic_update_check().expect("check");
+    assert!(session.apply_update_outcome(job.execute()));
+    // Refusing here would leave a found version waiting for a click that the
+    // automatic update promised to spare.
+    let job = session.begin_update_download().expect("download");
+    assert!(session.apply_update_outcome(job.execute()));
+    assert!(session.begin_update_restart().is_none());
+    session.finish_setup_request();
+    assert!(session.begin_update_restart().is_some());
+}
+
+#[test]
 fn update_restart_and_retry_wait_for_a_key_write_and_new_writes_stop_after_handoff() {
     let backend = Arc::new(
         SyntheticUpdateBackend::supported()
@@ -1624,8 +1646,7 @@ fn restart_dispatch_blocks_setup_and_preferences_until_its_own_failure() {
     assert_eq!(stats.borrow().configure_calls, 0);
     assert_eq!(stats.borrow().undo_calls, 0);
     let saved = preferences.load_full().unwrap();
-    assert!(!saved.settings.auto_update);
-    assert!(!saved.settings.sync_new_models);
+    assert_eq!(saved.settings, SettingsPreferences::default());
     assert_eq!(saved.language, LanguageSetting::System);
 
     let failure = restart.execute();
@@ -1635,7 +1656,7 @@ fn restart_dispatch_blocks_setup_and_preferences_until_its_own_failure() {
     session.toggle_auto_update();
     assert_eq!(stats.borrow().configure_calls, 1);
     assert_eq!(stats.borrow().undo_calls, 1);
-    assert!(preferences.load_full().unwrap().settings.auto_update);
+    assert!(!preferences.load_full().unwrap().settings.auto_update);
 
     let Some(UpdateJob::Restart(retry)) = session.retry_update() else {
         panic!("the failed restart can be retried");
@@ -1782,16 +1803,16 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
     // back in a new session, as after a restart.
     let mut first = make_session(preferences.clone());
     assert!(!first.sync_new_models_on());
-    assert!(!first.auto_update_on());
+    assert!(first.auto_update_on());
     first.toggle_sync_new_models();
     first.toggle_auto_update();
     assert!(first.sync_new_models_on());
-    assert!(first.auto_update_on());
+    assert!(!first.auto_update_on());
     assert_eq!(
         preferences.current(),
         SettingsPreferences {
             sync_new_models: true,
-            auto_update: true,
+            auto_update: false,
         }
     );
     assert_eq!(
@@ -1802,7 +1823,7 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
 
     let restarted = make_session(preferences.clone());
     assert!(restarted.sync_new_models_on());
-    assert!(restarted.auto_update_on());
+    assert!(!restarted.auto_update_on());
 
     // A failed write leaves the switch at its previous value.
     preferences.fail_next_save();
@@ -1928,7 +1949,7 @@ fn stale_first_launch_default_never_overwrites_another_windows_explicit_off() {
             assert_eq!(preferences.current_language(), LanguageSetting::English);
         } else {
             first.toggle_auto_update();
-            assert!(first.auto_update_on());
+            assert!(!first.auto_update_on());
         }
         assert_eq!(preferences.current_remember_key(), Some(false));
         assert!(first.remember_key_available());
@@ -6844,14 +6865,14 @@ fn ordinary_file_preferences_restore_language_remember_and_independent_switches(
         "the first change records the effective remember default"
     );
     assert!(!saved.sync_new_models);
-    assert!(!saved.auto_update);
+    assert!(saved.auto_update, "updates are automatic unless turned off");
 
     // Each switch saves only its own field.
     first.toggle_sync_new_models();
     assert!(first.sync_new_models_on());
     let saved = store.load_record().expect("read the switch record");
     assert!(saved.sync_new_models);
-    assert!(!saved.auto_update, "the other switch stays off");
+    assert!(saved.auto_update, "the other switch stays as it was");
     assert!(saved.remember_key);
 
     first.toggle_remember_key();
@@ -6865,7 +6886,7 @@ fn ordinary_file_preferences_restore_language_remember_and_independent_switches(
     let restarted = make(store.clone());
     assert_eq!(restarted.state.language_setting, LanguageSetting::English);
     assert!(restarted.state.settings.sync_new_models);
-    assert!(!restarted.state.settings.auto_update);
+    assert!(restarted.state.settings.auto_update);
     assert!(!restarted.state.settings.remember_key);
     assert!(!restarted.remember_key_on());
 
@@ -7002,45 +7023,6 @@ fn without_a_preference_store_the_remember_choice_is_not_offered() {
 }
 
 #[test]
-fn deferred_restart_reports_the_staged_state_without_offering_restart() {
-    let backend = Arc::new(
-        SyntheticUpdateBackend::supported()
-            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
-                version: "1.4.0".to_owned(),
-            })))
-            .with_download(Ok(StagedUpdate {
-                version: "1.4.0".to_owned(),
-            })),
-    );
-    let mut session = update_session(Arc::clone(&backend)).with_update_restart_deferred();
-    session.set_screen(Screen::Settings);
-    assert!(!session.update_restart_supported());
-
-    let check = session.begin_update_check().expect("check starts");
-    assert!(session.apply_update_outcome(check.execute()));
-    let download = session.begin_update_download().expect("download starts");
-    assert!(session.apply_update_outcome(download.execute()));
-
-    // The verified download is reported as safely staged, but the restart
-    // action is not offered and the backend is never asked to restart.
-    assert_eq!(
-        session.state.settings.update,
-        UpdateState::Staged("1.4.0".to_owned())
-    );
-    assert!(session.begin_update_restart().is_none());
-    assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        session.state.settings.update,
-        UpdateState::Staged("1.4.0".to_owned())
-    );
-    let notice = session.state.settings.notice.clone().unwrap_or_default();
-    assert!(
-        notice.contains("暂存") || notice.contains("staged"),
-        "staged copy must not promise a restart: {notice}"
-    );
-}
-
-#[test]
 fn explicit_only_backend_blocks_launch_check_and_auto_update_writes() {
     let preferences = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
         sync_new_models: false,
@@ -7053,7 +7035,7 @@ fn explicit_only_backend_blocks_launch_check_and_auto_update_writes() {
         .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
 
     // The saved opt-in is visible but cannot enable either the switch or an
-    // automatic check for this explicit-only backend.
+    // automatic check for a backend that only works on a click.
     assert!(session.state.settings.auto_update);
     assert!(!session.auto_update_toggle_available());
     assert!(!session.auto_update_on());

@@ -33,7 +33,7 @@ pub(crate) enum PrivateRoot {
 #[cfg(target_os = "macos")]
 mod macos;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 impl ScopedDir {
     pub(crate) fn open_private(_: &Path, _: PrivateRoot) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
@@ -237,9 +237,23 @@ mod platform {
     }
 }
 
-#[cfg(not(unix))]
+/// Storage inside the account's own local application data, which Windows
+/// already keeps to that account. Only the private catalog record uses it.
+#[cfg(windows)]
 mod platform {
-    use std::{ffi::OsStr, fs::File, io, path::Path};
+    use std::{
+        ffi::OsStr,
+        fs::{self, File, OpenOptions},
+        io::{self, Write as _},
+        os::windows::fs::{MetadataExt as _, OpenOptionsExt as _},
+        path::{Path, PathBuf},
+    };
+
+    use super::PrivateRoot;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
     fn unsupported<T>() -> io::Result<T> {
         Err(io::Error::new(
@@ -248,10 +262,99 @@ mod platform {
         ))
     }
 
+    fn invalid(reason: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, reason)
+    }
+
+    /// The open handle keeps the folder from being replaced while it is used.
     #[derive(Debug)]
-    pub(crate) struct ScopedDir(File);
+    pub(crate) struct ScopedDir {
+        file: File,
+        path: PathBuf,
+    }
 
     impl ScopedDir {
+        pub(crate) fn open_private(path: &Path, mode: PrivateRoot) -> io::Result<Self> {
+            if !path.is_absolute() {
+                return Err(invalid("private storage requires an absolute path"));
+            }
+            match mode {
+                PrivateRoot::Existing => {}
+                PrivateRoot::CreateMissing => fs::create_dir_all(path)?,
+                PrivateRoot::Fresh => fs::create_dir(path)?,
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_dir() || is_link(&metadata) {
+                return Err(invalid("symlink or unexpected path type"));
+            }
+            Ok(Self {
+                file,
+                path: path.to_path_buf(),
+            })
+        }
+
+        pub(crate) fn verify_private(&self, _: &Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn at(&self, name: &OsStr) -> io::Result<PathBuf> {
+            if Path::new(name).file_name() != Some(name) {
+                return Err(invalid("expected a single scoped path component"));
+            }
+            Ok(self.path.join(name))
+        }
+
+        pub(crate) fn open_regular(&self, name: &OsStr, lock: bool) -> io::Result<File> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(lock)
+                .create(lock)
+                .truncate(false)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.at(name)?)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || is_link(&metadata) {
+                return Err(invalid("not a plain file"));
+            }
+            Ok(file)
+        }
+
+        pub(crate) fn check_regular_or_missing(&self, name: &OsStr) -> io::Result<()> {
+            match fs::symlink_metadata(self.at(name)?) {
+                Ok(metadata) if metadata.is_file() && !is_link(&metadata) => Ok(()),
+                Ok(_) => Err(invalid("not a plain file")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+
+        pub(crate) fn write_atomic(&self, name: &OsStr, contents: &[u8]) -> io::Result<()> {
+            let target = self.at(name)?;
+            let temporary = self
+                .path
+                .join(format!(".alloto-{}.tmp", std::process::id()));
+            let written = (|| {
+                let mut file = File::create(&temporary)?;
+                file.write_all(contents)?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&temporary, &target)
+            })();
+            if written.is_err() {
+                let _ = fs::remove_file(&temporary);
+            }
+            written
+        }
+
+        pub(crate) fn file(&self) -> &File {
+            &self.file
+        }
+
+        // The install trial stays a macOS and Linux exercise.
         pub(crate) fn open(_: &Path) -> io::Result<Self> {
             unsupported()
         }
@@ -264,24 +367,16 @@ mod platform {
         pub(crate) fn same_directory(&self, _: &Self) -> io::Result<bool> {
             unsupported()
         }
-        pub(crate) fn file(&self) -> &File {
-            &self.0
-        }
         pub(crate) fn sync(&self) -> io::Result<()> {
-            unsupported()
-        }
-        pub(crate) fn open_regular(&self, _: &OsStr, _: bool) -> io::Result<File> {
-            unsupported()
-        }
-        pub(crate) fn check_regular_or_missing(&self, _: &OsStr) -> io::Result<()> {
-            unsupported()
-        }
-        pub(crate) fn write_atomic(&self, _: &OsStr, _: &[u8]) -> io::Result<()> {
             unsupported()
         }
         pub(crate) fn remove_payload_directory(&self, _: &OsStr) -> io::Result<()> {
             unsupported()
         }
+    }
+
+    fn is_link(metadata: &fs::Metadata) -> bool {
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 }
 
