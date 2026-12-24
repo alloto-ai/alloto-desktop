@@ -2,9 +2,9 @@
 //!
 //! Claude Code (JSONC settings), Codex (TOML config, shared by its command line
 //! and the ChatGPT app) and Claude Desktop (a connection profile, the list that
-//! selects it and the script that gives it the key). Adapters only produce desired file contents plus the
-//! managed-field record used by undo; the executor owns locking, baselines,
-//! backups, atomic replacement and recovery.
+//! selects it and the script that gives it the key). Adapters only produce
+//! desired file contents plus the managed-field record used by undo; the
+//! executor owns locking, baselines, backups, atomic replacement and recovery.
 //!
 //! Official credentials are never changed, copied or passed on. Codex's
 //! `auth.json` is only asked which kind of sign-in it holds.
@@ -398,7 +398,9 @@ fn claude_desktop_list_path(context: &TargetContext) -> PathBuf {
     claude_desktop_library(context).join("_meta.json")
 }
 
-/// The address of the connection Claude Desktop uses, whoever set it up.
+/// The address of the connection Claude Desktop uses, whoever set it up. None
+/// when that connection takes its key from Alloto's script and the script is
+/// gone: Claude Desktop cannot connect then, and setting it up again helps.
 fn claude_desktop_address(context: &TargetContext) -> Option<String> {
     let list = read_jsonc(&claude_desktop_list_path(context)).ok()?;
     let applied = list.get_str(&["appliedId"])?;
@@ -409,8 +411,15 @@ fn claude_desktop_address(context: &TargetContext) -> Option<String> {
     {
         return None;
     }
-    read_jsonc(&claude_desktop_library(context).join(format!("{applied}.json")))
-        .ok()?
+    let profile =
+        read_jsonc(&claude_desktop_library(context).join(format!("{applied}.json"))).ok()?;
+    if applied == CLAUDE_DESKTOP_PROFILE
+        && profile.get_str(&["inferenceCredentialKind"]) == Some("helper-script")
+        && !claude_key::script_path(context).is_file()
+    {
+        return None;
+    }
+    profile
         .get_str(&["inferenceGatewayBaseUrl"])
         .map(str::to_owned)
 }

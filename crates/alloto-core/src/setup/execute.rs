@@ -3942,6 +3942,11 @@ mod tests {
                 assert!(matches!(row.state, RowState::Configured), "{row:?}");
                 assert!(row.can_undo, "{row:?}");
                 assert_eq!(row.next_action, Some(NextAction::Restart));
+                // Without the script the app has no key, so this is no connection.
+                let aside = script.with_extension("aside");
+                std::fs::rename(script, &aside).unwrap();
+                assert!(!client_file_in(&context).unwrap().points_at_alloto);
+                std::fs::rename(&aside, script).unwrap();
                 if exact {
                     let report = restore_for(&context, &[backup_ref(&record)]);
                     let row = &report.results[0];
@@ -3954,6 +3959,28 @@ mod tests {
                 }
                 assert_eq!(std::fs::read_to_string(list).ok().as_deref(), original);
             }
+        }
+    }
+
+    /// Someone who clears out the folder with the script can still go back, or
+    /// connect again.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn claude_desktop_recovers_from_a_deleted_script_folder() {
+        for again in [false, true] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let state = temp.path().join("state");
+            let context = test_context("claude-desktop", &home, &state, Platform::MacOs);
+            let paths = adapters::potential_paths(&context);
+            write_client(&context, "sk-first");
+            std::fs::remove_dir_all(state.join("claude-desktop")).unwrap();
+            if again {
+                write_client(&context, "sk-second");
+                assert!(paths.iter().all(|path| path.exists()));
+            }
+            undo_client(&context);
+            assert!(paths.iter().all(|path| !path.exists()));
         }
     }
 
