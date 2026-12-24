@@ -2,8 +2,8 @@
 
 English | [简体中文](README.md)
 
-Puts your Alloto API key into Claude Code, Claude Desktop and Codex, so you don't edit their settings by hand. For macOS
-and Windows.
+Puts your Alloto API key into Claude Code, Claude Desktop and the ChatGPT app/Codex, so you don't edit their settings by
+hand. For macOS and Windows.
 
 ## Download
 
@@ -43,7 +43,7 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 
 | Client | How it is set up |
 | --- | --- |
-| Claude Code, Claude Desktop, Codex (command line and the ChatGPT app) | Written for you, with Undo |
+| Claude Code, Claude Desktop, ChatGPT app/Codex | Written for you, with Undo |
 | Cursor, Cline | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
@@ -57,7 +57,7 @@ Clients inside WSL are not supported yet.
 | --- | --- | --- |
 | Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env` |
 | Claude Desktop | `configLibrary` in its settings folder | Adds a connection named Alloto, with the service address and your key, and selects it |
-| Codex | `~/.codex/config.toml` | Adds a model provider named Alloto, with the service address and your key, and selects it and a model |
+| ChatGPT app/Codex | `~/.codex/config.toml` | Adds a model provider named Alloto, with the service address and your key, and selects it and a model |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
@@ -65,8 +65,8 @@ Clients inside WSL are not supported yet.
   Windows. The app works with Claude models only, so nothing is written if your plan has none.
 - After switching, Claude Desktop can't see sessions from your original account. Switch back to the original login and
   they return; nothing is deleted.
-- Codex now lives inside the ChatGPT app. Only Codex starts using Alloto: your ChatGPT login and chats stay as they are,
-  and the login is never sent to Alloto.
+- Codex in the ChatGPT app and the Codex command line share one set of settings, so both start using Alloto. Your ChatGPT
+  login and chats stay as they are, and the login is never sent to Alloto.
 - A Codex session keeps the service it was started with: new sessions use Alloto, old ones keep their original service.
   After Undo you can still read the sessions you had with Alloto; set Codex up again to continue them.
 - If the Codex profile you selected sets its own model or provider, the app leaves it alone and tells you why.

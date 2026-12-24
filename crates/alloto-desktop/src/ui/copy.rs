@@ -526,10 +526,10 @@ impl Copy {
 
     pub fn client_name(self, client: ClientId) -> &'static str {
         match (self.language, client.as_str()) {
-            // D0 registers the Chinese product name for this one client.
-            // English UI uses the product's English name, without adding a
-            // Chinese suffix to the product name.
+            // The registry holds the Chinese names of these two.
             (Language::English, "claude-desktop") => "Claude Desktop",
+            // The app and the command line read one file, so they are one row.
+            (Language::English, "codex") => "ChatGPT app/Codex",
             _ => client.display_name(),
         }
     }
@@ -659,11 +659,11 @@ impl Copy {
         )
     }
 
-    /// Codex has no desktop app of its own any more.
+    /// Codex lives in the ChatGPT app, which keeps its own account.
     pub fn codex_note(self) -> &'static str {
         self.text(
-            "Codex 包括命令行和 ChatGPT 客户端里的 Codex；ChatGPT 的登录和聊天不变。",
-            "Codex covers the command line and the ChatGPT app. Your ChatGPT login and chats stay as they are.",
+            "ChatGPT 客户端/Codex：只有 Codex 改用 Alloto，ChatGPT 的登录和聊天不变。",
+            "ChatGPT app/Codex: only Codex uses Alloto. Your ChatGPT login and chats stay as they are.",
         )
     }
 
@@ -1188,7 +1188,11 @@ impl Copy {
     /// The exact client and scope of a backup. A WSL entry keeps its
     /// distribution name and is never painted as native.
     pub fn backup_target_label(self, target: &Target) -> String {
-        let name = self.client_name(target.client);
+        let name = match &target.scope {
+            // There is no ChatGPT app inside WSL.
+            Scope::Wsl { .. } if target.client.as_str() == "codex" => "Codex",
+            _ => self.client_name(target.client),
+        };
         match &target.scope {
             Scope::Native => name.to_owned(),
             scope => format!("{name} · {}", self.scope_label(scope)),
