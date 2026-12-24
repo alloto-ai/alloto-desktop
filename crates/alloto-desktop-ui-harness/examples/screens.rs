@@ -19,7 +19,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{AppContext as _, HeadlessAppContext, WindowAppearance, px, size};
+use gpui::{
+    AppContext as _, HeadlessAppContext, InputEvent as _, MouseMoveEvent, ScrollDelta, ScrollEvent,
+    WindowAppearance, WindowHandle, point, px, size,
+};
 use ui::contract::{ApiKey, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Report};
 use ui::contract::{
     AvailableUpdate, Selection, StagedUpdate, Target, UpdateAvailability, UpdateBackend,
@@ -144,6 +147,8 @@ enum Shot {
     PartlyWritten,
     /// The client list with the clients that are not offered.
     Others,
+    /// The same, with the pointer on the row that opens them.
+    OthersHovered,
     /// A page with a new version ready, before and after connecting.
     UpdateGate,
     Update(Screen),
@@ -199,12 +204,60 @@ fn prepare(session: &mut UiSession, shot: Shot) {
             session.set_screen(Screen::Clients);
             let _ = session.configure();
         }
-        Shot::Others => {
+        Shot::Others | Shot::OthersHovered => {
             session.set_screen(Screen::Clients);
             session.toggle_others();
         }
         _ => {}
     }
+}
+
+/// Transitions finish before a picture is taken.
+fn finish_transitions(
+    cx: &mut HeadlessAppContext,
+    window: WindowHandle<AllotoApp>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.update_window(window.into(), |_, window, _| window.refresh())?;
+    }
+    cx.run_until_parked();
+    Ok(())
+}
+
+/// Scroll the page to its end, then move the pointer down the middle of it
+/// until it is over a control.
+fn point_at(
+    cx: &mut HeadlessAppContext,
+    window: WindowHandle<AllotoApp>,
+    control: &str,
+    (width, height): (f32, f32),
+) -> Result<(), Box<dyn std::error::Error>> {
+    cx.update_window(window.into(), |_, window, cx| {
+        let scrolled = ScrollEvent {
+            position: point(px(width * 0.6), px(height * 0.5)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+            ..Default::default()
+        };
+        window.dispatch_event(scrolled.to_platform_input(), cx);
+    })?;
+    finish_transitions(cx, window)?;
+    for step in 0..(height as usize / 8) {
+        let position = point(px(width * 0.6), px(step as f32 * 8.));
+        cx.update_window(window.into(), |_, window, cx| {
+            let moved = MouseMoveEvent {
+                position,
+                ..Default::default()
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+        })?;
+        cx.run_until_parked();
+        if cx.update(|cx| window.read_with(cx, |app, _| app.hovered_for_test(control)))? {
+            return Ok(());
+        }
+    }
+    Err(format!("{control} is not under the pointer anywhere").into())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -228,6 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("clients-written", Shot::Written),
         ("clients-partly", Shot::PartlyWritten),
         ("clients-others", Shot::Others),
+        ("clients-others-hovered", Shot::OthersHovered),
         ("steps", Shot::Page(Screen::Steps)),
         ("connection", Shot::Page(Screen::Key)),
         ("settings", Shot::Page(Screen::Settings)),
@@ -269,13 +323,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cx.notify();
                         })
                     })?;
-                    // Transitions finish before the picture is taken.
-                    for _ in 0..3 {
-                        cx.run_until_parked();
-                        cx.advance_clock(Duration::from_secs(1));
-                        cx.update_window(window.into(), |_, window, _| window.refresh())?;
+                    finish_transitions(&mut cx, window)?;
+                    if matches!(shot, Shot::OthersHovered) {
+                        point_at(&mut cx, window, "btn-other-clients", (width, height))?;
+                        finish_transitions(&mut cx, window)?;
                     }
-                    cx.run_until_parked();
                     let path = out.join(format!("{name}.png"));
                     cx.capture_screenshot(window.into())?.save(&path)?;
                     println!("{}", path.display());
