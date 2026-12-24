@@ -95,30 +95,43 @@ pub fn codex_chats() -> Option<super::codex_chats::EarlierChats> {
     super::codex_chats::survey(&codex_context().ok()?)
 }
 
-/// Remember whether earlier Codex chats follow Codex to Alloto, then act on it.
-/// Called with the write that sets Codex up.
-pub fn follow_codex_chats(
-    follow: bool,
-    catalog: &Catalog,
+/// Bring the earlier Codex chats in line with the service Codex uses now.
+///
+/// `follow` is the user's choice, given with the write that sets Codex up and
+/// remembered from then on, so a later call also covers the chats this one had
+/// to leave, and a Codex that was undone. Without a choice nothing ever moves.
+pub fn sync_codex_chats(
+    follow: Option<bool>,
+    catalog: Option<&Catalog>,
 ) -> Result<super::codex_chats::ChatSync, Issue> {
     let context = codex_context()?;
-    let models = catalog.models().iter().map(|model| model.id.clone());
-    super::codex_chats::set_follow(&context, follow, models.collect())?;
+    if let Some(follow) = follow {
+        let ids = |catalog: &Catalog| {
+            catalog
+                .models()
+                .iter()
+                .map(|model| model.id.clone())
+                .collect()
+        };
+        super::codex_chats::set_follow(&context, follow, catalog.map(ids))?;
+    }
     super::codex_chats::sync(&context)
-}
-
-/// Move or put back the chats an earlier call had to leave, and those of a
-/// Codex that has been undone or set up by hand since.
-pub fn sync_codex_chats() -> Result<super::codex_chats::ChatSync, Issue> {
-    super::codex_chats::sync(&codex_context()?)
 }
 
 fn codex_context() -> Result<TargetContext, Issue> {
     if !SETUP_WRITES_AVAILABLE || !mutations_supported() {
         return Err(Issue::code(ErrorCode::UnsupportedReplace));
     }
-    hosted_root_guard()?;
-    TargetContext::resolve(&Target::native("codex")?)
+    let target = Target::native("codex")?;
+    // The acceptance build proves its synthetic root and stays inside it.
+    #[cfg(all(feature = "test-endpoint", not(test)))]
+    {
+        let root = super::hosted::HostedRoot::validate()?;
+        let state = root.core_state().to_path_buf();
+        TargetContext::resolve_hosted(&target, root.home(), state, root.platform())
+    }
+    #[cfg(not(all(feature = "test-endpoint", not(test))))]
+    TargetContext::resolve(&target)
 }
 
 /// Read-only state for the two clients this batch can configure.

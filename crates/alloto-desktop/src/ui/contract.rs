@@ -19,6 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use alloto_core::CLIENTS;
+pub use alloto_core::setup::{ChatSync, EarlierChats};
 
 /// One of the thirteen stable D0 client IDs.
 ///
@@ -794,6 +795,21 @@ pub trait CoreApi {
     }
 
     fn undo(&mut self, selection: Selection) -> Report;
+
+    /// Codex chats from before Alloto, or `None` when there are none to move.
+    fn earlier_chats(&self) -> Option<EarlierChats> {
+        None
+    }
+
+    /// Bring those chats in line with the service Codex uses now. `follow` is
+    /// the user's choice when it was just made; a core remembers it.
+    fn sync_earlier_chats(
+        &mut self,
+        _follow: Option<bool>,
+        _catalog: Option<&alloto_core::models::Catalog>,
+    ) -> Result<ChatSync, Issue> {
+        Ok(ChatSync::default())
+    }
 
     /// Whether this exact client + scope may be offered as an automatic setup
     /// target and routed to a write.

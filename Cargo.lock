@@ -165,6 +165,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "memchr",
  "rusqlite",
  "rustix",
  "ruzstd",

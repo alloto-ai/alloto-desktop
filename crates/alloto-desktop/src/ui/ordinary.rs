@@ -685,6 +685,16 @@ impl OrdinaryCore {
         }
     }
 
+    /// A supplied detection stays free of host reads, unless it comes with the
+    /// validated synthetic root that the core stays inside.
+    fn reaches_codex_chats(&self) -> bool {
+        #[cfg(feature = "test-endpoint")]
+        let synthetic = self.hosted_root.is_some();
+        #[cfg(not(feature = "test-endpoint"))]
+        let synthetic = false;
+        self.setup_active() && (synthetic || self.detection.is_none())
+    }
+
     /// Reapply the launch and platform gate to every rendered row. A fixture
     /// can already carry a status snapshot, so the status constructor's
     /// platform-only answer is not sufficient for this launch.
@@ -1003,6 +1013,23 @@ impl CoreApi for OrdinaryCore {
                 .find_map(|outcome| outcome.issue.clone());
         }
         report
+    }
+
+    fn earlier_chats(&self) -> Option<super::contract::EarlierChats> {
+        self.reaches_codex_chats()
+            .then(setup_api::codex_chats)
+            .flatten()
+    }
+
+    fn sync_earlier_chats(
+        &mut self,
+        follow: Option<bool>,
+        catalog: Option<&alloto_core::models::Catalog>,
+    ) -> Result<super::contract::ChatSync, Issue> {
+        if !self.reaches_codex_chats() {
+            return Ok(Default::default());
+        }
+        setup_api::sync_codex_chats(follow, catalog).map_err(map_setup_issue)
     }
 
     fn capabilities(&self) -> Capabilities {

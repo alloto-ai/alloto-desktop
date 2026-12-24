@@ -18,6 +18,7 @@ toml_edit = "0.22"
 # ships can be older than the database's layout.
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+memchr = "2"
 # One HTTP/1 connection over verified TLS. Do not enable Hyper's `tracing`
 # or Rustls's `logging` for this bearer transport. Use bundled roots and ring.
 hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }

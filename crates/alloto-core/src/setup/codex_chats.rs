@@ -20,6 +20,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use memchr::memmem;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
@@ -110,7 +111,7 @@ pub(super) fn survey(context: &TargetContext) -> Option<EarlierChats> {
 pub(super) fn set_follow(
     context: &TargetContext,
     follow: bool,
-    models: Vec<String>,
+    models: Option<Vec<String>>,
 ) -> Result<(), Issue> {
     let _lock = SetupLock::acquire(&context.state_root, Vec::new())?;
     let (mut ledger, stored) = load(context)?;
@@ -118,7 +119,9 @@ pub(super) fn set_follow(
         return Ok(());
     }
     ledger.follow = follow;
-    ledger.models = models;
+    if let Some(models) = models {
+        ledger.models = models;
+    }
     save(context, &ledger, stored)
 }
 
@@ -176,6 +179,9 @@ fn move_over(
             },
         );
         changes.push((chat.id, model));
+    }
+    if changes.is_empty() {
+        return Ok(done);
     }
     save(context, &ledger, stored)?;
     relabel(database, ORIGINAL, ALLOTO, &changes).map_err(|error| failed(context, &error))?;
@@ -559,7 +565,7 @@ fn added_reasoning(line: &[u8], since: &str) -> io::Result<Option<usize>> {
         r#type: Option<String>,
     }
     let marker = br#""reasoning""#;
-    if !line.windows(marker.len()).any(|part| part == marker) {
+    if memmem::find(line, marker).is_none() {
         return Ok(None);
     }
     // A torn last line is not one Codex reads either.
@@ -572,8 +578,7 @@ fn added_reasoning(line: &[u8], since: &str) -> io::Result<Option<usize>> {
     {
         return Ok(None);
     }
-    line.windows(REASONING.len())
-        .position(|part| part == REASONING)
+    memmem::find(line, REASONING)
         .map(Some)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown chat layout"))
 }

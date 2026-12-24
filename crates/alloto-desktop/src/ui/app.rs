@@ -63,6 +63,8 @@ const NAV_GAP: f32 = 2.0;
 // Paste is available only where the native clipboard can be inspected and
 // decoded without GPUI's lossy text projection; typing still works everywhere.
 const KEY_PASTE_SUPPORTED: bool = cfg!(any(test, target_os = "macos", target_os = "windows"));
+/// How often to look whether Codex has closed the chats that had to wait.
+const CHATS_INTERVAL: Duration = Duration::from_secs(5);
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +149,8 @@ pub struct AllotoApp {
     hovered: RefCell<HashSet<SharedString>>,
     /// Rows shown as being written until the write that was asked for runs.
     writing: Vec<Target>,
+    /// Whether the app looks again and again for chats Codex has closed.
+    following_chats: bool,
     /// The value whose copy button says so at the moment.
     copied: Option<ManualField>,
     copies: usize,
@@ -183,6 +187,7 @@ impl AllotoApp {
             activation_subscription: None,
             hovered: RefCell::new(HashSet::new()),
             writing: Vec::new(),
+            following_chats: false,
             copied: None,
             copies: 0,
             refreshes: 0,
@@ -584,6 +589,13 @@ impl AllotoApp {
             }
         })
         .detach();
+    }
+
+    fn sync_earlier_chats(&mut self, cx: &mut Context<Self>) {
+        if self.writing.is_empty() && self.session.sync_earlier_chats() {
+            cx.notify();
+        }
+        self.follow_earlier_chats(cx);
     }
 
     fn start_update_check(&mut self, cx: &mut Context<Self>) {
@@ -1131,13 +1143,20 @@ impl Render for AllotoApp {
         if self.activation_subscription.is_none() {
             // The person may have changed the setting while in another app.
             self.activation_subscription =
-                Some(cx.observe_window_activation(window, |_, _, cx| motion::follow_system(cx)));
+                Some(cx.observe_window_activation(window, |this, window, cx| {
+                    motion::follow_system(cx);
+                    if window.is_window_active() {
+                        this.sync_earlier_chats(cx);
+                    }
+                }));
             motion::follow_system(cx);
         }
         if !self.startup_key_load_started {
             self.startup_key_load_started = true;
             self.start_startup_key_load(cx);
             self.start_automatic_updates(cx);
+            // Codex may have closed its chats since the last run.
+            self.sync_earlier_chats(cx);
         }
         let copy = self.session.copy();
         if self.menu_language.replace(Some(copy.language)) != Some(copy.language) {

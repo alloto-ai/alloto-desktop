@@ -82,7 +82,7 @@ impl Codex {
 
     fn follow(&self) -> ChatSync {
         self.select(ON_ALLOTO);
-        set_follow(&self.context, true, vec!["shared-model".into()]).unwrap();
+        set_follow(&self.context, true, Some(vec!["shared-model".into()])).unwrap();
         sync(&self.context).unwrap()
     }
 
@@ -168,7 +168,7 @@ fn does_nothing_unless_it_is_asked_to() {
     codex.chat("old", "openai", "gpt-old");
     codex.select(ON_ALLOTO);
     assert_eq!(sync(&codex.context).unwrap(), ChatSync::default());
-    set_follow(&codex.context, false, Vec::new()).unwrap();
+    set_follow(&codex.context, false, None).unwrap();
     assert_eq!(sync(&codex.context).unwrap(), ChatSync::default());
     assert_eq!(codex.row("old").0, "openai");
     assert!(!ledger_path(&codex.context).exists());
@@ -179,7 +179,7 @@ fn turning_it_off_puts_the_chats_back_while_codex_stays_on_alloto() {
     let codex = Codex::new();
     codex.chat("old", "openai", "gpt-old");
     codex.follow();
-    set_follow(&codex.context, false, Vec::new()).unwrap();
+    set_follow(&codex.context, false, None).unwrap();
     assert_eq!(sync(&codex.context).unwrap().restored, 1);
     assert_eq!(codex.row("old").0, "openai");
 }

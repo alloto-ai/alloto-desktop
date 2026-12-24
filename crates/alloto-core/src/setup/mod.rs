@@ -30,8 +30,7 @@ mod types;
 pub use codex_chats::{ChatSync, EarlierChats};
 pub use execute::{
     ClientFile, backup_inventory, client_file, codex_chats, configure, fetch_models,
-    follow_codex_chats, mutations_supported, restore_selected, status, supported, sync_codex_chats,
-    undo,
+    mutations_supported, restore_selected, status, supported, sync_codex_chats, undo,
 };
 #[cfg(feature = "test-endpoint")]
 pub use execute::{configure_hosted, undo_hosted};

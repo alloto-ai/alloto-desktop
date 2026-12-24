@@ -252,25 +252,27 @@ impl SetupBackend for LiveSetup {
         // The acceptance route passes the exact validated root into the core;
         // production uses the immutable OS-home route.
         #[cfg(feature = "test-endpoint")]
-        {
-            setup::configure_hosted(&self.root, key, catalog, targets)
-        }
+        let report = setup::configure_hosted(&self.root, key, catalog, targets);
         #[cfg(not(feature = "test-endpoint"))]
-        {
-            setup::configure(key, catalog, targets)
-        }
+        let report = setup::configure(key, catalog, targets);
+        sync_codex_chats();
+        report
     }
 
     fn undo(&self, selection: setup::Selection) -> setup::Report {
         #[cfg(feature = "test-endpoint")]
-        {
-            setup::undo_hosted(&self.root, selection)
-        }
+        let report = setup::undo_hosted(&self.root, selection);
         #[cfg(not(feature = "test-endpoint"))]
-        {
-            setup::undo(selection)
-        }
+        let report = setup::undo(selection);
+        sync_codex_chats();
+        report
     }
+}
+
+/// Earlier Codex chats follow the choice made in the window. One that cannot
+/// change now is not a failed write: the window tries again when it opens.
+fn sync_codex_chats() {
+    let _ = setup::sync_codex_chats(None, None);
 }
 
 fn configure_with(

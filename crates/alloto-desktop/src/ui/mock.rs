@@ -4,13 +4,13 @@
 //! socket, and never writes user configuration. It exists to exercise the UI
 //! state machine and the frozen D1 call shape.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::contract::{
-    ApiKey, Backup, BackupRef, Capabilities, Catalog, ClientId, ClientStatus, ConfigureMethod,
-    CoreApi, ErrorCode, InstallDetection, Issue, KeyValidation, Model, NetworkState, OutcomeStatus,
-    Report, Scope, Selection, Target, TargetOutcome,
+    ApiKey, Backup, BackupRef, Capabilities, Catalog, ChatSync, ClientId, ClientStatus,
+    ConfigureMethod, CoreApi, EarlierChats, ErrorCode, InstallDetection, Issue, KeyValidation,
+    Model, NetworkState, OutcomeStatus, Report, Scope, Selection, Target, TargetOutcome,
 };
 use super::copy::{LanguageSetting, detect_system_language};
 use super::model::{Screen, UiSession};
@@ -200,6 +200,9 @@ pub struct FakeCore {
     catalog: Catalog,
     stats: Rc<RefCell<FakeStats>>,
     status_issue: Option<Issue>,
+    chats: Option<EarlierChats>,
+    /// How many of the chats Codex has open, which nothing can change.
+    open_chats: Rc<Cell<usize>>,
 }
 
 impl FakeCore {
@@ -214,7 +217,20 @@ impl FakeCore {
             catalog: fake_catalog(),
             stats,
             status_issue: None,
+            chats: None,
+            open_chats: Rc::default(),
         }
+    }
+
+    /// Codex chats from before Alloto, some of them open until the test says
+    /// otherwise.
+    pub fn with_earlier_chats(mut self, count: usize, open: Rc<Cell<usize>>) -> Self {
+        self.chats = Some(EarlierChats {
+            original: count,
+            ..EarlierChats::default()
+        });
+        self.open_chats = open;
+        self
     }
 
     /// Inject a report-level status issue, used to prove a refresh error stays
@@ -387,6 +403,35 @@ impl CoreApi for FakeCore {
             issue: None,
             install_detection: self.status.install_detection,
         }
+    }
+
+    fn earlier_chats(&self) -> Option<EarlierChats> {
+        self.chats
+    }
+
+    fn sync_earlier_chats(
+        &mut self,
+        follow: Option<bool>,
+        _catalog: Option<&alloto_core::models::Catalog>,
+    ) -> Result<ChatSync, Issue> {
+        let Some(chats) = self.chats.as_mut() else {
+            return Ok(ChatSync::default());
+        };
+        chats.follow = follow.unwrap_or(chats.follow);
+        let codex = Target::native(ClientId::from_static("codex"));
+        let on = chats.follow && self.stats.borrow().recorded_targets.contains(&codex);
+        let open = self.open_chats.get();
+        let mut done = ChatSync::default();
+        if on {
+            done.waiting = open.min(chats.original);
+            done.moved = chats.original - done.waiting;
+        } else {
+            done.waiting = open.min(chats.moved);
+            done.restored = chats.moved - done.waiting;
+        }
+        chats.original = chats.original + done.restored - done.moved;
+        chats.moved = chats.moved + done.moved - done.restored;
+        Ok(done)
     }
 
     fn setup_supported(&self, target: &Target) -> bool {
