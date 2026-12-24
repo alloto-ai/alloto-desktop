@@ -740,7 +740,7 @@ impl AllotoApp {
         self.start_key_load(cx);
     }
 
-    #[cfg(test)]
+    /// Whether the pointer is over a control, for tests and pictures.
     pub fn hovered_for_test(&self, id: &str) -> bool {
         self.hovered.borrow().contains(id)
     }

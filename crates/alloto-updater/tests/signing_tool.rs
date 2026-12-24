@@ -151,6 +151,24 @@ fn assert_no_private_path(output: &Output, path: &Path) {
 }
 
 #[test]
+fn check_key_refuses_a_key_the_app_does_not_trust() {
+    let dir = TempDir::new();
+    let key_path = dir.path().join("release.key");
+    write_test_seed_file(&key_path);
+    let output = Command::new(BIN)
+        .args(["check-key", "--key"])
+        .arg(&key_path)
+        .output()
+        .expect("run check-key");
+    assert_failure(&output, "check-key");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("does not belong to the public key built into the app")
+    );
+    assert_no_private_path(&output, &key_path);
+}
+
+#[test]
 fn keygen_writes_owner_only_seed_and_never_prints_it() {
     let dir = TempDir::new();
     let key_path = dir.path().join("release.key");

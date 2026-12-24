@@ -1,23 +1,19 @@
 //! Production trust-key availability.
 //!
-//! This trial ships no production public key. The only accepted source is the
-//! crate's compile-time constant; there is no runtime override from an
-//! environment variable, a file, an argument, or the catalog.
+//! The only accepted source is the crate's compile-time constant; there is no
+//! runtime override from an environment variable, a file, an argument, or the
+//! catalog.
 
-use alloto_updater::{UnavailableReason, UpdateAvailability, trusted_update_key};
+use alloto_updater::trusted_update_key;
 
 #[test]
-fn a_missing_production_key_makes_updates_unavailable() {
+fn installed_apps_keep_trusting_the_released_key() {
+    // Changing this key cuts every installed app off from later updates.
     let availability = trusted_update_key();
-    assert!(
-        matches!(
-            availability,
-            UpdateAvailability::Unavailable(UnavailableReason::ProductionKeyMissing)
-        ),
-        "this trial must not ship a production key: {availability:?}"
+    assert_eq!(
+        availability.key().map(|key| key.to_base64()).as_deref(),
+        Some("wIlZ5LR0SPbRP+A8hgoiuseMl5qpvLeI21zkfbUmJLQ=")
     );
-    assert!(!availability.is_available());
-    assert!(availability.key().is_none());
 }
 
 #[test]

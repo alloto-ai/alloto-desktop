@@ -521,7 +521,7 @@ async fn key_validation_and_configure_rerender_without_refetching(cx: &mut TestA
             assert!(app.session().all_written());
             assert_eq!(stats.borrow().fetch_calls, 1);
             assert_eq!(stats.borrow().configure_calls, 1);
-            assert!(app.session().session_warning().is_some());
+            assert!(!app.session().clients_notes().is_empty());
         })
         .expect("window update/read");
 }
@@ -3447,9 +3447,15 @@ async fn scrolling_to_bottom_reveals_the_last_control_on_every_page(cx: &mut Tes
         format!("btn-restore-{}", last.reference.mutation_id)
     };
     let backup: &'static str = Box::leak(backup.into_boxed_str());
+    // The notes are the end of the client list.
+    let last_note = {
+        let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
+        format!("clients-note-{}", session.clients_notes().len() - 1)
+    };
+    let last_note: &'static str = Box::leak(last_note.into_boxed_str());
     let cases = [
         (Scenario::Full, Screen::Key, "key-storage-note"),
-        (Scenario::Full, Screen::Clients, "btn-other-clients"),
+        (Scenario::Full, Screen::Clients, last_note),
         (Scenario::EmptyMachine, Screen::Clients, "btn-other-clients"),
         (Scenario::Full, Screen::Steps, "btn-steps-done"),
         (Scenario::Full, Screen::Settings, backup),
@@ -4269,6 +4275,39 @@ async fn the_other_clients_open_and_close_completely(cx: &mut TestAppContext) {
     draw(&window, cx);
     settle(cx, &window);
     assert!(!has_debug_bounds(cx, &window, "other-client-opencode"));
+}
+
+/// The pointer fills the disclosure's row. The card does not cut that fill to
+/// its round corners, so the fill keeps clear of them, and of the names below.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn the_other_clients_row_keeps_clear_of_the_card_and_the_names(cx: &mut TestAppContext) {
+    // Nothing is above the row on an empty machine, so it has the top corners.
+    let session = preview_session(
+        Scenario::EmptyMachine,
+        Screen::Clients,
+        LanguageSetting::Chinese,
+    );
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    settle(cx, &window);
+    click(cx, &window, "btn-other-clients");
+    draw(&window, cx);
+    settle(cx, &window);
+
+    let card = painted(cx, &window, "other-clients-card");
+    let row = painted(cx, &window, "btn-other-clients");
+    let names = painted(cx, &window, "other-clients-names");
+    let name = painted(cx, &window, "other-client-opencode");
+    let clear = gpui::px(4.);
+    assert!(row.top() - card.top() >= clear, "{row:?} in {card:?}");
+    assert!(row.left() - card.left() >= clear, "{row:?} in {card:?}");
+    assert!(card.right() - row.right() >= clear, "{row:?} in {card:?}");
+    assert!(names.top() >= row.bottom(), "{names:?} under {row:?}");
+    assert!(
+        name.top() - row.bottom() >= gpui::px(8.),
+        "{name:?} under {row:?}"
+    );
 }
 
 /// The controls in the corner of the first page lie over the strip that moves

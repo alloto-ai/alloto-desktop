@@ -54,8 +54,7 @@
 //!
 //! Load [`UpdateKey`] from trusted application configuration, never from a
 //! catalog, response, or user file. [`trusted_update_key`] is the build-time
-//! entry point for the released key; this trial ships none, so it reports
-//! updates as unavailable and there is no runtime override. Persist
+//! entry point for the released key; there is no runtime override. Persist
 //! [`VerifiedCatalog::acceptance`] (the generation and authenticated payload
 //! SHA-256) after each accepted catalog so replay protection is effective; use
 //! [`CatalogStateStore`] or an equivalent durable store. Re-fetching the same

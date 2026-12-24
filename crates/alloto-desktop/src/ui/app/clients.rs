@@ -51,7 +51,12 @@ impl AllotoApp {
                 session
                     .clients_notes()
                     .into_iter()
-                    .map(|note| hint(note, look.theme)),
+                    .enumerate()
+                    .map(|(index, note)| {
+                        div()
+                            .debug_selector(move || format!("clients-note-{index}"))
+                            .child(hint(note, look.theme))
+                    }),
             )
             .into_any_element()
     }
@@ -336,7 +341,9 @@ impl AllotoApp {
         if manual.is_empty() && others == 0 {
             return None;
         }
-        let mut list = card(theme).rounded(px(10.));
+        let mut list = card(theme)
+            .rounded(px(10.))
+            .debug_selector(|| "other-clients-card".to_owned());
         for (index, client) in manual.iter().copied().enumerate() {
             let name = client.as_str();
             list = list.child(
@@ -398,6 +405,7 @@ impl AllotoApp {
                     ))
             });
         let content = div()
+            .debug_selector(|| "other-clients-names".to_owned())
             .flex_none()
             .w_full()
             .flex()
@@ -405,6 +413,7 @@ impl AllotoApp {
             .gap(px(8.))
             .pl(px(40.))
             .pr(px(18.))
+            .pt(px(8.))
             .pb(px(16.))
             .children(names)
             .child(measure(self.others_height.clone()));
@@ -414,38 +423,42 @@ impl AllotoApp {
             .when(!first, |this| {
                 this.border_t_1().border_color(color(theme.line))
             })
+            // The card does not cut what is inside to its round corners, so
+            // the fill under the pointer stays clear of them.
             .child(
-                self.tap("btn-other-clients", cx)
-                    .surface(
-                        theme,
-                        0.,
-                        Some(theme.active_bg),
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.session.toggle_others();
-                            cx.notify();
-                        }),
-                    )
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .w_full()
-                    .h(px(44.))
-                    .px(px(18.))
-                    .text_size(px(13.))
-                    .text_color(color(theme.muted))
-                    .child(
-                        icon(assets::ICON_CHEVRON_DOWN, 14., color(theme.muted)).with_spring(
-                            "others-chevron",
-                            spring(open),
-                            |chevron, on| {
-                                // The icon points down; closed, it points right.
-                                chevron.with_transformation(Transformation::rotate(gpui::radians(
-                                    (on.0 - 1.0) * std::f32::consts::FRAC_PI_2,
-                                )))
-                            },
-                        ),
-                    )
-                    .child(div().relative().child(summary)),
+                div().p(px(4.)).child(
+                    self.tap("btn-other-clients", cx)
+                        .surface(
+                            theme,
+                            6.,
+                            Some(theme.active_bg),
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.session.toggle_others();
+                                cx.notify();
+                            }),
+                        )
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .w_full()
+                        .h(px(36.))
+                        .px(px(14.))
+                        .text_size(px(13.))
+                        .text_color(color(theme.muted))
+                        .child(
+                            icon(assets::ICON_CHEVRON_DOWN, 14., color(theme.muted)).with_spring(
+                                "others-chevron",
+                                spring(open),
+                                |chevron, on| {
+                                    // The icon points down; closed, it points right.
+                                    chevron.with_transformation(Transformation::rotate(
+                                        gpui::radians((on.0 - 1.0) * std::f32::consts::FRAC_PI_2),
+                                    ))
+                                },
+                            ),
+                        )
+                        .child(div().relative().child(summary)),
+                ),
             )
             .child(div().flex().flex_col().overflow_hidden().with_spring(
                 "others-list",

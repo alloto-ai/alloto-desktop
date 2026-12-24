@@ -526,10 +526,10 @@ impl Copy {
 
     pub fn client_name(self, client: ClientId) -> &'static str {
         match (self.language, client.as_str()) {
-            // D0 registers the Chinese product name for this one client.
-            // English UI uses the product's English name, without adding a
-            // Chinese suffix to the product name.
+            // The registry holds the Chinese names of these two.
             (Language::English, "claude-desktop") => "Claude Desktop",
+            // The app and the command line read one file, so they are one row.
+            (Language::English, "codex") => "ChatGPT app / Codex",
             _ => client.display_name(),
         }
     }
@@ -600,10 +600,11 @@ impl Copy {
 
     pub fn restart_client(self, client: ClientId) -> &'static str {
         if client.as_str() == "codex" {
-            // The app and the command line share one configuration.
+            // The app and the command line share one configuration, and a chat
+            // keeps the provider it was started with.
             return self.text(
-                "桌面端要重启后生效，命令行重新打开就行。",
-                "Restart the desktop app to apply it. For the command line, start a new session.",
+                "完全退出 ChatGPT 客户端再打开。新会话才用 Alloto，旧会话仍用原来的服务。",
+                "Quit the ChatGPT app completely, then open it again. New sessions use Alloto; old ones keep their original service.",
             );
         }
         self.text(
@@ -650,26 +651,20 @@ impl Copy {
         )
     }
 
-    /// Desktop apps list the sessions of the account they are signed in to.
-    /// One sentence for all of them; `None` when no such app is listed.
-    pub fn session_warning(self, clients: impl Iterator<Item = ClientId>) -> Option<String> {
-        let names: Vec<_> = clients
-            .filter(|client| matches!(client.as_str(), "claude-desktop" | "codex"))
-            .map(|client| self.client_name(client))
-            .collect();
-        if names.is_empty() {
-            return None;
-        }
-        Some(match self.language {
-            Language::Chinese => format!(
-                "{}：切换后，桌面端看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。",
-                names.join("、")
-            ),
-            Language::English => format!(
-                "{}: after switching, the desktop app cannot see sessions from the original account. Switch back to the original login and they return; nothing is deleted.",
-                names.join(", ")
-            ),
-        })
+    /// Claude Desktop lists the sessions of the account it is signed in to.
+    pub fn claude_desktop_note(self) -> &'static str {
+        self.text(
+            "Claude 桌面端切换后，看不到原来账号下的会话；切回原来的登录就回来，什么都不会删。",
+            "After switching, Claude Desktop cannot see sessions from the original account. Switch back to the original login and they return; nothing is deleted.",
+        )
+    }
+
+    /// Codex lives in the ChatGPT app, which keeps its own account.
+    pub fn codex_note(self) -> &'static str {
+        self.text(
+            "ChatGPT 客户端 / Codex：只有 Codex 改用 Alloto，ChatGPT 的登录和聊天不变。",
+            "ChatGPT app / Codex: only Codex uses Alloto. Your ChatGPT login and chats stay as they are.",
+        )
     }
 
     pub fn wsl_note(self, selectable: bool) -> &'static str {
@@ -1193,7 +1188,11 @@ impl Copy {
     /// The exact client and scope of a backup. A WSL entry keeps its
     /// distribution name and is never painted as native.
     pub fn backup_target_label(self, target: &Target) -> String {
-        let name = self.client_name(target.client);
+        let name = match &target.scope {
+            // There is no ChatGPT app inside WSL.
+            Scope::Wsl { .. } if target.client.as_str() == "codex" => "Codex",
+            _ => self.client_name(target.client),
+        };
         match &target.scope {
             Scope::Native => name.to_owned(),
             scope => format!("{name} · {}", self.scope_label(scope)),
