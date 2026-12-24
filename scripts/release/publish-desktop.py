@@ -1089,6 +1089,9 @@ class Signer:
             refuse("signing_key_missing", "UPDATE_SIGNING_KEY must name the private key file")
         self._binary = str(candidate)
         self._key = key_path
+        # Installed apps trust one key only. A release signed by any other would
+        # leave them without updates, so nothing is published with it.
+        self._run(["check-key", "--key", key_path])
 
     def _run(self, arguments: list[str]) -> None:
         try:
