@@ -235,7 +235,7 @@ impl AllotoApp {
                                 div()
                                     .truncate()
                                     .font_weight(WEIGHT_MEDIUM)
-                                    .child(copy.backup_target_label(&backup.reference.target)),
+                                    .child(self.session.target_label(&backup.reference.target)),
                             )
                             .child(hint(backup.path.clone(), theme).font(mono()).truncate()),
                     )

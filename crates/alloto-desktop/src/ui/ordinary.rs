@@ -729,6 +729,7 @@ fn empty_detection() -> Detection {
     Detection {
         rows: Vec::new(),
         issues: Vec::new(),
+        chatgpt_app: None,
     }
 }
 
@@ -799,6 +800,7 @@ pub fn status_report_from(detection: Detection) -> Report {
             scopes,
             configured: false,
             config_path: None,
+            command_line_only: spec.id == "codex" && detection.chatgpt_app == Some(false),
         });
     }
     Report {
@@ -1384,6 +1386,7 @@ mod tests {
         let report = status_report_from(Detection {
             rows,
             issues: Vec::new(),
+            chatgpt_app: None,
         });
 
         assert_eq!(report.clients.len(), alloto_core::CLIENTS.len());
@@ -1431,6 +1434,7 @@ mod tests {
                 install::ErrorCode::Unavailable,
                 "VS Code extension locations could not be read (unavailable); affected clients are omitted.",
             )],
+            chatgpt_app: None,
         });
 
         assert_eq!(report.install_detection, InstallDetection::Partial);
@@ -1452,6 +1456,7 @@ mod tests {
                 install::ErrorCode::Unavailable,
                 "WSL2 distribution Ubuntu could not be read (unavailable); its rows are omitted.",
             )],
+            chatgpt_app: None,
         });
 
         assert_eq!(report.install_detection, InstallDetection::Partial);
@@ -1508,6 +1513,7 @@ mod tests {
         let report = status_report_from(Detection {
             rows: native_rows(&["cursor", "codebuddy"]),
             issues: Vec::new(),
+            chatgpt_app: None,
         });
 
         assert_native_status_rows(&report, &["cursor", "codebuddy"]);
@@ -1521,6 +1527,7 @@ mod tests {
         let report = status_report_from(Detection {
             rows: native_rows(&[]),
             issues: Vec::new(),
+            chatgpt_app: None,
         });
 
         assert_native_status_rows(&report, &[]);
@@ -1551,7 +1558,11 @@ mod tests {
         // token nor a write/undo/restore can run through it.
         assert!(session.use_demo_token().is_err());
         assert!(session.masked_key().is_none());
-        assert!(session.configure().is_none());
+        assert!(
+            session
+                .write_target(&Target::native(ClientId::from_static("claude-code")))
+                .is_none()
+        );
         assert!(session.state.results.is_none());
         session.undo_all();
         assert!(session.state.results.is_none());
@@ -1636,6 +1647,7 @@ mod tests {
             detection: Some(Detection {
                 rows: native_rows(&["claude-code", "codex"]),
                 issues: Vec::new(),
+                chatgpt_app: None,
             }),
             validator: Arc::new(ModelValidator::disabled()),
             routes,
@@ -1745,6 +1757,7 @@ mod tests {
         let report = status_report_from(Detection {
             rows,
             issues: Vec::new(),
+            chatgpt_app: None,
         });
         let method = |id: &str| {
             report
@@ -2164,9 +2177,10 @@ mod tests {
             .outcome_for(&target)
             .expect("target outcome");
         assert_eq!(outcome.status, OutcomeStatus::Undone);
+        let status = session.status_for(target.client).expect("a listed client");
         assert_eq!(
-            session.state.notice.as_deref(),
-            Some(session.copy().undo_next_step())
+            session.row_detail(status, &target).map(|(_, text)| text),
+            Some(session.copy().undo_next_step().to_owned())
         );
 
         let absent_routes = Arc::new(RecordingRoutes::new(
@@ -2642,6 +2656,7 @@ mod tests {
         let detection = Detection {
             rows: native_rows(&["claude-code", "codex"]),
             issues: Vec::new(),
+            chatgpt_app: None,
         };
         let session = test_endpoint_session_for_launch(
             TestEndpointLaunch::Hosted(47831),

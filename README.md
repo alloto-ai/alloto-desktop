@@ -30,7 +30,7 @@ macOS 版已签名，并通过了 Apple 公证。
 ## 使用
 
 1. 打开 Alloto，粘贴 API Key，点「继续」。还没有 Key 的话，去[控制台](https://alloto.ai/zh/console/keys)新建一个。
-2. 程序会找到电脑上的客户端并选好。确认后点「写入」。
+2. 程序会列出电脑上的客户端。想让哪个用 Alloto，就点它右边的「替换」。
 3. 重新打开客户端，就会用上 Alloto。桌面端要完全退出再打开。
 
 想换回原来的配置，点「撤销」。
@@ -41,7 +41,7 @@ macOS 版已签名，并通过了 Apple 公证。
 
 | 客户端 | 怎么配置 |
 | --- | --- |
-| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex | 一键写入，可以撤销 |
+| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex | 点一下替换，可以撤销 |
 | Cursor、Cline | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
@@ -76,17 +76,17 @@ macOS 版已签名，并通过了 Apple 公证。
 | Claude 桌面端 | 配置文件夹里的 `configLibrary`，Alloto 文件夹里的 `claude-desktop` | 加一条名叫 Alloto 的连接并选中它；Key 放在 `claude-desktop` 的小脚本里，由 Claude 自己来取 |
 | ChatGPT 客户端 / Codex | `~/.codex/config.toml` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型 |
 
-- 每次写入前都会先备份，其他设置保持不变。
-- 写入后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
+- 每次替换前都会先备份，其他设置保持不变。
+- 替换后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
 - Claude 桌面端的配置文件夹：macOS 是 `~/Library/Application Support/Claude-3p`，Windows 是 `%LOCALAPPDATA%\Claude-3p`。
-  它只能用 Claude 模型，套餐里没有 Claude 模型时不会写入。
+  它只能用 Claude 模型，套餐里没有 Claude 模型时不会替换。
 - Claude 桌面端大约每两分钟运行一次这个小脚本。套餐里的模型变了，菜单会自己更新，不用重启。Alloto 不用开着，删掉 Alloto 也能用；
   但撤销前不要删 `claude-desktop` 文件夹，否则 Claude 拿不到 Key。Claude Code 在每次新开窗口时读取最新的模型。
 - Claude 桌面端切换后，看不到原来账号下的会话。要接着用，在它的 Settings → Import & export 里导入一份；
   原来的会话不会删，切回原来的登录还在。
 - ChatGPT 客户端里的 Codex 和 Codex 命令行共用一份设置，会一起改用 Alloto。ChatGPT 的登录和聊天不受影响，登录信息也不会发给 Alloto。
-- Codex 的会话一直用它创建时的服务：写入后新开的会话用 Alloto，旧会话仍用原来的服务。撤销后，用 Alloto 聊的会话还能看，
-  要接着聊得重新写入。
+- Codex 的会话一直用它创建时的服务：替换后新开的会话用 Alloto，旧会话仍用原来的服务。撤销后，用 Alloto 聊的会话还能看，
+  要接着聊得重新替换。
 - 想让旧会话也用 Alloto，勾选 Codex 下面的「旧会话也改用 Alloto」。聊天内容不动，撤销时放回原来的服务；正开着的会话等
   ChatGPT 客户端退出后再改。很长的会话里，早先被 Codex 压缩掉的部分带不过来，模型会忘记。
 - Codex 选中的配置档（profile）自己指定了模型或服务时，程序不会改它，会告诉你原因。
@@ -100,13 +100,13 @@ macOS 版已签名，并通过了 Apple 公证。
 
 - 勾选「在这台电脑上记住」时，Key 存在 macOS 钥匙串或 Windows 凭据管理器里。不勾选就只在这次运行中使用。
 - Windows 上，用同一个 Windows 账户运行的其他程序也可能读到它。
-- 写入配置后，Key 也会以明文出现在上面列出的文件里，客户端要靠它连接 Alloto。这些文件只有你的系统账户能读。
+- 替换后，Key 也会以明文出现在上面列出的文件里，客户端要靠它连接 Alloto。这些文件只有你的系统账户能读。
 
 ## 更新和卸载
 
 程序会在后台下载新版本，左下角显示「新版本已就绪」后，点「重启以更新」。也可以从上面的下载地址手动安装。
 
-卸载前，先在「客户端」里把写入过的都撤销，再在「连接」里删除保存的 Key。只删除程序，不会换回客户端原来的配置。
+卸载前，先在「客户端」里把替换过的都撤销，再在「连接」里删除保存的 Key。只删除程序，不会换回客户端原来的配置。
 
 ## 反馈
 

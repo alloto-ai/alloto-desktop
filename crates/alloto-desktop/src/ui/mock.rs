@@ -33,7 +33,8 @@ pub enum Scenario {
     PartialFailure,
     /// The whole configure request fails at report level and changes nothing.
     RequestFailed,
-    /// Configure succeeds once, then a retry or undo fails at report level.
+    /// A client is written once, then writing it again or undoing it fails at
+    /// report level.
     ActionRequestFailed,
 }
 
@@ -176,6 +177,7 @@ pub fn fake_status(scenario: Scenario) -> Report {
                 "codex" => Some("~/.codex/config.toml".to_owned()),
                 _ => None,
             },
+            command_line_only: false,
         });
     }
 
@@ -310,8 +312,9 @@ impl CoreApi for FakeCore {
 
         if self.scenario == Scenario::RequestFailed
             || (self.scenario == Scenario::ActionRequestFailed
-                && stats.configure_calls > 1
-                && targets.len() == 1)
+                && targets
+                    .iter()
+                    .any(|target| stats.recorded_targets.contains(target)))
         {
             // A request-level failure never fabricates per-target rows.
             return Report {

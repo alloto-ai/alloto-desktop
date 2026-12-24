@@ -120,6 +120,7 @@ mod macos {
         let core = OrdinaryCore::with_detection(Detection {
             rows: Vec::new(),
             issues: Vec::new(),
+            chatgpt_app: None,
         });
         UiSession::new(Box::new(core), Language::English)
             .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))

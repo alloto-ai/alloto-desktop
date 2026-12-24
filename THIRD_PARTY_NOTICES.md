@@ -70,7 +70,9 @@ From the local `3rd-cc-switch` checkout
 From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 `@lobehub/icons-static-svg` 1.107.0:
 
-- `codex.svg` (OpenAI Codex)
+- `chatgpt.svg` (OpenAI ChatGPT; `openai.svg` in the package)
+- `codex.svg` (OpenAI Codex; `codex-color.svg` in the package, without its white
+  tile)
 - `cursor.svg` (Cursor)
 - `cline.svg` (Cline)
 - `kilocode.svg` (Kilo Code)

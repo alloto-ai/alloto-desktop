@@ -542,6 +542,9 @@ pub struct ClientStatus {
     pub configured: bool,
     /// The native file a write changes, when this build can write the client.
     pub config_path: Option<String>,
+    /// Only the command-line tool of a client that is also in an app is here.
+    /// This is Codex without the ChatGPT app.
+    pub command_line_only: bool,
 }
 
 impl ClientStatus {

@@ -44,6 +44,29 @@ use ui::model::{
 use ui::preferences::FilePreferences;
 use ui::preferences::{PreferenceApi, SettingsPreferences, SyntheticPreferences};
 
+/// Press the button of every client this build writes, from top to bottom.
+fn write_all(session: &mut UiSession) -> Option<&Report> {
+    let mut routed = false;
+    for target in writable_targets(session) {
+        routed |= session.write_target(&target).is_some();
+    }
+    session.state.results.as_ref().filter(|_| routed)
+}
+
+fn writable_targets(session: &UiSession) -> Vec<Target> {
+    session
+        .writable_clients()
+        .into_iter()
+        .flat_map(|status| {
+            status.scopes.iter().map(|scope| Target {
+                client: status.client,
+                scope: scope.clone(),
+            })
+        })
+        .filter(|target| session.is_setup_supported(target))
+        .collect()
+}
+
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(scenario, stats.clone());
@@ -472,7 +495,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         RowState::NeedsConfirmation,
         RowState::Failed,
     ] {
-        strings.push(copy.row_state(state).to_owned());
+        strings.extend(copy.row_state(state).map(str::to_owned));
     }
     for state in [
         ui::model::UpdateState::Idle,
@@ -516,9 +539,12 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.key_unavailable_guidance(),
         copy.models_heading(),
         copy.writing(),
-        copy.all_written(),
-        copy.restart_client(ClientId::from_static("claude-desktop")),
-        copy.restart_client(ClientId::from_static("codex")),
+        copy.reopen_client(),
+        copy.write_again(),
+        copy.client_changed_guidance(),
+        copy.restart_client(ClientId::from_static("claude-desktop"), true),
+        copy.restart_client(ClientId::from_static("codex"), true),
+        copy.restart_client(ClientId::from_static("codex"), false),
         copy.write_failure(Some(&Issue::new(ErrorCode::NoModels)))
             .leak(),
         copy.confirm_in_client(),
@@ -528,19 +554,21 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.claude_desktop_note(),
         copy.codex_note(),
         copy.not_connected_guidance(),
-        copy.no_selection_guidance(),
         copy.configure_unavailable_guidance(),
         copy.undo_unavailable_guidance(),
         copy.undo_next_step(),
         copy.undo_next_step_with_chats(2).leak(),
-        copy.restart_with_earlier_chats(),
+        copy.restart_with_earlier_chats(true),
+        copy.restart_with_earlier_chats(false),
         copy.earlier_chats(),
         copy.earlier_chats_count(2).leak(),
         copy.earlier_chats_stay(),
         copy.earlier_chats_move(),
-        copy.earlier_chats_moved(3, 0).leak(),
-        copy.earlier_chats_moved(3, 2).leak(),
-        copy.earlier_chats_still_moved(2).leak(),
+        copy.earlier_chats_moved(3, 0, true).leak(),
+        copy.earlier_chats_moved(3, 2, true).leak(),
+        copy.earlier_chats_moved(3, 2, false).leak(),
+        copy.earlier_chats_still_moved(2, true).leak(),
+        copy.earlier_chats_still_moved(2, false).leak(),
         copy.earlier_chats_failed(),
         copy.undo_nothing_changed(),
         copy.sync_unavailable_guidance(),
@@ -572,9 +600,6 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.wait_for_pending_request(),
         copy.update_retry_nothing(),
         &copy.update_restart_requested_for("1.2.3"),
-        &copy.write_button(1, false),
-        &copy.write_button(3, false),
-        &copy.write_button(3, true),
         &copy.others_summary(4, 7),
         &copy.others_summary(0, 7),
         &copy.others_summary(4, 0),
@@ -761,7 +786,7 @@ fn each_app_with_an_account_of_its_own_gets_one_note() {
     for note in [copy.claude_desktop_note(), copy.codex_note()] {
         assert_eq!(count(&session, note), 1, "{note}");
     }
-    session.configure().expect("configuration report");
+    write_all(&mut session).expect("configuration report");
     for note in [copy.claude_desktop_note(), copy.codex_note()] {
         assert_eq!(count(&session, note), 1, "it stays after the write: {note}");
     }
@@ -793,7 +818,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
             .iter()
             .any(|line| line == "另外 3 个暂不支持，5 个没有检测到")
     );
-    assert!(closed.iter().any(|line| line == "Claude Code — 未配置"));
+    assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
     assert!(!closed.iter().any(|line| line == "WorkBuddy"));
 
@@ -848,7 +873,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
     assert!(session.installed_clients().is_empty());
     assert_eq!(session.uninstalled_count(), 13);
     assert!(
-        session.configure().is_none(),
+        write_all(&mut session).is_none(),
         "no installed target selected"
     );
 
@@ -913,9 +938,9 @@ fn one_fetch_validates_and_the_same_catalog_is_reused() {
     assert_eq!(stats.borrow().fetch_calls, 1);
     assert_eq!(session.state.screen, Screen::Clients);
 
-    session.configure().expect("configured");
+    write_all(&mut session).expect("configured");
     assert_eq!(stats.borrow().fetch_calls, 1, "configure must not refetch");
-    assert_eq!(stats.borrow().configure_calls, 1);
+    assert_eq!(stats.borrow().configure_calls, 3, "one for each client");
     let expected: Vec<String> = fake_catalog()
         .models
         .iter()
@@ -946,7 +971,7 @@ fn continuing_with_an_already_validated_key_does_not_fetch_again() {
 #[test]
 fn results_show_only_the_supported_preview_rows() {
     let (mut session, _) = session_with_key(Scenario::PartialFailure);
-    session.configure().expect("report");
+    write_all(&mut session).expect("report");
 
     let report = session.state.results.as_ref().expect("results");
     assert_eq!(report.failed_count(), 1);
@@ -988,7 +1013,7 @@ fn results_show_only_the_supported_preview_rows() {
 #[test]
 fn undo_restores_the_target_without_another_fetch() {
     let (mut session, stats) = session_with_key(Scenario::Full);
-    session.configure().expect("report");
+    write_all(&mut session).expect("report");
     let target = Target::native(ClientId::from_static("codex"));
     session.undo_target(target.clone());
 
@@ -1003,7 +1028,12 @@ fn undo_restores_the_target_without_another_fetch() {
         .outcome_for(&target)
         .expect("outcome");
     assert_eq!(outcome.status, OutcomeStatus::Undone);
-    assert!(session.state.notice.as_deref() == Some(session.copy().undo_next_step()));
+    assert!(session.state.notice.is_none());
+    assert_eq!(
+        row_text(&session, &target).as_deref(),
+        Some(session.copy().undo_next_step()),
+        "the row says what is left to do"
+    );
 }
 
 /// A connected session on a computer with five earlier Codex chats, and the
@@ -1014,6 +1044,12 @@ fn session_with_earlier_chats(open: usize) -> (UiSession, Rc<Cell<usize>>) {
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
     session.use_demo_token().expect("demo token");
     (session, open)
+}
+
+/// The line under a client's name.
+fn row_text(session: &UiSession, target: &Target) -> Option<String> {
+    let status = session.status_for(target.client).expect("a listed client");
+    session.row_detail(status, target).map(|(_, text)| text)
 }
 
 fn earlier_chats_text(session: &UiSession) -> String {
@@ -1027,14 +1063,16 @@ fn earlier_codex_chats_stay_unless_the_user_asks() {
     let (mut session, _) = session_with_earlier_chats(0);
     let copy = session.copy();
     assert!(!session.earlier_chats_on());
-    session.configure().expect("report");
+    write_all(&mut session).expect("report");
     assert_eq!(earlier_chats_text(&session), copy.earlier_chats_stay());
     session.undo_all();
-    assert_eq!(session.state.notice.as_deref(), Some(copy.undo_next_step()));
+    let codex = Target::native(ClientId::from_static("codex"));
+    assert_eq!(
+        row_text(&session, &codex).as_deref(),
+        Some(copy.undo_next_step())
+    );
 
-    // Without a write to Codex there is nothing to choose.
-    session.toggle_scope(Target::native(ClientId::from_static("codex")));
-    assert!(session.earlier_chats_option().is_none());
+    // Without earlier chats there is nothing to choose.
     let (session, _) = session_with_key(Scenario::Full);
     assert!(session.earlier_chats_option().is_none());
 }
@@ -1050,37 +1088,75 @@ fn earlier_codex_chats_follow_a_write_and_its_undo() {
         "nothing moves before a write"
     );
 
-    session.configure().expect("report");
-    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_moved(3, 2));
+    write_all(&mut session).expect("report");
+    assert_eq!(
+        earlier_chats_text(&session),
+        copy.earlier_chats_moved(3, 2, true)
+    );
     assert!(session.earlier_chats_waiting());
     assert!(!session.sync_earlier_chats(), "they are still open");
     open.set(0);
     assert!(session.sync_earlier_chats());
-    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_moved(5, 0));
+    assert_eq!(
+        earlier_chats_text(&session),
+        copy.earlier_chats_moved(5, 0, true)
+    );
     assert!(!session.earlier_chats_waiting());
 
     open.set(1);
-    session.undo_target(Target::native(ClientId::from_static("codex")));
-    let notice = copy.undo_next_step_with_chats(4);
-    assert_eq!(session.state.notice.as_ref(), Some(&notice));
-    assert_eq!(session.notice_tone(), ui::model::Tone::Good);
+    let codex = Target::native(ClientId::from_static("codex"));
+    session.undo_target(codex.clone());
+    assert_eq!(
+        row_text(&session, &codex),
+        Some(copy.undo_next_step_with_chats(4))
+    );
     assert_eq!(
         earlier_chats_text(&session),
-        copy.earlier_chats_still_moved(1)
+        copy.earlier_chats_still_moved(1, true)
     );
     open.set(0);
     assert!(session.sync_earlier_chats());
+    assert_eq!(
+        row_text(&session, &codex),
+        Some(copy.undo_next_step_with_chats(5)),
+        "the last one counts too"
+    );
     assert_eq!(earlier_chats_text(&session), copy.earlier_chats_move());
+
+    // Another client's undo and write leave what this row says alone, and the
+    // next write to Codex starts over.
+    let claude = Target::native(ClientId::from_static("claude-code"));
+    session.undo_target(claude.clone());
+    session.write_target(&claude).expect("report");
+    assert_eq!(
+        row_text(&session, &codex),
+        Some(copy.undo_next_step_with_chats(5))
+    );
+    session.write_target(&codex).expect("report");
+    session.undo_target(codex.clone());
+    assert_eq!(
+        row_text(&session, &codex),
+        Some(copy.undo_next_step_with_chats(5)),
+        "not ten"
+    );
 }
 
 #[test]
 fn earlier_codex_chats_change_at_once_while_codex_is_on_alloto() {
     let (mut session, _) = session_with_earlier_chats(0);
     let copy = session.copy();
-    session.configure().expect("report");
+    write_all(&mut session).expect("report");
     session.toggle_earlier_chats();
-    assert_eq!(earlier_chats_text(&session), copy.earlier_chats_moved(5, 0));
-    assert!(session.all_written(), "it is not another write");
+    assert_eq!(
+        earlier_chats_text(&session),
+        copy.earlier_chats_moved(5, 0, true)
+    );
+    assert!(
+        session
+            .write_label(&Target::native(ClientId::from_static("codex")))
+            .is_none(),
+        "it is not another write"
+    );
     session.toggle_earlier_chats();
     assert_eq!(earlier_chats_text(&session), copy.earlier_chats_stay());
 }
@@ -1126,9 +1202,8 @@ fn stable_ids_scopes_and_error_codes_match_the_frozen_contract() {
         !session.is_setup_supported(&wsl_target),
         "the synthetic WSL scope is listed but never writable"
     );
-    assert!(!session.is_scope_selected(&wsl_target));
-    session.toggle_scope(wsl_target.clone());
-    assert!(!session.is_scope_selected(&wsl_target));
+    assert!(session.write_target(&wsl_target).is_none());
+    assert_eq!(session.row_state(&wsl_target), RowState::NotWritten);
 }
 
 #[test]
@@ -1144,7 +1219,7 @@ fn screen_transitions_and_settings_language_work() {
 
     session.back_to_clients();
     assert_eq!(session.state.screen, Screen::Clients);
-    session.configure().expect("supported report");
+    write_all(&mut session).expect("supported report");
     session.open_steps(ClientId::from_static("cline"));
     session.back_to_clients();
     assert_eq!(session.state.screen, Screen::Clients);
@@ -1177,7 +1252,7 @@ fn manual_steps_return_to_the_client_list() {
     session.back_to_clients();
     assert_eq!(session.state.screen, Screen::Clients);
 
-    session.configure().expect("supported report");
+    write_all(&mut session).expect("supported report");
     assert_eq!(
         session.state.screen,
         Screen::Clients,
@@ -1186,7 +1261,7 @@ fn manual_steps_return_to_the_client_list() {
     session.open_steps(cursor);
     session.back_to_clients();
     assert_eq!(session.state.screen, Screen::Clients);
-    assert!(session.all_written(), "the report is still there");
+    assert!(session.state.results.is_some(), "the report is still there");
 }
 
 #[test]
@@ -1732,8 +1807,6 @@ fn restart_dispatch_blocks_setup_and_preferences_until_its_own_failure() {
         .with_preferences(preferences.clone())
         .with_update_backend(backend);
     let target = Target::native(ClientId::from_static("claude-code"));
-    session.clear_selection();
-    session.toggle_scope(target.clone());
     let check = session.begin_update_check().unwrap().execute();
     assert!(session.apply_update_outcome(check.clone()));
     let download = session.begin_update_download().unwrap();
@@ -1742,8 +1815,7 @@ fn restart_dispatch_blocks_setup_and_preferences_until_its_own_failure() {
     let restart = session.begin_update_restart().unwrap();
     assert!(!session.apply_update_outcome(check));
     assert!(!session.begin_setup_request());
-    assert!(session.configure().is_none());
-    session.retry_target(target.clone());
+    assert!(session.write_target(&target).is_none());
     session.undo_target(target.clone());
     session.undo_all();
     session.toggle_auto_update();
@@ -1757,7 +1829,7 @@ fn restart_dispatch_blocks_setup_and_preferences_until_its_own_failure() {
 
     let failure = restart.execute();
     assert!(session.apply_update_outcome(failure.clone()));
-    assert!(session.configure().is_some());
+    assert!(session.write_target(&target).is_some());
     session.undo_target(target);
     session.toggle_auto_update();
     assert_eq!(stats.borrow().configure_calls, 1);
@@ -2619,7 +2691,7 @@ fn preview_view_has_no_keyboard_or_clipboard_key_input() {
 }
 
 #[test]
-fn unsupported_preview_targets_are_never_selected_or_routed() {
+fn unsupported_preview_targets_are_never_routed() {
     let (mut session, stats) = session_with_key(Scenario::Full);
     let claude_code = ClientId::from_static("claude-code");
     let claude = Target::native(claude_code);
@@ -2628,29 +2700,32 @@ fn unsupported_preview_targets_are_never_selected_or_routed() {
     let wsl = Target::wsl(claude_code, "Debian");
 
     assert_eq!(
-        session.selected_targets(),
+        writable_targets(&session),
         vec![
             claude.clone(),
             Target::native(ClientId::from_static("claude-desktop")),
             codex
         ],
-        "only native supported clients are pre-selected"
+        "only native supported clients have a button"
     );
     assert!(!session.is_setup_supported(&Target::native(opencode)));
     assert!(!session.is_setup_supported(&wsl));
 
-    session.clear_selection();
-    session.toggle_client(opencode);
-    session.toggle_scope(wsl);
-    assert!(session.selected_targets().is_empty());
-    assert!(session.configure().is_none());
+    assert!(session.write_target(&Target::native(opencode)).is_none());
+    assert!(session.write_target(&wsl).is_none());
+    assert_eq!(
+        session.state.notice.as_deref(),
+        Some(session.copy().client_changed_guidance())
+    );
     assert_eq!(session.state.screen, Screen::Clients);
     assert!(session.state.results.is_none());
     assert_eq!(stats.borrow().configure_calls, 0);
 
     // The supported demo still reaches the simulated write boundary.
-    session.toggle_client(claude_code);
-    session.configure().expect("supported preview target");
+    session
+        .write_target(&claude)
+        .expect("supported preview target");
+    assert!(session.state.notice.is_none());
     assert_eq!(stats.borrow().last_configure_targets, vec![claude]);
 }
 
@@ -2859,58 +2934,114 @@ fn settings_restore_keeps_both_success_and_refresh_error_visible() {
 }
 
 #[test]
-fn a_write_covers_only_what_is_still_to_be_done() {
+fn each_client_is_written_by_its_own_button() {
     let (mut session, stats) = session_with_key(Scenario::Full);
-    let codex = ClientId::from_static("codex");
-    let claude_target = Target::native(ClientId::from_static("claude-code"));
-    let codex_target = Target::native(codex);
-    assert_eq!(session.pending_targets().len(), 3);
-    assert!(!session.all_written());
+    let claude = Target::native(ClientId::from_static("claude-code"));
+    let codex = Target::native(ClientId::from_static("codex"));
+    assert_eq!(
+        stats.borrow().configure_calls,
+        0,
+        "connecting writes nothing"
+    );
+    for target in writable_targets(&session) {
+        assert_eq!(session.write_label(&target), Some(ButtonLabel::Replace));
+        assert!(session.can_write(&target));
+    }
 
-    session.toggle_client(ClientId::from_static("claude-desktop"));
-    session.toggle_client(codex);
-    session.configure().expect("the first client is written");
+    session
+        .write_target(&claude)
+        .expect("the client is written");
     assert_eq!(
         stats.borrow().last_configure_targets,
-        std::slice::from_ref(&claude_target)
+        std::slice::from_ref(&claude)
     );
-    assert!(session.all_written());
-    assert!(!session.can_write(), "there is nothing left to write");
+    assert_eq!(session.row_state(&claude), RowState::Written);
+    assert_eq!(
+        session.write_label(&claude),
+        None,
+        "nothing is left to write"
+    );
+    assert_eq!(
+        row_text(&session, &claude).as_deref(),
+        Some(session.copy().reopen_client())
+    );
+    assert_eq!(session.row_state(&codex), RowState::NotWritten);
+    assert!(!session.can_undo_all(), "one write has its own Undo");
 
-    session.toggle_client(codex);
-    assert_eq!(
-        session.pending_targets(),
-        std::slice::from_ref(&codex_target)
-    );
-    session.configure().expect("the second client is written");
-    assert_eq!(
-        stats.borrow().last_configure_targets,
-        std::slice::from_ref(&codex_target)
-    );
-    assert!(session.all_written());
+    session.write_target(&codex).expect("the second is written");
+    assert_eq!(session.row_state(&claude), RowState::Written);
+    assert!(session.can_undo_all());
 
     // An undone client is up for writing again; the other one is not.
-    session.undo_target(codex_target.clone());
-    assert_eq!(session.row_state(&codex_target), RowState::NotWritten);
-    assert_eq!(session.row_state(&claude_target), RowState::Written);
-    assert_eq!(session.pending_targets(), [codex_target]);
+    session.undo_target(codex.clone());
+    assert_eq!(session.write_label(&codex), Some(ButtonLabel::Replace));
+    assert_eq!(session.write_label(&claude), None);
 }
 
 #[test]
-fn another_key_makes_every_selected_client_worth_writing_again() {
-    let (mut session, stats) = session_with_key(Scenario::Full);
-    session.configure().expect("written with the first key");
-    assert!(session.all_written());
+fn another_key_makes_every_written_client_worth_writing_again() {
+    let (mut session, _) = session_with_key(Scenario::Full);
+    let claude = Target::native(ClientId::from_static("claude-code"));
+    let codex = Target::native(ClientId::from_static("codex"));
+    session.write_target(&claude).expect("the first key");
+    session.write_target(&codex).expect("the first key");
+
+    session.change_key();
+    assert_eq!(
+        session.write_label(&claude),
+        None,
+        "there is no key to write"
+    );
+    session.set_test_key_input("sk-second-key");
+    session.submit_key().expect("the second key is valid");
+    session.set_screen(Screen::Clients);
+    let again = session.copy().write_again();
+    for target in [&claude, &codex] {
+        assert_eq!(session.write_label(target), Some(ButtonLabel::ReplaceAgain));
+        assert_eq!(row_text(&session, target).as_deref(), Some(again));
+        assert!(session.can_undo(target), "it can still be undone");
+    }
+
+    // One client gets the new key, and the other still says that it has not.
+    session.write_target(&claude).expect("the second key");
+    assert_eq!(session.write_label(&claude), None);
+    assert_eq!(session.write_label(&codex), Some(ButtonLabel::ReplaceAgain));
+    assert_eq!(row_text(&session, &codex).as_deref(), Some(again));
+}
+
+#[test]
+fn a_failure_with_the_last_key_is_forgotten_with_that_key() {
+    let (mut session, _) = session_with_key(Scenario::PartialFailure);
+    let codex = Target::native(ClientId::from_static("codex"));
+    session.write_target(&codex).expect("a report");
+    assert_eq!(session.row_state(&codex), RowState::Failed);
+    assert_eq!(session.write_label(&codex), Some(ButtonLabel::Retry));
 
     session.change_key();
     session.set_test_key_input("sk-second-key");
     session.submit_key().expect("the second key is valid");
-    session.set_screen(Screen::Clients);
-    assert!(!session.all_written(), "the files still hold the first key");
-    assert_eq!(session.pending_targets().len(), 3);
-    session.configure().expect("written with the second key");
-    assert_eq!(stats.borrow().last_configure_targets.len(), 3);
-    assert!(session.all_written());
+    assert_eq!(session.write_label(&codex), Some(ButtonLabel::Replace));
+}
+
+/// Codex has the ChatGPT app's name only where that app is.
+#[test]
+fn codex_without_the_chatgpt_app_goes_by_its_own_name() {
+    let codex = Target::native(ClientId::from_static("codex"));
+    for (chatgpt_app, name) in [
+        (Some(true), "ChatGPT 客户端 / Codex"),
+        (None, "ChatGPT 客户端 / Codex"),
+        (Some(false), "Codex"),
+    ] {
+        let mut detection = native_inventory(&["codex"]);
+        detection.chatgpt_app = chatgpt_app;
+        let session = UiSession::new(Box::new(ActiveSetupCore::new(detection)), Language::Chinese);
+        let alone = chatgpt_app == Some(false);
+        assert_eq!(session.target_label(&codex), name);
+        assert_eq!(session.is_codex_alone(&codex), alone);
+        assert!(session.is_codex_alone(&Target::wsl(codex.client, "Ubuntu")));
+        let note = session.copy().codex_note().to_owned();
+        assert_eq!(!session.clients_notes().contains(&note), alone);
+    }
 }
 
 #[test]
@@ -2928,20 +3059,25 @@ fn a_reopened_app_shows_what_is_already_written() {
         "nothing was written in this run"
     );
     assert_eq!(session.row_state(&codex), RowState::Written);
-    assert!(
-        session.pending_targets().contains(&codex),
+    assert_eq!(
+        session.write_label(&codex),
+        Some(ButtonLabel::ReplaceAgain),
         "writing again refreshes the key in the file"
     );
-    assert!(!session.all_written());
+    assert_ne!(
+        row_text(&session, &codex).as_deref(),
+        Some(session.copy().write_again()),
+        "nobody knows whether the key in the file is another one"
+    );
 }
 
 #[test]
 fn a_rescan_notices_a_file_that_was_changed_back() {
     let (mut session, stats) = session_with_key(Scenario::Full);
     let codex = Target::native(ClientId::from_static("codex"));
-    session.configure().expect("both clients are written");
+    write_all(&mut session).expect("both clients are written");
     session.rescan();
-    assert!(session.all_written(), "nothing changed on disk");
+    assert_eq!(session.write_label(&codex), None, "nothing changed on disk");
 
     stats
         .borrow_mut()
@@ -2949,19 +3085,16 @@ fn a_rescan_notices_a_file_that_was_changed_back() {
         .retain(|target| *target != codex);
     session.rescan();
     assert_eq!(session.row_state(&codex), RowState::NotWritten);
-    assert_eq!(session.pending_targets(), [codex]);
+    assert_eq!(session.write_label(&codex), Some(ButtonLabel::Replace));
 }
 
 #[test]
 fn undo_all_restores_only_successful_writes_across_configure_runs() {
     let (mut session, stats) = session_with_key(Scenario::Full);
-    let codex = ClientId::from_static("codex");
     let claude = Target::native(ClientId::from_static("claude-code"));
-    let codex_target = Target::native(codex);
+    let codex_target = Target::native(ClientId::from_static("codex"));
 
-    session.toggle_client(ClientId::from_static("claude-desktop"));
-    session.toggle_client(codex);
-    let first = session.configure().expect("first report");
+    let first = session.write_target(&claude).expect("first report");
     assert_eq!(
         first.outcome_for(&claude).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
@@ -2969,8 +3102,7 @@ fn undo_all_restores_only_successful_writes_across_configure_runs() {
     assert!(first.outcome_for(&codex_target).is_none());
 
     // Each client is written in a run of its own.
-    session.toggle_client(codex);
-    let latest = session.configure().expect("second report");
+    let latest = session.write_target(&codex_target).expect("second report");
     assert_eq!(latest.outcomes.len(), 2, "the first write is still listed");
     assert_eq!(
         latest.outcome_for(&claude).map(|outcome| outcome.status),
@@ -3072,7 +3204,7 @@ fn report_stats_count_each_target_once_and_keep_statuses_exclusive() {
 #[test]
 fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    session.configure().expect("report");
+    write_all(&mut session).expect("report");
     let report = session.state.results.as_ref().expect("results");
     let stats = report.stats();
     assert_eq!(
@@ -3092,16 +3224,16 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
 
     let lines = session.text_snapshot();
     for line in [
-        "Claude Code — 已写入",
-        "Claude 桌面端 — 需要重启",
-        "ChatGPT 客户端 / Codex — 已写入",
+        "Claude Code — 已替换",
+        "Claude 桌面端 — 已替换",
+        "ChatGPT 客户端 / Codex — 已替换",
     ] {
         assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }
     assert!(
         lines
             .iter()
-            .any(|line| line == session.copy().all_written())
+            .any(|line| line == session.copy().reopen_client())
     );
 
     let claude_code = report
@@ -3113,7 +3245,7 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
 #[test]
 fn partial_failure_summary_adds_up_for_supported_targets() {
     let (mut session, _) = session_with_key(Scenario::PartialFailure);
-    session.configure().expect("report");
+    write_all(&mut session).expect("report");
     let stats = session.state.results.as_ref().expect("results").stats();
     assert_eq!(
         (
@@ -3130,7 +3262,7 @@ fn partial_failure_summary_adds_up_for_supported_targets() {
 #[test]
 fn retry_replaces_only_its_own_row_and_keeps_the_total() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    session.configure().expect("report");
+    write_all(&mut session).expect("report");
     let codex = Target::native(ClientId::from_static("codex"));
     let untouched = Target::native(ClientId::from_static("claude-code"));
     let untouched_before = session
@@ -3152,7 +3284,7 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
         row.status = OutcomeStatus::Failed;
         row.can_undo = false;
     }
-    session.retry_target(codex.clone());
+    session.write_target(&codex).expect("a report");
 
     let report = session.state.results.as_ref().expect("results");
     let stats = report.stats();
@@ -3169,7 +3301,7 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
 #[test]
 fn undo_replaces_only_its_own_row_and_moves_the_count() {
     let (mut session, _) = session_with_key(Scenario::Full);
-    session.configure().expect("report");
+    write_all(&mut session).expect("report");
     let before = session.state.results.as_ref().expect("results").stats();
     let codex = Target::native(ClientId::from_static("codex"));
     session.undo_target(codex.clone());
@@ -3188,15 +3320,13 @@ fn undo_replaces_only_its_own_row_and_moves_the_count() {
         !session.can_undo(&codex),
         "an undone write is not undone again"
     );
-    assert!(!session.all_written());
+    assert_eq!(session.write_label(&codex), Some(ButtonLabel::Replace));
 }
 
 #[test]
 fn request_level_failure_adds_no_result_rows() {
     let (mut session, _) = session_with_key(Scenario::RequestFailed);
-    let report = session
-        .configure()
-        .expect("a failed request is still a report");
+    let report = write_all(&mut session).expect("a failed request is still a report");
     assert!(report.issue.is_some());
     assert!(report.outcomes.is_empty());
     assert_eq!(report.stats().total(), 0);
@@ -3204,7 +3334,7 @@ fn request_level_failure_adds_no_result_rows() {
 
     let snapshot = session.text_snapshot();
     assert!(snapshot.iter().any(|line| line.contains("没有权限")));
-    assert!(!snapshot.iter().any(|line| line.contains("已写入")));
+    assert!(!snapshot.iter().any(|line| line.contains("已替换")));
 }
 
 #[test]
@@ -3221,12 +3351,12 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
         "this build does take a key: {key:?}"
     );
     assert!(session.masked_key().is_none());
-    assert!(session.configure().is_none());
+    assert!(write_all(&mut session).is_none());
     assert!(session.state.results.is_none());
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
-    assert!(!clients.iter().any(|line| line.contains("已写入")));
+    assert!(!clients.iter().any(|line| line.contains("已替换")));
 
     session.set_screen(Screen::Settings);
     let settings = session.text_snapshot();
@@ -4065,72 +4195,32 @@ fn ordinary_continue_departure_cancels_advance_and_keeps_evidence() {
 }
 
 #[test]
-fn ordinary_continue_touched_selection_is_preserved_and_default_resets_when_untouched() {
-    let claude = Target::native(ClientId::from_static("claude-code"));
-    let codex = Target::native(ClientId::from_static("codex"));
-    let installed = ["claude-code", "codex"];
-
-    let continue_session = || {
-        let api = Arc::new(SyntheticCredentials::persistent(None));
-        let mut session = UiSession::new(
-            Box::new(ActiveSetupCore::new(native_inventory(&installed))),
-            Language::Chinese,
-        )
-        .with_key_entry(api);
-        session
-            .paste_key_text("selection-draft")
-            .expect("private draft");
-        session
-    };
-
-    // Claude only while Continue is pending: success keeps exactly Claude.
-    let mut session = continue_session();
+fn nothing_can_be_written_until_continue_has_checked_the_key() {
+    let mut session = UiSession::new(
+        Box::new(ActiveSetupCore::new(native_inventory(&[
+            "claude-code",
+            "codex",
+        ]))),
+        Language::Chinese,
+    )
+    .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)));
+    session
+        .paste_key_text("continue-draft")
+        .expect("private draft");
     let job = session.begin_key_continue().expect("Continue starts");
     session.set_screen(Screen::Clients);
-    session.toggle_client(ClientId::from_static("claude-code"));
-    assert_eq!(session.selected_targets(), vec![claude.clone()]);
+    let targets = writable_targets(&session);
+    assert_eq!(targets.len(), 2);
+    for target in &targets {
+        assert_eq!(session.write_label(target), Some(ButtonLabel::Replace));
+        assert!(!session.can_write(target));
+    }
+
     assert!(session.apply_key_test(job.execute()));
     assert_eq!(session.state.screen, Screen::Clients);
     assert_eq!(session.state.key_state, KeyState::Valid);
-    assert_eq!(
-        session.selected_targets(),
-        vec![claude.clone()],
-        "a touched selection must not reset to the default set"
-    );
-    assert!(session.has_key());
-
-    // Explicit Clear leaves an empty selection empty after delayed success.
-    let mut cleared = continue_session();
-    let job = cleared.begin_key_continue().expect("Continue starts");
-    cleared.set_screen(Screen::Clients);
-    cleared.clear_selection();
-    assert!(cleared.apply_key_test(job.execute()));
-    assert!(cleared.selected_targets().is_empty());
-    assert_eq!(cleared.state.key_state, KeyState::Valid);
-    assert!(cleared.has_key());
-
-    // A reverted toggle still counts as touched and stays empty.
-    let mut reverted = continue_session();
-    let job = reverted.begin_key_continue().expect("Continue starts");
-    reverted.set_screen(Screen::Clients);
-    reverted.toggle_client(ClientId::from_static("codex"));
-    reverted.toggle_client(ClientId::from_static("codex"));
-    assert!(reverted.selected_targets().is_empty());
-    assert!(reverted.apply_key_test(job.execute()));
-    assert!(reverted.selected_targets().is_empty());
-    assert_eq!(reverted.state.key_state, KeyState::Valid);
-
-    // Untouched Clients during Continue keeps the existing default reset.
-    let mut untouched = continue_session();
-    let job = untouched.begin_key_continue().expect("Continue starts");
-    untouched.set_screen(Screen::Clients);
-    assert!(untouched.apply_key_test(job.execute()));
-    assert_eq!(
-        untouched.selected_targets(),
-        vec![claude, codex],
-        "an untouched selection still gets the default installed set"
-    );
-    assert_eq!(untouched.state.key_state, KeyState::Valid);
+    assert!(targets.iter().all(|target| session.can_write(target)));
+    assert!(session.state.results.is_none(), "nothing writes by itself");
 }
 
 #[test]
@@ -4654,11 +4744,9 @@ fn continue_auto_save_keeps_validated_handoff_for_configuration() {
     assert_eq!(api.calls(), ["store"]);
     assert!(api.stored_matches("sk-private-continue"));
 
-    let targets = session.selected_targets();
+    let targets = writable_targets(&session);
     assert!(!targets.is_empty());
-    let report = session
-        .configure()
-        .expect("configuration still uses the verified saved Key");
+    let report = write_all(&mut session).expect("configuration still uses the verified saved Key");
     assert_eq!(report.configured_count(), targets.len());
     {
         let records = records.borrow();
@@ -4713,11 +4801,10 @@ fn continue_failed_save_keeps_exact_verified_draft_for_configure_and_drops_it_on
     assert_eq!(api.calls(), ["store"]);
 
     // Clients can configure with that exact verified draft right now.
-    let targets = session.selected_targets();
+    let targets = writable_targets(&session);
     assert!(!targets.is_empty());
-    let report = session
-        .configure()
-        .expect("Configure succeeds now with the verified unsaved Key");
+    let report =
+        write_all(&mut session).expect("Configure succeeds now with the verified unsaved Key");
     assert_eq!(report.configured_count(), targets.len());
     {
         let records = records.borrow();
@@ -4747,7 +4834,7 @@ fn continue_failed_save_keeps_exact_verified_draft_for_configure_and_drops_it_on
     session.set_screen(Screen::Clients);
     assert!(session.key_continue_unsaved_notice().is_none());
     assert!(
-        session.configure().is_none(),
+        write_all(&mut session).is_none(),
         "a replacement draft never reuses stale evidence"
     );
     assert_eq!(records.borrow().len(), 1);
@@ -5308,6 +5395,7 @@ fn native_inventory(installed: &[&str]) -> Detection {
             })
             .collect(),
         issues: Vec::new(),
+        chatgpt_app: None,
     }
 }
 
@@ -5419,11 +5507,11 @@ fn ordinary_client_list_says_nothing_was_found_not_that_it_is_missing() {
 }
 
 #[test]
-fn one_capability_authority_drives_selection_and_leaves_unsupported_rows_inert() {
+fn one_capability_authority_leaves_unsupported_rows_without_a_button() {
     // Installed evidence is not a writable target. Cursor is detected natively
     // and Codex also has a WSL2 registration, but the setup route accepts only
-    // native Claude Code and Codex. Default/Select All, direct toggles, model
-    // refresh and stale submission all ask the same core-owned predicate.
+    // native Claude Code and Codex. The buttons and the write itself ask the
+    // same core-owned predicate.
     let mut rows = Vec::new();
     for id in ["claude-code", "codex", "cursor"] {
         rows.push(ClientInstall {
@@ -5440,6 +5528,7 @@ fn one_capability_authority_drives_selection_and_leaves_unsupported_rows_inert()
     let detection = Detection {
         rows,
         issues: Vec::new(),
+        chatgpt_app: None,
     };
     let mut session = UiSession::new(Box::new(ActiveSetupCore::new(detection)), Language::Chinese);
     session.set_test_key_input("sk-test-key");
@@ -5453,57 +5542,33 @@ fn one_capability_authority_drives_selection_and_leaves_unsupported_rows_inert()
     let cursor_target = Target::native(cursor);
     let codex_wsl = Target::wsl(codex, "Ubuntu-22.04");
     assert_eq!(
-        session.selected_targets(),
-        vec![claude_target.clone(), codex_target.clone()],
-        "the model refresh pre-selects only supported native targets"
+        writable_targets(&session),
+        vec![claude_target, codex_target]
     );
 
-    session.clear_selection();
-    session.toggle_client(cursor);
-    session.toggle_scope(codex_wsl.clone());
-    assert!(session.selected_targets().is_empty());
-
-    session.select_all_installed();
-    assert_eq!(
-        session.selected_targets(),
-        vec![claude_target.clone(), codex_target.clone()],
-        "Select All uses the same capability predicate"
-    );
-
-    session.clear_selection();
-    session.toggle_client(claude_code);
-    session.toggle_scope(codex_target.clone());
-    assert_eq!(
-        session.selected_targets(),
-        vec![claude_target.clone(), codex_target.clone()],
-        "direct toggles accept only supported targets"
-    );
-
-    // The unsupported client remains listed, but has no selectable scope and no
-    // write target.
+    // The unsupported client remains listed, but is no write target.
     assert!(
         session
             .status_for(cursor)
             .is_some_and(|status| status.installed)
     );
-    assert!(!session.is_client_selected(cursor));
-    assert!(!session.is_scope_selected(&cursor_target));
-    assert!(!session.is_scope_selected(&codex_wsl));
-    assert!(!session.is_setup_supported(&cursor_target));
-    assert!(!session.is_setup_supported(&codex_wsl));
+    for target in [cursor_target, codex_wsl] {
+        assert!(!session.is_setup_supported(&target));
+        assert!(session.write_target(&target).is_none());
+        assert!(session.state.results.is_none());
+    }
 }
 
 #[test]
-fn closed_setup_gate_makes_every_automatic_row_unselectable() {
-    let mut session = ui::ordinary::ordinary_session_with_detection(
+fn closed_setup_gate_leaves_no_row_to_write() {
+    let session = ui::ordinary::ordinary_session_with_detection(
         native_inventory(&["claude-code", "codex", "cursor", "opencode"]),
         Language::Chinese,
     );
     assert_eq!(session.capabilities(), Capabilities::ORDINARY);
-    session.select_all_installed();
     assert!(
-        session.selected_targets().is_empty(),
-        "a closed launch/platform gate must not pre-select anything"
+        writable_targets(&session).is_empty(),
+        "a closed launch/platform gate must not offer anything"
     );
     for client in ["claude-code", "codex", "opencode"] {
         let status = session
@@ -5522,7 +5587,7 @@ fn closed_setup_gate_makes_every_automatic_row_unselectable() {
 }
 
 #[test]
-fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_selection() {
+fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_a_button() {
     let mut rows = Vec::new();
     for (id, scope) in [
         ("claude-code", SCOPE_NATIVE),
@@ -5542,6 +5607,7 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_selection() {
         Box::new(ActiveSetupCore::new(Detection {
             rows,
             issues: Vec::new(),
+            chatgpt_app: None,
         })),
         Language::Chinese,
     );
@@ -5577,22 +5643,14 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_selection() {
     );
 
     assert_eq!(
-        session.selected_targets(),
+        writable_targets(&session),
         vec![Target::native(claude)],
-        "only the supported native target is selected by default"
+        "only the supported native target has a button"
     );
-    session.clear_selection();
-    session.toggle_client(cursor);
-    session.toggle_client(cline);
-    session.toggle_scope(Target::wsl(claude, "Ubuntu-22.04"));
-    session.toggle_scope(Target::wsl(ClientId::from_static("cursor"), "Debian"));
-    assert!(session.selected_targets().is_empty());
-    session.select_all_installed();
-    assert_eq!(session.selected_targets(), vec![Target::native(claude)]);
 
     let snapshot = session.text_snapshot();
     for line in [
-        "Claude Code — 未配置",
+        "Claude Code — 替换",
         "Claude Code · WSL · Ubuntu-22.04 — 暂不支持",
         "Cursor — 需要手动填写",
         "Cline — 需要手动填写",
@@ -5695,10 +5753,10 @@ fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
 #[test]
 fn retry_request_failure_keeps_rows_and_shows_the_error_once() {
     let (mut session, _) = session_with_key(Scenario::ActionRequestFailed);
-    session.configure().expect("initial configure succeeds");
+    write_all(&mut session).expect("initial configure succeeds");
     let before = session.state.results.as_ref().expect("results").clone();
 
-    session.retry_target(Target::native(ClientId::from_static("codex")));
+    session.write_target(&Target::native(ClientId::from_static("codex")));
 
     let after = session.state.results.as_ref().expect("results");
     assert_eq!(after.outcomes, before.outcomes, "retry must keep every row");
@@ -5728,7 +5786,7 @@ fn retry_request_failure_keeps_rows_and_shows_the_error_once() {
 #[test]
 fn undo_request_failure_keeps_rows_and_marks_nothing_undone() {
     let (mut session, _) = session_with_key(Scenario::ActionRequestFailed);
-    session.configure().expect("initial configure succeeds");
+    write_all(&mut session).expect("initial configure succeeds");
     let before = session.state.results.as_ref().expect("results").clone();
     let codex = Target::native(ClientId::from_static("codex"));
 
@@ -5757,7 +5815,7 @@ fn undo_request_failure_keeps_rows_and_marks_nothing_undone() {
 #[test]
 fn undo_all_request_failure_keeps_rows() {
     let (mut session, _) = session_with_key(Scenario::ActionRequestFailed);
-    session.configure().expect("initial configure succeeds");
+    write_all(&mut session).expect("initial configure succeeds");
     let before = session.state.results.as_ref().expect("results").clone();
 
     session.undo_all();
@@ -5818,7 +5876,7 @@ fn undo_success_is_claimed_only_for_an_explicitly_undone_target() {
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
     session.set_test_key_input("sk-test-key");
     session.submit_key().expect("valid key");
-    session.configure().expect("report");
+    write_all(&mut session).expect("report");
     let before = session.state.results.as_ref().expect("results").stats();
     let codex = Target::native(ClientId::from_static("codex"));
     let nothing_changed = session.copy().undo_nothing_changed().to_owned();
@@ -6580,11 +6638,9 @@ fn ordinary_configuration_handoff_uses_unsaved_b_and_its_catalog_with_one_reques
     assert!(!api.stored_matches(DRAFT_B));
     assert_eq!(api.calls(), vec!["read"], "the Test must not save B");
 
-    let targets = session.selected_targets();
-    assert!(!targets.is_empty(), "an installed target is selected");
-    let report = session
-        .configure()
-        .expect("configured through the recording boundary");
+    let targets = writable_targets(&session);
+    assert!(!targets.is_empty(), "an installed target can be written");
+    let report = write_all(&mut session).expect("configured through the recording boundary");
     assert_eq!(report.configured_count(), targets.len());
 
     {
@@ -6601,7 +6657,7 @@ fn ordinary_configuration_handoff_uses_unsaved_b_and_its_catalog_with_one_reques
     }
 
     let retried = targets[0].clone();
-    session.retry_target(retried.clone());
+    session.write_target(&retried).expect("written again");
     {
         let records = records.borrow();
         assert_eq!(records.len(), 2);
@@ -6614,8 +6670,7 @@ fn ordinary_configuration_handoff_uses_unsaved_b_and_its_catalog_with_one_reques
 
     // Clearing the draft moves the key revision and revokes the handoff.
     session.clear_key_draft();
-    assert!(session.configure().is_none());
-    session.retry_target(targets[0].clone());
+    assert!(session.write_target(&targets[0]).is_none());
     assert_eq!(
         records.borrow().len(),
         2,
@@ -6638,7 +6693,7 @@ fn ordinary_configuration_handoff_uses_unsaved_b_and_its_catalog_with_one_reques
 }
 
 #[test]
-fn stale_selection_fails_the_batch_without_routing_the_valid_subset() {
+fn a_client_that_just_changed_is_not_written() {
     const DRAFT_B: &str = "sk-private-draft-b";
 
     let (port, count, handle) = loopback_sequence(vec![json_reply(
@@ -6653,56 +6708,16 @@ fn stale_selection_fails_the_batch_without_routing_the_valid_subset() {
     assert!(session.apply_key_test(job.execute()));
     assert_eq!(session.state.key_state, KeyState::Valid);
 
+    // The client could be written when its button was drawn.
     let claude = Target::native(ClientId::from_static("claude-code"));
-    let opencode = Target::native(ClientId::from_static("opencode"));
-    assert_eq!(session.selected_targets(), vec![claude.clone()]);
-
-    // Simulate a capability change after selection. The unsupported row is
-    // carried as a stale target rather than dropped from the batch.
-    session.state.selected.insert(opencode.clone());
-    let report = session.configure().expect("stale report");
+    assert!(session.can_write(&claude));
+    supported.borrow_mut().remove(&claude);
+    assert!(session.write_target(&claude).is_none());
     assert!(records.borrow().is_empty(), "the route must not be reached");
-    assert_eq!(report.outcomes.len(), 1);
-    assert_eq!(report.outcomes[0].target, opencode);
-    assert_eq!(report.outcomes[0].status, OutcomeStatus::Failed);
-    assert_eq!(
-        report.outcomes[0].issue.as_ref().expect("issue").code,
-        ErrorCode::UnsupportedReplace
-    );
+    assert!(session.state.results.is_none());
     assert_eq!(
         session.state.notice.as_deref(),
-        Some(session.copy().selection_changed_guidance()),
-        "a rejected batch says that nothing was written"
-    );
-    assert_eq!(session.selected_targets(), vec![claude.clone()]);
-
-    // Retry uses the same recheck and leaves the existing row in place.
-    session.retry_target(opencode.clone());
-    assert!(records.borrow().is_empty());
-    assert_eq!(
-        session
-            .state
-            .results
-            .as_ref()
-            .expect("results")
-            .outcome_for(&opencode)
-            .map(|outcome| outcome.status),
-        Some(OutcomeStatus::Failed)
-    );
-
-    // A previously supported target that becomes unsupported also rejects
-    // before the write boundary.
-    session.back_to_clients();
-    supported.borrow_mut().remove(&claude);
-    let report = session.configure().expect("stale report");
-    assert!(records.borrow().is_empty(), "no subset may be written");
-    assert_eq!(
-        report
-            .outcomes
-            .iter()
-            .map(|outcome| outcome.target.clone())
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([claude, opencode])
+        Some(session.copy().client_changed_guidance())
     );
 
     let requests = handle.join().expect("loopback server");
@@ -6726,8 +6741,11 @@ fn ordinary_configuration_handoff_refuses_failed_or_late_evidence() {
         let job = session.begin_key_test().expect("Test starts");
         assert!(session.apply_key_test(job.execute()));
         assert!(matches!(session.state.key_state, KeyState::Invalid(_)));
-        assert!(session.configure().is_none());
-        session.retry_target(Target::native(ClientId::from_static("claude-code")));
+        assert!(
+            session
+                .write_target(&Target::native(ClientId::from_static("claude-code")))
+                .is_none()
+        );
         assert!(
             records.borrow().is_empty(),
             "a failed Test must not configure or retry"
@@ -6756,8 +6774,11 @@ fn ordinary_configuration_handoff_refuses_failed_or_late_evidence() {
         let late = worker.join().expect("late worker");
         handle.join().expect("late server");
         assert!(!session.apply_key_test(late));
-        assert!(session.configure().is_none());
-        session.retry_target(Target::native(ClientId::from_static("claude-code")));
+        assert!(
+            session
+                .write_target(&Target::native(ClientId::from_static("claude-code")))
+                .is_none()
+        );
         assert!(
             records.borrow().is_empty(),
             "a late result must not configure or retry"

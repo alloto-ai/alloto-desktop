@@ -557,6 +557,9 @@ impl Report {
 pub struct Detection {
     pub rows: Vec<ClientInstall>,
     pub issues: Vec<Issue>,
+    /// Whether the ChatGPT app, which has Codex inside, is on this computer.
+    /// `None` when that could not be determined.
+    pub chatgpt_app: Option<bool>,
 }
 
 impl Detection {
@@ -664,7 +667,27 @@ pub fn detect<H: InstallHost + ?Sized>(platform: Platform, host: &H) -> Detectio
     }
 
     // Keep allocation order deterministic for callers that diff reports.
-    Detection { rows, issues }
+    Detection {
+        rows,
+        issues,
+        chatgpt_app: chatgpt_app(platform, &sources),
+    }
+}
+
+fn chatgpt_app(platform: Platform, sources: &Sources) -> Option<bool> {
+    let names = client_evidence("codex");
+    let mut all_read = true;
+    for class in classes_for(platform, &names) {
+        if matches!(class, EvidenceClass::Commands | EvidenceClass::Extensions) {
+            continue;
+        }
+        match source(sources, class) {
+            Ok(found) if matches_found(class, found, &names) => return Some(true),
+            Ok(_) => {}
+            Err(_) => all_read = false,
+        }
+    }
+    all_read.then_some(false)
 }
 
 /// One row per registered client for the native scope, plus WSL rows.
@@ -1498,6 +1521,27 @@ mod tests {
             assert!(!is_installed(platform, &NoUninstallLookup, "codex"));
             assert_eq!(report.exit_code(), 0);
         }
+    }
+
+    /// Codex is in the ChatGPT app and on its own. Only the evidence of an app
+    /// says which, and evidence that could not be read says neither.
+    #[test]
+    fn codex_on_the_command_line_is_not_the_chatgpt_app() {
+        let app = |platform, host: &Fixture| detect(platform, host).chatgpt_app;
+        let command = || Fixture::default().commands(&["codex"]);
+
+        assert_eq!(app(Platform::MacOs, &command()), Some(false));
+        assert_eq!(app(Platform::Windows, &command()), Some(false));
+        assert!(is_installed(Platform::MacOs, &command(), "codex"));
+
+        // `application_bundles` names the ChatGPT app with Codex inside this way.
+        let both = command().apps(&["Codex.app"]);
+        assert_eq!(app(Platform::MacOs, &both), Some(true));
+        let both = command().uninstall(&["Codex"]);
+        assert_eq!(app(Platform::Windows, &both), Some(true));
+
+        let unread = command().fail_apps(EvidenceError::PermissionDenied);
+        assert_eq!(app(Platform::MacOs, &unread), None);
     }
 
     #[test]

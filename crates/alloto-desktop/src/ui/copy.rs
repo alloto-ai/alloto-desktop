@@ -139,6 +139,8 @@ button_labels! {
     RemoveKey => "Remove", "删除";
     Rescan => "Scan again", "重新检测";
     Retry => "Retry", "重试";
+    Replace => "Set up", "替换";
+    ReplaceAgain => "Set up again", "重新替换";
     Undo => "Undo", "撤销";
     UndoAll => "Undo all", "全部撤销";
     ShowSteps => "Show steps", "查看步骤";
@@ -541,35 +543,34 @@ impl Copy {
         }
     }
 
-    pub fn row_state(self, state: RowState) -> &'static str {
+    /// The pill in a row. A client that is not set up has none: its button says
+    /// so.
+    pub fn row_state(self, state: RowState) -> Option<&'static str> {
         match state {
-            RowState::NotWritten => self.text("未配置", "Not set up"),
-            RowState::Written => self.text("已写入", "Written"),
-            RowState::NeedsRestart => self.text("需要重启", "Restart needed"),
-            RowState::NeedsConfirmation => self.text("等待确认", "Confirm in app"),
-            RowState::Failed => self.text("没写成", "Failed"),
+            RowState::NotWritten => None,
+            // What is left to do is in the line under the name.
+            RowState::Written | RowState::NeedsRestart => Some(self.text("已替换", "Written")),
+            RowState::NeedsConfirmation => Some(self.text("等待确认", "Confirm in app")),
+            RowState::Failed => Some(self.text("没换成", "Failed")),
         }
     }
 
     pub fn writing(self) -> &'static str {
-        self.text("写入中", "Writing")
+        self.text("替换中", "Writing")
     }
 
-    /// The write button. `again` means every client it covers already uses
-    /// Alloto, so the write only refreshes the key and the model.
-    pub fn write_button(self, targets: usize, again: bool) -> String {
-        match (again, self.language) {
-            (true, _) => self.text("重新写入", "Set up again").to_owned(),
-            (false, Language::Chinese) if targets > 1 => format!("写入 {targets} 个"),
-            (false, Language::English) if targets > 1 => format!("Set up {targets}"),
-            (false, _) => self.text("写入配置", "Set up").to_owned(),
-        }
-    }
-
-    pub fn all_written(self) -> &'static str {
+    pub fn reopen_client(self) -> &'static str {
         self.text(
-            "写好了。重新打开客户端就会用上 Alloto。",
-            "Done. Reopen the client to start using Alloto.",
+            "重新打开后就会用上 Alloto。",
+            "Reopen it to start using Alloto.",
+        )
+    }
+
+    /// The key was changed or the models were refreshed after the write.
+    pub fn write_again(self) -> &'static str {
+        self.text(
+            "Key 或模型更新过，重新替换一次才会用上。",
+            "The key or the models changed. Set it up again to use them.",
         )
     }
 
@@ -598,27 +599,48 @@ impl Copy {
         }
     }
 
-    pub fn restart_client(self, client: ClientId) -> &'static str {
-        if client.as_str() == "codex" {
-            // The app and the command line share one configuration, and a chat
-            // keeps the provider it was started with.
-            return self.text(
+    /// Codex is in the ChatGPT app and on the command line, which share one
+    /// configuration. `chatgpt_app` says whether the app may be here.
+    pub fn restart_client(self, client: ClientId, chatgpt_app: bool) -> &'static str {
+        match (client.as_str(), chatgpt_app) {
+            // A chat keeps the provider it was started with.
+            ("codex", true) => self.text(
                 "完全退出 ChatGPT 客户端再打开。新会话才用 Alloto，旧会话仍用原来的服务。",
                 "Quit the ChatGPT app completely, then open it again. New sessions use Alloto; old ones keep their original service.",
-            );
+            ),
+            ("codex", false) => self.text(
+                "退出 Codex 再打开。新会话才用 Alloto，旧会话仍用原来的服务。",
+                "Quit Codex, then open it again. New sessions use Alloto; old ones keep their original service.",
+            ),
+            _ => self.text(
+                "完全退出这个客户端，再打开后生效。",
+                "Quit this client completely, then open it again to apply it.",
+            ),
         }
-        self.text(
-            "完全退出这个客户端，再打开后生效。",
-            "Quit this client completely, then open it again to apply it.",
-        )
     }
 
     /// The same, when the earlier sessions use Alloto too.
-    pub fn restart_with_earlier_chats(self) -> &'static str {
-        self.text(
-            "完全退出 ChatGPT 客户端再打开，新旧会话都用 Alloto。",
-            "Quit the ChatGPT app completely, then open it again. New and old sessions use Alloto.",
-        )
+    pub fn restart_with_earlier_chats(self, chatgpt_app: bool) -> &'static str {
+        if chatgpt_app {
+            self.text(
+                "完全退出 ChatGPT 客户端再打开，新旧会话都用 Alloto。",
+                "Quit the ChatGPT app completely, then open it again. New and old sessions use Alloto.",
+            )
+        } else {
+            self.text(
+                "退出 Codex 再打开，新旧会话都用 Alloto。",
+                "Quit Codex, then open it again. New and old sessions use Alloto.",
+            )
+        }
+    }
+
+    /// What has to be quit before its open sessions can change.
+    fn codex_host(self, chatgpt_app: bool) -> &'static str {
+        if chatgpt_app {
+            self.text("ChatGPT 客户端", "the ChatGPT app")
+        } else {
+            self.text("Codex ", "Codex")
+        }
     }
 
     pub fn earlier_chats(self) -> &'static str {
@@ -648,27 +670,29 @@ impl Copy {
         )
     }
 
-    /// `open` sessions are left until the ChatGPT app no longer has them open.
-    pub fn earlier_chats_moved(self, moved: usize, open: usize) -> String {
+    /// `open` sessions are left until Codex no longer has them open.
+    pub fn earlier_chats_moved(self, moved: usize, open: usize, chatgpt_app: bool) -> String {
+        let host = self.codex_host(chatgpt_app);
         match (self.language, open) {
             (Language::Chinese, 0) => format!("已改 {moved} 个。"),
-            (Language::Chinese, _) => format!(
-                "已改 {moved} 个。还有 {open} 个正开着，退出 ChatGPT 客户端后会自动接着改。"
-            ),
+            (Language::Chinese, _) => {
+                format!("已改 {moved} 个。还有 {open} 个正开着，退出 {host}后会自动接着改。")
+            }
             (Language::English, 0) => format!("Changed: {moved}."),
-            (Language::English, _) => format!(
-                "Changed: {moved}. Still open: {open}. Quit the ChatGPT app and they change too."
-            ),
+            (Language::English, _) => {
+                format!("Changed: {moved}. Still open: {open}. Quit {host} and they change too.")
+            }
         }
     }
 
-    pub fn earlier_chats_still_moved(self, open: usize) -> String {
+    pub fn earlier_chats_still_moved(self, open: usize, chatgpt_app: bool) -> String {
+        let host = self.codex_host(chatgpt_app);
         match self.language {
             Language::Chinese => {
-                format!("还有 {open} 个正开着，退出 ChatGPT 客户端后会自动放回原来的服务。")
+                format!("还有 {open} 个正开着，退出 {host}后会自动放回原来的服务。")
             }
             Language::English => format!(
-                "Still open: {open}. Quit the ChatGPT app and they go back to their original service."
+                "Still open: {open}. Quit {host} and they go back to their original service."
             ),
         }
     }
@@ -713,7 +737,7 @@ impl Copy {
 
     pub fn backup_note(self) -> &'static str {
         self.text(
-            "写入前会先备份原文件，随时可以撤销。",
+            "替换前会先备份原文件，随时可以撤销。",
             "The original file is backed up first. You can undo at any time.",
         )
     }
@@ -735,11 +759,11 @@ impl Copy {
         )
     }
 
-    pub fn wsl_note(self, selectable: bool) -> &'static str {
-        if selectable {
+    pub fn wsl_note(self, supported: bool) -> &'static str {
+        if supported {
             self.text(
-                "勾选 WSL 发行版，会一并配置装在里面的命令行工具。",
-                "Selecting a WSL distribution also sets up the command-line tool installed inside it.",
+                "WSL 发行版那几行，替换的是装在里面的命令行工具。",
+                "A row with a WSL distribution sets up the command-line tool installed inside it.",
             )
         } else {
             self.text(
@@ -774,20 +798,16 @@ impl Copy {
 
     pub fn not_connected_guidance(self) -> &'static str {
         self.text(
-            "先在「连接」里填好 API Key，再写入。",
+            "先在「连接」里填好 API Key，再替换。",
             "Add your API key under Connection first.",
         )
     }
 
-    pub fn no_selection_guidance(self) -> &'static str {
-        self.text("勾选要写入的客户端。", "Select the clients to set up.")
-    }
-
-    /// A selected client stopped being writable before the write began.
-    pub fn selection_changed_guidance(self) -> &'static str {
+    /// A client stopped being writable before the write began.
+    pub fn client_changed_guidance(self) -> &'static str {
         self.text(
-            "有客户端刚刚变了，这次什么都没有写入。看一下勾选的客户端，再写一次。",
-            "A client just changed, so nothing was written. Check the selected clients, then try again.",
+            "这个客户端刚刚变了，什么都没有改。点标题旁边的刷新按钮，再试一次。",
+            "This client just changed, so nothing was written. Use the refresh button next to the title, then try again.",
         )
     }
 
@@ -1260,7 +1280,7 @@ impl Copy {
 
     pub fn backup_empty(self) -> &'static str {
         self.text(
-            "还没有备份。第一次写入前会自动创建一份。",
+            "还没有备份。第一次替换前会自动创建一份。",
             "No backups yet. One is created before the first write.",
         )
     }

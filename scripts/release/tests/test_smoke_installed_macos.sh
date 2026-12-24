@@ -839,7 +839,7 @@ with open(os.path.join(root, "loopback-fixture.json"), encoding="utf-8") as stre
 screens = {
     0: ["Paste", "Connect Alloto", "Create one"],
     1: ["Continue", "Connect Alloto", "Paste"],
-    2: ["Set up", "Clients", "Claude Code", "Not set up"],
+    2: ["Set up", "Clients", "Claude Code"],
     3: ["Undo", "Undo all", "Clients", "Claude Code"],
     4: ["Undo", "Undo all", "Clients", "Claude Code"],
 }
