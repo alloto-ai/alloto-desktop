@@ -131,17 +131,27 @@ fn enter_after<E: Styled + IntoElement + 'static>(
         .into_any_element()
 }
 
-fn focus_ring(theme: Theme) -> Vec<BoxShadow> {
-    [(theme.app_bg, 2.0), (theme.accent, 4.0)]
-        .into_iter()
-        .map(|(tone, spread)| BoxShadow {
-            color: color(tone).into(),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(spread),
-            inset: false,
-        })
-        .collect()
+/// The ring around the control that has the keyboard, two points away from it.
+/// It is a stroke: a shadow is a filled shape and shows through every control
+/// that has no background of its own.
+fn focus_ring(focus: FocusHandle, theme: Theme, radius: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            if focus.is_focused(window) && window.last_input_was_keyboard() {
+                window.paint_quad(gpui::quad(
+                    bounds.dilate(px(4.)),
+                    px(radius + 4.),
+                    gpui::transparent_black(),
+                    px(2.),
+                    color(theme.accent),
+                    gpui::BorderStyle::Solid,
+                ));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// The accent halo around the focused key field.
@@ -179,7 +189,7 @@ impl Tap {
         hover_fill: Option<u32>,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Stateful<Div> {
-        let ring = focus_ring(theme);
+        let ring = focus_ring(self.focus.clone(), theme, radius);
         let selector = self.id.to_string();
         div()
             .id(self.id)
@@ -191,11 +201,11 @@ impl Tap {
             .cursor_pointer()
             .track_focus(&self.focus)
             .tab_stop(true)
-            .focus_visible(move |style| style.shadow(ring))
             .active(|style| style.opacity(0.85))
             .on_hover(self.on_hover)
             .on_click(on_click)
             .child(self.probe)
+            .child(ring)
             .children(hover_fill.map(|fill| {
                 div()
                     .absolute()
