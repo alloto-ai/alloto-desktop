@@ -523,7 +523,8 @@ a temporary translocated copy, on Windows from the installer's folder. It:
 3. on a restart verifies the file again and then
    - macOS: copies the app out of the disk image, requires that it satisfies the
      installed app's own designated requirement and has the offered version,
-     swaps the two in one step and opens the new one;
+     swaps the two in one step, and opens the new one once this one has ended
+     (two running at once leave two icons in the Dock);
    - Windows: runs the installer with `/P /R /NS`, which closes the app,
      replaces it in the same folder and opens it again.
 

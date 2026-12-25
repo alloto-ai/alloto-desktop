@@ -561,7 +561,7 @@ impl AllotoApp {
             UpdateState::Available(_) if self.session.auto_update_on() => {
                 self.start_update_download(cx);
             }
-            // The new version is in place and already opening.
+            // The new version is in place and opens when this one has ended.
             UpdateState::RestartRequested => cx.quit(),
             // The sidebar has no room for the reason; the settings page does.
             UpdateState::Failed(_) if restarting => self.open_screen(Screen::Settings, cx),
