@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "openclaw",
+  "label": "OpenClaw plain JSON config with a string default model and no allow list",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "write",
+  "expected_absent": [],
+  "notes": "Synthetic OpenClaw sample only. Not a real client file. The write adds models.providers.alloto and replaces the string default model without adding a modelPolicy allow list. adapters/openclaw.rs checks that a write produces the expected tree and that undo puts the original back.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/openclaw.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/openclaw.json"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/openclaw.json"]
+}

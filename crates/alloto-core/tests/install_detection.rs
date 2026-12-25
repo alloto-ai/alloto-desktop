@@ -153,6 +153,26 @@ fn opencode_is_found_where_its_own_installer_puts_it() {
 }
 
 #[test]
+fn pi_is_found_in_its_own_managed_folder() {
+    let tree = TempTree::new("pi-installer");
+    tree.command("home/.pi/agent/bin", "pi");
+    let report = status_with(Platform::current(), &opened_from_finder(&tree));
+    assert!(report.error.is_none());
+    assert_eq!(installed(&report, "pi", SCOPE_NATIVE), Some(true));
+    assert_eq!(installed(&report, "kilo-code", SCOPE_NATIVE), Some(false));
+}
+
+#[test]
+fn codebuddy_command_line_is_found_on_the_path() {
+    let tree = TempTree::new("codebuddy-cli");
+    tree.command("home/.local/bin", "codebuddy");
+    let report = status_with(Platform::current(), &opened_from_finder(&tree));
+    assert!(report.error.is_none());
+    assert_eq!(installed(&report, "codebuddy", SCOPE_NATIVE), Some(true));
+    assert_eq!(installed(&report, "workbuddy", SCOPE_NATIVE), Some(false));
+}
+
+#[test]
 fn homebrew_is_searched_whatever_the_path_says() {
     for platform in [Platform::MacOs, Platform::Linux] {
         let host = LocalHost::for_user(platform, None, Vec::new());

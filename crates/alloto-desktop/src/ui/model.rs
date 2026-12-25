@@ -3435,7 +3435,7 @@ impl UiSession {
                 Some((Tone::Warn, copy.confirm_in_client().to_owned()))
             }
             (RowState::Written, Some(OutcomeStatus::Configured)) => {
-                Some((Tone::Warn, copy.reopen_client().to_owned()))
+                Some((Tone::Warn, copy.replaced_hint(status.client).to_owned()))
             }
             (RowState::NotWritten, Some(OutcomeStatus::Undone)) => {
                 Some((Tone::Warn, self.undone_text(target)))
@@ -3485,6 +3485,14 @@ impl UiSession {
         let mut notes = Vec::new();
         if !self.writable_clients().is_empty() {
             notes.push(copy.backup_note().to_owned());
+        }
+        if self.writable_clients().iter().any(|status| {
+            matches!(
+                status.client.as_str(),
+                "kilo-code" | "pi" | "openclaw" | "codebuddy" | "workbuddy"
+            )
+        }) {
+            notes.push(copy.experimental_setup_note().to_owned());
         }
         notes.extend(self.client_notes());
         if self.has_wsl_scopes() {

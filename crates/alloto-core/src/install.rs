@@ -925,16 +925,17 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
         "hermes-agent" => (&[], &[], &["hermes"], &[]),
         "codebuddy" => (
             &["CodeBuddy", "Tencent CodeBuddy"],
-            &["CodeBuddy.app"],
-            &[],
+            &["CodeBuddy.app", "CodeBuddy CN.app"],
+            &["codebuddy"],
             &[],
         ),
         "workbuddy" => (
             &["WorkBuddy", "WorkBuddyAI", "WorkBuddy AI"],
-            &["WorkBuddy.app"],
+            &["WorkBuddy.app", "WorkBuddy AI.app", "WorkBuddyAI.app"],
             &[],
             &[],
         ),
+        "pi" => (&[], &[], &["pi"], &[]),
         _ => (&[], &[], &[], &[]),
     };
     let packages: &'static [&'static str] = match client_id {
@@ -964,6 +965,8 @@ const COMMAND_NAMES: &[&str] = &[
     "kilo",
     "cline",
     "roo",
+    "codebuddy",
+    "pi",
 ];
 
 /// Files a client creates the first time it runs: folder below the home
@@ -981,11 +984,12 @@ const FIRST_RUN_FILES: &[(&str, &str, &str)] = &[
 /// this process has the folder on its `PATH`.
 pub(crate) fn usual_command_dirs(platform: Platform, home: Option<&Path>) -> Vec<PathBuf> {
     let in_home: &[&str] = match platform {
-        Platform::Windows => &[".local/bin", ".opencode/bin"],
+        Platform::Windows => &[".local/bin", ".opencode/bin", ".pi/agent/bin"],
         Platform::MacOs | Platform::Linux => &[
             ".local/bin",
             ".claude/local",
             ".opencode/bin",
+            ".pi/agent/bin",
             ".npm-global/bin",
             ".bun/bin",
             ".volta/bin",
@@ -1547,7 +1551,7 @@ mod tests {
                 .map(|row| row.client_id.as_str())
                 .collect();
             assert_eq!(ids, CLIENTS.map(|client| client.id));
-            assert_eq!(report.results.len(), 14);
+            assert_eq!(report.results.len(), 15);
             assert!(report.results.iter().all(|row| !row.installed));
             assert!(report.error.is_none());
             assert!(!is_installed(platform, &NoUninstallLookup, "codex"));
@@ -1621,7 +1625,7 @@ mod tests {
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["command"], "status");
         let rows = value["results"].as_array().unwrap();
-        assert_eq!(rows.len(), 14);
+        assert_eq!(rows.len(), 15);
         for (row, client) in rows.iter().zip(&CLIENTS) {
             assert_eq!(row.as_object().unwrap().len(), 3);
             assert_eq!(row["client_id"], client.id);
@@ -1645,6 +1649,7 @@ mod tests {
             "Cherry Studio.app",
             "CodeBuddy.app",
             "WorkBuddy.app",
+            "WorkBuddy AI.app",
             "OpenCode.app",
         ]);
         let report = status_with(Platform::MacOs, &host);
@@ -1663,12 +1668,22 @@ mod tests {
                 "{client_id}"
             );
         }
-        for client_id in ["claude-code", "codex", "cline", "roo-code"] {
+        for client_id in ["claude-code", "codex", "cline", "roo-code", "pi"] {
             assert!(
                 !is_installed(Platform::MacOs, &host, client_id),
                 "{client_id}"
             );
         }
+    }
+
+    #[test]
+    fn codebuddy_cn_app_bundle_detects_the_same_codebuddy_row_on_macos() {
+        let host = Fixture::default().apps(&["CodeBuddy CN.app"]);
+        assert!(is_installed(Platform::MacOs, &host, "codebuddy"));
+        assert!(!is_installed(Platform::Windows, &host, "codebuddy"));
+        let json = status_with(Platform::MacOs, &host).to_json().unwrap();
+        assert!(json.contains(r#""client_id":"codebuddy","scope":"native","installed":true"#));
+        assert!(!json.contains("CodeBuddy CN.app"));
     }
 
     #[test]
@@ -1682,6 +1697,8 @@ mod tests {
             "kilo",
             "cline.ps1",
             "roo",
+            "codebuddy",
+            "pi",
             "not-a-client",
         ]);
         for client_id in [
@@ -1693,6 +1710,8 @@ mod tests {
             "kilo-code",
             "cline",
             "roo-code",
+            "codebuddy",
+            "pi",
         ] {
             assert!(
                 is_installed(Platform::MacOs, &host, client_id),
@@ -1836,13 +1855,13 @@ mod tests {
             .iter()
             .filter(|row| row.scope == SCOPE_NATIVE)
             .count();
-        assert_eq!(native, 14);
+        assert_eq!(native, 15);
         let wsl_rows: Vec<&ClientInstall> = detection
             .rows
             .iter()
             .filter(|row| row.scope != SCOPE_NATIVE)
             .collect();
-        assert_eq!(wsl_rows.len(), 9 * 2);
+        assert_eq!(wsl_rows.len(), 11 * 2);
         assert!(
             wsl_rows
                 .iter()
@@ -1877,7 +1896,7 @@ mod tests {
         let host = Fixture::default().fail_wsl(EvidenceError::Unavailable);
         let detection = detect(Platform::Windows, &host);
         assert!(!detection.complete());
-        assert_eq!(detection.rows.len(), 14);
+        assert_eq!(detection.rows.len(), 15);
         assert!(detection.rows.iter().all(|row| row.scope == SCOPE_NATIVE));
         let report = status_with(Platform::Windows, &host);
         let error = report
@@ -1914,7 +1933,7 @@ mod tests {
                 .iter()
                 .filter(|row| row.scope == "wsl:Ubuntu-22.04")
                 .count(),
-            9
+            11
         );
         assert!(detection.rows.iter().all(|row| row.scope != "wsl:Debian"));
         assert!(
@@ -2016,7 +2035,7 @@ mod tests {
         let complete = detect(Platform::MacOs, &Fixture::default());
         assert!(complete.complete());
         assert!(complete.issues.is_empty());
-        assert_eq!(complete.rows.len(), 14);
+        assert_eq!(complete.rows.len(), 15);
 
         let incomplete = detect(
             Platform::MacOs,

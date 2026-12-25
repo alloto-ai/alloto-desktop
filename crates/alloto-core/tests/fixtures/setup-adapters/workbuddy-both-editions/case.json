@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "workbuddy",
+  "label": "WorkBuddy both confirmed editions are both written",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "write",
+  "expected_absent": [],
+  "notes": "Synthetic WorkBuddy sample for the settled decision. With no WORKBUDDY_CONFIG_DIR override both edition folders are present, so both are confirmed editions and both files are updated; each keeps its own user model and neither receives the other edition's user model. With an explicit override only that folder would be written.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/mod.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/workbuddy-models.json"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/workbuddy-models.json"]
+}

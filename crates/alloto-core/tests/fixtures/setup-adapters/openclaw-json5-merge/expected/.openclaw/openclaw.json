@@ -1,0 +1,59 @@
+{
+  // Synthetic OpenClaw JSON5 sample only. Not a real client file.
+  $schema: 'https://openclaw.example.invalid/schema.json',
+  models: {
+    mode: "merge",
+    providers: {
+      keep: {
+        baseUrl: "https://keep.example.invalid/v1",
+        api: "openai-completions",
+        models: [
+          { id: "keep-model", name: "Keep Model" },
+        ],
+      },
+      "alloto": {
+        "baseUrl": "https://api.example.invalid/v1",
+        "api": "openai-completions",
+        "apiKey": "SYNTHETIC-NOT-A-KEY",
+        "models": [
+          {
+            "id": "deepseek-sample",
+            "name": "DeepSeek Sample",
+            "contextWindow": 200000,
+            "maxTokens": 32000
+          },
+          {
+            "id": "claude-sample",
+            "name": "Claude Sample",
+            "contextWindow": 200000,
+            "maxTokens": 32000
+          },
+          {
+            "id": "gpt-sample",
+            "name": "gpt-sample",
+            "contextWindow": 200000,
+            "maxTokens": 32000
+          }
+        ]
+      },
+    },
+  },
+  agents: {
+    defaults: {
+      model: {
+        primary: "alloto/deepseek-sample",
+        fallbacks: ['keep/keep-model'],
+      },
+      modelPolicy: {
+        allow: [
+          "keep/*",
+          "alloto/*",
+        ],
+      },
+    },
+    entries: {
+      worker: { model: "keep/keep-model" },
+    },
+  },
+  gateway: { mode: "local" },
+}

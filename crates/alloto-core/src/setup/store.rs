@@ -45,6 +45,17 @@ pub enum ManagedFormat {
     /// OpenCode's configuration. Alloto's part is its provider, told by its
     /// address, and a default model that belongs to that provider.
     OpenCode,
+    /// OpenClaw's JSON5 configuration. Alloto's part is its provider, told by
+    /// its address, the default model, and the allow-list entry it added.
+    OpenClaw,
+    /// CodeBuddy's `models.json` entries and command-line `settings.json`
+    /// model, told apart by which managed field a file carries.
+    CodeBuddy,
+    /// WorkBuddy's `models.json` entries, in either edition folder.
+    WorkBuddy,
+    /// pi's `models.json` provider and `settings.json` default provider and
+    /// model, told apart by which managed field a file carries.
+    Pi,
 }
 
 /// One configuration field Alloto wrote. `path` is an adapter-defined locator
@@ -57,7 +68,7 @@ pub struct ManagedField {
 }
 
 impl ManagedField {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         !self.path.is_empty()
             && self.path.len() <= 128
             && !self.path.starts_with('.')
@@ -69,6 +80,22 @@ impl ManagedField {
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
             && ContentHash::parse(&self.value_hash).is_some()
     }
+}
+
+/// The exact managed-field rule shared by the executor's pre-mutation guard
+/// and `Record` validation: at most eight distinct, well-formed fields for any
+/// format that records them, and none at all for `None`.
+pub(crate) fn managed_fields_valid(format: ManagedFormat, managed: &[ManagedField]) -> bool {
+    if format == ManagedFormat::None {
+        return managed.is_empty();
+    }
+    if managed.is_empty() || managed.len() > 8 {
+        return false;
+    }
+    let mut paths = std::collections::HashSet::new();
+    managed
+        .iter()
+        .all(|field| field.is_valid() && paths.insert(field.path.as_str()))
 }
 
 /// Hash a managed value. The domain prefix keeps this digest from ever being
@@ -85,6 +112,73 @@ pub fn managed_value_hash(value: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Ownership of entries in one Buddy models.json, relative to its undo baseline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuddyOwnership {
+    pub version: u8,
+    pub entries: Vec<BuddyEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuddyEntry {
+    pub id_hash: String,
+    pub entry_hash: String,
+    pub added_available: bool,
+}
+
+impl BuddyOwnership {
+    pub fn get(&self, id: &str) -> Option<&BuddyEntry> {
+        let hash = managed_value_hash(id);
+        let index = self
+            .entries
+            .binary_search_by(|entry| entry.id_hash.cmp(&hash))
+            .ok()?;
+        Some(&self.entries[index])
+    }
+
+    pub fn seal(&self, applied: ContentHash) -> String {
+        let manifest = serde_json::to_string(self).expect("only digests, flags and a version");
+        managed_value_hash(&format!("buddy-ownership\0{}\0{manifest}", applied.hex()))
+    }
+}
+
+fn buddy_ownership_valid(record: &Record, file: &FileRecord, path: &Path) -> bool {
+    let is_buddy_format = matches!(
+        (record.client_id.as_str(), file.managed_format),
+        ("codebuddy", ManagedFormat::CodeBuddy) | ("workbuddy", ManagedFormat::WorkBuddy)
+    );
+    let is_buddy_models = record.operation == "configure"
+        && path.file_name().is_some_and(|name| name == "models.json")
+        && matches!(record.client_id.as_str(), "codebuddy" | "workbuddy");
+    match &file.buddy_ownership {
+        Some(ownership) => {
+            is_buddy_models
+                && is_buddy_format
+                && ownership.version == 1
+                && ownership.entries.iter().all(|entry| {
+                    ContentHash::parse(&entry.id_hash).is_some()
+                        && ContentHash::parse(&entry.entry_hash).is_some()
+                        && !entry.id_hash.bytes().any(|b| b.is_ascii_uppercase())
+                        && !entry.entry_hash.bytes().any(|b| b.is_ascii_uppercase())
+                })
+                && ownership
+                    .entries
+                    .windows(2)
+                    .all(|pair| pair[0].id_hash < pair[1].id_hash)
+                && matches!(file.managed.as_slice(), [field] if field.path == "models"
+                && file.after().is_some_and(|hash| ownership.seal(hash) == field.value_hash))
+        }
+        // Legacy URL/fingerprint records are readable, but never prove
+        // ownership of individual entries.
+        None => {
+            !is_buddy_models
+                || (is_buddy_format && !file.managed.iter().any(|field| field.path == "models"))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -169,6 +263,8 @@ pub struct FileRecord {
     pub managed_format: ManagedFormat,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed: Vec<ManagedField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buddy_ownership: Option<BuddyOwnership>,
 }
 
 impl FileRecord {
@@ -469,7 +565,10 @@ impl Store {
         let mut paths = std::collections::HashSet::new();
         for (index, file) in record.files.iter().enumerate() {
             let path = file.path();
-            if !allowed.contains(&path) || !paths.insert(path.clone()) {
+            if !allowed.contains(&path)
+                || !paths.insert(path.clone())
+                || !buddy_ownership_valid(record, file, &path)
+            {
                 return Err(recovery());
             }
             super::paths::ensure_safe_path(&roots, &path)?;
@@ -500,12 +599,12 @@ impl Store {
                     return Err(recovery());
                 };
                 if stage.parent() != path.parent()
-                    || !stage_name.starts_with(".alloto-stage-")
+                    || !valid_stage_name(stage_name, &stage_target_name(&path))
                     || file.stage_identity_value().is_none()
                 {
                     return Err(recovery());
                 }
-                super::paths::ensure_safe_path(&roots, &stage)?;
+                super::paths::ensure_generated_sibling_path(&path, &stage)?;
             } else if file.stage_path.is_some() || file.stage_identity.is_some() {
                 return Err(recovery());
             }
@@ -517,16 +616,13 @@ impl Store {
                 let Some(restore) = file.restore_stage_path_path() else {
                     return Err(recovery());
                 };
-                let Some(restore_name) = restore.file_name().and_then(|name| name.to_str()) else {
-                    return Err(recovery());
-                };
-                if restore.parent() != path.parent()
-                    || !restore_name.starts_with(".alloto-restore-")
+                let expected = self.restore_stage_path(&path, &record.mutation_id, index);
+                if !fsops::same_path(&restore, &expected)
                     || file.restore_stage_identity_value().is_none()
                 {
                     return Err(recovery());
                 }
-                super::paths::ensure_safe_path(&roots, &restore)?;
+                super::paths::ensure_generated_sibling_path(&path, &restore)?;
             }
             if auth.as_ref() == Some(&path) {
                 let undo = record.operation == "undo";
@@ -608,18 +704,8 @@ impl Store {
                 {
                     return Err(recovery());
                 }
-                let mut managed_paths = std::collections::HashSet::new();
                 let managed_valid = if record.operation == "configure" {
-                    if file.managed_format == ManagedFormat::None {
-                        file.managed.is_empty()
-                    } else {
-                        !file.managed.is_empty()
-                            && file.managed.len() <= 8
-                            && file
-                                .managed
-                                .iter()
-                                .all(|field| field.is_valid() && managed_paths.insert(&field.path))
-                    }
+                    managed_fields_valid(file.managed_format, &file.managed)
                 } else {
                     file.managed_format == ManagedFormat::None && file.managed.is_empty()
                 };
@@ -986,8 +1072,7 @@ impl Store {
 
     pub fn save_record(&self, record: &Record) -> Result<(), Issue> {
         self.ensure_dirs()?;
-        let bytes = serde_json::to_vec_pretty(record)
-            .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
+        let bytes = record_bytes(record)?;
         let path = self.record_path(&record.target_key);
         fsops::replace_locked_state(&path, &bytes, fsops::file_hash(&path)?)
     }
@@ -1011,7 +1096,7 @@ impl Store {
         let Some(bytes) = fsops::read_optional(&self.undo_archive_path(undo))? else {
             return Ok(false);
         };
-        let active: Record = serde_json::from_slice(&bytes).map_err(|_| recovery())?;
+        let active = read_record(&bytes).map_err(|_| recovery())?;
         if !Self::matches_undo_source(undo, &active)
             || self.load_record(&undo.target_key)?.is_some()
         {
@@ -1422,6 +1507,22 @@ impl Store {
     }
 }
 
+fn record_bytes(record: &Record) -> Result<Vec<u8>, Issue> {
+    serde_json::to_vec_pretty(record)
+        .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))
+}
+
+/// Check the active-record encoding while the client files are still untouched.
+/// The pending encodings are written and synced by `journal_begin` before publish.
+pub(super) fn preflight_applied_storage(record: &Record) -> Result<(), Issue> {
+    let mut applied = record.clone();
+    applied.phase = "applied".to_owned();
+    applied.status = "applied".to_owned();
+    let bytes = record_bytes(&applied)?;
+    serde_json::from_slice::<Record>(&bytes).map_err(|_| recovery())?;
+    Ok(())
+}
+
 fn journal_bytes(line: &JournalLine) -> Result<Vec<u8>, Issue> {
     let mut bytes = serde_json::to_vec(line)
         .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
@@ -1467,6 +1568,14 @@ fn parse_journal(
 
 fn read_record(bytes: &[u8]) -> Result<Record, serde_json::Error> {
     let mut record = serde_json::from_slice(bytes)?;
+    let record_ref: &Record = &record;
+    if record_ref
+        .files
+        .iter()
+        .any(|file| !buddy_ownership_valid(record_ref, file, &file.path()))
+    {
+        return Err(serde::de::Error::custom("invalid Buddy model ownership"));
+    }
     refresh_devices(&mut record);
     Ok(record)
 }
@@ -1545,6 +1654,30 @@ fn refresh_devices(record: &mut Record) {
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+/// The stage name `fsops::stage_empty` generates for a target: its pid and
+/// counter, then the exact target file name.
+fn valid_stage_name(stage_name: &str, target_name: &str) -> bool {
+    let Some(rest) = stage_name.strip_prefix(".alloto-stage-") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(&format!("-{target_name}")) else {
+        return false;
+    };
+    let Some((pid, counter)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !counter.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && counter.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn stage_target_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "alloto".to_owned())
 }
 
 /// A v2 private displacement path: backups/<digest>/<mutation>/rollback/<role>-<index>.
@@ -2056,8 +2189,16 @@ fn rollback_file(
         }
     }
 
+    let mut reserved_restore = None;
     match current {
         Some((identity, hash)) if identity == source_identity && hash == source_hash => {
+            if file.rollback_existed
+                && fsops::verify_pinned_absent(&record.displaced_path(file), displacement_parents)?
+            {
+                // With no original inode to move back, prove the fallback
+                // stage before displacing the live file.
+                reserved_restore = Some(open_restore_stage(file, restore_mode)?);
+            }
             let live_source_mode = if record.operation == "configure" {
                 file.after_mode
             } else {
@@ -2138,18 +2279,10 @@ fn rollback_file(
     {
         return Err(recovery());
     }
-    let Some(stage_path) = file.restore_stage_path_path() else {
-        return Err(Issue::code(ErrorCode::RecoveryRequired));
+    let mut stage = match reserved_restore {
+        Some(stage) => stage,
+        None => open_restore_stage(file, Some(restore_mode))?,
     };
-    let mut stage = fsops::open_stage(
-        &stage_path,
-        restore_identity,
-        &file.parents,
-        file.private,
-        restore_mode,
-    )?;
-    // Keep the stage for the next recovery if publishing is interrupted.
-    stage.disarm();
     fsops::fill_staged(&mut stage, &bytes)?;
     fsops::commit_staged(&stage, &path)?;
     stage.set_published_mode(restore_mode)?;
@@ -2163,6 +2296,23 @@ fn rollback_file(
         return Err(unknown_rollback(file));
     }
     Ok(())
+}
+
+fn open_restore_stage(file: &FileRecord, mode: Option<u32>) -> Result<fsops::StagedFile, Issue> {
+    let path = file.restore_stage_path_path().ok_or_else(recovery)?;
+    let target = file.path();
+    super::paths::ensure_safe_generated_sibling(std::slice::from_ref(&target), &target, &path)?;
+    let identity = file.restore_stage_identity_value().ok_or_else(recovery)?;
+    let mut stage = fsops::open_stage(
+        &path,
+        identity,
+        &file.parents,
+        file.private,
+        mode.ok_or_else(recovery)?,
+    )?;
+    // Keep the stage for the next recovery if publishing is interrupted.
+    stage.disarm();
+    Ok(stage)
 }
 
 fn unknown_rollback(file: &FileRecord) -> Issue {
@@ -2255,6 +2405,11 @@ mod tests {
     use crate::setup::execute::{isolated_mutation_test_tempdir, test_context};
     use crate::setup::paths::Platform;
 
+    /// The generated restore-stage name for record fixtures.
+    fn test_restore_path(store: &Store, path: &Path, mutation_id: &str, index: usize) -> PathBuf {
+        store.restore_stage_path(path, mutation_id, index)
+    }
+
     #[test]
     #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn undo_recovers_on_both_sides_of_archiving_the_active_record() {
@@ -2327,7 +2482,7 @@ mod tests {
                 Some(fsops::object_identity(&rollback).unwrap().to_json());
             file.parents = fsops::capture_parent_chain(&path).unwrap();
             file.restore_stage_path = Some(
-                path.with_file_name(".alloto-restore-test")
+                test_restore_path(&store, &path, "undo", 0)
                     .display()
                     .to_string(),
             );
@@ -2555,6 +2710,16 @@ mod validation_tests {
     use crate::setup::execute::{isolated_mutation_test_tempdir, test_context, test_tempdir};
     use crate::setup::paths::Platform;
 
+    /// The generated stage and restore-stage names for record fixtures.
+    fn test_stage_path(path: &Path) -> PathBuf {
+        let name = path.file_name().unwrap().to_string_lossy();
+        path.with_file_name(format!(".alloto-stage-{}-0-{name}", std::process::id()))
+    }
+
+    fn test_restore_path(store: &Store, path: &Path, mutation_id: &str, index: usize) -> PathBuf {
+        store.restore_stage_path(path, mutation_id, index)
+    }
+
     fn hash_of(bytes: &[u8]) -> String {
         fsops::hash_bytes(bytes).hex()
     }
@@ -2589,7 +2754,7 @@ mod validation_tests {
             target_key: context.key(),
             client_id: context.client.as_str().to_owned(),
             scope: "native".to_owned(),
-            mutation_id,
+            mutation_id: mutation_id.clone(),
             undo_of: Some("m-configure".to_owned()),
             operation: "undo".to_owned(),
             status: "pending".to_owned(),
@@ -2617,11 +2782,7 @@ mod validation_tests {
                     }
                     .to_json(),
                 ),
-                stage_path: Some(
-                    path.with_file_name(".alloto-stage-test")
-                        .display()
-                        .to_string(),
-                ),
+                stage_path: Some(test_stage_path(path).display().to_string()),
                 stage_identity: Some(
                     fsops::ObjectIdentity {
                         device: 5,
@@ -2630,7 +2791,7 @@ mod validation_tests {
                     .to_json(),
                 ),
                 restore_stage_path: Some(
-                    path.with_file_name(".alloto-restore-test")
+                    test_restore_path(store, path, &mutation_id, 0)
                         .display()
                         .to_string(),
                 ),
@@ -2719,11 +2880,7 @@ mod validation_tests {
                     }
                     .to_json(),
                 ),
-                stage_path: Some(
-                    path.with_file_name(".alloto-stage-test")
-                        .display()
-                        .to_string(),
-                ),
+                stage_path: Some(test_stage_path(&path).display().to_string()),
                 stage_identity: Some(
                     fsops::ObjectIdentity {
                         device: 3,
@@ -2732,7 +2889,7 @@ mod validation_tests {
                     .to_json(),
                 ),
                 restore_stage_path: Some(
-                    path.with_file_name(".alloto-restore-test")
+                    test_restore_path(&store, &path, &mutation_id, 0)
                         .display()
                         .to_string(),
                 ),
@@ -2777,6 +2934,7 @@ mod validation_tests {
                 }],
                 managed_format: ManagedFormat::None,
                 managed: Vec::new(),
+                buddy_ownership: None,
             }],
             ..Default::default()
         };
@@ -2866,11 +3024,7 @@ mod validation_tests {
                 ),
                 credential: true,
                 source_absent: false,
-                stage_path: Some(
-                    auth.with_file_name(".alloto-stage-test")
-                        .display()
-                        .to_string(),
-                ),
+                stage_path: Some(test_stage_path(&auth).display().to_string()),
                 stage_identity: Some(after.to_json()),
                 parents: vec![fsops::DirectoryIdentity {
                     path: auth
@@ -3046,14 +3200,10 @@ mod validation_tests {
                 credential: false,
                 source_absent: false,
                 before_identity: Some(identity.to_json()),
-                stage_path: Some(
-                    path.with_file_name(".alloto-stage-test")
-                        .display()
-                        .to_string(),
-                ),
+                stage_path: Some(test_stage_path(&path).display().to_string()),
                 stage_identity: Some(identity.to_json()),
                 restore_stage_path: Some(
-                    path.with_file_name(".alloto-restore-test")
+                    test_restore_path(&Store::new(&state), &path, "m-untouched", 0)
                         .display()
                         .to_string(),
                 ),
@@ -3170,11 +3320,7 @@ mod validation_tests {
                 after_hash: Some(hash_of(b"after")),
                 credential: false,
                 source_absent: true,
-                stage_path: Some(
-                    path.with_file_name(".alloto-stage-test")
-                        .display()
-                        .to_string(),
-                ),
+                stage_path: Some(test_stage_path(&path).display().to_string()),
                 stage_identity: Some(
                     fsops::ObjectIdentity {
                         device: 33,
@@ -3386,6 +3532,148 @@ mod validation_tests {
     }
 
     #[test]
+    fn openclaw_file_override_accepts_only_verified_generated_siblings() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let outside = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        let path = outside.join("openclaw.json");
+        let mut context = test_context("openclaw", &home, &state, Platform::MacOs);
+        context.dirs.insert(
+            super::super::adapters::openclaw::CONFIG_PATH_KEY,
+            path.clone(),
+        );
+        let store = Store::new(&state);
+        let record = undo_record(
+            &context,
+            &store,
+            &path,
+            true,
+            Some(hash_of(b"merged-with-user-edit")),
+        );
+        store
+            .validate_record(&context, &record)
+            .expect("the deterministic generated siblings of the file override validate");
+
+        // The stage name must be the generated pid-counter-file form for this target.
+        for wrong in [
+            outside.join(".alloto-stage-test"),
+            outside.join(".alloto-stage-1234-0-other.json"),
+            outside.join(".alloto-stage-abc-0-openclaw.json"),
+            outside.join(".alloto-stage-1234-openclaw.json"),
+        ] {
+            let mut changed = record.clone();
+            changed.files[0].stage_path = Some(wrong.display().to_string());
+            assert_eq!(
+                store.validate_record(&context, &changed).unwrap_err().code,
+                ErrorCode::RecoveryRequired,
+                "{}",
+                wrong.display()
+            );
+        }
+
+        // A sibling outside the target's parent is never admitted, even with the right name.
+        let mut elsewhere = record.clone();
+        elsewhere.files[0].stage_path = Some(
+            temp.path()
+                .join(".alloto-stage-1234-0-openclaw.json")
+                .display()
+                .to_string(),
+        );
+        assert_eq!(
+            store
+                .validate_record(&context, &elsewhere)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
+        let mut traversing = record.clone();
+        traversing.files[0].stage_path = Some(
+            outside
+                .join("..")
+                .join("elsewhere")
+                .join(".alloto-stage-1234-0-openclaw.json")
+                .display()
+                .to_string(),
+        );
+        assert!(store.validate_record(&context, &traversing).is_err());
+
+        // The restore stage is exactly the deterministic path for this mutation and index.
+        for wrong in [
+            outside.join(".alloto-restore-test"),
+            temp.path()
+                .join(".alloto-restore-m-undo-test-0-openclaw.json"),
+            outside.join(".alloto-restore-m-other-0-openclaw.json"),
+        ] {
+            let mut changed = record.clone();
+            changed.files[0].restore_stage_path = Some(wrong.display().to_string());
+            assert_eq!(
+                store.validate_record(&context, &changed).unwrap_err().code,
+                ErrorCode::RecoveryRequired,
+                "{}",
+                wrong.display()
+            );
+        }
+    }
+
+    #[test]
+    fn configure_record_requires_at_most_eight_well_formed_managed_fields() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let path = super::super::adapters::potential_paths(&context)[0].clone();
+        let mut record = undo_record(&context, &store, &path, true, Some(hash_of(b"applied")));
+        record.operation = "configure".into();
+        record.undo_of = None;
+        record.files[0].managed_format = ManagedFormat::Jsonc;
+        let field = |index: usize| ManagedField {
+            path: format!("field{index}"),
+            value_hash: managed_value_hash("value"),
+        };
+        record.files[0].managed = (0..8).map(field).collect();
+        store.validate_record(&context, &record).unwrap();
+
+        record.files[0].managed.push(field(8));
+        assert_eq!(
+            store.validate_record(&context, &record).unwrap_err().code,
+            ErrorCode::RecoveryRequired,
+            "a ninth managed field is refused"
+        );
+        record.files[0].managed.pop();
+
+        let mut duplicate = record.clone();
+        duplicate.files[0].managed[1].path = duplicate.files[0].managed[0].path.clone();
+        assert_eq!(
+            store
+                .validate_record(&context, &duplicate)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
+        let mut malformed_path = record.clone();
+        malformed_path.files[0].managed[0].path = "bad..path".into();
+        assert_eq!(
+            store
+                .validate_record(&context, &malformed_path)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
+        let mut malformed_hash = record.clone();
+        malformed_hash.files[0].managed[0].value_hash = "zz".into();
+        assert_eq!(
+            store
+                .validate_record(&context, &malformed_hash)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
+    }
+
+    #[test]
     fn a_codex_auth_record_without_the_credential_marker_is_recovery_only() {
         let temp = test_tempdir();
         let home = temp.path().join("home");
@@ -3417,11 +3705,7 @@ mod validation_tests {
                 ),
                 credential: false,
                 source_absent: true,
-                stage_path: Some(
-                    auth.with_file_name(".alloto-stage-test")
-                        .display()
-                        .to_string(),
-                ),
+                stage_path: Some(test_stage_path(&auth).display().to_string()),
                 stage_identity: Some(
                     fsops::ObjectIdentity {
                         device: 5,

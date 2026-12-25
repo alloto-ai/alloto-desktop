@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness 和 OpenCode，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy 和 WorkBuddy，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -42,8 +42,11 @@ macOS 版已签名，并通过了 Apple 公证。
 | 客户端 | 怎么配置 |
 | --- | --- |
 | Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode | 点一下替换，可以撤销 |
+| Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy（实验性） | 点一下替换，可以撤销 |
 | Cursor、Cline | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
+
+标为实验性的客户端还在和真实客户端逐项核对，替换和撤销的方式不变。
 
 暂不支持 WSL 里的客户端。
 
@@ -65,6 +68,7 @@ macOS 版已签名，并通过了 Apple 公证。
 - Hermes Agent
 - CodeBuddy
 - WorkBuddy
+- pi
 <!-- clients:end -->
 
 </details>
@@ -78,6 +82,11 @@ macOS 版已签名，并通过了 Apple 公证。
 | ChatGPT 客户端 / Codex | `~/.codex/config.toml` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型 |
 | DeepSeek Harness | `~/.dsh/.credentials.yaml`、`~/.dsh/profiles/web/cordis.patch.yml`、`~/.dsh/profiles/desktop/cordis.patch.yml` | 写入 Key，加一个名叫 Alloto 的模型服务，并把新会话的默认模型设为 Alloto；网页版和桌面版都生效 |
 | OpenCode | `~/.config/opencode/opencode.jsonc`（只有 `opencode.json` 时改它） | 加一个名叫 Alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；再把默认模型改成 Alloto 的 |
+| Kilo Code | `~/.config/kilo/kilo.jsonc`（只有 `kilo.json` 时改它）；设了 `KILO_CONFIG_DIR` 时写那里 | 加一个名叫 alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；再把默认模型改成 Alloto 的 |
+| pi | `~/.pi/agent/models.json`、`~/.pi/agent/settings.json`；设了 `PI_CODING_AGENT_DIR` 时用那个文件夹 | 加一个名叫 Alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；默认模型改成 Alloto 的；不改 `auth.json` |
+| OpenClaw | `~/.openclaw/openclaw.json`；设了 `OPENCLAW_CONFIG_PATH`、`OPENCLAW_STATE_DIR` 时跟着走 | 加一个名叫 alloto 的模型服务并设为默认；正在运行的 Gateway 会自动重读 |
+| CodeBuddy | `~/.codebuddy/models.json`（设了 `CODEBUDDY_CONFIG_DIR` 时用那个文件夹）；默认模型写在 `settings.json` | 把 Alloto 的模型加进模型列表，命令行版默认用 Alloto 的模型；桌面版要在模型菜单里选 |
+| WorkBuddy | 国内版 `~/.workbuddy/models.json`，国际版 `~/.workbuddy-ai/models.json`（设了 `WORKBUDDY_CONFIG_DIR` 时用那个文件夹） | 把 Alloto 的模型加进模型列表；不改默认模型，在 WorkBuddy 的模型菜单里选 Alloto 的模型 |
 
 - 每次替换前都会先备份，其他设置保持不变。
 - 替换后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
@@ -99,6 +108,11 @@ macOS 版已签名，并通过了 Apple 公证。
 - DeepSeek Harness 原来的 DeepSeek 密钥和登录不变，随时可以在模型选择器里切回去。
 - OpenCode 新开的会话默认用 Alloto，旧会话仍用原来的模型，可以在模型菜单里换。模型列表是替换时写进去的，套餐里的模型变了要重新替换一次。
   你给某个 agent 单独指定的模型、项目文件夹里的 OpenCode 配置都不会改。
+- Kilo Code 命令行版要重启后才生效。命令行、VS Code、JetBrains 和桌面版共用这一份配置；主目录的 `.kilo/`、`.kilocode/` 或 `KILO_CONFIG_DIR` 里已经有别的模型设置时，程序不会改，会告诉你原因。
+- pi 的模型列表和默认模型都是替换时写进去的，套餐里的模型变了要重新替换一次。`auth.json` 和原来的登录不会改。
+- OpenClaw 正在运行的 Gateway 会自动重读。配置文件里的注释、尾逗号和其他设置都会保留；解析不了的写法不会改。
+- CodeBuddy 的模型列表改了会自动重读。文件里有注释时不会改，项目文件夹里的 `.codebuddy/models.json` 也不会动。默认模型只对命令行版有效，桌面版请在模型菜单里选 Alloto 的模型。
+- WorkBuddy 的模型列表改了会自动重读。在 WorkBuddy 的模型菜单里选 Alloto 的模型；国内版和国际版装了哪个就写哪个。
 
 备份和上面说的 `claude-desktop` 都在 Alloto 文件夹里，里面有 Key，不要发给别人：
 

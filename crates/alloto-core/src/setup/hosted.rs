@@ -69,7 +69,18 @@ const TMP: &str = "TMP";
 
 /// Client directory overrides would move a target's allowed roots outside the
 /// validated home, so any supplied value is refused, including an empty one.
-const CLIENT_OVERRIDES: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+const CLIENT_OVERRIDES: [&str; 10] = [
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "DSH_HOME",
+    "OPENCODE_CONFIG_DIR",
+    "KILO_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "OPENCLAW_STATE_DIR",
+    "OPENCLAW_CONFIG_PATH",
+    "CODEBUDDY_CONFIG_DIR",
+    "WORKBUDDY_CONFIG_DIR",
+];
 
 const XDG: [(&str, &str); 4] = [
     ("XDG_CONFIG_HOME", "config"),

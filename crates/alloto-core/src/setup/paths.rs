@@ -3,9 +3,11 @@
 //! Native home directories come from the OS (Known Folder API on Windows, so
 //! OneDrive-redirected profiles still work). A client may point Alloto at an
 //! explicit directory through the same environment variable the client itself
-//! honours (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DSH_HOME`, `OPENCODE_CONFIG_DIR`);
-//! such an override must be an absolute path and becomes part of the target's
-//! allowed roots.
+//! honours (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DSH_HOME`, `OPENCODE_CONFIG_DIR`,
+//! `KILO_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `OPENCLAW_STATE_DIR`,
+//! `CODEBUDDY_CONFIG_DIR`, `WORKBUDDY_CONFIG_DIR`), or at one configuration
+//! file (`OPENCLAW_CONFIG_PATH`); such an override must be an absolute path and
+//! becomes part of the target's allowed roots.
 //!
 //! WSL scopes are accepted as arguments but not resolved yet: setup returns a
 //! structured `unsupported_replace` error and never falls back to native.
@@ -23,12 +25,28 @@ use super::types::{ClientId, ErrorCode, Issue, Scope, Target};
 /// unset, expands a leading `~`, and refuses a non-blank relative value
 /// because the harness resolves it against a startup directory Alloto cannot
 /// know.
-const CLIENT_DIR_VARS: [(&str, &str); 4] = [
+const CLIENT_DIR_VARS: [(&str, &str); 9] = [
     ("claude-code", "CLAUDE_CONFIG_DIR"),
     ("codex", "CODEX_HOME"),
     (CLIENT_ID, "DSH_HOME"),
     ("opencode", "OPENCODE_CONFIG_DIR"),
+    ("kilo-code", "KILO_CONFIG_DIR"),
+    ("pi", "PI_CODING_AGENT_DIR"),
+    ("openclaw", "OPENCLAW_STATE_DIR"),
+    ("codebuddy", "CODEBUDDY_CONFIG_DIR"),
+    ("workbuddy", "WORKBUDDY_CONFIG_DIR"),
 ];
+
+/// The client-owned variable that names one configuration file instead of a
+/// directory, as the `dirs` key the adapter reads, the client, and the
+/// variable. OpenClaw's config path is a file, so its exact value is kept in
+/// `TargetContext::dirs` and joins the allowed roots like any other override.
+const CLIENT_FILE_VARS: [(&str, &str, &str); 1] = [(
+    super::adapters::openclaw::CONFIG_PATH_KEY,
+    "openclaw",
+    "OPENCLAW_CONFIG_PATH",
+)];
+pub(crate) const KILO_XDG: &str = "kilo-xdg";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -162,7 +180,12 @@ impl TargetContext {
     /// never adds a native Windows app-data Known Folder.
     pub(crate) fn allowed_roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.home.clone(), self.state_root.clone()];
-        roots.extend(self.dirs.values().cloned());
+        roots.extend(
+            self.dirs
+                .iter()
+                .filter(|(key, _)| **key != KILO_XDG)
+                .map(|(_, path)| path.clone()),
+        );
         if !self.hosted && self.scope == Scope::Native && self.platform == Platform::Windows {
             roots.extend([self.app_support(), self.local_app_data()]);
         }
@@ -340,13 +363,36 @@ fn client_dirs(
         }
         dirs.insert(client, path);
     }
-    // OpenCode's folder is in the XDG one on every system. A relative value
-    // counts as none there.
-    if !dirs.contains_key("opencode")
-        && let Some(base) = variable_value("XDG_CONFIG_HOME").map(PathBuf::from)
+    // OpenCode and Kilo Code keep their folder in the XDG one on every system.
+    // A relative value counts as none there.
+    if let Some(base) = variable_value("XDG_CONFIG_HOME").map(PathBuf::from)
         && base.is_absolute()
     {
-        dirs.insert("opencode", base.join("opencode"));
+        dirs.entry("opencode")
+            .or_insert_with(|| base.join("opencode"));
+        let kilo = base.join("kilo");
+        dirs.entry("kilo-code").or_insert_with(|| kilo.clone());
+        dirs.insert(KILO_XDG, kilo);
+    }
+    for (key, _client, variable) in CLIENT_FILE_VARS {
+        let Some(raw) = variable_value(variable) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(raw);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(Issue::new(
+                ErrorCode::UnsafePath,
+                format!("{variable} must be an absolute path without '..'."),
+            ));
+        }
+        dirs.insert(key, path);
     }
     Ok(dirs)
 }
@@ -397,6 +443,84 @@ fn expand_tilde_path(raw: &str, native_home: &Path) -> PathBuf {
 
 /// Confirm a path stays under an allowed root and does not traverse a symlink.
 pub(crate) fn ensure_safe_path(roots: &[PathBuf], path: &Path) -> Result<(), Issue> {
+    check_safe_path(roots, path, false)
+}
+
+/// Confirm a path stays under an allowed root and that none of its parent
+/// folders is a symlink, while allowing the final component itself to be one.
+/// Only an adapter's configure-time planning may use this so it can report a
+/// linked client file as a structured conflict; the executor, record
+/// validation, recovery and undo all use the strict [`ensure_safe_path`].
+pub(crate) fn ensure_safe_path_allow_leaf_link(
+    roots: &[PathBuf],
+    path: &Path,
+) -> Result<(), Issue> {
+    check_safe_path(roots, path, true)
+}
+
+/// Confirm a generated sibling of an already validated target path. Alloto's
+/// stage and restore-stage files live beside the client file; for a file-only
+/// override (`OPENCLAW_CONFIG_PATH`) that file is the only allowed root, so its
+/// parent folder is never admitted generally. This proves `sibling` has one
+/// normal name in the target's exact parent (whose chain `target` already
+/// passed). The occupant is checked separately when it is used.
+/// The caller still proves the generated name belongs to the record.
+pub(crate) fn ensure_generated_sibling_path(target: &Path, sibling: &Path) -> Result<(), Issue> {
+    let Some(parent) = target.parent() else {
+        return Err(Issue::code(ErrorCode::UnsafePath));
+    };
+    let Some(name) = sibling.file_name() else {
+        return Err(Issue::code(ErrorCode::UnsafePath));
+    };
+    if !sibling.is_absolute()
+        || sibling.parent() != Some(parent)
+        || sibling != parent.join(name)
+        || name.is_empty()
+    {
+        return Err(Issue::new(
+            ErrorCode::UnsafePath,
+            "A generated sibling must stay beside its target file.",
+        )
+        .at_path(sibling.display().to_string()));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_safe_generated_sibling(
+    roots: &[PathBuf],
+    target: &Path,
+    sibling: &Path,
+) -> Result<(), Issue> {
+    ensure_safe_path(roots, target)?;
+    ensure_generated_sibling_path(target, sibling)?;
+    match std::fs::symlink_metadata(sibling) {
+        Ok(metadata) => {
+            if is_link(&metadata) || !metadata.is_file() {
+                return Err(Issue::new(
+                    ErrorCode::UnsafePath,
+                    "A generated sibling must be a regular file.",
+                )
+                .at_path(sibling.display().to_string()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(Issue::new(
+                        ErrorCode::UnsafePath,
+                        "A generated sibling must not be a hard link.",
+                    )
+                    .at_path(sibling.display().to_string()));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Issue::io(sibling, &error)),
+    }
+    Ok(())
+}
+
+fn check_safe_path(roots: &[PathBuf], path: &Path, allow_leaf_link: bool) -> Result<(), Issue> {
     if !path.is_absolute()
         || !roots
             .iter()
@@ -426,7 +550,14 @@ pub(crate) fn ensure_safe_path(roots: &[PathBuf], path: &Path) -> Result<(), Iss
         }
         match std::fs::symlink_metadata(&cursor) {
             Ok(metadata) => {
-                if is_link(&metadata) || (cursor != path && !metadata.is_dir()) {
+                if is_link(&metadata) && !(allow_leaf_link && cursor == path) {
+                    return Err(Issue::new(
+                        ErrorCode::UnsafePath,
+                        "A symlink is not allowed in a target path.",
+                    )
+                    .at_path(cursor.display().to_string()));
+                }
+                if !is_link(&metadata) && cursor != path && !metadata.is_dir() {
                     return Err(Issue::new(
                         ErrorCode::UnsafePath,
                         "A symlink is not allowed in a target path.",
@@ -481,10 +612,168 @@ mod tests {
     }
 
     #[test]
+    fn batch_one_client_variables_resolve_their_directories_and_file() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let path = |name: &str| PathBuf::from(format!("{root}{name}"));
+        let dirs = |vars: &[(&str, OsString)]| {
+            client_dirs(Path::new("/home"), |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.clone())
+            })
+        };
+        let all = dirs(&[
+            ("PI_CODING_AGENT_DIR", path("pi-agent").into()),
+            ("KILO_CONFIG_DIR", path("kilo").into()),
+            ("XDG_CONFIG_HOME", path("xdg").into()),
+            ("OPENCLAW_STATE_DIR", path("openclaw-state").into()),
+            (
+                "OPENCLAW_CONFIG_PATH",
+                path("elsewhere/custom-openclaw.json").into(),
+            ),
+            ("CODEBUDDY_CONFIG_DIR", path("codebuddy").into()),
+            ("WORKBUDDY_CONFIG_DIR", path("workbuddy").into()),
+        ])
+        .unwrap();
+        assert_eq!(all.get("pi"), Some(&path("pi-agent")));
+        // KILO_CONFIG_DIR is its own layer and wins over the shared XDG one.
+        assert_eq!(all.get("kilo-code"), Some(&path("kilo")));
+        assert_eq!(all.get(KILO_XDG), Some(&path("xdg").join("kilo")));
+        assert_eq!(all.get("opencode"), Some(&path("xdg").join("opencode")));
+        assert_eq!(all.get("openclaw"), Some(&path("openclaw-state")));
+        assert_eq!(
+            all.get(super::super::adapters::openclaw::CONFIG_PATH_KEY),
+            Some(&path("elsewhere/custom-openclaw.json"))
+        );
+        assert_eq!(all.get("codebuddy"), Some(&path("codebuddy")));
+        assert_eq!(all.get("workbuddy"), Some(&path("workbuddy")));
+
+        // Without KILO_CONFIG_DIR, Kilo Code follows the shared XDG folder.
+        let xdg = dirs(&[("XDG_CONFIG_HOME", path("xdg").into())]).unwrap();
+        assert_eq!(xdg.get("kilo-code"), Some(&path("xdg").join("kilo")));
+        assert_eq!(xdg.get("opencode"), Some(&path("xdg").join("opencode")));
+        // An absent or blank file override leaves the state-directory fallback.
+        for blank in [None, Some(OsString::new())] {
+            let files = client_dirs(Path::new("/home"), |name| {
+                (name == "OPENCLAW_CONFIG_PATH")
+                    .then(|| blank.clone())
+                    .flatten()
+            })
+            .unwrap();
+            assert!(!files.contains_key(super::super::adapters::openclaw::CONFIG_PATH_KEY));
+            assert!(!files.contains_key("openclaw"));
+        }
+        // Relative or traversing overrides are refused without being echoed.
+        for (variable, value) in [
+            ("PI_CODING_AGENT_DIR", "relative-pi"),
+            ("KILO_CONFIG_DIR", "relative-kilo"),
+            ("OPENCLAW_STATE_DIR", "relative-openclaw"),
+            ("OPENCLAW_CONFIG_PATH", "relative-openclaw.json"),
+            ("CODEBUDDY_CONFIG_DIR", "relative-codebuddy"),
+            ("WORKBUDDY_CONFIG_DIR", "relative-workbuddy"),
+        ] {
+            let error = client_dirs(Path::new("/home"), |name| {
+                (name == variable).then(|| OsString::from(value))
+            })
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsafePath, "{variable}");
+            assert!(!error.message.contains(value), "echoed {variable}");
+        }
+        let traversal = format!("{root}../escape");
+        for variable in [
+            "PI_CODING_AGENT_DIR",
+            "KILO_CONFIG_DIR",
+            "OPENCLAW_STATE_DIR",
+            "OPENCLAW_CONFIG_PATH",
+            "CODEBUDDY_CONFIG_DIR",
+            "WORKBUDDY_CONFIG_DIR",
+        ] {
+            assert!(
+                client_dirs(Path::new("/home"), |name| {
+                    (name == variable).then(|| OsString::from(traversal.as_str()))
+                })
+                .is_err(),
+                "{variable}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_parent_traversal() {
         let root = PathBuf::from("/tmp/home");
         let error = ensure_safe_path(&[root], Path::new("/tmp/home/../etc")).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsafePath);
+    }
+
+    #[test]
+    fn file_override_root_admits_only_its_generated_sibling() {
+        let temp = crate::setup::execute::test_tempdir();
+        let outside = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("custom-openclaw.json");
+        let roots = vec![target.clone()];
+        let stage_name = ".alloto-stage-1234-0-custom-openclaw.json";
+        let stage = outside.join(stage_name);
+        ensure_safe_path(&roots, &target).unwrap();
+        assert_eq!(
+            ensure_safe_path(&roots, &stage).unwrap_err().code,
+            ErrorCode::UnsafePath,
+            "the file override never widens to its parent folder"
+        );
+        ensure_safe_generated_sibling(&roots, &target, &stage).unwrap();
+
+        std::fs::write(&stage, b"").unwrap();
+        ensure_safe_generated_sibling(&roots, &target, &stage).unwrap();
+
+        // A sibling anywhere else, even with the same name, is not this target's sibling.
+        let elsewhere = temp.path().join(stage_name);
+        assert_eq!(
+            ensure_safe_generated_sibling(&roots, &target, &elsewhere)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsafePath
+        );
+        // Traversal in the recorded spelling is refused rather than normalized.
+        let traversing = outside.join("..").join("elsewhere").join(stage_name);
+        assert!(ensure_safe_generated_sibling(&roots, &target, &traversing).is_err());
+
+        // A directory cannot stand in for the generated file.
+        std::fs::remove_file(&stage).unwrap();
+        std::fs::create_dir(&stage).unwrap();
+        assert_eq!(
+            ensure_safe_generated_sibling(&roots, &target, &stage)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsafePath
+        );
+        std::fs::remove_dir(&stage).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sentinel = temp.path().join("sentinel");
+            std::fs::write(&sentinel, b"outside").unwrap();
+            symlink(&sentinel, &stage).unwrap();
+            assert_eq!(
+                ensure_safe_generated_sibling(&roots, &target, &stage)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::UnsafePath
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside");
+            std::fs::remove_file(&stage).unwrap();
+
+            let source = temp.path().join("source");
+            std::fs::write(&source, b"linked").unwrap();
+            std::fs::hard_link(&source, &stage).unwrap();
+            assert_eq!(
+                ensure_safe_generated_sibling(&roots, &target, &stage)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::UnsafePath
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), b"linked");
+        }
     }
 
     #[test]

@@ -1,0 +1,31 @@
+{
+  "models": [
+    {
+      "id": "user-model-cn",
+      "name": "User Model CN",
+      "vendor": "User",
+      "url": "https://user.example.invalid/v1/chat/completions",
+      "apiKey": "SYNTHETIC-NOT-A-KEY"
+    },
+    {
+      "id": "alloto-sample-model",
+      "name": "Alloto sample model",
+      "vendor": "Alloto",
+      "url": "https://api.example.invalid/v1/chat/completions",
+      "apiKey": "SYNTHETIC-NOT-A-KEY",
+      "maxInputTokens": 200000,
+      "maxOutputTokens": 32000,
+      "supportsToolCall": true
+    },
+    {
+      "id": "alloto-sample-model-2",
+      "name": "alloto-sample-model-2",
+      "vendor": "Alloto",
+      "url": "https://api.example.invalid/v1/chat/completions",
+      "apiKey": "SYNTHETIC-NOT-A-KEY",
+      "maxInputTokens": 200000,
+      "maxOutputTokens": 32000,
+      "supportsToolCall": true
+    }
+  ]
+}

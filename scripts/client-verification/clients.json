@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "slice": 2,
-  "purpose": "Read-only, fixture-first metadata for the fourteen Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
+  "purpose": "Read-only, fixture-first metadata for the fifteen Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
   "safety": {
     "executes_client_binaries": false,
     "installs_packages": false,
@@ -727,6 +727,56 @@
       "install_reference": {
         "manager": "none",
         "reason": "GUI desktop app; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "pi",
+      "display_name": "pi",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "pi"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.pi/agent/models.json",
+          "~/.pi/agent/settings.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "pi"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.pi\\agent\\models.json",
+          "%USERPROFILE%\\.pi\\agent\\settings.json"
+        ],
+        "wsl_config_candidates": [
+          "~/.pi/agent/models.json",
+          "~/.pi/agent/settings.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/pi-models.json",
+        "note": "Synthetic pi models.json sample; no real provider keys are copied."
+      },
+      "reload_expectation": {
+        "text": "The CLI is expected to read models.json and settings.json at launch; a running session is expected to need a restart.",
+        "source": "Official pi docs; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Provider login and a real model request require credentials and are not exercised here.",
+        "Whether a running session rereads the model list is not observed by this slice."
+      ],
+      "install_reference": {
+        "manager": "npm",
+        "package": "@earendil-works/pi-coding-agent",
+        "source": "https://github.com/earendil-works/pi (official npm package)"
       }
     }
   ]

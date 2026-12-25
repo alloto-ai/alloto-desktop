@@ -228,12 +228,12 @@ fn default_supported_targets_match_rows_and_snapshot() {
             stats.manual,
             stats.awaiting,
         ),
-        (4, 4, 0, 0, 0)
+        (5, 5, 0, 0, 0)
     );
     assert_eq!(stats.needs_restart, 1);
 
     let checked = assert_rows_and_report_agree(&session);
-    assert_eq!(checked.outcomes.len(), 4);
+    assert_eq!(checked.outcomes.len(), 5);
     assert_eq!(
         checked
             .outcome_for(&Target::native(ClientId::from_static("claude-code")))
@@ -259,6 +259,12 @@ fn default_supported_targets_match_rows_and_snapshot() {
         Some(OutcomeStatus::Configured)
     );
     assert_eq!(
+        checked
+            .outcome_for(&Target::native(ClientId::from_static("kilo-code")))
+            .map(|outcome| outcome.status),
+        Some(OutcomeStatus::Configured)
+    );
+    assert_eq!(
         checked.outcome_for(&Target::native(ClientId::from_static("cherry-studio"))),
         None,
         "unsupported rows are never routed"
@@ -278,7 +284,7 @@ fn mixed_failure_keeps_each_failed_row_exclusive() {
             stats.manual,
             stats.awaiting,
         ),
-        (4, 3, 1, 0, 0)
+        (5, 3, 2, 0, 0)
     );
     assert_rows_and_report_agree(&session);
 }
@@ -300,12 +306,12 @@ fn retry_replaces_only_the_retried_row() {
         row.can_undo = false;
     }
     let failed_stats = session.state.results.as_ref().expect("results").stats();
-    assert_eq!((failed_stats.total(), failed_stats.failed), (4, 1));
+    assert_eq!((failed_stats.total(), failed_stats.failed), (5, 1));
     assert_rows_and_report_agree(&session);
 
     session.write_target(&codex).expect("a report");
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.outcomes.len(), 4);
+    assert_eq!(report.outcomes.len(), 5);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
@@ -322,7 +328,7 @@ fn undo_moves_only_the_selected_row() {
 
     session.undo_target(codex.clone());
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.outcomes.len(), 4);
+    assert_eq!(report.outcomes.len(), 5);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Undone)

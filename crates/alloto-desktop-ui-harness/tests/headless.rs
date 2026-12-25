@@ -703,7 +703,7 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
 }
 
 #[gpui::test]
-async fn an_empty_machine_still_names_all_fourteen_clients(cx: &mut TestAppContext) {
+async fn an_empty_machine_still_names_all_fifteen_clients(cx: &mut TestAppContext) {
     let session = preview_session(
         Scenario::EmptyMachine,
         Screen::Clients,
@@ -713,7 +713,7 @@ async fn an_empty_machine_still_names_all_fourteen_clients(cx: &mut TestAppConte
     draw(&window, cx);
     window
         .update(cx, |app, _window, cx| {
-            assert_eq!(app.session().others_count(), 14);
+            assert_eq!(app.session().others_count(), 15);
             app.session_mut().toggle_others();
             cx.notify();
         })
@@ -889,7 +889,13 @@ async fn tab_reaches_the_button_of_every_supported_client(cx: &mut TestAppContex
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    for client in ["claude-code", "claude-desktop", "codex", "opencode"] {
+    for client in [
+        "claude-code",
+        "claude-desktop",
+        "codex",
+        "opencode",
+        "kilo-code",
+    ] {
         tab_to(cx, &window, &format!("btn-write-{client}"));
     }
     window
@@ -3821,7 +3827,7 @@ fn drain_background(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn mixed_claude_code_and_kilo_code_mouse_and_keyboard_only_route_claude(
+async fn mixed_claude_code_and_hermes_agent_mouse_and_keyboard_only_route_claude(
     cx: &mut TestAppContext,
 ) {
     let (port, count, handle) = harness_loopback(vec![harness_response(
@@ -3831,7 +3837,7 @@ async fn mixed_claude_code_and_kilo_code_mouse_and_keyboard_only_route_claude(
     let configured = Rc::new(RefCell::new(Vec::new()));
     let core = MixedSetupCore::new(
         port,
-        harness_detection(&["claude-code", "kilo-code"]),
+        harness_detection(&["claude-code", "hermes-agent"]),
         configured.clone(),
     );
     let api = Arc::new(SyntheticCredentials::persistent(None));
@@ -3847,27 +3853,27 @@ async fn mixed_claude_code_and_kilo_code_mouse_and_keyboard_only_route_claude(
     draw(&window, cx);
     settle(cx, &window);
 
-    let kilo_code = ui::ClientId::from_static("kilo-code");
+    let hermes_agent = ui::ClientId::from_static("hermes-agent");
     let claude_target = Target::native(ui::ClientId::from_static("claude-code"));
     window
         .read_with(cx, |app, _| {
             assert!(app.is_focus_mounted("btn-write-claude-code"));
-            assert!(app.focus_handle_for("btn-write-kilo-code").is_none());
+            assert!(app.focus_handle_for("btn-write-hermes-agent").is_none());
             assert!(snapshot_contains(app.session(), "Claude Code — 替换"));
             assert!(snapshot_contains(app.session(), "1 个暂不支持"));
         })
         .expect("window read");
 
-    // Kilo Code is named in the disclosure and stays inert there.
+    // Hermes Agent is named in the disclosure and stays inert there.
     click(cx, &window, "btn-other-clients");
     draw(&window, cx);
     settle(cx, &window);
-    click(cx, &window, "other-client-kilo-code");
+    click(cx, &window, "other-client-hermes-agent");
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
             assert!(app.session().state.results.is_none());
-            assert!(app.focus_handle_for("btn-write-kilo-code").is_none());
+            assert!(app.focus_handle_for("btn-write-hermes-agent").is_none());
         })
         .expect("window read");
 
@@ -3880,7 +3886,7 @@ async fn mixed_claude_code_and_kilo_code_mouse_and_keyboard_only_route_claude(
         .read_with(cx, |app, _| {
             let report = app.session().state.results.as_ref().expect("results");
             assert_eq!(
-                report.outcome_for(&Target::native(kilo_code)),
+                report.outcome_for(&Target::native(hermes_agent)),
                 None,
                 "the unsupported target is never routed"
             );

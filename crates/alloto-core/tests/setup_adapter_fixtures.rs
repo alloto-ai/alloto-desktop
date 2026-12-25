@@ -38,10 +38,30 @@ fn case_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(fixture_root())
         .expect("fixture root must exist")
         .map(|entry| entry.expect("fixture entry").path())
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() && !is_historical_case(path))
         .collect();
     dirs.sort();
     dirs
+}
+
+/// A superseded sample kept only as a historical input record. It is excluded
+/// from the current write/failure contract and checked on its own below.
+fn is_historical_case(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("case.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|case| case.get("historical").and_then(Value::as_bool))
+        == Some(true)
+}
+
+fn read_case(dir: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(dir.join("case.json")).expect("read case.json"))
+        .unwrap_or_else(|error| panic!("{} is not valid JSON: {error}", dir.display()))
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).expect("read JSON fixture"))
+        .unwrap_or_else(|error| panic!("{} is not valid JSON: {error}", path.display()))
 }
 
 fn files_under(root: &Path) -> BTreeSet<String> {
@@ -152,7 +172,7 @@ fn check_tree(tree: &Path, require_strict_models_json: bool) {
 #[test]
 fn synthetic_adapter_fixtures_are_consistent_and_cover_known_gaps() {
     let registered: BTreeSet<&str> = CLIENTS.iter().map(|client| client.id).collect();
-    assert_eq!(registered.len(), 14, "the registry has fourteen clients");
+    assert_eq!(registered.len(), 15, "the registry has fifteen clients");
 
     let dirs = case_dirs();
     assert!(
@@ -371,11 +391,165 @@ fn synthetic_adapter_fixtures_are_consistent_and_cover_known_gaps() {
         "at least one failure sample is required"
     );
     assert!(
-        results.contains("ambiguous"),
-        "the WorkBuddy ambiguity sample is required"
+        !results.contains("ambiguous"),
+        "no current fixture expects ambiguous behavior"
     );
     assert!(
-        workbuddy_cases >= 3,
-        "WorkBuddy needs global-only, CN-only, and ambiguous cases"
+        workbuddy_cases >= 4,
+        "WorkBuddy needs CN-only, global-only, both-editions, and no-confirmed-edition cases"
     );
+    for (case, result) in [
+        ("workbuddy-cn-only", "write"),
+        ("workbuddy-global-only", "write"),
+        ("workbuddy-both-editions", "write"),
+        ("workbuddy-no-confirmed-edition", "failure"),
+    ] {
+        let value = read_case(&fixture_root().join(case));
+        assert_eq!(
+            value.get("expected_result").and_then(Value::as_str),
+            Some(result),
+            "{case}"
+        );
+    }
+}
+
+/// The Kilo filename case used to record a failure. Kilo Code now updates a
+/// lone `kilo.json` in place, so the fixture carries a complete expected
+/// projection: Alloto's provider and default model are added, the user's
+/// existing settings stay, and no second file is created.
+#[test]
+fn kilo_json_fixture_describes_an_in_place_alloto_write() {
+    let case_dir = fixture_root().join("kilo-code-json-filename");
+    let case: Value =
+        serde_json::from_str(&fs::read_to_string(case_dir.join("case.json")).unwrap()).unwrap();
+    assert_eq!(case["client_id"], "kilo-code");
+    assert_eq!(case["setup_mode"], "automatic");
+    assert_eq!(case["expected_result"], "write");
+    assert_eq!(
+        case["expected_absent"],
+        serde_json::json!([".config/kilo/kilo.jsonc"])
+    );
+    assert!(case.get("failure").is_none());
+
+    let before = case_dir.join("before/.config/kilo");
+    assert!(before.join("kilo.json").is_file());
+    assert!(!before.join("kilo.jsonc").exists());
+    let expected_dir = case_dir.join("expected/.config/kilo");
+    assert!(
+        !expected_dir.join("kilo.jsonc").exists(),
+        "the expected tree must not create kilo.jsonc"
+    );
+    let expected: Value =
+        serde_json::from_str(&fs::read_to_string(expected_dir.join("kilo.json")).unwrap()).unwrap();
+    assert_eq!(expected["$schema"], "https://app.kilo.ai/config.json");
+    assert_eq!(expected["theme"], "light");
+    assert_eq!(expected["provider"]["keep"]["name"], "Keep");
+    assert_eq!(expected["model"], "alloto/deepseek-sample");
+
+    let provider = &expected["provider"]["alloto"];
+    assert_eq!(provider["name"], "Alloto");
+    assert_eq!(provider["npm"], "@ai-sdk/openai-compatible");
+    assert_eq!(
+        provider["options"]["baseURL"],
+        "https://api.example.invalid/v1"
+    );
+    assert_eq!(provider["options"]["apiKey"], SYNTHETIC_KEY);
+    let models = provider["models"].as_object().expect("model map");
+    let mut ids: Vec<&str> = models.keys().map(String::as_str).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["claude-sample", "deepseek-sample", "gpt-sample"]);
+    for (id, model) in models {
+        assert!(model["name"].as_str().is_some(), "{id}");
+        assert_eq!(model["limit"]["context"], 200_000, "{id}");
+        assert_eq!(model["limit"]["output"], 32_000, "{id}");
+    }
+    assert_eq!(
+        models["claude-sample"]["provider"]["npm"],
+        "@ai-sdk/anthropic"
+    );
+    assert_eq!(models["gpt-sample"]["provider"]["npm"], "@ai-sdk/openai");
+    assert!(models["deepseek-sample"].get("provider").is_none());
+}
+
+/// The settled WorkBuddy decision: an explicit override or confirmed edition
+/// folders are written (both when both exist), and no confirmed edition is an
+/// actionable no-write failure. The superseded ambiguity sample stays only as
+/// historical input reused by the adapter test.
+#[test]
+fn workbuddy_fixtures_reflect_the_settled_edition_decision() {
+    let both = fixture_root().join("workbuddy-both-editions");
+    for (edition, own_id, other_id) in [
+        (".workbuddy", "user-model-cn", "user-model-global"),
+        (".workbuddy-ai", "user-model-global", "user-model-cn"),
+    ] {
+        let before = read_json(&both.join("before").join(edition).join("models.json"));
+        let expected = read_json(&both.join("expected").join(edition).join("models.json"));
+        assert_eq!(
+            before["models"].as_array().map(Vec::len),
+            Some(1),
+            "{edition}"
+        );
+        let entries = expected["models"].as_array().expect("models array");
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("model id"))
+            .collect();
+        assert_eq!(
+            ids,
+            [own_id, "alloto-sample-model", "alloto-sample-model-2"],
+            "{edition}"
+        );
+        assert!(
+            !ids.contains(&other_id),
+            "{edition} must keep only its own edition's user model"
+        );
+        for entry in entries.iter().filter(|entry| entry["vendor"] == "Alloto") {
+            assert_eq!(
+                entry["url"], "https://api.example.invalid/v1/chat/completions",
+                "{edition}"
+            );
+            assert_eq!(entry["apiKey"], SYNTHETIC_KEY, "{edition}");
+            assert_eq!(entry["maxInputTokens"], 200_000, "{edition}");
+            assert_eq!(entry["maxOutputTokens"], 32_000, "{edition}");
+            assert_eq!(entry["supportsToolCall"], true, "{edition}");
+        }
+    }
+
+    let none = fixture_root().join("workbuddy-no-confirmed-edition");
+    let case = read_case(&none);
+    assert_eq!(case["expected_result"], "failure");
+    assert_eq!(case["failure"]["kind"], "no_confirmed_edition");
+    assert_eq!(
+        case["expected_absent"],
+        serde_json::json!([".workbuddy/models.json", ".workbuddy-ai/models.json"])
+    );
+    assert!(
+        !none.join("expected").exists(),
+        "a failure case must not carry expected output"
+    );
+    assert!(!none.join("before/.workbuddy").exists());
+    assert!(!none.join("before/.workbuddy-ai").exists());
+
+    let historical_dir = fixture_root().join("workbuddy-edition-ambiguous");
+    assert!(
+        is_historical_case(&historical_dir),
+        "the superseded sample must be marked historical"
+    );
+    let historical = read_case(&historical_dir);
+    assert!(
+        historical["notes"]
+            .as_str()
+            .is_some_and(|notes| notes.contains("Superseded")),
+        "historical notes must say the sample is superseded"
+    );
+    for edition in [".workbuddy", ".workbuddy-ai"] {
+        assert!(
+            historical_dir
+                .join("before")
+                .join(edition)
+                .join("models.json")
+                .is_file(),
+            "the adapter test still reuses the historical before tree"
+        );
+    }
 }

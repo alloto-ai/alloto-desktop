@@ -81,6 +81,7 @@ From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 - `hermes.svg` (Hermes Agent)
 - `codebuddy.svg` (Tencent CodeBuddy; also used for WorkBuddy, which has the
   same mark. The mark is cut out of the tile of the color version.)
+- `pi.svg` (pi coding agent)
 
 These marks remain the trademarks of their respective owners. They are used
 here only to identify the third-party clients Alloto can configure, which is a

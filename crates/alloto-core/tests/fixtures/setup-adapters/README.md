@@ -72,14 +72,16 @@ string. `expected_absent` lists paths that the desired behavior must not create
 | --- | --- | --- | --- |
 | `opencode-v2-native` | OpenCode | write | OpenCode 2.x `providers` native map; the legacy `provider` map is untouched; comments and a trailing comma survive |
 | `opencode-json-filename` | OpenCode | write | an existing `opencode.json` is updated; `opencode.jsonc` is not created |
-| `kilo-code-json-filename` | Kilo Code | failure | only `kilo.json` exists; the reference adapter would create `kilo.jsonc` and leave it unread, so this sample requires failing closed |
+| `kilo-code-json-filename` | Kilo Code | write | only `kilo.json` exists; that file is updated in place and `kilo.jsonc` is not created |
 | `roo-code-staged-import` | Roo Code | write | the import file is staged and the VS Code pointer is set; confirmation happens inside Roo Code, so undo only restores staged files |
 | `codebuddy-available-models` | CodeBuddy | write | `availableModels` receives the Alloto ids and keeps user ids |
 | `codebuddy-no-available-models` | CodeBuddy | write | an absent `availableModels` key stays absent |
 | `codebuddy-strict-json` | CodeBuddy | failure | a comment makes the file invalid strict JSON; report the file and line and keep the original bytes |
 | `workbuddy-global-only` | WorkBuddy | write | global edition only; the CN directory is not created |
 | `workbuddy-cn-only` | WorkBuddy | write | CN edition only; the global directory is not created |
-| `workbuddy-edition-ambiguous` | WorkBuddy | ambiguous | both edition directories exist; edition detection is unresolved, so no write |
+| `workbuddy-both-editions` | WorkBuddy | write | both edition directories exist without an override, so both are confirmed and both files are updated |
+| `workbuddy-no-confirmed-edition` | WorkBuddy | failure | no edition folder exists and no override is set; fail closed and create neither credential destination |
+| `workbuddy-edition-ambiguous` | WorkBuddy | historical | superseded preparation sample, excluded from the current contract and kept only as extra input for the adapter test; the settled batch 1 decision writes both confirmed editions |
 
 ## Scope and non-goals
 
