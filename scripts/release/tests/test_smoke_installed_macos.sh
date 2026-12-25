@@ -359,6 +359,7 @@ case "${1:-}" in
     mkdir -p "$mount/Alloto.app/Contents/MacOS"
     cp "$FAKE_DMG_APP" "$mount/Alloto.app/Contents/MacOS/alloto-desktop"
     chmod +x "$mount/Alloto.app/Contents/MacOS/alloto-desktop"
+    ln -s /Applications "$mount/Applications"
     ;;
   detach)
     rm -rf "${2:?}"

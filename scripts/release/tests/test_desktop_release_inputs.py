@@ -743,6 +743,10 @@ class ArmRehearsalTests(unittest.TestCase):
                     self.assertEqual(Path(argv[1]), slice_root / HELPER_MODULE.APP_NAME)
                     shutil.copytree(argv[1], argv[2])
                 elif argv[0] == HELPER_MODULE.HDIUTIL:
+                    source = Path(argv[argv.index("-srcfolder") + 1])
+                    self.assertEqual({entry.name for entry in source.iterdir()},
+                                     {HELPER_MODULE.APP_NAME, "Applications"})
+                    self.assertEqual(os.readlink(source / "Applications"), "/Applications")
                     Path(argv[-1]).write_bytes(b"unsigned-arm-dmg")
                 else:
                     self.fail(f"unexpected command: {argv}")

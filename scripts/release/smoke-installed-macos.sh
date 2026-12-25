@@ -2245,6 +2245,9 @@ main() {
   [ "$mounted_digest" = "$packaged_digest" ] ||
     fail "the DMG-mounted executable differs from the packaged app executable"
   echo "DMG-mounted executable sha256: $mounted_digest (matched)"
+  # Without it people open the app from the disk image, where it cannot update.
+  [ "$(readlink "$mount_point/Applications")" = "/Applications" ] ||
+    fail "the DMG has no Applications shortcut to drag the app onto"
 
   installed_app="$install_root/Alloto.app"
   "$DITTO" "$mount_point/Alloto.app" "$installed_app" ||

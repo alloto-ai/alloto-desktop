@@ -731,6 +731,8 @@ def repack_dmg(runner: Runner, signed_app: Path, stage_root: Path, dmg: Path) ->
     if stage.exists():
         shutil.rmtree(stage)
     runner.run([DITTO, str(signed_app), str(stage)], label="ditto app to dmg stage")
+    # What people drag the app onto when they open the disk image.
+    os.symlink("/Applications", stage_root / "Applications")
     runner.run([HDIUTIL, "create", "-volname", "Alloto", "-srcfolder", str(stage_root),
                 "-ov", "-format", "UDZO", str(dmg)], label="hdiutil create")
 

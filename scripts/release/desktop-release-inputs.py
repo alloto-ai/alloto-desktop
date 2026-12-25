@@ -1234,6 +1234,7 @@ def build_rehearsal_dmg(app: Path, dmg: Path, *, version: str) -> Path:
             stage_root = Path(raw)
             stage = stage_root / APP_NAME
             subprocess.run([DITTO, str(app), str(stage)], check=True)
+            os.symlink("/Applications", stage_root / "Applications")
             subprocess.run(
                 [HDIUTIL, "create", "-volname", "Alloto", "-srcfolder", str(stage_root),
                  "-ov", "-format", "UDZO", str(dmg)],
