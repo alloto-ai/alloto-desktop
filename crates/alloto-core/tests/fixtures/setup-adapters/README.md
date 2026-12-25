@@ -34,8 +34,7 @@ Each case directory contains:
 
 - `case.json` - client id, setup mode, synthetic label, expected result,
   provenance, and the V sample it reuses;
-- `before/` - a synthetic HOME tree (or, for Roo Code, HOME plus a `state/`
-  placeholder for the app state root);
+- `before/` - a synthetic HOME tree;
 - `expected/` - the desired managed result for `write` cases only.
 
 `case.json` fields:
@@ -73,7 +72,6 @@ string. `expected_absent` lists paths that the desired behavior must not create
 | `opencode-v2-native` | OpenCode | write | OpenCode 2.x `providers` native map; the legacy `provider` map is untouched; comments and a trailing comma survive |
 | `opencode-json-filename` | OpenCode | write | an existing `opencode.json` is updated; `opencode.jsonc` is not created |
 | `kilo-code-json-filename` | Kilo Code | write | only `kilo.json` exists; that file is updated in place and `kilo.jsonc` is not created |
-| `roo-code-staged-import` | Roo Code | write | the import file is staged and the VS Code pointer is set; confirmation happens inside Roo Code, so undo only restores staged files |
 | `codebuddy-available-models` | CodeBuddy | write | `availableModels` receives the Alloto ids and keeps user ids |
 | `codebuddy-no-available-models` | CodeBuddy | write | an absent `availableModels` key stays absent |
 | `codebuddy-strict-json` | CodeBuddy | failure | a comment makes the file invalid strict JSON; report the file and line and keep the original bytes |
@@ -86,13 +84,11 @@ string. `expected_absent` lists paths that the desired behavior must not create
 ## Scope and non-goals
 
 - No real data, keys, login state, account names, machine paths, or client
-  databases. `state/` in the Roo case is a synthetic placeholder; the real
-  adapter writes the absolute app-state path.
-- No pending/confirmed/undo semantics beyond staging. For Roo Code and
-  Cherry Studio, Alloto can stage files or open a deep link; it cannot claim
-  the client accepted the import. Undo restores the staged files only.
+  databases.
+- No pending/confirmed/undo semantics beyond staging. For Cherry Studio,
+  Alloto can open a deep link; it cannot claim the client accepted the import.
 - No Claude Desktop third-party mode, restart proof, Cherry Studio deep-link
-  confirmation, Cursor/Cline manual-page proof, WorkBuddy edition detection,
+  confirmation, manual-page proof, WorkBuddy edition detection,
   or `/v1/models` response is represented here. V and D4 own those
   observations.
 - No adapter product changes. Batch 4A/4B implements and verifies against these
@@ -110,4 +106,4 @@ cargo test --locked -p alloto-core --test setup_adapter_fixtures
 
 The test enforces synthetic labels, registered client ids, setup-mode
 consistency, result/tree consistency, strict JSON for `models.json` write
-cases, V-sample reuse, and coverage of the five named gaps.
+cases, V-sample reuse, and coverage of the named gaps.

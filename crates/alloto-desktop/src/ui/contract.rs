@@ -112,7 +112,7 @@ pub fn configure_method(client: ClientId) -> ConfigureMethod {
     match client.as_str() {
         "claude-desktop" => ConfigureMethod::AutomaticRestart,
         "cherry-studio" | "zed" => ConfigureMethod::Confirm,
-        "cursor" | "cline" => ConfigureMethod::Steps,
+        "cursor" | "cline" | "openhands" | "zoo-code" | "qoder" => ConfigureMethod::Steps,
         _ => ConfigureMethod::Automatic,
     }
 }

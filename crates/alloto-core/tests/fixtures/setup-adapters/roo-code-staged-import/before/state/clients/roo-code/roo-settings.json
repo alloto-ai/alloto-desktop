@@ -1,5 +1,0 @@
-{
-  "apiProvider": "openrouter",
-  "openAiBaseUrl": "https://old.example.invalid/v1",
-  "openAiModelId": "old/model"
-}

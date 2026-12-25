@@ -8,7 +8,7 @@
 //! Supported syntax: objects, arrays, strings (single or double quoted),
 //! numbers, `true`/`false`/`null`, `//` and `/* */` comments, trailing commas,
 //! and unquoted JSON5-style identifier keys. That is enough for OpenCode,
-//! Kilo, OpenClaw, Claude Code, Claude Desktop and Roo settings. JSON files
+//! Kilo, OpenClaw, Claude Code, Claude Desktop and Zed settings. JSON files
 //! are a strict subset.
 
 use serde_json::Value;

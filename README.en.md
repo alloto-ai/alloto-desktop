@@ -4,7 +4,7 @@ English | [简体中文](README.md)
 
 Puts your Alloto API key into Claude Code, Claude Desktop, the ChatGPT app / Codex, DeepSeek Harness,
 OpenCode, Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build,
-Hermes Agent, oh-my-pi and Goose, so you don't edit their settings by hand. For macOS and Windows.
+Hermes Agent, oh-my-pi, Goose, OpenHands, Zoo Code and Qoder, so you don't edit their settings by hand. For macOS and Windows.
 
 ## Download
 
@@ -48,10 +48,10 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 | Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy (experimental) | Written for you, with Undo |
 | Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build (experimental) | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
 | Hermes Agent, oh-my-pi, Goose (experimental) | Written for you, with Undo |
-| Cursor, Cline | By hand, following the steps in the app |
+| Cursor, Cline, OpenHands, Zoo Code, Qoder | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
-Others: Roo Code and Cherry Studio.
+Others: Cherry Studio.
 
 Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way.
 
@@ -146,6 +146,14 @@ Clients inside WSL are not supported yet.
   `providers` or `active_provider` is already present, setup uses the new layout; when neither is present, it uses the
   older `GOOSE_PROVIDER` and `GOOSE_MODEL` keys, never both. If `GOOSE_PROVIDER` or `GOOSE_MODEL` is set in your
   environment, it takes precedence. The command line and desktop app share this configuration.
+- OpenHands Agent Canvas stores LLM profiles encrypted in its backend and has no file that can be written safely, so
+  setup only shows manual steps. The older OpenHands command-line app is no longer maintained and is not supported.
+- Zoo Code is manual steps only: its key stays in VS Code Secret Storage, and the automatic settings import was removed
+  in v3.104.0. Roo Code is archived and is no longer listed or detected; an installed Roo Code and its configuration
+  are left untouched.
+- Qoder is manual steps only: sign in to Qoder first, and BYOK is only available on the Individual plan. Its official
+  documentation asks for the `/model` wizard instead of editing `settings.json` by hand; the options shown depend on
+  your account.
 
 The Alloto folder holds the backups and the `claude-desktop` folder above. There are keys in both, so don't share them:
 

@@ -63,7 +63,13 @@ impl AllotoApp {
                     .child(page_title(copy.manual_title(client)).flex_1())
                     .child(self.segments(
                         "steps",
-                        &[("cursor", "Cursor", "cursor"), ("cline", "Cline", "cline")],
+                        &[
+                            ("cursor", "Cursor", "cursor"),
+                            ("cline", "Cline", "cline"),
+                            ("openhands", "OpenHands", "openhands"),
+                            ("zoo-code", "Zoo Code", "zoo-code"),
+                            ("qoder", "Qoder", "qoder"),
+                        ],
                         Some(client.as_str()),
                         64.,
                         look,

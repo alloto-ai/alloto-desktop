@@ -1957,7 +1957,14 @@ impl UiSession {
         let mut clients = self.installed_clients();
         clients.retain(|status| status.method == ConfigureMethod::Steps);
         // The same order as the switch on the page with the steps.
-        clients.sort_by_key(|status| status.client.as_str() != "cursor");
+        clients.sort_by_key(|status| match status.client.as_str() {
+            "cursor" => 0,
+            "cline" => 1,
+            "openhands" => 2,
+            "zoo-code" => 3,
+            "qoder" => 4,
+            _ => usize::MAX,
+        });
         clients
     }
 

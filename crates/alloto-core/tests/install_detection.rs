@@ -226,6 +226,87 @@ fn batch_three_commands_are_found_in_usual_path_folders() {
     }
 }
 
+#[test]
+fn batch_four_command_line_and_extension_evidence_is_detected() {
+    // OpenHands' agent-canvas command and Qoder's global, China and package
+    // compatibility-alias binaries are commands; Zoo Code is a VS Code extension only.
+    for (command, client_id) in [
+        ("agent-canvas", "openhands"),
+        ("qoder", "qoder"),
+        ("qodercli", "qoder"),
+        ("qodercn", "qoder"),
+        ("qoderclicn", "qoder"),
+    ] {
+        let tree = TempTree::new("batch-four-cli");
+        tree.command("home/.local/bin", command);
+        let report = status_with(Platform::current(), &opened_from_finder(&tree));
+        assert!(report.error.is_none(), "{command}");
+        assert_eq!(
+            installed(&report, client_id, SCOPE_NATIVE),
+            Some(true),
+            "{command}"
+        );
+        assert_eq!(
+            installed(&report, "cursor", SCOPE_NATIVE),
+            Some(false),
+            "{command}"
+        );
+        if client_id != "openhands" {
+            assert_eq!(
+                installed(&report, "openhands", SCOPE_NATIVE),
+                Some(false),
+                "{command}"
+            );
+        }
+    }
+
+    let tree = TempTree::new("batch-four-zoo");
+    tree.dir("home/.vscode/extensions/ZooCodeOrganization.zoo-code-3.104.1");
+    let report = status_with(Platform::current(), &host(&tree, Platform::current()));
+    assert_eq!(installed(&report, "zoo-code", SCOPE_NATIVE), Some(true));
+    assert_eq!(installed(&report, "cline", SCOPE_NATIVE), Some(false));
+
+    let tree = TempTree::new("batch-four-roo-gone");
+    tree.dir("home/.vscode/extensions/rooveterinaryinc.roo-cline-3.54.0");
+    let report = status_with(Platform::current(), &host(&tree, Platform::current()));
+    assert!(!report.results.iter().any(|row| row.client_id == "roo-code"));
+    assert_eq!(installed(&report, "zoo-code", SCOPE_NATIVE), Some(false));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn batch_four_app_bundles_openhands_agent_canvas_is_evidence() {
+    let tree = TempTree::new("batch-four-bundles");
+    tree.dir("Applications/OpenHands Agent Canvas.app");
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    assert_eq!(installed(&report, "openhands", SCOPE_NATIVE), Some(true));
+    assert_eq!(installed(&report, "zoo-code", SCOPE_NATIVE), Some(false));
+    assert_eq!(installed(&report, "qoder", SCOPE_NATIVE), Some(false));
+    // Bundle names are macOS-only evidence.
+    let windows = status_with(Platform::Windows, &host(&tree, Platform::Windows));
+    assert_eq!(installed(&windows, "openhands", SCOPE_NATIVE), Some(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_evidence_collects_batch_four_commands_and_zoo_extension() {
+    let tree = TempTree::new("batch-four-linux");
+    for command in ["agent-canvas", "qoder", "qodercli", "qodercn", "qoderclicn"] {
+        tree.linux_command("distro/usr/local/bin", command);
+    }
+    tree.dir("distro/home/fixture/.vscode/extensions/ZooCodeOrganization.zoo-code-3.104.1");
+    let (commands, extensions) = linux_evidence(&tree.root.join("distro")).expect("evidence");
+    for command in ["agent-canvas", "qoder", "qodercli", "qodercn", "qoderclicn"] {
+        assert!(commands.iter().any(|name| name == command), "{command}");
+    }
+    assert!(
+        extensions
+            .iter()
+            .any(|name| name == "ZooCodeOrganization.zoo-code-3.104.1")
+    );
+    assert!(!commands.iter().any(|name| name == "roo"));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn goose_app_bundle_is_install_evidence_on_macos_only() {
@@ -318,7 +399,7 @@ fn isolated_command_and_extension_roots_are_evidence_on_every_platform() {
     assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(true));
     assert_eq!(installed(&report, "cline", SCOPE_NATIVE), Some(true));
     assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(false));
-    assert_eq!(installed(&report, "roo-code", SCOPE_NATIVE), Some(false));
+    assert_eq!(installed(&report, "zoo-code", SCOPE_NATIVE), Some(false));
 
     let json = report.to_json().expect("serialize");
     let root = tree.root.to_string_lossy();
@@ -544,7 +625,7 @@ fn dangling_symlink_and_symlinked_extension_root_are_not_evidence() {
     let dangling = tree.root.join("Applications/Cursor.app");
     symlink(tree.root.join("missing/Cursor.app"), &dangling).expect("create dangling link");
 
-    let outside_extensions = tree.dir("outside/extensions/rooveterinaryinc.roo-cline-3.0.0");
+    let outside_extensions = tree.dir("outside/extensions/ZooCodeOrganization.zoo-code-3.104.1");
     let extension_root = tree.root.join("home/.vscode/extensions");
     fs::create_dir_all(extension_root.parent().expect("parent")).expect("create extensions parent");
     symlink(
@@ -555,7 +636,7 @@ fn dangling_symlink_and_symlinked_extension_root_are_not_evidence() {
 
     let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
     assert_eq!(installed(&report, "cursor", SCOPE_NATIVE), Some(false));
-    assert_eq!(installed(&report, "roo-code", SCOPE_NATIVE), Some(false));
+    assert_eq!(installed(&report, "zoo-code", SCOPE_NATIVE), Some(false));
 }
 
 #[cfg(unix)]
@@ -591,7 +672,7 @@ fn linux_root_evidence_walks_homes_and_system_bins() {
     let tree = TempTree::new("linux-root");
     tree.linux_command("distro/home/alice/.local/bin", "claude");
     tree.linux_command("distro/home/bob/.local/bin", "codex");
-    tree.dir("distro/home/bob/.vscode/extensions/rooveterinaryinc.roo-cline-3.0.0");
+    tree.dir("distro/home/bob/.vscode/extensions/ZooCodeOrganization.zoo-code-3.104.1");
     tree.linux_command("distro/root/.local/bin", "opencode");
     tree.linux_command("distro/usr/local/bin", "openclaw");
     // A symlinked home entry is not a user home and must not be traversed.
@@ -611,7 +692,7 @@ fn linux_root_evidence_walks_homes_and_system_bins() {
     assert!(
         extensions
             .iter()
-            .any(|name| name == "rooveterinaryinc.roo-cline-3.0.0")
+            .any(|name| name == "ZooCodeOrganization.zoo-code-3.104.1")
     );
 
     #[cfg(unix)]
@@ -685,7 +766,7 @@ fn linux_evidence_requires_a_real_root_and_ignores_directory_aliases_below_it() 
     let tree = TempTree::new("linux-dir-aliases");
     tree.linux_command("distro/usr/bin", "codex");
     tree.linux_command("distro/fixture/.local/bin", "claude");
-    tree.dir("distro/fixture/.vscode/extensions/rooveterinaryinc.roo-cline-3.0.0");
+    tree.dir("distro/fixture/.vscode/extensions/ZooCodeOrganization.zoo-code-3.104.1");
     symlink("fixture", tree.root.join("distro/home")).expect("create fixture home alias");
     symlink("distro", tree.root.join("distro-alias")).expect("create fixture root alias");
 
@@ -735,7 +816,7 @@ fn unreadable_extension_root_is_incomplete_not_absent() {
         error.message
     );
     assert_eq!(installed(&report, "cline", SCOPE_NATIVE), None);
-    assert_eq!(installed(&report, "roo-code", SCOPE_NATIVE), None);
+    assert_eq!(installed(&report, "zoo-code", SCOPE_NATIVE), None);
     // Sources that were readable still produce rows.
     assert!(installed(&report, "claude-code", SCOPE_NATIVE).is_some());
     assert!(installed(&report, "cursor", SCOPE_NATIVE).is_some());

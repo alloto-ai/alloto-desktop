@@ -19,7 +19,7 @@ pub const DEMO_TOKEN: &str = "alloto-demo-token-invalid";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
-    /// Eight clients installed, online, and a healthy catalog.
+    /// Eleven clients installed, online, and a healthy catalog.
     Full,
     /// No client installed; the list must explain what to do next.
     EmptyMachine,
@@ -81,6 +81,9 @@ impl Scenario {
                 "cursor",
                 "cline",
                 "cherry-studio",
+                "openhands",
+                "zoo-code",
+                "qoder",
             ],
         }
     }

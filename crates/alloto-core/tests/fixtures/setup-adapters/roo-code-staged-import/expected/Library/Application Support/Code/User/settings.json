@@ -1,5 +1,0 @@
-{
-  // Synthetic VS Code settings sample only. Not a real user file.
-  "editor.fontSize": 14,
-  "roo-cline.autoImportSettingsPath": "state/clients/roo-code/roo-settings.json"
-}

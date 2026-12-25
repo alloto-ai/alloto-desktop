@@ -1,7 +1,7 @@
 # Client verification (slice 2: manual matrix and intake)
 
 This directory holds the manual, hosted-only observation harness for the
-twenty-three clients in `crates/alloto-core/src/clients.rs`. It is deliberately
+twenty-five clients in `crates/alloto-core/src/clients.rs`. It is deliberately
 outside the required CI gate:
 
 - `.github/workflows/client-verification.yml` runs only on `workflow_dispatch`;
@@ -392,7 +392,7 @@ Still open:
 - Desktop GUI observations: Claude 桌面端 third-party mode and restart prompt,
   Cursor settings-page wording, Cherry Studio deep-link confirmation, WorkBuddy
   edition/model-picker reload.
-- Cline/Roo Code automatic-write feasibility and exact extension state paths.
+- Cline automatic-write feasibility and exact extension state paths; Zoo Code stays manual steps only.
 - Claude Desktop / Codex old-session visibility and continuation after switching
   away and back.
 - Signed-thinking acceptance with a real official client (functional acceptance

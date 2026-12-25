@@ -5,8 +5,8 @@
 //! output. This test keeps the collection honest: every case is labelled
 //! synthetic, uses a registered client id and the plan's setup mode, has a
 //! consistent before/expected tree, reuses the slice-1 V samples, and covers
-//! the five named adapter gaps (OpenCode 2.x, Kilo filename, Roo staged
-//! import, CodeBuddy availableModels, WorkBuddy edition ambiguity).
+//! the named adapter gaps (OpenCode 2.x, Kilo filename, CodeBuddy
+//! availableModels, WorkBuddy edition ambiguity).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -118,7 +118,7 @@ fn expected_setup_mode(client_id: &str) -> &'static str {
     match client_id {
         "claude-desktop" => "restart-required",
         "cherry-studio" | "zed" => "confirm-in-client",
-        "cursor" | "cline" => "manual-steps",
+        "cursor" | "cline" | "openhands" | "zoo-code" | "qoder" => "manual-steps",
         _ => "automatic",
     }
 }
@@ -345,14 +345,6 @@ fn synthetic_adapter_fixtures_are_consistent_and_cover_known_gaps() {
             other => panic!("{}: unexpected expected_result {other}", dir.display()),
         }
 
-        if client_id == "roo-code" {
-            assert_eq!(
-                text_field(&case, dir, "confirmation"),
-                "staged-only",
-                "{}: Roo Code must stay staged-only",
-                dir.display()
-            );
-        }
         if client_id == "workbuddy" {
             workbuddy_cases += 1;
         }
@@ -365,13 +357,7 @@ fn synthetic_adapter_fixtures_are_consistent_and_cover_known_gaps() {
         results.insert(result.to_owned());
     }
 
-    for client in [
-        "opencode",
-        "kilo-code",
-        "roo-code",
-        "codebuddy",
-        "workbuddy",
-    ] {
+    for client in ["opencode", "kilo-code", "codebuddy", "workbuddy"] {
         assert!(
             covered_clients.contains(client),
             "no fixture case covers {client}"
@@ -380,7 +366,6 @@ fn synthetic_adapter_fixtures_are_consistent_and_cover_known_gaps() {
     for sample in [
         "opencode.jsonc",
         "kilo.jsonc",
-        "roo-settings.json",
         "codebuddy-models.json",
         "workbuddy-models.json",
     ] {

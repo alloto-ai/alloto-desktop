@@ -1062,40 +1062,68 @@ impl Copy {
 
     /// The three steps, each with the value to copy for it.
     pub fn manual_steps(self, client: ClientId) -> [(&'static str, Option<ManualField>); 3] {
-        let cline = client.as_str() == "cline";
+        let first = match client.as_str() {
+            "cursor" => self.text(
+                "打开 Cursor，进入 Settings（设置）→ Models（模型）。",
+                "Open Cursor and go to Settings → Models.",
+            ),
+            "cline" => self.text(
+                "打开 Cline 的设置，API Provider（接口类型）选 OpenAI Compatible（兼容 OpenAI）。",
+                "Open Cline settings and set API Provider to OpenAI Compatible.",
+            ),
+            "openhands" => self.text(
+                "打开 OpenHands Agent Canvas 的 Settings（设置）→ LLM，添加 LLM 配置文件，名称填 Alloto。",
+                "Open OpenHands Agent Canvas and go to Settings → LLM. Add an LLM profile and name it Alloto.",
+            ),
+            "zoo-code" => self.text(
+                "打开 Zoo Code 的 Settings（设置）→ Providers（提供商），添加配置文件，名称填 Alloto，API Provider（API 提供商）选 OpenAI Compatible（兼容 OpenAI）。",
+                "Open Zoo Code's Settings → Providers, add a profile named Alloto, and set API Provider to OpenAI Compatible.",
+            ),
+            "qoder" => self.text(
+                "先登录 Qoder，官方只对 Individual plan（个人版）开放自带密钥。在 Qoder 里输入 /model，切到 Custom（自定义）标签页，选 Add custom model...（添加自定义模型）并回车。",
+                "Sign in to Qoder first: BYOK is only available on the Individual plan. Enter /model in Qoder, switch to the Custom tab, choose Add custom model..., and press Enter.",
+            ),
+            _ => self.text(
+                "打开 Cursor，进入 Settings（设置）→ Models（模型）。",
+                "Open Cursor and go to Settings → Models.",
+            ),
+        };
+        let second = match client.as_str() {
+            "cursor" => self.text(
+                "打开 Override OpenAI Base URL（覆盖 OpenAI 基础地址），填：",
+                "Turn on Override OpenAI Base URL and enter:",
+            ),
+            "openhands" => {
+                self.text("在 Advanced（高级）里填 Base URL（基础地址）：", "On the Advanced tab, enter the Base URL:")
+            }
+            "qoder" => self.text(
+                "按向导里显示的选项选择 Provider（服务商）和模型类型，具体字段以你账号里实际显示的为准；出现 Base URL（基础地址）时填：",
+                "Follow the wizard to choose the Provider and model type; the fields shown depend on your account. When it shows Base URL, fill in:",
+            ),
+            _ => self.text("在 Base URL（基础地址）里填：", "Fill in Base URL:"),
+        };
+        let third = match client.as_str() {
+            "openhands" => self.text(
+                "在 Advanced（高级）里把 Custom Model（自定义模型）填成 openai/ 加上这个模型 ID，填入你的 API Key；保存后设为当前使用。",
+                "In Advanced, enter this model ID after openai/ as the Custom Model, enter your API key, save, and set the profile as active:",
+            ),
+            "zoo-code" => self.text(
+                "填入你的 API Key，Model（模型）填下面的模型 ID 并选 Use custom（使用自定义），然后保存。",
+                "Enter your API key, set Model to the model ID below and choose Use custom, then save.",
+            ),
+            "qoder" => self.text(
+                "按向导填入你的 API Key，模型 ID 填这个；验证通过后保存，再在 /model → Custom（自定义）里选它：",
+                "Enter your API key as prompted and use this model ID; once validation saves it, pick it under /model → Custom:",
+            ),
+            _ => self.text(
+                "填入你的 API Key，再添加模型：",
+                "Enter your API key, then add the model:",
+            ),
+        };
         [
-            (
-                if cline {
-                    self.text(
-                        "打开 Cline 的设置，API Provider（接口类型）选 OpenAI Compatible（兼容 OpenAI）。",
-                        "Open Cline settings and set API Provider to OpenAI Compatible.",
-                    )
-                } else {
-                    self.text(
-                        "打开 Cursor，进入 Settings（设置）→ Models（模型）。",
-                        "Open Cursor and go to Settings → Models.",
-                    )
-                },
-                None,
-            ),
-            (
-                if cline {
-                    self.text("在 Base URL（基础地址）里填：", "Fill in Base URL:")
-                } else {
-                    self.text(
-                        "打开 Override OpenAI Base URL（覆盖 OpenAI 基础地址），填：",
-                        "Turn on Override OpenAI Base URL and enter:",
-                    )
-                },
-                Some(ManualField::BaseUrl),
-            ),
-            (
-                self.text(
-                    "填入你的 API Key，再添加模型：",
-                    "Enter your API key, then add the model:",
-                ),
-                Some(ManualField::Model),
-            ),
+            (first, None),
+            (second, Some(ManualField::BaseUrl)),
+            (third, Some(ManualField::Model)),
         ]
     }
 
@@ -1904,8 +1932,73 @@ mod tests {
         for id in experimental {
             assert!(is_experimental_client(client(id)), "{id}");
         }
-        for id in ["claude-code", "codex", "opencode", "cursor", "cline"] {
+        for id in [
+            "claude-code",
+            "codex",
+            "opencode",
+            "cursor",
+            "cline",
+            "openhands",
+            "zoo-code",
+            "qoder",
+        ] {
             assert!(!is_experimental_client(client(id)), "{id}");
         }
+    }
+
+    #[test]
+    fn manual_steps_cover_the_three_new_by_hand_clients() {
+        let chinese = Copy::new(Language::Chinese);
+        let openhands = chinese
+            .manual_steps(client("openhands"))
+            .map(|(text, _)| text)
+            .join(" ");
+        assert!(openhands.contains("Settings（设置）→ LLM"));
+        assert!(openhands.contains("Advanced（高级）"));
+        assert!(openhands.contains("openai/"));
+        assert!(openhands.contains("Custom Model（自定义模型）"));
+        assert!(openhands.contains("设为当前使用"));
+
+        let zoo = chinese
+            .manual_steps(client("zoo-code"))
+            .map(|(text, _)| text)
+            .join(" ");
+        assert!(zoo.contains("Settings（设置）→ Providers（提供商）"));
+        assert!(zoo.contains("OpenAI Compatible（兼容 OpenAI）"));
+        assert!(zoo.contains("Use custom（使用自定义）"));
+        assert!(zoo.contains("Base URL（基础地址）"));
+
+        let qoder = chinese
+            .manual_steps(client("qoder"))
+            .map(|(text, _)| text)
+            .join(" ");
+        assert!(qoder.contains("登录 Qoder"));
+        assert!(qoder.contains("Individual plan（个人版）"));
+        assert!(qoder.contains("/model"));
+        assert!(qoder.contains("Custom（自定义）"));
+        assert!(qoder.contains("Add custom model...（添加自定义模型）"));
+        assert!(qoder.contains("Provider（服务商）"));
+        assert!(qoder.contains("Base URL（基础地址）"));
+        assert!(qoder.contains("以你账号里实际显示的为准"));
+
+        let english = Copy::new(Language::English);
+        for (id, expected) in [
+            ("openhands", "openai/"),
+            ("zoo-code", "Use custom"),
+            ("qoder", "Add custom model..."),
+        ] {
+            let text = english
+                .manual_steps(client(id))
+                .map(|(text, _)| text)
+                .join(" ");
+            assert!(text.contains(expected), "{id}: {text}");
+        }
+        assert!(
+            english
+                .manual_steps(client("qoder"))
+                .map(|(text, _)| text)
+                .join(" ")
+                .contains("Individual plan")
+        );
     }
 }
