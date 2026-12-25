@@ -11,6 +11,8 @@
 //! `auth.json` is only asked which kind of sign-in it holds.
 
 mod claude_key;
+pub(crate) mod dsh;
+pub(crate) mod dsh_ids;
 mod opencode;
 
 use std::path::{Path, PathBuf};
@@ -25,7 +27,13 @@ use super::text::TextStyle;
 use super::types::{ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, SetupMode};
 
 /// Clients with an adapter in this batch.
-pub const IMPLEMENTED: [&str; 4] = ["claude-code", "claude-desktop", "codex", "opencode"];
+pub const IMPLEMENTED: [&str; 5] = [
+    "claude-code",
+    "claude-desktop",
+    "codex",
+    dsh_ids::CLIENT_ID,
+    "opencode",
+];
 
 pub struct Wire<'a> {
     pub key: &'a ApiKey,
@@ -165,6 +173,7 @@ pub fn mode(client: &ClientId) -> SetupMode {
     match client.as_str() {
         "claude-code" | "codex" | "opencode" => SetupMode::Automatic,
         "claude-desktop" => SetupMode::RestartRequired,
+        id if id == dsh_ids::CLIENT_ID => SetupMode::Automatic,
         _ => SetupMode::ManualSteps,
     }
 }
@@ -188,6 +197,13 @@ pub fn default_action(context: &TargetContext) -> Option<NextAction> {
 /// directory when an override is in use, or its command on `PATH` or in one of
 /// the usual install folders. No client is started and no file is opened.
 pub fn installed(context: &TargetContext) -> bool {
+    if context.client.as_str() == dsh_ids::CLIENT_ID
+        && context.platform == Platform::Windows
+        && !context.hosted
+        && crate::install::native_uninstall_has("DeepSeek Harness")
+    {
+        return true;
+    }
     install_markers(context)
         .iter()
         .any(|path| std::fs::symlink_metadata(path).is_ok())
@@ -216,6 +232,15 @@ fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
             .to_vec(),
             Platform::Linux => Vec::new(),
         },
+        // The command and the app bundle are the install evidence; its home
+        // folder is created by the first run and outlives an uninstall.
+        id if id == dsh_ids::CLIENT_ID => match context.platform {
+            Platform::MacOs => vec![
+                PathBuf::from("/Applications/DeepSeek Harness.app"),
+                context.home.join("Applications/DeepSeek Harness.app"),
+            ],
+            Platform::Windows | Platform::Linux => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }
@@ -234,6 +259,7 @@ fn commands(client: &str) -> &'static [&'static str] {
     match client {
         "claude-code" => &["claude"],
         "codex" => &["codex"],
+        id if id == dsh_ids::CLIENT_ID => &["dsh", "DeepSeek Harness"],
         "opencode" => &["opencode"],
         _ => &[],
     }
@@ -266,11 +292,43 @@ pub fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
         "claude-code" => claude_code(context, wire),
         "codex" => codex(context, wire),
         "claude-desktop" => claude_desktop(context, wire),
+        id if id == dsh_ids::CLIENT_ID => dsh::plan(context, wire),
         "opencode" => opencode::plan(context, wire),
         other => Err(Issue::new(
             ErrorCode::InvalidConfig,
             format!("No adapter is enabled for client {other}."),
         )),
+    }
+}
+
+/// A read-only conflict preflight for adapters that must refuse an unsafe
+/// layout before any lock folder, state entry or transaction exists.
+pub(crate) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), Issue> {
+    match context.client.as_str() {
+        id if id == dsh_ids::CLIENT_ID => dsh::preflight(context, wire),
+        _ => Ok(()),
+    }
+}
+
+/// Acquire the client's own writer locks without creating folders. Recovery
+/// and undo call this; a missing folder means the client has no file there.
+pub(crate) fn lock_client(context: &TargetContext) -> Result<dsh::ClientLocks, Issue> {
+    if context.client.as_str() == dsh_ids::CLIENT_ID {
+        dsh::lock(context, false)
+    } else {
+        Ok(dsh::ClientLocks::default())
+    }
+}
+
+/// Acquire the client's own writer locks, creating the folders a configure
+/// transaction is about to create anyway.
+pub(crate) fn lock_client_for_configure(
+    context: &TargetContext,
+) -> Result<dsh::ClientLocks, Issue> {
+    if context.client.as_str() == dsh_ids::CLIENT_ID {
+        dsh::lock(context, true)
+    } else {
+        Ok(dsh::ClientLocks::default())
     }
 }
 
@@ -284,6 +342,7 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
             claude_key::script_path(context),
             claude_key::seen_path(context),
         ],
+        id if id == dsh_ids::CLIENT_ID => dsh::potential_paths(context),
         "opencode" => opencode::paths(context).to_vec(),
         _ => Vec::new(),
     }
@@ -331,6 +390,7 @@ pub fn detect_configured(context: &TargetContext) -> bool {
             }),
         "claude-desktop" => claude_desktop_address(context)
             .is_some_and(|url| url.trim_end_matches('/') == Endpoint::PRODUCTION),
+        id if id == dsh_ids::CLIENT_ID => dsh::detect_configured(context),
         "opencode" => {
             opencode::address(context).is_some_and(|url| url == Endpoint::production().v1())
         }
@@ -344,6 +404,7 @@ pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
         "claude-code" => Some(claude_code_path(context)),
         "codex" => Some(codex_config_path(context)),
         "claude-desktop" => Some(claude_desktop_list_path(context)),
+        id if id == dsh_ids::CLIENT_ID => Some(dsh::dsh_home(context).join("profiles")),
         "opencode" => Some(opencode::path(context)),
         _ => None,
     }
@@ -909,6 +970,7 @@ pub(crate) fn restore_managed(
     match format {
         ManagedFormat::Jsonc => restore_jsonc(current, baseline, managed).map(Some),
         ManagedFormat::Toml => restore_toml(current, baseline, managed).map(Some),
+        ManagedFormat::Yaml => super::dsh_restore::restore_managed(current, baseline, managed),
         ManagedFormat::Own => Ok(None),
         ManagedFormat::ProfileList => restore_profile_list(current, baseline),
         ManagedFormat::OpenCode => opencode::restore(current, baseline, managed),

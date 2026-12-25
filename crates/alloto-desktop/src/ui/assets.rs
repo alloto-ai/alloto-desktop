@@ -50,6 +50,8 @@ pub const LOGO_ROO_CODE: &str = "logos/roocode.svg";
 pub const LOGO_CHERRY_STUDIO: &str = "logos/cherrystudio.svg";
 pub const LOGO_HERMES: &str = "logos/hermes.svg";
 pub const LOGO_CODEBUDDY: &str = "logos/codebuddy.svg";
+/// The blue whale, tinted with its brand color by `widgets::client_mark`.
+pub const LOGO_DSH: &str = "logos/dsh.svg";
 
 const ICONS: &[&str] = &[
     ICON_CLIENTS,
@@ -83,6 +85,7 @@ const LOGOS: &[&str] = &[
     LOGO_CHERRY_STUDIO,
     LOGO_HERMES,
     LOGO_CODEBUDDY,
+    LOGO_DSH,
 ];
 const BRAND: &[&str] = &[BRAND_RING, BRAND_SAIL, BRAND_SAIL_SMALL];
 const FONTS: &[&str] = &[
@@ -110,6 +113,7 @@ pub fn logo_path(client_id: &str) -> Option<&'static str> {
         "hermes-agent" => Some(LOGO_HERMES),
         // Tencent ships both products with the same mark.
         "codebuddy" | "workbuddy" => Some(LOGO_CODEBUDDY),
+        "deepseek-harness" => Some(LOGO_DSH),
         _ => None,
     }
 }
@@ -147,6 +151,7 @@ impl AssetSource for UiAssets {
             LOGO_CHERRY_STUDIO => include_bytes!("../../assets/logos/cherrystudio.svg"),
             LOGO_HERMES => include_bytes!("../../assets/logos/hermes.svg"),
             LOGO_CODEBUDDY => include_bytes!("../../assets/logos/codebuddy.svg"),
+            LOGO_DSH => include_bytes!("../../assets/logos/dsh.svg"),
             BRAND_RING => include_bytes!("../../assets/brand/ring.svg"),
             BRAND_SAIL => include_bytes!("../../assets/brand/sail.svg"),
             BRAND_SAIL_SMALL => include_bytes!("../../assets/brand/sail-small.svg"),
@@ -222,6 +227,17 @@ mod tests {
                 client.id
             );
         }
+    }
+
+    #[test]
+    fn dsh_uses_its_own_bundled_whale_mark() {
+        assert_eq!(logo_path("deepseek-harness"), Some(LOGO_DSH));
+        assert!(LOGOS.contains(&LOGO_DSH));
+        let bytes = UiAssets.load(LOGO_DSH).unwrap().unwrap();
+        let text = std::str::from_utf8(&bytes).expect("svg is UTF-8");
+        assert!(text.contains("viewBox=\"0 0 24 24\""));
+        assert!(text.contains("fill=\"currentColor\""));
+        assert!(text.contains("<title>DeepSeek Harness</title>"));
     }
 
     #[test]

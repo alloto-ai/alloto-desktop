@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code、Claude 桌面端和 ChatGPT 客户端 / Codex，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness 和 OpenCode，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -41,7 +41,7 @@ macOS 版已签名，并通过了 Apple 公证。
 
 | 客户端 | 怎么配置 |
 | --- | --- |
-| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、OpenCode | 点一下替换，可以撤销 |
+| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode | 点一下替换，可以撤销 |
 | Cursor、Cline | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
@@ -54,6 +54,7 @@ macOS 版已签名，并通过了 Apple 公证。
 - Claude Code
 - Claude 桌面端
 - ChatGPT 客户端 / Codex
+- DeepSeek Harness
 - OpenCode
 - Kilo Code
 - Cline
@@ -75,6 +76,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | Claude Code | `~/.claude/settings.json` | 在 `env` 里写入服务地址和 Key，并打开从 Alloto 读取模型列表的开关 |
 | Claude 桌面端 | 配置文件夹里的 `configLibrary`，Alloto 文件夹里的 `claude-desktop` | 加一条名叫 Alloto 的连接并选中它；Key 放在 `claude-desktop` 的小脚本里，由 Claude 自己来取 |
 | ChatGPT 客户端 / Codex | `~/.codex/config.toml` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型 |
+| DeepSeek Harness | `~/.dsh/.credentials.yaml`、`~/.dsh/profiles/web/cordis.patch.yml`、`~/.dsh/profiles/desktop/cordis.patch.yml` | 写入 Key，加一个名叫 Alloto 的模型服务，并把新会话的默认模型设为 Alloto；网页版和桌面版都生效 |
 | OpenCode | `~/.config/opencode/opencode.jsonc`（只有 `opencode.json` 时改它） | 加一个名叫 Alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；再把默认模型改成 Alloto 的 |
 
 - 每次替换前都会先备份，其他设置保持不变。
@@ -91,6 +93,10 @@ macOS 版已签名，并通过了 Apple 公证。
 - 想让旧会话也用 Alloto，勾选 Codex 下面的「旧会话也改用 Alloto」。聊天内容不动，撤销时放回原来的服务；正开着的会话等
   ChatGPT 客户端退出后再改。很长的会话里，早先被 Codex 压缩掉的部分带不过来，模型会忘记。
 - Codex 选中的配置档（profile）自己指定了模型或服务时，程序不会改它，会告诉你原因。
+- DeepSeek Harness 的配置默认在 `~/.dsh`；设了 `DSH_HOME` 时用那个文件夹。替换后不用重启，新会话就会用 Alloto。
+  替换时会把当时的模型列表写进去，新会话默认用 DeepSeek V4.1 Flash；套餐里没有这个模型时用列表里的第一个。
+  其他模型在模型选择器里选；以后套餐里新增模型，要重新替换一次。
+- DeepSeek Harness 原来的 DeepSeek 密钥和登录不变，随时可以在模型选择器里切回去。
 - OpenCode 新开的会话默认用 Alloto，旧会话仍用原来的模型，可以在模型菜单里换。模型列表是替换时写进去的，套餐里的模型变了要重新替换一次。
   你给某个 agent 单独指定的模型、项目文件夹里的 OpenCode 配置都不会改。
 

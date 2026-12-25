@@ -152,7 +152,7 @@ fn check_tree(tree: &Path, require_strict_models_json: bool) {
 #[test]
 fn synthetic_adapter_fixtures_are_consistent_and_cover_known_gaps() {
     let registered: BTreeSet<&str> = CLIENTS.iter().map(|client| client.id).collect();
-    assert_eq!(registered.len(), 13, "the D0 registry has thirteen clients");
+    assert_eq!(registered.len(), 14, "the registry has fourteen clients");
 
     let dirs = case_dirs();
     assert!(

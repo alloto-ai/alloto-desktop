@@ -456,6 +456,16 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
     if let Err(issue) = support_parts(&context.client, &context.scope) {
         return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
     }
+    let wire = Wire {
+        key,
+        endpoint: catalog.endpoint(),
+        models: catalog.models(),
+    };
+    // Answer a layout conflict before the first lock folder, state entry or
+    // transaction is created.
+    if let Err(issue) = adapters::preflight(context, &wire) {
+        return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+    }
     let store = Store::for_context(context);
     let mut lock = match super::lock::SetupLock::acquire(
         &context.state_root,
@@ -469,6 +479,14 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
     if let Err(issue) = store.recover_target(context) {
         return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
     }
+    // Hold the client's own writer locks across the final read, conflict
+    // check and commit, so an editor inside the client cannot interleave.
+    let _client_locks = match adapters::lock_client_for_configure(context) {
+        Ok(locks) => locks,
+        Err(issue) => {
+            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+        }
+    };
     let existing = match store.load_record(&context.key()) {
         Ok(record) => record,
         Err(issue) => {
@@ -496,11 +514,6 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
             record
         });
 
-    let wire = Wire {
-        key,
-        endpoint: catalog.endpoint(),
-        models: catalog.models(),
-    };
     let plan = match adapters::plan(context, &wire) {
         Ok(plan) => plan,
         Err(issue) => {
@@ -603,6 +616,76 @@ fn at_file(issue: Issue, file: &FileRecord) -> Issue {
     }
 }
 
+/// Check the key Undo would restore, not just the previous credential backup.
+/// A newly saved key belongs to the live endpoints; a carried key belongs to
+/// the previous backup's endpoints. The global patch is checked by the plan
+/// while the native writer locks are held.
+fn check_dsh_reconfigure_endpoint(
+    context: &TargetContext,
+    existing: &Record,
+    plan: &Plan,
+    baselines: &[Baseline],
+) -> Result<(), Issue> {
+    use super::adapters::{dsh, dsh_ids};
+    use super::dsh_restore::{credential_ref, profile_endpoint};
+
+    let conflict = || {
+        Issue::new(
+            ErrorCode::Conflict,
+            "Reconfiguring would save a key with endpoints it was not used with; nothing was changed.",
+        )
+    };
+    let planned = |path: &Path| {
+        plan.writes
+            .iter()
+            .zip(baselines)
+            .find(|(write, _)| write.path == path)
+            .ok_or_else(conflict)
+    };
+    let original = |path: &Path| {
+        existing
+            .files
+            .iter()
+            .find(|file| file.path() == path)
+            .ok_or_else(conflict)
+            .and_then(recorded_baseline)
+    };
+    fn planned_bytes<'a>(baseline: &'a Baseline, original: Option<&'a [u8]>) -> Option<&'a [u8]> {
+        match baseline {
+            Baseline::Carried => original,
+            Baseline::Fresh(bytes) => Some(bytes),
+            Baseline::Absent => None,
+        }
+    }
+
+    let credentials = dsh::credentials_path(context);
+    let (write, baseline) = planned(&credentials)?;
+    let previous = original(&credentials)?;
+    let Some(key) = credential_ref(planned_bytes(baseline, previous.as_deref()))? else {
+        return Ok(());
+    };
+    let carried_key = credential_ref(previous.as_deref())?.as_deref() == Some(key.as_str());
+    if !carried_key && credential_ref(write.input.as_deref())?.as_deref() != Some(key.as_str()) {
+        return Err(conflict());
+    }
+    for profile in dsh_ids::PROFILE_NAMES {
+        let path = dsh::patch_path(context, profile);
+        let (write, baseline) = planned(&path)?;
+        let original = original(&path)?;
+        let associated = if carried_key {
+            original.as_deref()
+        } else {
+            write.input.as_deref()
+        };
+        if profile_endpoint(associated)?
+            != profile_endpoint(planned_bytes(baseline, original.as_deref()))?
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
 fn execute_plan_locked(
     context: &TargetContext,
     store: &Store,
@@ -671,6 +754,24 @@ fn execute_plan_locked(
             fsops::ensure_retention_eligible(path)?;
         }
     }
+    let mut dsh_baselines = if let Some(existing) = existing
+        && context.client.as_str() == super::adapters::dsh_ids::CLIENT_ID
+    {
+        let baselines = plan
+            .writes
+            .iter()
+            .map(|write| {
+                baseline_for(
+                    existing.files.iter().find(|file| file.path() == write.path),
+                    write,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        check_dsh_reconfigure_endpoint(context, existing, &plan, &baselines)?;
+        baselines.into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
     let mut lock_paths: Vec<PathBuf> = plan.paths();
     if let Some(record) = existing {
         lock_paths.extend(record.files.iter().map(FileRecord::path));
@@ -762,7 +863,11 @@ fn execute_plan_locked(
                 )
                 .at_path(write.path.display().to_string()));
             }
-            match (baseline_for(existing_file, write)?, existing_file) {
+            let baseline = match dsh_baselines.next() {
+                Some(baseline) => baseline,
+                None => baseline_for(existing_file, write)?,
+            };
+            match (baseline, existing_file) {
                 (Baseline::Carried, Some(file)) => {
                     baseline_existed = file.existed;
                     baseline_backup = file.backup.clone();
@@ -1702,6 +1807,14 @@ fn undo_record_locked(
     store: &Store,
     policy: UndoPolicy,
 ) -> Row {
+    // The caller already holds the Alloto locks. Take the client's writer
+    // locks before the conflict check and keep them through the commit.
+    let _client_locks = match adapters::lock_client(context) {
+        Ok(locks) => locks,
+        Err(issue) => {
+            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+        }
+    };
     match undo_record_inner(record, context, store, policy) {
         Ok(row) => row,
         Err(issue) => Row::new(&context.client, &context.scope, RowState::Error).with_error(issue),
@@ -1753,6 +1866,56 @@ fn decide_restore(
         super::adapters::restore_managed(format, current_bytes, baseline, managed)?
             .map_or(Restore::Absent, Restore::Merged),
     )
+}
+
+enum ConfigUndoOutcome {
+    Plan(UndoFilePlan),
+    Conflict(Issue),
+}
+
+/// Decide one non-credential file's field-level restore. A merge conflict is
+/// returned for the caller's row policy; any other error is fatal.
+fn plan_config_undo(
+    file: &FileRecord,
+    captured: fsops::CapturedRead,
+    current_hash: fsops::ContentHash,
+    baseline: Option<&[u8]>,
+    policy: UndoPolicy,
+) -> Result<ConfigUndoOutcome, Issue> {
+    let restore = match decide_restore(
+        file.after(),
+        file.before(),
+        current_hash,
+        &captured.bytes,
+        baseline,
+        file.managed_format,
+        &file.managed,
+    ) {
+        Ok(restore @ (Restore::Exact(_) | Restore::Absent)) => restore,
+        Ok(restore @ Restore::Merged(_)) if policy == UndoPolicy::AllowMerge => restore,
+        Ok(Restore::Merged(_)) => {
+            return Err(Issue::new(
+                ErrorCode::Conflict,
+                "A file changed after Alloto wrote it and an exact restore would merge later edits; nothing was changed.",
+            )
+            .at_path(file.path.clone()));
+        }
+        Ok(Restore::Opaque) => {
+            return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
+        }
+        Err(issue) => {
+            let issue = at_file(issue, file);
+            if issue.code == ErrorCode::Conflict {
+                return Ok(ConfigUndoOutcome::Conflict(issue));
+            }
+            return Err(issue);
+        }
+    };
+    Ok(ConfigUndoOutcome::Plan(UndoFilePlan::Config {
+        captured,
+        current_hash,
+        restore,
+    }))
 }
 
 fn undo_record_inner(
@@ -1811,8 +1974,12 @@ fn undo_record_inner(
     // Plan the whole target from the captures used for commit-time checks.
     // An exact restore that would merge must stop before any staging writes.
     let credential = adapters::credential_path(context);
-    let mut plans = Vec::with_capacity(record.files.len());
-    for file in &record.files {
+    let dsh_client = context.client.as_str() == super::adapters::dsh_ids::CLIENT_ID;
+    let dsh_credentials = dsh_client.then(|| super::adapters::dsh::credentials_path(context));
+    let mut profile_endpoints = Vec::new();
+    let mut deferred_credential = None;
+    let mut plans: Vec<(usize, &FileRecord, UndoFilePlan)> = Vec::with_capacity(record.files.len());
+    for (index, file) in record.files.iter().enumerate() {
         if credential.as_deref() == Some(Path::new(&file.path)) {
             let identity = file.after_identity().ok_or_else(|| {
                 Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone())
@@ -1820,57 +1987,105 @@ fn undo_record_inner(
             if !fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity)? {
                 return Ok(conflict_row(changed_file(file)));
             }
-            plans.push((file, UndoFilePlan::Credential(identity)));
+            plans.push((index, file, UndoFilePlan::Credential(identity)));
+            continue;
+        }
+        let dsh_profile = if dsh_client {
+            super::adapters::dsh_ids::PROFILE_NAMES
+                .iter()
+                .find(|profile| super::adapters::dsh::patch_path(context, profile) == file.path())
+                .copied()
+        } else {
+            None
+        };
+        if dsh_credentials.as_deref() == Some(Path::new(&file.path)) {
+            let Some(captured) = fsops::read_optional_captured(&file.path())? else {
+                if policy == UndoPolicy::ExactOnly {
+                    return Ok(conflict_row(changed_file(file)));
+                }
+                continue;
+            };
+            let baseline = recorded_baseline(file)?;
+            deferred_credential = Some((index, file, captured, baseline));
             continue;
         }
         let Some(captured) = fsops::read_optional_captured(&file.path())? else {
             if policy == UndoPolicy::AllowMerge {
                 // The user already removed the file; there is nothing of
                 // Alloto's left in it to take out.
+                if let Some(profile) = dsh_profile {
+                    profile_endpoints.push(super::dsh_restore::ProfileEndpoint {
+                        profile,
+                        planned: Ok(None),
+                        baseline: recorded_baseline(file).and_then(|bytes| {
+                            super::dsh_restore::profile_endpoint(bytes.as_deref())
+                        }),
+                    });
+                }
                 continue;
             }
             return Ok(conflict_row(changed_file(file)));
         };
         let current_hash = fsops::hash_bytes(&captured.bytes);
         let baseline = recorded_baseline(file)?;
-        let restore = match decide_restore(
-            file.after(),
-            file.before(),
-            current_hash,
-            &captured.bytes,
+        let plan =
+            match plan_config_undo(file, captured, current_hash, baseline.as_deref(), policy)? {
+                ConfigUndoOutcome::Conflict(issue) => return Ok(conflict_row(Some(issue))),
+                ConfigUndoOutcome::Plan(plan) => plan,
+            };
+        if let Some(profile) = dsh_profile {
+            let planned = match &plan {
+                UndoFilePlan::Config { restore, .. } => match restore {
+                    Restore::Exact(bytes) | Restore::Merged(bytes) => {
+                        super::dsh_restore::profile_endpoint(Some(bytes))
+                    }
+                    Restore::Absent => Ok(None),
+                    Restore::Opaque => Err(Issue::code(ErrorCode::RecoveryRequired)),
+                },
+                UndoFilePlan::Credential(_) => Err(Issue::code(ErrorCode::RecoveryRequired)),
+            };
+            profile_endpoints.push(super::dsh_restore::ProfileEndpoint {
+                profile,
+                planned,
+                baseline: super::dsh_restore::profile_endpoint(baseline.as_deref()),
+            });
+        }
+        plans.push((index, file, plan));
+    }
+    if let Some((index, file, captured, baseline)) = deferred_credential {
+        // Restoring an earlier DeepSeek Harness credential after a profile's endpoint
+        // was changed could hand that earlier key to a different address.
+        // Check the endpoints the planned undo will actually leave on both
+        // profiles; an unprovable or divergent plan leaves the key untouched.
+        if super::dsh_restore::skip_credential_restore(
+            context,
             baseline.as_deref(),
-            file.managed_format,
-            &file.managed,
-        ) {
-            Ok(restore @ (Restore::Exact(_) | Restore::Absent)) => restore,
-            Ok(restore @ Restore::Merged(_)) if policy == UndoPolicy::AllowMerge => restore,
-            Ok(Restore::Merged(_)) => {
-                return Err(Issue::new(
+            &profile_endpoints,
+        )? {
+            if policy == UndoPolicy::ExactOnly {
+                return Ok(conflict_row(Some(Issue::new(
                     ErrorCode::Conflict,
-                    "A file changed after Alloto wrote it and an exact restore would merge later edits; nothing was changed.",
-                )
-                .at_path(file.path.clone()));
+                    "The endpoints for the saved key cannot be verified; nothing was changed.",
+                ))));
             }
-            Ok(Restore::Opaque) => {
-                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
-            }
-            Err(issue) => {
-                let issue = at_file(issue, file);
-                if issue.code == ErrorCode::Conflict {
-                    return Ok(conflict_row(Some(issue)));
-                }
-                return Err(issue);
-            }
-        };
-        plans.push((
-            file,
-            UndoFilePlan::Config {
+        } else {
+            let current_hash = fsops::hash_bytes(&captured.bytes);
+            let plan = match plan_config_undo(
+                file,
                 captured,
                 current_hash,
-                restore,
-            },
-        ));
+                baseline.as_deref(),
+                policy,
+            )? {
+                ConfigUndoOutcome::Conflict(issue) => {
+                    return Ok(conflict_row(Some(issue)));
+                }
+                ConfigUndoOutcome::Plan(plan) => plan,
+            };
+            plans.push((index, file, plan));
+        }
     }
+    plans.sort_by_key(|(index, _, _)| *index);
 
     let mutation_id = new_mutation_id();
     let rollback_dir = if legacy {
@@ -1885,7 +2100,7 @@ fn undo_record_inner(
     let mut files = Vec::new();
     let mut restores = Vec::with_capacity(plans.len());
     let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(plans.len());
-    for (file, plan) in plans {
+    for (_, file, plan) in plans {
         if let UndoFilePlan::Credential(identity) = plan {
             files.push(FileRecord {
                 path: file.path.clone(),
@@ -2225,6 +2440,9 @@ pub(crate) fn test_context(
     };
     context
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod dsh_tests;
 
 #[cfg(test)]
 mod tests {

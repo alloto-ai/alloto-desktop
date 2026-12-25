@@ -11,15 +11,16 @@ Boundaries:
   override and defaults to an ephemeral port (``:0``). A caller that constructs
   the server in-process may pin one nonzero literal loopback port (the manual
   window lane does this so the app's fixed endpoint matches);
-* it serves exactly ``GET /v1/models``, ``POST /v1/messages``, and
-  ``POST /v1/responses``; every other request is rejected;
-* every request needs the fixed local bearer key and, for the two POST routes,
+* it serves exactly ``GET /v1/models``, ``POST /v1/messages``,
+  ``POST /v1/responses``, and ``POST /v1/chat/completions``; every other
+  request is rejected;
+* every request needs the fixed local bearer key and, for the POST routes,
   the fixed local model; a wrong key, a wrong model, or an unexpected request
   is rejected before any response shape is produced;
 * request headers are capped at 8 KiB, bodies at 2 MiB, and each socket
   operation times out after 2 seconds;
-* both POST routes always return SSE; the fixture assumes the guest asks for a
-  stream and does not implement a non-streaming body;
+* all three POST routes always return SSE; the fixture assumes the guest asks
+  for a stream and does not implement a non-streaming body;
 * it never opens an outbound connection, uses a proxy, sends telemetry, or
   starts a client/CLI subprocess;
 * evidence records only the exact method/path (or ``unexpected``), whether the
@@ -70,15 +71,18 @@ HAS_O_NOFOLLOW = os.name != "nt" and hasattr(os, "O_NOFOLLOW")
 MODELS_PATH = "/v1/models"
 MESSAGES_PATH = "/v1/messages"
 RESPONSES_PATH = "/v1/responses"
+CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 PATH_METHODS = {
     MODELS_PATH: "GET",
     MESSAGES_PATH: "POST",
     RESPONSES_PATH: "POST",
+    CHAT_COMPLETIONS_PATH: "POST",
 }
 
 MESSAGE_ID = "msg_alloto_loopback"
 RESPONSE_ID = "resp_alloto_loopback"
 OUTPUT_ITEM_ID = "msg_alloto_loopback_output"
+CHAT_COMPLETION_ID = "chatcmpl_alloto_loopback"
 
 
 def models_payload() -> dict[str, Any]:
@@ -292,6 +296,45 @@ def responses_events() -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
+def chat_completions_events() -> list[dict[str, Any]]:
+    """Minimal OpenAI Chat Completions streaming chunk sequence."""
+
+    base = {
+        "id": CHAT_COMPLETION_ID,
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": TEST_MODEL,
+    }
+    return [
+        {
+            **base,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": ""},
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            **base,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": TEST_OUTPUT_TEXT},
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            **base,
+            "choices": [
+                {"index": 0, "delta": {}, "finish_reason": "stop"}
+            ],
+        },
+    ]
+
+
 class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "AllotoLoopback/1"
@@ -367,7 +410,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
             self._send_error(
                 404,
                 "not_found",
-                "The loopback fixture serves only /v1/models, /v1/messages, and /v1/responses.",
+                "The loopback fixture serves only /v1/models, /v1/messages, /v1/responses, and /v1/chat/completions.",
             )
             return
 
@@ -463,8 +506,10 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         )
         if path == MESSAGES_PATH:
             self._send_sse(messages_events())
-        else:
+        elif path == RESPONSES_PATH:
             self._send_sse(responses_events())
+        else:
+            self._send_chat_completions_sse()
 
     def _method_and_path(self) -> tuple[str, str]:
         method = self.command if self.command in ("GET", "POST") else "unexpected"
@@ -634,6 +679,16 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
             if not self._write(frame):
                 break
 
+    def _send_chat_completions_sse(self) -> None:
+        self._start_response(200, "text/event-stream", None)
+        for chunk in chat_completions_events():
+            frame = (
+                f"data: {json.dumps(chunk, separators=(',', ':'), ensure_ascii=True)}\n\n"
+            ).encode("utf-8")
+            if not self._write(frame):
+                return
+        self._write(b"data: [DONE]\n\n")
+
     def _start_response(
         self, status: int, content_type: str, content_length: int | None
     ) -> None:
@@ -721,7 +776,9 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
     def prompt_phase(self, path: str, body: bytes) -> str | None:
         if not self._prompts:
             return None
-        turns = json.loads(body).get("messages" if path == MESSAGES_PATH else "input")
+        turns = json.loads(body).get(
+            "messages" if path in (MESSAGES_PATH, CHAT_COMPLETIONS_PATH) else "input"
+        )
         if path == RESPONSES_PATH and isinstance(turns, str):
             texts = [turns]
         elif isinstance(turns, list):

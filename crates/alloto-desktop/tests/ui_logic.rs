@@ -37,8 +37,8 @@ use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
 use ui::model::{
-    ContinueStep, KeyState, ManualCopyUnavailable, ManualField, RowState, Screen, UiSession,
-    UpdateGate, UpdateJob, UpdateState,
+    ContinueStep, DSH_CLIENT_ID, DSH_PREFERRED_MODEL, KeyState, ManualCopyUnavailable, ManualField,
+    RowState, Screen, UiSession, UpdateGate, UpdateJob, UpdateState,
 };
 #[cfg(target_os = "macos")]
 use ui::preferences::FilePreferences;
@@ -810,14 +810,14 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
     );
     assert_eq!(ids(session.manual_clients()), ["cursor", "cline"]);
     assert_eq!(session.unsupported_clients().len(), 2);
-    assert_eq!(session.uninstalled_count(), 5);
-    assert_eq!(session.others_count(), 7);
+    assert_eq!(session.uninstalled_count(), 6);
+    assert_eq!(session.others_count(), 8);
 
     let closed = session.text_snapshot();
     assert!(
         closed
             .iter()
-            .any(|line| line == "另外 2 个暂不支持，5 个没有检测到")
+            .any(|line| line == "另外 2 个暂不支持，6 个没有检测到")
     );
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
@@ -825,7 +825,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 
     session.toggle_others();
     let open = session.text_snapshot();
-    for name in ["Cherry Studio", "WorkBuddy"] {
+    for name in ["Cherry Studio", "WorkBuddy", "DeepSeek Harness"] {
         assert!(open.iter().any(|line| line == name), "missing {name}");
     }
 
@@ -872,7 +872,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         .submit_key()
         .expect("empty machine still has models");
     assert!(session.installed_clients().is_empty());
-    assert_eq!(session.uninstalled_count(), 13);
+    assert_eq!(session.uninstalled_count(), 14);
     assert!(
         write_all(&mut session).is_none(),
         "no installed target selected"
@@ -894,6 +894,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         "Hermes Agent",
         "CodeBuddy",
         "WorkBuddy",
+        "DeepSeek Harness",
     ] {
         assert!(
             expanded.iter().any(|line| line == client),
@@ -5728,7 +5729,7 @@ fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
         "the omitted client is not invented as an uninstalled row"
     );
     assert_eq!(session.installed_clients().len(), 2);
-    assert_eq!(session.uninstalled_count(), 10);
+    assert_eq!(session.uninstalled_count(), 11);
     assert!(
         session
             .state
@@ -7212,4 +7213,310 @@ fn explicit_only_backend_blocks_launch_check_and_auto_update_writes() {
     let check = session.begin_update_check().expect("manual check starts");
     assert!(session.apply_update_outcome(check.execute()));
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+}
+
+// ---- DeepSeek Harness -----------------------------------------------------
+
+/// The preview core with one supported, installed DeepSeek Harness row. Only
+/// the UI state and copy are exercised; no file is touched.
+struct DshCore {
+    inner: FakeCore,
+    dsh: Target,
+    config_path: Option<String>,
+}
+
+impl DshCore {
+    fn new() -> Self {
+        Self::with_stats(Rc::new(RefCell::new(FakeStats::default())))
+    }
+
+    fn configured() -> Self {
+        let stats = Rc::new(RefCell::new(FakeStats::default()));
+        stats
+            .borrow_mut()
+            .recorded_targets
+            .push(Target::native(ClientId::from_static(DSH_CLIENT_ID)));
+        Self::with_stats(stats)
+    }
+
+    fn with_stats(stats: Rc<RefCell<FakeStats>>) -> Self {
+        Self {
+            inner: FakeCore::with_stats(Scenario::Full, stats),
+            dsh: Target::native(ClientId::from_static(DSH_CLIENT_ID)),
+            config_path: Some("~/.dsh/profiles".to_owned()),
+        }
+    }
+
+    fn with_config_path(config_path: Option<&str>) -> Self {
+        let mut core = Self::new();
+        core.config_path = config_path.map(str::to_owned);
+        core
+    }
+}
+
+impl CoreApi for DshCore {
+    fn status(&self) -> Report {
+        let mut report = self.inner.status();
+        for status in &mut report.clients {
+            if status.client.as_str() == DSH_CLIENT_ID {
+                status.installed = true;
+                status.method = ConfigureMethod::Automatic;
+                status.scopes = vec![Scope::Native];
+                status.config_path = self.config_path.clone();
+                if status.configured {
+                    report.backups.push(Backup {
+                        reference: BackupRef {
+                            mutation_id: "backup-dsh-native".to_owned(),
+                            target: self.dsh.clone(),
+                        },
+                        path: "~/.alloto/backups/dsh/native/2026-12-25T10-00-00.bak".to_owned(),
+                        created_at: "2026-12-25 10:00".to_owned(),
+                    });
+                }
+            }
+        }
+        report
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        *target == self.dsh || self.inner.setup_supported(target)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+fn catalog_with(ids: &[&str]) -> Catalog {
+    Catalog {
+        models: ids
+            .iter()
+            .map(|id| Model {
+                id: (*id).to_owned(),
+                display_name: (*id).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+fn dsh_session(catalog_ids: &[&str]) -> (UiSession, Target) {
+    let dsh = Target::native(ClientId::from_static(DSH_CLIENT_ID));
+    let mut session = UiSession::new(Box::new(DshCore::new()), Language::Chinese)
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    session.set_test_key_input("sk-test-key");
+    session.submit_key().expect("key validates");
+    session.set_test_catalog(Some(catalog_with(catalog_ids)));
+    (session, dsh)
+}
+
+#[test]
+fn dsh_row_shows_its_profiles_path_before_setup_in_both_languages() {
+    let (mut session, dsh) = dsh_session(&[DSH_PREFERRED_MODEL]);
+    let short = Copy::for_platform(Language::Chinese, CopyPlatform::current()).dsh_profiles_path();
+    assert_eq!(dsh.client.display_name(), "DeepSeek Harness");
+    assert!(
+        session
+            .writable_clients()
+            .iter()
+            .any(|status| status.client == dsh.client)
+    );
+    assert_eq!(session.row_state(&dsh), RowState::NotWritten);
+    assert_eq!(session.write_label(&dsh), Some(ButtonLabel::Replace));
+    assert_eq!(row_text(&session, &dsh).as_deref(), Some(short));
+
+    let chinese = session.text_snapshot();
+    for line in ["DeepSeek Harness — 替换", short] {
+        assert!(
+            chinese.iter().any(|value| value == line),
+            "{line}: {chinese:?}"
+        );
+    }
+
+    session.set_language_setting(LanguageSetting::English);
+    assert_eq!(row_text(&session, &dsh).as_deref(), Some(short));
+    let english = session.text_snapshot();
+    assert!(
+        english
+            .iter()
+            .any(|line| line == "DeepSeek Harness — Set up"),
+        "{english:?}"
+    );
+
+    let windows = Copy::for_platform(Language::English, CopyPlatform::Windows);
+    assert_eq!(windows.dsh_profiles_path(), "%USERPROFILE%\\.dsh\\profiles");
+}
+
+#[test]
+fn dsh_setup_names_the_preferred_model_when_the_plan_has_it() {
+    let (mut session, dsh) = dsh_session(&["some-other-model", DSH_PREFERRED_MODEL]);
+    assert_eq!(DSH_PREFERRED_MODEL, "deepseek-v4.1-flash");
+
+    session.write_target(&dsh).expect("the row is written");
+    assert_eq!(session.row_state(&dsh), RowState::Written);
+    assert_eq!(session.write_label(&dsh), None);
+    assert!(session.can_undo(&dsh));
+
+    let expected =
+        format!("新会话默认用 {DSH_PREFERRED_MODEL}（Alloto），其他模型在模型选择器里选。");
+    assert_eq!(row_text(&session, &dsh).as_deref(), Some(expected.as_str()));
+    let snapshot = session.text_snapshot();
+    for line in ["DeepSeek Harness — 已替换", expected.as_str()] {
+        assert!(
+            snapshot.iter().any(|value| value == line),
+            "{line}: {snapshot:?}"
+        );
+    }
+
+    session.set_language_setting(LanguageSetting::English);
+    assert_eq!(
+        row_text(&session, &dsh).as_deref(),
+        Some(
+            format!(
+                "New sessions use {DSH_PREFERRED_MODEL} (Alloto) by default. Pick other models in the model picker."
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line == "DeepSeek Harness — Written")
+    );
+}
+
+#[test]
+fn dsh_setup_uses_the_first_catalog_model_when_the_preferred_one_is_absent() {
+    let (mut session, dsh) = dsh_session(&["first-model", "second-model"]);
+    session.write_target(&dsh).expect("the row is written");
+    assert_eq!(session.row_state(&dsh), RowState::Written);
+    assert_eq!(
+        row_text(&session, &dsh).as_deref(),
+        Some("新会话默认用 first-model（Alloto），其他模型在模型选择器里选。")
+    );
+    assert_eq!(session.dsh_default_model().as_deref(), Some("first-model"));
+}
+
+#[test]
+fn dsh_undo_takes_back_the_row_and_its_default_model() {
+    let (mut session, dsh) = dsh_session(&[DSH_PREFERRED_MODEL]);
+    session.write_target(&dsh).expect("the row is written");
+    assert!(session.can_undo(&dsh));
+
+    session.undo_target(dsh.clone());
+    assert_eq!(session.row_state(&dsh), RowState::NotWritten);
+    assert_eq!(session.write_label(&dsh), Some(ButtonLabel::Replace));
+    assert!(session.dsh_default_model().is_none());
+    let text = row_text(&session, &dsh);
+    assert_ne!(
+        text.as_deref(),
+        Some(
+            format!("新会话默认用 {DSH_PREFERRED_MODEL}（Alloto），其他模型在模型选择器里选。")
+                .as_str()
+        ),
+        "the replaced line must go away with Undo"
+    );
+    assert!(
+        !session
+            .text_snapshot()
+            .iter()
+            .any(|line| line == "DeepSeek Harness — 已替换")
+    );
+}
+
+#[test]
+fn dsh_row_uses_the_resolved_profiles_path_when_the_core_reports_one() {
+    let dsh = Target::native(ClientId::from_static(DSH_CLIENT_ID));
+    let short = Copy::for_platform(Language::Chinese, CopyPlatform::current()).dsh_profiles_path();
+    for (config_path, expected) in [
+        (Some("~/.dsh/profiles/desktop/cordis.patch.yml"), short),
+        (
+            Some("~/custom-dsh/profiles/web/cordis.patch.yml"),
+            "~/custom-dsh/profiles",
+        ),
+        (
+            Some("/Volumes/Work/dsh-home/profiles/desktop/cordis.patch.yml"),
+            "/Volumes/Work/dsh-home/profiles",
+        ),
+        (Some("~/.dsh"), short),
+        (None, short),
+    ] {
+        let mut session = UiSession::new(
+            Box::new(DshCore::with_config_path(config_path)),
+            Language::Chinese,
+        );
+        session.set_screen(Screen::Clients);
+        assert_eq!(
+            row_text(&session, &dsh).as_deref(),
+            Some(expected),
+            "{config_path:?}"
+        );
+    }
+
+    let windows = Copy::for_platform(Language::English, CopyPlatform::Windows);
+    assert_eq!(
+        windows.dsh_profiles_display(Some("D:\\dsh\\profiles\\desktop\\cordis.patch.yml")),
+        "D:\\dsh\\profiles"
+    );
+    assert_eq!(
+        windows.dsh_profiles_display(Some("%USERPROFILE%\\.dsh\\profiles\\web\\cordis.patch.yml")),
+        "%USERPROFILE%\\.dsh\\profiles"
+    );
+}
+
+#[test]
+fn reopened_dsh_row_never_claims_a_model_from_a_fresh_catalog() {
+    let dsh = Target::native(ClientId::from_static(DSH_CLIENT_ID));
+    let mut session = UiSession::new(Box::new(DshCore::configured()), Language::Chinese);
+    session.set_screen(Screen::Clients);
+    assert_eq!(session.row_state(&dsh), RowState::Written);
+    assert!(session.can_undo(&dsh));
+    let generic = "新会话默认用 Alloto，其他模型在模型选择器里选。";
+    assert_eq!(
+        row_text(&session, &dsh).as_deref(),
+        Some(generic),
+        "without evidence from this run the line never guesses a model"
+    );
+    assert!(session.dsh_default_model().is_none());
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line == "DeepSeek Harness — 已替换")
+    );
+
+    session.use_demo_token().expect("preview key validates");
+    session.set_test_catalog(Some(catalog_with(&["first-model", DSH_PREFERRED_MODEL])));
+    assert_eq!(
+        row_text(&session, &dsh).as_deref(),
+        Some(generic),
+        "a fresh catalog is not evidence of the installed snapshot"
+    );
+    assert!(session.dsh_default_model().is_none());
+
+    session.write_target(&dsh).expect("the row is written");
+    assert_eq!(
+        row_text(&session, &dsh).as_deref(),
+        Some(
+            format!("新会话默认用 {DSH_PREFERRED_MODEL}（Alloto），其他模型在模型选择器里选。")
+                .as_str()
+        ),
+        "a successful write in this run names the exact model it set"
+    );
+    assert_eq!(
+        session.dsh_default_model().as_deref(),
+        Some(DSH_PREFERRED_MODEL)
+    );
 }

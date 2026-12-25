@@ -33,6 +33,9 @@ pub enum ManagedFormat {
     None,
     Jsonc,
     Toml,
+    /// A source-spliced block YAML document whose managed paths are compared
+    /// field by field. Untouched bytes and comments survive.
+    Yaml,
     /// The whole file is Alloto's. The client may rewrite it, and undo
     /// deletes it whatever it holds by then.
     Own,
@@ -63,7 +66,7 @@ impl ManagedField {
             && self
                 .path
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
             && ContentHash::parse(&self.value_hash).is_some()
     }
 }
@@ -1269,6 +1272,9 @@ impl Store {
                 }
                 let context = resolve(&record)?;
                 self.validate_record(&context, &record)?;
+                // Every recovery path that may touch a client's files holds
+                // that client's own writer locks first.
+                let _client_locks = super::adapters::lock_client(&context)?;
                 let credential = super::adapters::credential_path(&context);
                 // An archived active record proves undo completed, even if a client
                 // subsequently changed a file before we could append the commit line.
