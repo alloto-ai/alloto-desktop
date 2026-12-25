@@ -1030,7 +1030,8 @@ mod tests {
             let (_temp, context) = kilo_home(&[(relative, text)]);
             let error = kilo_plan_for(&context).unwrap_err();
             assert_eq!(error.code, ErrorCode::Conflict, "{relative}");
-            assert!(error.path.unwrap().ends_with(relative), "{relative}");
+            let path = error.path.unwrap();
+            assert_eq!(Path::new(&path), context.home.join(relative), "{relative}");
             assert!(!context.home.join(KILO_DEFAULT).exists());
         }
         // A custom configuration directory does not bypass the home folder.
@@ -1049,7 +1050,12 @@ mod tests {
         let (_temp, context) = kilo_home(&[(".kilo/kilo.jsonc", "{ broken")]);
         let error = kilo_plan_for(&context).unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);
-        assert!(error.path.unwrap().ends_with(".kilo/kilo.jsonc"));
+        let path = error.path.unwrap();
+        assert_eq!(
+            Path::new(&path),
+            context.home.join(".kilo/kilo.jsonc"),
+            "{path}"
+        );
 
         // Settings that do not pick a model or Alloto's provider are fine.
         let (_temp, context) = kilo_home(&[
@@ -1106,7 +1112,12 @@ mod tests {
             let (_temp, context) = kilo_home(&[(relative, text)]);
             let error = kilo_plan_for(&context).unwrap_err();
             assert_eq!(error.code, ErrorCode::Conflict, "{relative} {text}");
-            assert!(error.path.unwrap().ends_with(relative), "{relative} {text}");
+            let path = error.path.unwrap();
+            assert_eq!(
+                Path::new(&path),
+                context.home.join(relative),
+                "{relative} {text}"
+            );
             assert!(
                 !context.home.join(KILO_DEFAULT).exists(),
                 "{relative} {text}"

@@ -584,6 +584,21 @@ pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// Build a path beside `outside` spelled with a literal `..` component, without
+/// going through `PathBuf::push`. Windows `push` normalizes `..` away under a
+/// verbatim (`\\?\`) prefix, which is what `canonicalize` returns, so a test
+/// fixture built with `join` would silently collapse back onto the sibling
+/// instead of exercising traversal rejection.
+#[cfg(test)]
+pub(crate) fn traversing_sibling_path(outside: &Path, name: &str) -> PathBuf {
+    let mut raw = outside.as_os_str().to_os_string();
+    for part in ["..", "elsewhere", name] {
+        raw.push(std::path::MAIN_SEPARATOR_STR);
+        raw.push(part);
+    }
+    PathBuf::from(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,7 +749,13 @@ mod tests {
             ErrorCode::UnsafePath
         );
         // Traversal in the recorded spelling is refused rather than normalized.
-        let traversing = outside.join("..").join("elsewhere").join(stage_name);
+        let traversing = traversing_sibling_path(&outside, stage_name);
+        assert!(
+            traversing
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        );
+        assert_ne!(traversing, stage);
         assert!(ensure_safe_generated_sibling(&roots, &target, &traversing).is_err());
 
         // A directory cannot stand in for the generated file.

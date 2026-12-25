@@ -3588,16 +3588,13 @@ mod validation_tests {
                 .code,
             ErrorCode::RecoveryRequired
         );
-        let mut traversing = record.clone();
-        traversing.files[0].stage_path = Some(
-            outside
-                .join("..")
-                .join("elsewhere")
-                .join(".alloto-stage-1234-0-openclaw.json")
-                .display()
-                .to_string(),
+        let traversing = crate::setup::paths::traversing_sibling_path(
+            &outside,
+            ".alloto-stage-1234-0-openclaw.json",
         );
-        assert!(store.validate_record(&context, &traversing).is_err());
+        let mut traversing_record = record.clone();
+        traversing_record.files[0].stage_path = Some(traversing.display().to_string());
+        assert!(store.validate_record(&context, &traversing_record).is_err());
 
         // The restore stage is exactly the deterministic path for this mutation and index.
         for wrong in [
