@@ -4767,7 +4767,7 @@ mod tests {
             let mut plan = adapters::plan(&context, &wire(&key, &catalog)).unwrap();
             match invalid {
                 "too_many" => {
-                    plan.writes[0].managed = (0..9)
+                    plan.writes[0].managed = (0..17)
                         .map(|index| managed(&format!("extra{index}"), "x"))
                         .collect();
                 }
@@ -6708,7 +6708,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn batch_three_hosted_contexts_stay_inside_the_synthetic_home() {
-        for client in ["hermes-agent", "omp", "goose"] {
+        for client in ["hermes-agent", "omp", "goose", "strix"] {
             let temp = test_tempdir();
             let home = temp.path().join("runner-home");
             let target = Target::native(client).expect("registry id");
@@ -7095,7 +7095,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn batch_three_clients_configure_and_undo_through_the_executor() {
-        for client in ["hermes-agent", "omp", "goose"] {
+        for client in ["hermes-agent", "omp", "goose", "strix"] {
             let temp = test_tempdir();
             let home = temp.path().join("home");
             let state = temp.path().join("state");
@@ -7121,6 +7121,106 @@ mod tests {
                 "{client}: undo removes the files Alloto created"
             );
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn strix_undo_puts_the_old_connection_back_and_keeps_later_changes() {
+        // `LLM_EXTRA_HEADERS` is an object here: Strix takes it either way.
+        let before = r#"{
+  "env": {
+    "STRIX_LLM": "openrouter/other",
+    "LLM_API_KEY": "synthetic-saved",
+    "STRIX_EFFORT_LLMS": "openrouter/small",
+    "LLM_EXTRA_HEADERS": {"X-Tenant": "mine"}
+  }
+}"#;
+        let ours = "sk-synthetic-strix";
+        // What Strix saves after a run with a search key in the shell.
+        let with_search =
+            |text: &str| text.replace("\n  }", ",\n    \"EXA_API_KEY\": \"later\"\n  }");
+        for (change, expected) in [
+            (None, before.to_owned()),
+            (Some(("", "")), with_search(before)),
+            (
+                // Another connection picked since: only Alloto's key goes.
+                Some((
+                    "https://api.alloto.ai/v1",
+                    "https://later.example.invalid/v1",
+                )),
+                String::new(),
+            ),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let context = test_context("strix", &home, &temp.path().join("state"), Platform::MacOs);
+            let config = home.join(".strix").join("cli-config.json");
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            write_private_fixture(&config, before.as_bytes());
+            let key = ApiKey::parse(ours).unwrap();
+            let row = configure_one_at(&key, &catalog(&key), &context);
+            assert_eq!(row.state, RowState::Configured, "{row:?}");
+            let applied = std::fs::read_to_string(&config).unwrap();
+            assert!(applied.contains(ours) && !applied.contains("X-Tenant"));
+            if let Some((from, to)) = change {
+                let edited = with_search(&applied.replace(from, to));
+                write_private_fixture(&config, edited.as_bytes());
+            }
+            undo_client(&context);
+            let after = std::fs::read_to_string(&config).unwrap();
+            assert!(!after.contains(ours), "{after}");
+            if expected.is_empty() {
+                assert!(
+                    after.contains("https://later.example.invalid/v1"),
+                    "{after}"
+                );
+                assert!(after.contains("\"EXA_API_KEY\": \"later\""), "{after}");
+            } else if change.is_none() {
+                assert_eq!(after, expected);
+            } else {
+                // The settings that were taken out come back at the end.
+                let settings =
+                    |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+                assert_eq!(settings(&after), settings(&expected));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn strix_with_every_setting_in_use_still_fits_the_record() {
+        let names = [
+            "STRIX_LLM",
+            "LLM_API_KEY",
+            "OPENAI_API_KEY",
+            "LLM_API_BASE",
+            "OPENAI_API_BASE",
+            "OPENAI_BASE_URL",
+            "LITELLM_BASE_URL",
+            "OLLAMA_API_BASE",
+            "STRIX_EFFORT_LLMS",
+            "LLM_EXTRA_HEADERS",
+            "LLM_EXTRA_BODY",
+            "STRIX_DEDUPE_MODEL",
+            "DEDUPE_LLM_API_KEY",
+            "STRIX_ACTION_APPROVAL_MODEL",
+            "ACTION_APPROVAL_API_KEY",
+        ];
+        let env: std::collections::BTreeMap<_, _> =
+            names.iter().map(|name| (*name, "mine")).collect();
+        let before = serde_json::json!({ "env": env }).to_string();
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let context = test_context("strix", &home, &temp.path().join("state"), Platform::MacOs);
+        let config = home.join(".strix").join("cli-config.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        write_private_fixture(&config, before.as_bytes());
+        let key = ApiKey::parse("sk-synthetic-strix").unwrap();
+        let row = configure_one_at(&key, &catalog(&key), &context);
+        assert_eq!(row.state, RowState::Configured, "{row:?}");
+        assert!(!std::fs::read_to_string(&config).unwrap().contains("mine"));
+        undo_client(&context);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

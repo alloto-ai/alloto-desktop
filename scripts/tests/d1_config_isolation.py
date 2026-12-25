@@ -129,6 +129,7 @@ POSIX_DOT_DIRS = (
     ".vscode",
     ".kilo",
     ".qoder",
+    ".strix",
 )
 
 POSIX_APP_SUPPORT_DIRS = (

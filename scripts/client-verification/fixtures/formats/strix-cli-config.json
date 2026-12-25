@@ -1,0 +1,7 @@
+{
+  "env": {
+    "STRIX_LLM": "openai/alloto-sample-model",
+    "OPENAI_API_KEY": "SYNTHETIC-NOT-A-KEY",
+    "OPENAI_BASE_URL": "https://api.example.invalid/v1"
+  }
+}

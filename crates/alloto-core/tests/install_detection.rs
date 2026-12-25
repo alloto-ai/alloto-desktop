@@ -153,6 +153,15 @@ fn opencode_is_found_where_its_own_installer_puts_it() {
 }
 
 #[test]
+fn strix_is_found_where_its_own_installer_puts_it() {
+    let tree = TempTree::new("strix-installer");
+    tree.command("home/.strix/bin", "strix");
+    let report = status_with(Platform::current(), &opened_from_finder(&tree));
+    assert!(report.error.is_none());
+    assert_eq!(installed(&report, "strix", SCOPE_NATIVE), Some(true));
+}
+
+#[test]
 fn pi_is_found_in_its_own_managed_folder() {
     let tree = TempTree::new("pi-installer");
     tree.command("home/.pi/agent/bin", "pi");
@@ -208,6 +217,7 @@ fn batch_three_commands_are_found_in_usual_path_folders() {
         ("omp", "omp"),
         ("goose", "goose"),
         ("hermes", "hermes-agent"),
+        ("strix", "strix"),
     ] {
         let tree = TempTree::new("batch-three-cli");
         tree.command("home/.local/bin", command);

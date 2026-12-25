@@ -235,7 +235,19 @@ impl Doc {
         if let Some(comma) = comma.filter(|&comma| comma >= end) {
             self.source.remove(comma);
         }
-        self.source.replace_range(start..end, "");
+        // Lines that held nothing else go with it instead of staying empty.
+        let line = self.source[..start].rfind('\n').map_or(0, |at| at + 1);
+        let next = self.source[end..].find('\n').map(|at| end + at + 1);
+        let cut = match next {
+            Some(next)
+                if self.source[line..start].trim().is_empty()
+                    && self.source[end..next].trim().is_empty() =>
+            {
+                line..next
+            }
+            _ => start..end,
+        };
+        self.source.replace_range(cut, "");
         if let Some(comma) = comma.filter(|&comma| comma < start) {
             self.source.remove(comma);
         }
@@ -893,6 +905,29 @@ mod tests {
         assert!(output.contains("\"c\": 3"));
         assert!(output.contains("\"d\": \"new\""));
         assert!(output.starts_with('{'));
+    }
+
+    #[test]
+    fn a_removed_member_takes_its_own_lines_and_nothing_else() {
+        for (source, expected) in [
+            // First, middle and last, with either line ending.
+            ("{\n  \"x\": 1,\n  \"a\": 2\n}\n", "{\n  \"a\": 2\n}\n"),
+            (
+                "{\r\n  \"a\": 1,\r\n  \"x\": {\r\n    \"y\": 1\r\n  },\r\n  \"b\": 2\r\n}\r\n",
+                "{\r\n  \"a\": 1,\r\n  \"b\": 2\r\n}\r\n",
+            ),
+            ("{\n  \"a\": 1,\n  \"x\": 2\n}", "{\n  \"a\": 1\n}"),
+            // A comment or another member on the line stays where it is.
+            (
+                "{\n  \"x\": 1, // why\n  \"a\": 2\n}\n",
+                "{\n   // why\n  \"a\": 2\n}\n",
+            ),
+            ("{\"a\": 1, \"x\": 2, \"b\": 3}", "{\"a\": 1,  \"b\": 3}"),
+        ] {
+            let mut doc = Doc::parse(source).expect("parse");
+            assert!(doc.remove(&["x"]).unwrap());
+            assert_eq!(doc.source(), expected);
+        }
     }
 
     #[test]

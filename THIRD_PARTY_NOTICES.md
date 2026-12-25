@@ -114,6 +114,10 @@ attribution.
 from <https://docs.zoocode.dev/img/zoo-code-logo-dark.png>, also present in the
 Zoo-Code-Org/Zoo-Code repository. It is used here only to identify that client.
 
+`strix.svg` is a single-color vector redrawing of the official Strix mark
+(`docs/logo/strix.png` in <https://github.com/usestrix/strix>, Apache License
+2.0). It is used here only to identify that client.
+
 These marks remain the trademarks of their respective owners. They are used
 here only to identify the third-party clients Alloto can configure, which is a
 nominative use. The project owner approved this use for public releases on

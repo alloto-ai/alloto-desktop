@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose、OpenHands、Zoo Code 和 Qoder，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose、OpenHands、Zoo Code、Qoder 和 Strix，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -41,7 +41,7 @@ macOS 版已签名，并通过了 Apple 公证。
 
 | 客户端 | 怎么配置 |
 | --- | --- |
-| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode | 点一下替换，可以撤销 |
+| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Strix | 点一下替换，可以撤销 |
 | Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy（实验性） | 点一下替换，可以撤销 |
 | Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build（实验性） | 点一下替换，可以撤销；Zed 替换后要在 Zed 里填一次密钥 |
 | Hermes Agent、oh-my-pi、Goose（实验性） | 点一下替换，可以撤销 |
@@ -81,6 +81,7 @@ macOS 版已签名，并通过了 Apple 公证。
 - OpenHands
 - Zoo Code
 - Qoder
+- Strix
 <!-- clients:end -->
 
 </details>
@@ -108,6 +109,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | Hermes Agent | `~/.hermes/config.yaml` 和同目录的 `.env`；Windows 是 `%LOCALAPPDATA%\hermes`；设了 `HERMES_HOME` 时，开头的 `~` 或 `~/`（Windows 上 `~\` 也算）、`$HOME`、`${HOME}`、`%USERPROFILE%`、`%HOME%` 只展开为当前用户的主目录，结果必须是绝对路径 | 在 `.env` 写入 `ALLOTO_API_KEY`，在 `config.yaml` 加一个名叫 alloto 的模型服务并设为默认；`model` 下原来给上一家用的 `base_url`、`api_key`、`context_length` 会先记下来再移除，撤销时放回；不改 `custom_providers`，也不写 `profiles/` 里的配置档 |
 | oh-my-pi | `~/.omp/agent/models.yml`、`~/.omp/agent/config.yml`（已有 `models.yaml` 时写它）；基准目录 `<base>` 是 `PI_CONFIG_DIR` 拼在主目录下（相对写法也一样；没设时是 `~/.omp`）；命名配置档由 `OMP_PROFILE`（优先于 `PI_PROFILE`）指定，写 `<base>/profiles/<名字>/agent/`，忽略 `PI_CODING_AGENT_DIR`；默认配置可用独立的绝对路径 `PI_CODING_AGENT_DIR` | 在 `models.yml` 加一个名叫 alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；把 `config.yml` 的 `modelRoles.default` 改成 Alloto 的默认模型，其他角色不改 |
 | Goose | `~/.config/goose/custom_providers/alloto.json`、`~/.config/goose/config.yaml`；macOS 和 Linux 设了绝对路径的 `XDG_CONFIG_HOME` 时用 `<XDG_CONFIG_HOME>/goose`；Windows 是 `%APPDATA%\Block\goose\config\`；设了 `GOOSE_PATH_ROOT` 时用 `<GOOSE_PATH_ROOT>/config`，优先于 `XDG_CONFIG_HOME` | 在 `alloto.json` 写入名叫 Alloto 的模型服务，并在 `config.yaml` 里启用它、设为默认模型（已有 `providers` 或 `active_provider` 时用新写法，否则写旧的 `GOOSE_PROVIDER`、`GOOSE_MODEL`）；设了 `GOOSE_PROVIDER` 或 `GOOSE_MODEL` 环境变量时以它为准；命令行和桌面版共用 |
+| Strix | `~/.strix/cli-config.json` | 在 `env` 里写入服务地址、Key 和模型（`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`STRIX_LLM`），原来那家的地址和 Key 先拿掉 |
 
 - 每次替换前都会先备份，其他设置保持不变。
 - 替换后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
@@ -143,6 +145,10 @@ macOS 版已签名，并通过了 Apple 公证。
 - Hermes Agent 只写默认配置，不改 `profiles/` 下的配置档，也不改用户已有的 `custom_providers`。`model` 下原来给上一家用的 `base_url`、`api_key`、`context_length` 撤销时会放回；旧版把 `model` 写成字符串的也能恢复。`HERMES_HOME` 为空时等同没设；相对路径、带 `..` 路径段的值、开头 `~` 的其他写法，以及上面没列出或没写完整的变量都会拒绝，不会退回去写默认目录。
 - oh-my-pi 的模型列表和默认模型是替换时写进去的，套餐里的模型变了要重新替换一次；`modelRoles` 里的其他角色不改，但其他角色若指向 Alloto 已不再提供的模型，替换或撤销会报冲突，不会改动。
 - Goose 的密钥写在 `custom_providers/alloto.json` 里，不放进系统钥匙串。`config.yaml` 里已有 `providers` 或 `active_provider` 时用新写法，两个都没有时用旧的 `GOOSE_PROVIDER`、`GOOSE_MODEL`，两种写法不混用。设了 `GOOSE_PROVIDER` 或 `GOOSE_MODEL` 环境变量时以它为准。命令行和桌面版共用这份配置。
+- Strix 只能设一个模型，写的是套餐里的第一个；套餐里的模型变了要重新替换一次。终端里设了 `STRIX_LLM`、`LLM_API_KEY`、`LLM_API_BASE`、`OPENAI_API_KEY`、`OPENAI_BASE_URL`
+  这类环境变量时，Strix 会改用它们，不用文件里存的连接。
+- Strix 原来那家的子 Agent 模型、附加请求头和请求体，以及没有单独设地址的去重模型和审批模型，换到 Alloto 后都用不了，替换时会一起拿掉，由主模型来做，撤销时放回。
+  Strix 不认带注释的配置文件，这样的文件不会改。
 - OpenHands Agent Canvas 的模型配置由它的后台加密保存，没有可以直接写的文件，只提供手动步骤；旧的 OpenHands 命令行版已停止维护，不做。
 - Zoo Code 只提供手动步骤：密钥存在 VS Code 的加密存储里，自动导入设置的功能在 v3.104.0 已移除。Roo Code 已归档，不再列出和检测；已经装好的 Roo Code 和它的配置不会被动。
 - Qoder 只提供手动步骤：要先登录 Qoder，官方只对个人版开放自带密钥（Individual plan）；官方文档要求用 `/model` 里的向导配置，不要手动改 `settings.json`。向导里的选项以你账号实际显示的为准。

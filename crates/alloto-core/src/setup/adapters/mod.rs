@@ -26,6 +26,7 @@ pub(crate) mod openclaw;
 mod opencode;
 mod pi;
 pub(super) mod qwen;
+mod strix;
 mod zed;
 
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ use super::text::TextStyle;
 use super::types::{ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, SetupMode};
 
 /// Clients with an adapter in this batch.
-pub const IMPLEMENTED: [&str; 19] = [
+pub const IMPLEMENTED: [&str; 20] = [
     "claude-code",
     "claude-desktop",
     "codex",
@@ -61,6 +62,7 @@ pub const IMPLEMENTED: [&str; 19] = [
     "hermes-agent",
     "omp",
     "goose",
+    "strix",
 ];
 
 pub struct Wire<'a> {
@@ -211,7 +213,7 @@ pub fn mode(client: &ClientId) -> SetupMode {
         // finishes the connection by pasting the key inside Zed.
         "zed" => SetupMode::ConfirmInClient,
         id if id == dsh_ids::CLIENT_ID => SetupMode::Automatic,
-        "hermes-agent" | "omp" | "goose" => SetupMode::Automatic,
+        "hermes-agent" | "omp" | "goose" | "strix" => SetupMode::Automatic,
         "cursor" | "cline" | "openhands" | "zoo-code" | "qoder" => SetupMode::ManualSteps,
         _ => SetupMode::ManualSteps,
     }
@@ -309,6 +311,7 @@ fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
             markers.push(context.goose_config_dir());
             dedup(markers)
         }
+        "strix" => vec![strix::folder(context)],
         // Only the app itself: its data folder outlives an uninstall.
         "claude-desktop" => mac_app_bundles(context, &["Claude.app"]),
         // The command and the app bundle are the install evidence; its home
@@ -353,6 +356,7 @@ fn commands(client: &str) -> &'static [&'static str] {
         "hermes-agent" => &["hermes"],
         "omp" => &["omp"],
         "goose" => &["goose"],
+        "strix" => &["strix"],
         _ => &[],
     }
 }
@@ -429,6 +433,7 @@ pub(super) fn plan_with_record(
         "hermes-agent" => hermes::plan(context, wire),
         "omp" => omp::plan(context, wire),
         "goose" => goose::plan(context, wire),
+        "strix" => strix::plan(context, wire),
         other => Err(Issue::new(
             ErrorCode::InvalidConfig,
             format!("No adapter is enabled for client {other}."),
@@ -447,6 +452,7 @@ pub(crate) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), 
         "hermes-agent" => preflight_via_plan(context, wire, hermes::plan),
         "omp" => preflight_via_plan(context, wire, omp::plan),
         "goose" => goose::preflight(context, wire),
+        "strix" => preflight_via_plan(context, wire, strix::plan),
         _ => Ok(()),
     }
 }
@@ -513,6 +519,7 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
         "hermes-agent" => hermes::paths(context).to_vec(),
         "omp" => omp::paths(context).to_vec(),
         "goose" => goose::paths(context).to_vec(),
+        "strix" => vec![strix::path(context)],
         _ => Vec::new(),
     }
 }
@@ -594,6 +601,7 @@ pub fn detect_configured(context: &TargetContext) -> bool {
         }
         "omp" => omp::address(context).is_some_and(|url| url == Endpoint::production().v1()),
         "goose" => goose::detect_configured(context),
+        "strix" => strix::address(context).is_some_and(|url| url == Endpoint::production().v1()),
         _ => false,
     }
 }
@@ -619,6 +627,7 @@ pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
         "hermes-agent" => Some(hermes::path(context)),
         "omp" => Some(omp::path(context)),
         "goose" => Some(goose::path(context)),
+        "strix" => Some(strix::path(context)),
         _ => None,
     }
 }
@@ -1327,12 +1336,15 @@ fn restore_jsonc(
     });
     for field in fields {
         let path = field_path(&field.path)?;
-        match original.as_ref().and_then(|doc| doc.get_str(&path)) {
-            Some(value) => doc.set(&path, &json!(value)).map_err(jsonc_parse_issue)?,
-            None => {
-                doc.remove(&path).map_err(jsonc_parse_issue)?;
-            }
+        // The original goes back word for word, whatever kind of value it was.
+        let existed = original
+            .as_ref()
+            .is_some_and(|doc| doc.get(&path).is_some());
+        if existed && doc.get(&path).is_none() {
+            doc.set(&path, &json!(null)).map_err(jsonc_parse_issue)?;
         }
+        doc.put_back(&path, original.as_ref())
+            .map_err(jsonc_parse_issue)?;
     }
     Ok(encode(&doc))
 }
@@ -2158,6 +2170,7 @@ experimental_bearer_token = "sk-test-synthetic-0123456789"
             ("hermes-agent", "hermes"),
             ("omp", "omp"),
             ("goose", "goose"),
+            ("strix", "strix"),
         ] {
             let client = ClientId::parse(id).unwrap();
             assert!(registry.contains(&id), "{id}");
@@ -2242,7 +2255,11 @@ experimental_bearer_token = "sk-test-synthetic-0123456789"
             assert_eq!(config_path(&context), Some(expected[0].clone()), "{id}");
         }
 
-        for (id, relative) in [("hermes-agent", ".hermes"), ("omp", ".omp/agent")] {
+        for (id, relative) in [
+            ("hermes-agent", ".hermes"),
+            ("omp", ".omp/agent"),
+            ("strix", ".strix"),
+        ] {
             let context = test_context(id, &home, &state, Platform::MacOs);
             let expected = home.join(relative);
             assert_eq!(install_markers(&context), vec![expected.clone()], "{id}");

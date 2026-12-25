@@ -726,6 +726,10 @@ impl Copy {
                 "重新打开 Goose 后生效。设了 GOOSE_PROVIDER 或 GOOSE_MODEL 环境变量时以它为准。",
                 "Reopen Goose to apply it. If GOOSE_PROVIDER or GOOSE_MODEL is set in your environment, it takes precedence.",
             ),
+            "strix" => self.text(
+                "下次运行 Strix 时生效。终端里设了 STRIX_LLM、LLM_API_KEY、OPENAI_API_KEY 这类环境变量时，Strix 会改用它们。",
+                "Applies the next time you run Strix. If your terminal sets variables such as STRIX_LLM, LLM_API_KEY or OPENAI_API_KEY, Strix uses those instead.",
+            ),
             _ => self.reopen_client(),
         }
     }
@@ -1841,6 +1845,11 @@ mod tests {
             assert!(goose.contains("GOOSE_PROVIDER"));
             assert!(goose.contains("GOOSE_MODEL"));
             assert!(goose.contains("Goose"));
+            // One of these in the shell makes Strix drop the whole saved connection.
+            let strix = copy.replaced_hint(client("strix"));
+            for name in ["STRIX_LLM", "LLM_API_KEY", "OPENAI_API_KEY"] {
+                assert!(strix.contains(name), "{name}: {strix}");
+            }
             let note = copy.experimental_setup_note();
             assert_ne!(note, reopen);
             assert!(note.contains("Hermes Agent"));
@@ -1941,6 +1950,7 @@ mod tests {
             "openhands",
             "zoo-code",
             "qoder",
+            "strix",
         ] {
             assert!(!is_experimental_client(client(id)), "{id}");
         }

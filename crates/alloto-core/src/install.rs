@@ -956,6 +956,7 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
             &["qoder", "qodercli", "qodercn", "qoderclicn"],
             &[],
         ),
+        "strix" => (&[], &[], &["strix"], &[]),
         _ => (&[], &[], &[], &[]),
     };
     let packages: &'static [&'static str] = match client_id {
@@ -999,6 +1000,7 @@ const COMMAND_NAMES: &[&str] = &[
     "qodercli",
     "qodercn",
     "qoderclicn",
+    "strix",
 ];
 
 /// Files a client creates the first time it runs: folder below the home
@@ -1016,12 +1018,13 @@ const FIRST_RUN_FILES: &[(&str, &str, &str)] = &[
 /// this process has the folder on its `PATH`.
 pub(crate) fn usual_command_dirs(platform: Platform, home: Option<&Path>) -> Vec<PathBuf> {
     let in_home: &[&str] = match platform {
-        Platform::Windows => &[".local/bin", ".opencode/bin", ".pi/agent/bin"],
+        Platform::Windows => &[".local/bin", ".opencode/bin", ".pi/agent/bin", ".strix/bin"],
         Platform::MacOs | Platform::Linux => &[
             ".local/bin",
             ".claude/local",
             ".opencode/bin",
             ".pi/agent/bin",
+            ".strix/bin",
             ".npm-global/bin",
             ".bun/bin",
             ".volta/bin",

@@ -25,10 +25,10 @@ def manifest() -> dict:
 
 
 class ManifestTests(unittest.TestCase):
-    def test_the_twenty_five_names_match_the_code_registry_in_order(self) -> None:
+    def test_the_twenty_six_names_match_the_code_registry_in_order(self) -> None:
         names = [client["display_name"] for client in manifest()["clients"]]
         self.assertEqual(names, verify.registry_names())
-        self.assertEqual(len(names), 25)
+        self.assertEqual(len(names), 26)
 
     def test_dsh_declares_managed_files_detection_and_yaml_sample(self) -> None:
         clients = {client["id"]: client for client in manifest()["clients"]}
@@ -179,7 +179,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(ids[omp_index : omp_index + 2], ["omp", "goose"])
         self.assertEqual(
             ids[omp_index + 2 :],
-            ["openhands", "zoo-code", "qoder"],
+            ["openhands", "zoo-code", "qoder", "strix"],
         )
 
         hermes = clients["hermes-agent"]
@@ -280,8 +280,8 @@ class ManifestTests(unittest.TestCase):
         names = [client["display_name"] for client in data]
         self.assertNotIn("roo-code", ids)
         self.assertNotIn("Roo Code", names)
-        self.assertEqual(ids[-3:], ["openhands", "zoo-code", "qoder"])
-        self.assertEqual(names[-3:], ["OpenHands", "Zoo Code", "Qoder"])
+        self.assertEqual(ids[-4:-1], ["openhands", "zoo-code", "qoder"])
+        self.assertEqual(names[-4:-1], ["OpenHands", "Zoo Code", "Qoder"])
 
         openhands = clients["openhands"]
         self.assertEqual(openhands["display_name"], "OpenHands")
@@ -333,6 +333,21 @@ class ManifestTests(unittest.TestCase):
             "Individual plan",
             " ".join(qoder["interactive_gaps"]),
         )
+
+    def test_strix_declares_its_settings_file_and_sample(self) -> None:
+        strix = manifest()["clients"][-1]
+        self.assertEqual((strix["id"], strix["kind"]), ("strix", "cli"))
+        self.assertEqual(strix["macos"]["commands"], ["strix"])
+        self.assertEqual(strix["macos"]["config_candidates"], ["~/.strix/cli-config.json"])
+        self.assertEqual(
+            strix["windows"]["config_candidates"], ["%USERPROFILE%\\.strix\\cli-config.json"]
+        )
+        self.assertIn("No scan is started", " ".join(strix["interactive_gaps"]))
+        sample = VERIFY_DIR / strix["format"]["sample"]
+        text = sample.read_text(encoding="utf-8")
+        self.assertIn("api.example.invalid", text)
+        self.assertNotIn("api.alloto.ai", text)
+        self.assertEqual(verify.parse_format_sample(sample, "json")["status"], "ok")
 
     def test_ids_are_unique_and_expected_fields_exist(self) -> None:
         data = manifest()
@@ -1902,14 +1917,14 @@ class EmittedOutputValidationTests(FixtureHarness):
             out = self._emit(Path(tmp_name), "macos")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("valid: clients=25", completed.stdout)
+        self.assertIn("valid: clients=26", completed.stdout)
 
     def test_validator_accepts_the_real_emitted_windows_structure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
             out = self._emit(Path(tmp_name), "windows")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("manual_rows=39", completed.stdout)
+        self.assertIn("manual_rows=41", completed.stdout)
 
     def test_validator_rejects_rows_at_the_top_level(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
