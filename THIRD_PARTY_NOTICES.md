@@ -76,7 +76,6 @@ From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 - `cursor.svg` (Cursor)
 - `cline.svg` (Cline)
 - `kilocode.svg` (Kilo Code)
-- `roocode.svg` (Roo Code)
 - `cherrystudio.svg` (Cherry Studio)
 - `hermes.svg` (Hermes Agent)
 - `codebuddy.svg` (Tencent CodeBuddy; also used for WorkBuddy, which has the
@@ -90,10 +89,13 @@ From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 - `grok.svg` (Grok Build)
 - `goose.svg` (Goose; the official Goose mark, distributed by Lobe Icons and
   also present in the local `3rd-magpie` copy)
+- `openhands.svg` (OpenHands)
+- `qoder.svg` (Qoder)
 
 The `qwen.svg`, `copilot.svg`, `antigravity.svg`, `zed.svg`, `kimi.svg`,
-`grok.svg` and `goose.svg` marks are taken from the local `3rd-magpie` and
-`3rd-cc-switch` copies of Lobe Icons, licensed under the same MIT terms below.
+`grok.svg`, `goose.svg`, `openhands.svg` and `qoder.svg` marks are taken from the
+local `3rd-magpie` and `3rd-cc-switch` copies of Lobe Icons, licensed under the
+same MIT terms below.
 
 `omp.svg` is the monochrome omp mark from the local `3rd-magpie` icon set. Its
 geometry matches the official omp mark in
@@ -107,6 +109,10 @@ Copyright (c) 2026 Stencil Labs, Inc.
 
 The MIT terms reproduced under cc-switch above apply to this mark and its
 attribution.
+
+`zoocode.svg` is a single-color vector tracing of the official Zoo Code mark
+from <https://docs.zoocode.dev/img/zoo-code-logo-dark.png>, also present in the
+Zoo-Code-Org/Zoo-Code repository. It is used here only to identify that client.
 
 These marks remain the trademarks of their respective owners. They are used
 here only to identify the third-party clients Alloto can configure, which is a

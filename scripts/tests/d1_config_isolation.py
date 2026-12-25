@@ -128,6 +128,7 @@ POSIX_DOT_DIRS = (
     ".cursor",
     ".vscode",
     ".kilo",
+    ".qoder",
 )
 
 POSIX_APP_SUPPORT_DIRS = (
@@ -150,11 +151,12 @@ WINDOWS_CLIENT_DIRS = (
     "opencode",
     "kilo",
     "Kilo Code",
-    "Roo Code",
     "CodeBuddy",
     "WorkBuddy",
     "WorkBuddy-AI",
     "hermes",
+    "OpenHands Agent Canvas",
+    "Qoder",
 )
 
 
@@ -312,7 +314,7 @@ def build_protected(env: dict[str, str], platform: str) -> Protected:
             support = home / "Library" / "Application Support"
             for name in POSIX_APP_SUPPORT_DIRS:
                 add_candidate(support / name)
-            for name in ("opencode", "kilo", "roo", "Claude-3p/configLibrary"):
+            for name in ("opencode", "kilo", "Claude-3p/configLibrary"):
                 add_candidate(home / ".config" / name)
             add_candidate(home / "AppData" / "Local" / "Claude")
             add_candidate(home / "AppData" / "Local" / "Claude-3p")

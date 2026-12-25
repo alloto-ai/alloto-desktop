@@ -69,15 +69,16 @@ cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
 These use GPUI's real test application platform and draw every screen in both
 languages. They assert the key fetch happens once, the validated catalog is
 reused for `configure`, each result is shown in its own row, the empty machine
-still names all twenty-three clients, language switching rerenders, and the fixed
+still names all twenty-five clients, language switching rerenders, and the fixed
 offline scenario explains `--scenario full` instead of asking for a real
 request.
 
 They also check that the ordinary launch shows only what can work; that
 scrolling to the end shows the last control of every page, down to the smallest
 window; that nothing overflows sideways; that Shift+Tab reveals the newly
-focused control; that a press on a control never moves the window; and that
-pages move into place unless reduced motion is on.
+focused control; that a press on a control never moves the window; that pages
+move into place unless reduced motion is on; and that all five manual-setup
+switch tabs fit the smallest window and switch in place.
 
 GitHub Actions runs this harness in the required `macos-15-intel` desktop job
 (`macos_suites` in `.github/workflows/desktop-probe.yml`) on merge-queue
@@ -142,7 +143,7 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
   strings speak in terms of the demo token and should be revised with the real
   credential UX.
 - The empty-machine disclosure uses the normal list path, so expanding it shows
-  all twenty-three uninstalled clients.
+  all twenty-five uninstalled clients.
 - System language detection reads `LC_ALL`, `LC_MESSAGES`, and `LANG`. A
   production build should pass the platform UI locale into
   `UiSession::new(core, system_language)` instead of relying on shell locale.

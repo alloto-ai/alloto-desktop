@@ -703,7 +703,7 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
 }
 
 #[gpui::test]
-async fn an_empty_machine_still_names_all_twenty_three_clients(cx: &mut TestAppContext) {
+async fn an_empty_machine_still_names_all_twenty_five_clients(cx: &mut TestAppContext) {
     let session = preview_session(
         Scenario::EmptyMachine,
         Screen::Clients,
@@ -713,7 +713,7 @@ async fn an_empty_machine_still_names_all_twenty_three_clients(cx: &mut TestAppC
     draw(&window, cx);
     window
         .update(cx, |app, _window, cx| {
-            assert_eq!(app.session().others_count(), 23);
+            assert_eq!(app.session().others_count(), 25);
             app.session_mut().toggle_others();
             cx.notify();
         })
@@ -901,7 +901,14 @@ async fn tab_reaches_the_button_of_every_supported_client(cx: &mut TestAppContex
     window
         .read_with(cx, |app, _| {
             // Clients this build does not write are listed but are no targets.
-            for client in ["cherry-studio", "cursor"] {
+            for client in [
+                "cherry-studio",
+                "cursor",
+                "cline",
+                "openhands",
+                "zoo-code",
+                "qoder",
+            ] {
                 assert!(
                     app.focus_handle_for(&format!("btn-write-{client}"))
                         .is_none(),
@@ -3502,7 +3509,15 @@ async fn narrow_windows_have_no_horizontal_overflow(cx: &mut TestAppContext) {
         ),
         (
             Screen::Steps,
-            &["btn-back-to-clients", "steps-cline", "btn-steps-done"][..],
+            &[
+                "btn-back-to-clients",
+                "steps-cursor",
+                "steps-cline",
+                "steps-openhands",
+                "steps-zoo-code",
+                "steps-qoder",
+                "btn-steps-done",
+            ][..],
         ),
         (Screen::Settings, &["language-english", "btn-downloads"][..]),
     ] {
@@ -3574,14 +3589,21 @@ async fn shift_tab_reveals_the_newly_focused_control(cx: &mut TestAppContext) {
     );
 }
 
-/// Every step and every value stays inside the window, for both clients, in both
-/// languages and in both appearances.
+/// Every step, every value and all five switch tabs stay inside the window, in
+/// both languages and in both appearances.
 #[cfg(target_os = "macos")]
 #[gpui::test]
 async fn manual_steps_and_their_values_fit_the_window(cx: &mut TestAppContext) {
+    let tabs = [
+        "steps-cursor",
+        "steps-cline",
+        "steps-openhands",
+        "steps-zoo-code",
+        "steps-qoder",
+    ];
     for appearance in [gpui::WindowAppearance::Light, gpui::WindowAppearance::Dark] {
         for language in [Language::Chinese, Language::English] {
-            for client in ["cursor", "cline"] {
+            for client in ["cursor", "cline", "openhands", "zoo-code", "qoder"] {
                 for (width, height) in [(1080., 700.), (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)] {
                     let mut session = UiSession::new(
                         Box::new(ServiceCore::new("http://127.0.0.1:9443/v1")),
@@ -3595,6 +3617,23 @@ async fn manual_steps_and_their_values_fit_the_window(cx: &mut TestAppContext) {
                     resize(cx, &window, width, height);
                     draw(&window, cx);
                     settle(cx, &window);
+                    let page = content_scroll_viewport(cx, &window);
+                    let mut previous_right = None;
+                    for tab in tabs {
+                        let bounds = painted(cx, &window, tab);
+                        assert!(
+                            bounds.left() >= page.left() - gpui::px(1.)
+                                && bounds.right() <= page.right() + gpui::px(1.),
+                            "{client}/{language:?} tab {tab} leaves the content width at {width}x{height}: {bounds:?}, page {page:?}"
+                        );
+                        if let Some(right) = previous_right {
+                            assert!(
+                                bounds.left() >= right - gpui::px(1.),
+                                "{client}/{language:?} tab {tab} overlaps the previous tab at {width}x{height}: {bounds:?}, previous right {right:?}"
+                            );
+                        }
+                        previous_right = Some(bounds.right());
+                    }
                     for selector in [
                         "steps-step-1",
                         "steps-step-2",
@@ -3608,6 +3647,39 @@ async fn manual_steps_and_their_values_fit_the_window(cx: &mut TestAppContext) {
                     assert_fully_visible(cx, &window, "btn-steps-done");
                 }
             }
+        }
+    }
+}
+
+/// The five switch tabs change the manual page in place at the smallest window.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn manual_step_tabs_switch_between_five_clients_at_the_minimum_width(
+    cx: &mut TestAppContext,
+) {
+    for (tab, client) in [
+        ("steps-cursor", "cursor"),
+        ("steps-cline", "cline"),
+        ("steps-openhands", "openhands"),
+        ("steps-zoo-code", "zoo-code"),
+        ("steps-qoder", "qoder"),
+    ] {
+        let session = preview_session(Scenario::Full, Screen::Steps, LanguageSetting::Chinese);
+        let window = cx.add_window(|_, _| AllotoApp::new(session));
+        resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+        draw(&window, cx);
+        settle(cx, &window);
+        click(cx, &window, tab);
+        draw(&window, cx);
+        settle(cx, &window);
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(app.session().state.screen, Screen::Steps);
+                assert_eq!(app.session().steps_client().as_str(), client);
+            })
+            .expect("window read");
+        for step in ["steps-step-1", "steps-step-2", "steps-step-3"] {
+            assert_horizontally_inside(cx, &window, step);
         }
     }
 }
@@ -3914,7 +3986,10 @@ async fn wsl_and_manual_rows_have_no_button_and_manual_ones_open_their_steps(
         .map(|client| alloto_core::install::ClientInstall {
             client_id: client.id.to_owned(),
             scope: alloto_core::install::SCOPE_NATIVE.to_owned(),
-            installed: matches!(client.id, "claude-code" | "cursor" | "cline"),
+            installed: matches!(
+                client.id,
+                "claude-code" | "cursor" | "cline" | "openhands" | "zoo-code" | "qoder"
+            ),
         })
         .collect();
     rows.extend([
@@ -3956,6 +4031,9 @@ async fn wsl_and_manual_rows_have_no_button_and_manual_ones_open_their_steps(
                 "Claude Code · WSL · Ubuntu-22.04 — 暂不支持",
                 "Cursor — 需要手动填写",
                 "Cline — 需要手动填写",
+                "OpenHands — 需要手动填写",
+                "Zoo Code — 需要手动填写",
+                "Qoder — 需要手动填写",
             ] {
                 assert!(
                     snapshot.iter().any(|value| value == line),
@@ -3992,6 +4070,9 @@ async fn wsl_and_manual_rows_have_no_button_and_manual_ones_open_their_steps(
     for (button, client) in [
         ("btn-view-steps-cursor", "cursor"),
         ("btn-view-steps-cline", "cline"),
+        ("btn-view-steps-openhands", "openhands"),
+        ("btn-view-steps-zoo-code", "zoo-code"),
+        ("btn-view-steps-qoder", "qoder"),
     ] {
         click(cx, &window, button);
         draw(&window, cx);

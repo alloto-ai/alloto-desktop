@@ -648,8 +648,18 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         "LLM Providers（模型服务商）",
         "Override OpenAI Base URL（覆盖 OpenAI 基础地址）",
         "API Provider（接口类型）",
+        "API Provider（API 提供商）",
         "OpenAI Compatible（兼容 OpenAI）",
         "Base URL（基础地址）",
+        "Advanced（高级）",
+        "Custom Model（自定义模型）",
+        "Providers（提供商）",
+        "Use custom（使用自定义）",
+        "Individual plan（个人版）",
+        "Add custom model...（添加自定义模型）",
+        "Custom（自定义）",
+        "Provider（服务商）",
+        "Model（模型）",
     ];
     for text in &strings {
         for forbidden in ["试运行", "预览", "假数据", "本预览", "模拟"] {
@@ -685,14 +695,24 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         "Models（模型）",
         "API Provider（接口类型）",
         "OpenAI Compatible（兼容 OpenAI）",
+        "Advanced（高级）",
+        "Custom Model（自定义模型）",
+        "Providers（提供商）",
+        "API Provider（API 提供商）",
+        "Use custom（使用自定义）",
+        "Individual plan（个人版）",
+        "Add custom model...（添加自定义模型）",
+        "Custom（自定义）",
+        "Provider（服务商）",
+        "Model（模型）",
     ] {
         assert!(steps.contains(term), "missing third-party term: {term}");
     }
 }
 
-/// The instructions for both clients that are filled in by hand.
+/// The instructions for every client that is filled in by hand.
 fn manual_step_text(copy: Copy) -> Vec<String> {
-    ["cursor", "cline"]
+    ["cursor", "cline", "openhands", "zoo-code", "qoder"]
         .into_iter()
         .flat_map(|client| copy.manual_steps(ClientId::from_static(client)))
         .map(|(text, _)| text.to_owned())
@@ -830,19 +850,30 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
             "kilo-code"
         ]
     );
-    assert_eq!(ids(session.manual_clients()), ["cursor", "cline"]);
+    assert_eq!(
+        ids(session.manual_clients()),
+        ["cursor", "cline", "openhands", "zoo-code", "qoder"]
+    );
     assert_eq!(session.unsupported_clients().len(), 1);
-    assert_eq!(session.uninstalled_count(), 15);
-    assert_eq!(session.others_count(), 16);
+    assert_eq!(session.uninstalled_count(), 14);
+    assert_eq!(session.others_count(), 15);
 
     let closed = session.text_snapshot();
     assert!(
         closed
             .iter()
-            .any(|line| line == "另外 1 个暂不支持，15 个没有检测到")
+            .any(|line| line == "另外 1 个暂不支持，14 个没有检测到")
     );
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
+    for name in ["OpenHands", "Zoo Code", "Qoder"] {
+        assert!(
+            closed
+                .iter()
+                .any(|line| line == &format!("{name} — 需要手动填写")),
+            "missing manual row {name}"
+        );
+    }
     assert!(!closed.iter().any(|line| line == "WorkBuddy"));
 
     session.toggle_others();
@@ -866,6 +897,35 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 
     session.toggle_others();
     assert_eq!(session.text_snapshot(), closed);
+}
+
+#[test]
+fn batch_four_manual_clients_are_steps_unrouted_and_cherry_stays_unsupported() {
+    let (session, _) = session_with_key(Scenario::Full);
+    let method = |id: &'static str| {
+        let status = session
+            .status_for(ClientId::from_static(id))
+            .unwrap_or_else(|| panic!("{id} row"));
+        session.client_method(status)
+    };
+    for id in ["openhands", "zoo-code", "qoder"] {
+        let client = ClientId::from_static(id);
+        assert_eq!(method(id), ConfigureMethod::Steps, "{id}");
+        assert!(
+            !session.is_setup_supported(&Target::native(client)),
+            "{id} is never an automatic target"
+        );
+        assert_eq!(
+            session.copy().manual_steps(client).len(),
+            3,
+            "{id} keeps the three manual steps"
+        );
+    }
+    assert_eq!(
+        method("cherry-studio"),
+        ConfigureMethod::Unsupported,
+        "Cherry Studio keeps its existing unsupported row"
+    );
 }
 
 #[test]
@@ -907,7 +967,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         .submit_key()
         .expect("empty machine still has models");
     assert!(session.installed_clients().is_empty());
-    assert_eq!(session.uninstalled_count(), 23);
+    assert_eq!(session.uninstalled_count(), 25);
     assert!(
         write_all(&mut session).is_none(),
         "no installed target selected"
@@ -922,7 +982,6 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         "OpenCode",
         "Kilo Code",
         "Cline",
-        "Roo Code",
         "Cursor",
         "Cherry Studio",
         "OpenClaw",
@@ -939,6 +998,9 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         "Grok Build",
         "oh-my-pi",
         "Goose",
+        "OpenHands",
+        "Zoo Code",
+        "Qoder",
     ] {
         assert!(
             expanded.iter().any(|line| line == client),
@@ -1049,7 +1111,14 @@ fn results_show_only_the_supported_preview_rows() {
         Some(ErrorCode::InvalidConfig)
     );
 
-    for client in ["cursor", "cline", "cherry-studio"] {
+    for client in [
+        "cursor",
+        "cline",
+        "cherry-studio",
+        "openhands",
+        "zoo-code",
+        "qoder",
+    ] {
         assert!(
             report
                 .outcomes
@@ -2677,6 +2746,13 @@ fn manual_setup_copy_is_formal_and_points_at_third_party_terms() {
             "api key",
             "override openai base url",
             "openai compatible",
+            "advanced",
+            "custom model",
+            "providers",
+            "use custom",
+            "individual plan",
+            "add custom model...",
+            "provider",
         ] {
             assert!(
                 steps.contains(term),
@@ -2691,7 +2767,7 @@ fn manual_setup_copy_is_formal_and_points_at_third_party_terms() {
     );
 
     // Every client asks for the address and the model exactly once.
-    for client in ["cursor", "cline"] {
+    for client in ["cursor", "cline", "openhands", "zoo-code", "qoder"] {
         let fields: Vec<ManualField> = Copy::new(Language::English)
             .manual_steps(ClientId::from_static(client))
             .into_iter()
@@ -5787,7 +5863,7 @@ fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
         "the omitted client is not invented as an uninstalled row"
     );
     assert_eq!(session.installed_clients().len(), 2);
-    assert_eq!(session.uninstalled_count(), 20);
+    assert_eq!(session.uninstalled_count(), 22);
     assert!(
         session
             .state

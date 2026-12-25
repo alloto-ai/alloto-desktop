@@ -14,7 +14,7 @@ pub struct ClientSpec {
 }
 
 /// The clients listed in the README.
-pub const CLIENTS: [ClientSpec; 23] = [
+pub const CLIENTS: [ClientSpec; 25] = [
     ClientSpec {
         id: "claude-code",
         display_name: "Claude Code",
@@ -42,10 +42,6 @@ pub const CLIENTS: [ClientSpec; 23] = [
     ClientSpec {
         id: "cline",
         display_name: "Cline",
-    },
-    ClientSpec {
-        id: "roo-code",
-        display_name: "Roo Code",
     },
     ClientSpec {
         id: "cursor",
@@ -107,6 +103,18 @@ pub const CLIENTS: [ClientSpec; 23] = [
         id: "goose",
         display_name: "Goose",
     },
+    ClientSpec {
+        id: "openhands",
+        display_name: "OpenHands",
+    },
+    ClientSpec {
+        id: "zoo-code",
+        display_name: "Zoo Code",
+    },
+    ClientSpec {
+        id: "qoder",
+        display_name: "Qoder",
+    },
 ];
 
 #[cfg(test)]
@@ -145,16 +153,17 @@ mod tests {
     fn batch_three_clients_keep_hermes_order_and_append_omp_and_goose() {
         let ids: Vec<&str> = CLIENTS.iter().map(|client| client.id).collect();
         assert_eq!(
-            &ids[ids.len() - 2..],
+            &ids[ids.len() - 5..ids.len() - 3],
             ["omp", "goose"],
-            "new clients are appended after the existing registry"
+            "batch 3 sits before the appended batch 4 manual clients"
         );
         let hermes = ids
             .iter()
             .position(|id| *id == "hermes-agent")
             .expect("Hermes Agent retains its existing registry position");
-        assert_eq!(hermes, 11);
-        assert!(hermes < ids.len() - 2);
+        // Removing Roo Code shifts every later client one place forward.
+        assert_eq!(hermes, 10);
+        assert!(hermes < ids.len() - 3);
         let omp = CLIENTS.iter().find(|client| client.id == "omp").unwrap();
         assert_eq!(omp.display_name, "oh-my-pi");
         let goose = CLIENTS.iter().find(|client| client.id == "goose").unwrap();
@@ -164,5 +173,25 @@ mod tests {
             .find(|client| client.id == "hermes-agent")
             .unwrap();
         assert_eq!(hermes.display_name, "Hermes Agent");
+    }
+
+    #[test]
+    fn batch_four_replaces_roo_code_and_appends_manual_clients() {
+        let ids: Vec<&str> = CLIENTS.iter().map(|client| client.id).collect();
+        assert!(
+            !ids.contains(&"roo-code"),
+            "Roo Code is archived and removed"
+        );
+        assert_eq!(ids.len(), 25);
+        assert_eq!(&ids[ids.len() - 3..], ["openhands", "zoo-code", "qoder"]);
+        let names: Vec<&str> = CLIENTS[CLIENTS.len() - 3..]
+            .iter()
+            .map(|client| client.display_name)
+            .collect();
+        assert_eq!(names, ["OpenHands", "Zoo Code", "Qoder"]);
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "registered client ids stay unique");
     }
 }

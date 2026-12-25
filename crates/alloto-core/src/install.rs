@@ -913,7 +913,6 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
         "opencode" => (&["OpenCode"], &["OpenCode.app"], &["opencode"], &[]),
         "kilo-code" => (&[], &[], &["kilo"], &["kilocode.kilo-code"]),
         "cline" => (&[], &[], &["cline"], &["saoudrizwan.claude-dev"]),
-        "roo-code" => (&[], &[], &["roo"], &["rooveterinaryinc.roo-cline"]),
         "cursor" => (
             &["Cursor", "Cursor (User)", "Cursor (System)"],
             &["Cursor.app"],
@@ -944,6 +943,19 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
         "grok-build" => (&[], &[], &["grok"], &[]),
         "omp" => (&[], &[], &["omp"], &[]),
         "goose" => (&["Goose"], &["Goose.app"], &["goose"], &[]),
+        "openhands" => (
+            &["OpenHands Agent Canvas"],
+            &["OpenHands Agent Canvas.app"],
+            &["agent-canvas"],
+            &[],
+        ),
+        "zoo-code" => (&[], &[], &[], &["ZooCodeOrganization.zoo-code"]),
+        "qoder" => (
+            &[],
+            &[],
+            &["qoder", "qodercli", "qodercn", "qoderclicn"],
+            &[],
+        ),
         _ => (&[], &[], &[], &[]),
     };
     let packages: &'static [&'static str] = match client_id {
@@ -972,7 +984,6 @@ const COMMAND_NAMES: &[&str] = &[
     "hermes",
     "kilo",
     "cline",
-    "roo",
     "codebuddy",
     "pi",
     "qwen",
@@ -983,6 +994,11 @@ const COMMAND_NAMES: &[&str] = &[
     "grok",
     "omp",
     "goose",
+    "agent-canvas",
+    "qoder",
+    "qodercli",
+    "qodercn",
+    "qoderclicn",
 ];
 
 /// Files a client creates the first time it runs: folder below the home
@@ -1624,17 +1640,17 @@ mod tests {
             r"\\fixture.invalid\shared\Claude Desktop",
             r"C:Codex",
             "Cline",
-            "Roo Code",
+            "Zoo Code",
         ]);
         let report = status_with(Platform::Windows, &host);
         assert_eq!(report.exit_code(), 0);
         assert!(is_installed(Platform::Windows, &host, "cursor"));
         assert!(is_installed(Platform::Windows, &host, "codebuddy"));
         assert!(!is_installed(Platform::Windows, &host, "codex"));
-        // Cline and Roo Code are VS Code extensions; a same-named uninstall
+        // Cline and Zoo Code are VS Code extensions; a same-named uninstall
         // label is not their extension evidence.
         assert!(!is_installed(Platform::Windows, &host, "cline"));
-        assert!(!is_installed(Platform::Windows, &host, "roo-code"));
+        assert!(!is_installed(Platform::Windows, &host, "zoo-code"));
         let json = report.to_json().unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 3);
@@ -1684,7 +1700,7 @@ mod tests {
                 "{client_id}"
             );
         }
-        for client_id in ["claude-code", "codex", "cline", "roo-code", "pi"] {
+        for client_id in ["claude-code", "codex", "cline", "zoo-code", "qoder", "pi"] {
             assert!(
                 !is_installed(Platform::MacOs, &host, client_id),
                 "{client_id}"
@@ -1712,7 +1728,6 @@ mod tests {
             "hermes",
             "kilo",
             "cline.ps1",
-            "roo",
             "codebuddy",
             "pi",
             "not-a-client",
@@ -1725,7 +1740,6 @@ mod tests {
             "hermes-agent",
             "kilo-code",
             "cline",
-            "roo-code",
             "codebuddy",
             "pi",
         ] {
@@ -1832,21 +1846,62 @@ mod tests {
     }
 
     #[test]
-    fn cline_and_roo_code_extensions_match_id_and_version_only() {
+    fn batch_four_windows_names_and_qoder_binaries_are_detected() {
+        // Electron's productName is the Windows uninstall label for OpenHands
+        // Agent Canvas.
+        let labels = Fixture::default().uninstall(&["OpenHands Agent Canvas", "Qoder", "Zoo Code"]);
+        assert!(is_installed(Platform::Windows, &labels, "openhands"));
+        // Qoder and Zoo Code are command/extension evidence only.
+        assert!(!is_installed(Platform::Windows, &labels, "qoder"));
+        assert!(!is_installed(Platform::Windows, &labels, "zoo-code"));
+
+        let apps = Fixture::default().apps(&["OpenHands Agent Canvas.app"]);
+        assert!(is_installed(Platform::MacOs, &apps, "openhands"));
+        assert!(!is_installed(Platform::Windows, &apps, "openhands"));
+        assert!(!is_installed(Platform::MacOs, &apps, "qoder"));
+
+        let commands = Fixture::default().commands(&[
+            "AGENT-CANVAS.exe",
+            "qoder",
+            "qodercli.cmd",
+            "qodercn.EXE",
+            "qoderclicn.ps1",
+        ]);
+        for client in ["openhands", "qoder"] {
+            assert!(
+                is_installed(Platform::Windows, &commands, client),
+                "{client}"
+            );
+        }
+        assert!(!is_installed(Platform::Windows, &commands, "zoo-code"));
+        // Roo Code was removed; its old command is not evidence for any client.
+        let roo = Fixture::default().commands(&["roo"]);
+        for client in ["openhands", "zoo-code", "qoder", "cursor"] {
+            assert!(!is_installed(Platform::Windows, &roo, client), "{client}");
+        }
+    }
+
+    #[test]
+    fn cline_and_zoo_code_extensions_match_id_and_version_only() {
         let host = Fixture::default().extensions(&[
             "saoudrizwan.claude-dev-3.2.1",
-            "rooveterinaryinc.roo-cline-3.0.0",
+            "ZooCodeOrganization.zoo-code-3.104.1",
             "kilocode.kilo-code-4.1.0",
             // Missing version, near-miss publisher and extension name.
             "saoudrizwan.claude-dev",
             "saoudrizwan.claude-devx-1.0.0",
             "someone.saoudrizwan.claude-dev-1.0.0",
-            "rooveterinaryinc.roo-cline-",
+            "ZooCodeOrganization.zoo-code-",
+            "ZooCodeOrganization.zoo-codex-3.104.1",
+            "RooCodeOrganization.roo-code-3.54.0",
         ]);
         assert!(is_installed(Platform::MacOs, &host, "cline"));
-        assert!(is_installed(Platform::MacOs, &host, "roo-code"));
+        assert!(is_installed(Platform::MacOs, &host, "zoo-code"));
         assert!(is_installed(Platform::MacOs, &host, "kilo-code"));
         assert!(!is_installed(Platform::MacOs, &host, "cursor"));
+        // Roo Code was removed from the registry; a leftover extension is not
+        // reported as any current client.
+        assert!(!is_installed(Platform::MacOs, &host, "roo-code"));
         assert_eq!(status_with(Platform::MacOs, &host).exit_code(), 0);
     }
 
@@ -2171,7 +2226,7 @@ mod tests {
             .map(|row| row.client_id.as_str())
             .collect();
         assert!(!ids.contains(&"cline"));
-        assert!(!ids.contains(&"roo-code"));
+        assert!(!ids.contains(&"zoo-code"));
         assert!(!ids.contains(&"kilo-code"));
         assert!(ids.contains(&"claude-code"));
     }
@@ -2192,7 +2247,7 @@ mod tests {
             .find(|row| row.client_id == "cline")
             .expect("installed evidence keeps the row");
         assert!(cline.installed);
-        assert!(!detection.rows.iter().any(|row| row.client_id == "roo-code"));
+        assert!(!detection.rows.iter().any(|row| row.client_id == "zoo-code"));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi 和 Goose，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose、OpenHands、Zoo Code 和 Qoder，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -45,7 +45,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy（实验性） | 点一下替换，可以撤销 |
 | Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build（实验性） | 点一下替换，可以撤销；Zed 替换后要在 Zed 里填一次密钥 |
 | Hermes Agent、oh-my-pi、Goose（实验性） | 点一下替换，可以撤销 |
-| Cursor、Cline | 按程序里的步骤手动填写 |
+| Cursor、Cline、OpenHands、Zoo Code、Qoder | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
 标为实验性的客户端还在和真实客户端逐项核对，替换和撤销的方式不变。
@@ -63,7 +63,6 @@ macOS 版已签名，并通过了 Apple 公证。
 - OpenCode
 - Kilo Code
 - Cline
-- Roo Code
 - Cursor
 - Cherry Studio
 - OpenClaw
@@ -79,6 +78,9 @@ macOS 版已签名，并通过了 Apple 公证。
 - Grok Build
 - oh-my-pi
 - Goose
+- OpenHands
+- Zoo Code
+- Qoder
 <!-- clients:end -->
 
 </details>
@@ -141,6 +143,9 @@ macOS 版已签名，并通过了 Apple 公证。
 - Hermes Agent 只写默认配置，不改 `profiles/` 下的配置档，也不改用户已有的 `custom_providers`。`model` 下原来给上一家用的 `base_url`、`api_key`、`context_length` 撤销时会放回；旧版把 `model` 写成字符串的也能恢复。`HERMES_HOME` 为空时等同没设；相对路径、带 `..` 路径段的值、开头 `~` 的其他写法，以及上面没列出或没写完整的变量都会拒绝，不会退回去写默认目录。
 - oh-my-pi 的模型列表和默认模型是替换时写进去的，套餐里的模型变了要重新替换一次；`modelRoles` 里的其他角色不改，但其他角色若指向 Alloto 已不再提供的模型，替换或撤销会报冲突，不会改动。
 - Goose 的密钥写在 `custom_providers/alloto.json` 里，不放进系统钥匙串。`config.yaml` 里已有 `providers` 或 `active_provider` 时用新写法，两个都没有时用旧的 `GOOSE_PROVIDER`、`GOOSE_MODEL`，两种写法不混用。设了 `GOOSE_PROVIDER` 或 `GOOSE_MODEL` 环境变量时以它为准。命令行和桌面版共用这份配置。
+- OpenHands Agent Canvas 的模型配置由它的后台加密保存，没有可以直接写的文件，只提供手动步骤；旧的 OpenHands 命令行版已停止维护，不做。
+- Zoo Code 只提供手动步骤：密钥存在 VS Code 的加密存储里，自动导入设置的功能在 v3.104.0 已移除。Roo Code 已归档，不再列出和检测；已经装好的 Roo Code 和它的配置不会被动。
+- Qoder 只提供手动步骤：要先登录 Qoder，官方只对个人版开放自带密钥（Individual plan）；官方文档要求用 `/model` 里的向导配置，不要手动改 `settings.json`。向导里的选项以你账号实际显示的为准。
 
 备份和上面说的 `claude-desktop` 都在 Alloto 文件夹里，里面有 Key，不要发给别人：
 

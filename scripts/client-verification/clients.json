@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "slice": 2,
-  "purpose": "Read-only, fixture-first metadata for the twenty-three Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
+  "purpose": "Read-only, fixture-first metadata for the twenty-five Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
   "safety": {
     "executes_client_binaries": false,
     "installs_packages": false,
@@ -387,53 +387,6 @@
       "interactive_gaps": [
         "Whether Alloto can write Cline automatically (versus steps-only) is not settled; it needs a real extension run.",
         "The Cline model/provider screen and reload behavior require GUI interaction; not attempted."
-      ],
-      "install_reference": {
-        "manager": "none",
-        "reason": "VS Code-family extension; this slice does not install editor extensions."
-      }
-    },
-    {
-      "id": "roo-code",
-      "display_name": "Roo Code",
-      "kind": "extension",
-      "macos": {
-        "commands": [],
-        "app_bundles": [],
-        "extension_globs": [
-          "~/.vscode/extensions/rooveterinaryinc.roo-cline-*",
-          "~/.cursor/extensions/rooveterinaryinc.roo-cline-*"
-        ],
-        "config_candidates": [
-          "~/Library/Application Support/Code/User/settings.json",
-          "~/Library/Application Support/Cursor/User/settings.json"
-        ]
-      },
-      "windows": {
-        "commands": [],
-        "app_globs": [],
-        "registry_names": [],
-        "extension_globs": [
-          "%USERPROFILE%\\.vscode\\extensions\\rooveterinaryinc.roo-cline-*",
-          "%USERPROFILE%\\.cursor\\extensions\\rooveterinaryinc.roo-cline-*"
-        ],
-        "config_candidates": [
-          "%APPDATA%\\Code\\User\\settings.json",
-          "%APPDATA%\\Cursor\\User\\settings.json"
-        ]
-      },
-      "format": {
-        "parser": "jsonc",
-        "sample": "fixtures/formats/roo-settings.json",
-        "note": "Only the VS Code settings key roo-cline.autoImportSettingsPath is represented; the imported file shape is not guessed."
-      },
-      "reload_expectation": {
-        "text": "The plan writes a settings file and points roo-cline.autoImportSettingsPath at it; a VS Code window reload is expected.",
-        "source": "D1 plan; not verified by this slice"
-      },
-      "interactive_gaps": [
-        "The exact imported settings-file schema and the extension's import prompt require a real Roo Code run.",
-        "Whether a reload (not a full restart) is enough is not observed."
       ],
       "install_reference": {
         "manager": "none",
@@ -1174,6 +1127,142 @@
         "Whether Goose lists the provider and model, and which config.yaml layout it uses, is not observed by this slice.",
         "GOOSE_PROVIDER and GOOSE_MODEL environment variable precedence is not observed by this slice.",
         "The Goose desktop app is not installed or launched by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop app and CLI; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "openhands",
+      "display_name": "OpenHands",
+      "kind": "desktop",
+      "macos": {
+        "commands": [
+          "agent-canvas"
+        ],
+        "app_bundles": [
+          "/Applications/OpenHands Agent Canvas.app",
+          "~/Applications/OpenHands Agent Canvas.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": []
+      },
+      "windows": {
+        "commands": [
+          "agent-canvas"
+        ],
+        "app_globs": [],
+        "registry_names": [
+          "OpenHands Agent Canvas"
+        ],
+        "extension_globs": [],
+        "config_candidates": []
+      },
+      "format": {
+        "parser": null,
+        "sample": null,
+        "note": "OpenHands Agent Canvas stores LLM profiles in its backend; Alloto only shows manual steps and writes no file."
+      },
+      "reload_expectation": {
+        "text": "LLM profiles are saved and activated inside OpenHands Agent Canvas; Alloto writes no file.",
+        "source": "Official Agent Canvas documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Whether the exact Settings and Advanced labels match this version requires a real Agent Canvas window.",
+        "A real model request requires an Alloto key and is not exercised here.",
+        "The older OpenHands command-line app is not supported and is not observed by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop app and CLI; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "zoo-code",
+      "display_name": "Zoo Code",
+      "kind": "extension",
+      "macos": {
+        "commands": [],
+        "app_bundles": [],
+        "extension_globs": [
+          "~/.vscode/extensions/ZooCodeOrganization.zoo-code-*"
+        ],
+        "config_candidates": [
+          "~/Library/Application Support/Code/User/settings.json"
+        ]
+      },
+      "windows": {
+        "commands": [],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [
+          "%USERPROFILE%\\.vscode\\extensions\\ZooCodeOrganization.zoo-code-*"
+        ],
+        "config_candidates": [
+          "%APPDATA%\\Code\\User\\settings.json"
+        ]
+      },
+      "format": {
+        "parser": null,
+        "sample": null,
+        "note": "Zoo Code is set up by hand; API keys stay in VS Code Secret Storage and Alloto writes no file."
+      },
+      "reload_expectation": {
+        "text": "A VS Code window reload may be expected after saving the profile; not verified by this slice.",
+        "source": "Official Zoo Code documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "The profile form and model selection require a real VS Code extension run.",
+        "Automatic settings import at startup was removed in Zoo Code v3.104.0 and is not used by this slice.",
+        "A real model request requires an Alloto key and is not exercised here."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "VS Code-family extension; this slice does not install editor extensions."
+      }
+    },
+    {
+      "id": "qoder",
+      "display_name": "Qoder",
+      "kind": "desktop",
+      "macos": {
+        "commands": [
+          "qoder",
+          "qoder-cn"
+        ],
+        "app_bundles": [
+          "/Applications/Qoder.app",
+          "~/Applications/Qoder.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": []
+      },
+      "windows": {
+        "commands": [
+          "qoder",
+          "qoder-cn"
+        ],
+        "app_globs": [],
+        "registry_names": [
+          "Qoder"
+        ],
+        "extension_globs": [],
+        "config_candidates": []
+      },
+      "format": {
+        "parser": null,
+        "sample": null,
+        "note": "Qoder is set up through its own /model Custom wizard after sign-in; Alloto writes no file and settings.json is not edited by hand."
+      },
+      "reload_expectation": {
+        "text": "The model is selected inside Qoder through /model; reload behavior is not verified by this slice.",
+        "source": "Official Qoder CLI documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Signing in to Qoder and an Individual plan are required for BYOK; not exercised here.",
+        "The Provider and model type options come from the live wizard catalog and are not guessed by this slice.",
+        "A real model request requires an Alloto key and is not exercised here."
       ],
       "install_reference": {
         "manager": "none",

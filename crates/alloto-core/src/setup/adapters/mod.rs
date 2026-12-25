@@ -212,6 +212,7 @@ pub fn mode(client: &ClientId) -> SetupMode {
         "zed" => SetupMode::ConfirmInClient,
         id if id == dsh_ids::CLIENT_ID => SetupMode::Automatic,
         "hermes-agent" | "omp" | "goose" => SetupMode::Automatic,
+        "cursor" | "cline" | "openhands" | "zoo-code" | "qoder" => SetupMode::ManualSteps,
         _ => SetupMode::ManualSteps,
     }
 }
@@ -2421,6 +2422,63 @@ experimental_bearer_token = "sk-test-synthetic-0123456789"
             std::fs::read_to_string(home.join("real-openclaw/openclaw.json")).unwrap(),
             "{}\n"
         );
+    }
+
+    #[test]
+    fn batch_four_manual_clients_are_registered_and_never_write_or_lock() {
+        use crate::setup::Target;
+        let registry: Vec<&str> = crate::CLIENTS.iter().map(|client| client.id).collect();
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+
+        for id in ["openhands", "zoo-code", "qoder", "cursor", "cline"] {
+            let client = ClientId::parse(id).unwrap();
+            assert!(registry.contains(&id), "{id}");
+            assert!(!implemented(&client), "{id}");
+            assert_eq!(mode(&client), SetupMode::ManualSteps, "{id}");
+            assert_eq!(
+                crate::CLIENTS
+                    .iter()
+                    .find(|spec| spec.id == id)
+                    .expect("registered manual client")
+                    .setup_mode(),
+                SetupMode::ManualSteps,
+                "{id}"
+            );
+            let context = test_context(id, &home, &state, Platform::MacOs);
+            assert_eq!(default_action(&context), None, "{id}");
+            assert!(commands(id).is_empty(), "{id}");
+            assert!(install_markers(&context).is_empty(), "{id}");
+            assert!(potential_paths(&context).is_empty(), "{id}");
+            assert!(config_path(&context).is_none(), "{id}");
+            assert!(!detect_configured(&context), "{id}");
+            assert!(!installed(&context), "{id}");
+            let error = plan_for(id, &home, &state).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidConfig, "{id}");
+            assert_eq!(
+                crate::setup::supported(&Target::native(id).unwrap())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidConfig,
+                "{id}"
+            );
+            // No adapter means no client-native writer lock: acquiring one for
+            // configure or undo is a no-op that creates nothing and reads no
+            // auth file.
+            lock_client(&context).unwrap();
+            lock_client_for_configure(&context).unwrap();
+            assert!(
+                !state.exists(),
+                "{id}: checking a manual client creates no state"
+            );
+            assert!(
+                !home.exists(),
+                "{id}: checking a manual client creates no home files"
+            );
+        }
+        assert!(!state.exists(), "manual checks create no state");
+        assert!(!home.exists(), "manual checks create no client folders");
     }
 }
 

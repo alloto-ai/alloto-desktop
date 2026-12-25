@@ -25,10 +25,10 @@ def manifest() -> dict:
 
 
 class ManifestTests(unittest.TestCase):
-    def test_the_twenty_three_names_match_the_code_registry_in_order(self) -> None:
+    def test_the_twenty_five_names_match_the_code_registry_in_order(self) -> None:
         names = [client["display_name"] for client in manifest()["clients"]]
         self.assertEqual(names, verify.registry_names())
-        self.assertEqual(len(names), 23)
+        self.assertEqual(len(names), 25)
 
     def test_dsh_declares_managed_files_detection_and_yaml_sample(self) -> None:
         clients = {client["id"]: client for client in manifest()["clients"]}
@@ -172,10 +172,15 @@ class ManifestTests(unittest.TestCase):
         ids = [client["id"] for client in data]
         self.assertEqual(
             ids.index("hermes-agent"),
-            11,
-            "Hermes Agent keeps its existing position",
+            10,
+            "Hermes Agent keeps its relative position after Roo Code is removed",
         )
-        self.assertEqual(ids[-2:], ["omp", "goose"])
+        omp_index = ids.index("omp")
+        self.assertEqual(ids[omp_index : omp_index + 2], ["omp", "goose"])
+        self.assertEqual(
+            ids[omp_index + 2 :],
+            ["openhands", "zoo-code", "qoder"],
+        )
 
         hermes = clients["hermes-agent"]
         self.assertEqual(hermes["display_name"], "Hermes Agent")
@@ -267,6 +272,67 @@ class ManifestTests(unittest.TestCase):
         for name in ("omp-config.yml", "goose-config.yaml"):
             result = verify.parse_format_sample(VERIFY_DIR / "fixtures" / "formats" / name, "yaml")
             self.assertIn(result["status"], {"ok", "skipped"}, name)
+
+    def test_batch_four_clients_replace_roo_code_and_declare_paths(self) -> None:
+        data = manifest()["clients"]
+        clients = {client["id"]: client for client in data}
+        ids = [client["id"] for client in data]
+        names = [client["display_name"] for client in data]
+        self.assertNotIn("roo-code", ids)
+        self.assertNotIn("Roo Code", names)
+        self.assertEqual(ids[-3:], ["openhands", "zoo-code", "qoder"])
+        self.assertEqual(names[-3:], ["OpenHands", "Zoo Code", "Qoder"])
+
+        openhands = clients["openhands"]
+        self.assertEqual(openhands["display_name"], "OpenHands")
+        self.assertEqual(openhands["kind"], "desktop")
+        self.assertEqual(openhands["macos"]["commands"], ["agent-canvas"])
+        self.assertIn(
+            "/Applications/OpenHands Agent Canvas.app",
+            openhands["macos"]["app_bundles"],
+        )
+        self.assertEqual(
+            openhands["windows"]["registry_names"], ["OpenHands Agent Canvas"]
+        )
+        self.assertEqual(openhands["macos"]["config_candidates"], [])
+        self.assertEqual(openhands["windows"]["config_candidates"], [])
+        self.assertIsNone(openhands["format"]["parser"])
+        self.assertNotIn("wsl_config_candidates", openhands["windows"])
+
+        zoo = clients["zoo-code"]
+        self.assertEqual(zoo["kind"], "extension")
+        self.assertEqual(zoo["macos"]["commands"], [])
+        self.assertEqual(
+            zoo["macos"]["extension_globs"],
+            ["~/.vscode/extensions/ZooCodeOrganization.zoo-code-*"],
+        )
+        self.assertEqual(
+            zoo["windows"]["extension_globs"],
+            ["%USERPROFILE%\\.vscode\\extensions\\ZooCodeOrganization.zoo-code-*"],
+        )
+        self.assertIsNone(zoo["format"]["parser"])
+        self.assertNotIn("wsl_config_candidates", zoo["windows"])
+
+        qoder = clients["qoder"]
+        self.assertEqual(qoder["kind"], "desktop")
+        self.assertEqual(qoder["macos"]["commands"], ["qoder", "qoder-cn"])
+        self.assertEqual(qoder["windows"]["commands"], ["qoder", "qoder-cn"])
+        self.assertEqual(qoder["macos"]["config_candidates"], [])
+        self.assertEqual(qoder["windows"]["config_candidates"], [])
+        self.assertIsNone(qoder["format"]["parser"])
+        self.assertNotIn("wsl_config_candidates", qoder["windows"])
+
+        for client_id in ("openhands", "zoo-code", "qoder"):
+            gaps = " ".join(clients[client_id]["interactive_gaps"])
+            self.assertIn("not exercised", gaps)
+        self.assertIn(
+            "removed in Zoo Code v3.104.0",
+            " ".join(zoo["interactive_gaps"]),
+        )
+        self.assertIn(
+            "Individual plan",
+            " ".join(qoder["interactive_gaps"]),
+        )
 
     def test_ids_are_unique_and_expected_fields_exist(self) -> None:
         data = manifest()
@@ -1283,9 +1349,14 @@ class ManualMatrixTests(unittest.TestCase):
     def test_a_pack_cannot_mark_a_row_fully_reported(self) -> None:
         ctx = SimpleNamespace(platform="macos")
         for client in manifest()["clients"]:
+            candidates = client["macos"]["config_candidates"]
+            if not candidates:
+                result = verify.build_manual_verification(ctx, client, {})
+                self.assertNotEqual(result["status"], "reported", client["id"])
+                continue
             observation = _report_entry(
                 client_id=client["id"],
-                path_declared=client["macos"]["config_candidates"][0],
+                path_declared=candidates[0],
                 path_matches_declared=False,
                 config_read=False,
                 restart_needed=True,
@@ -1831,14 +1902,14 @@ class EmittedOutputValidationTests(FixtureHarness):
             out = self._emit(Path(tmp_name), "macos")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("valid: clients=23", completed.stdout)
+        self.assertIn("valid: clients=25", completed.stdout)
 
     def test_validator_accepts_the_real_emitted_windows_structure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
             out = self._emit(Path(tmp_name), "windows")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("manual_rows=37", completed.stdout)
+        self.assertIn("manual_rows=39", completed.stdout)
 
     def test_validator_rejects_rows_at_the_top_level(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:

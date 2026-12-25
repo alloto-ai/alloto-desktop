@@ -150,6 +150,20 @@ class ProtectedTreeTests(unittest.TestCase):
                 with self.assertRaises(isolation.IsolationUnavailable):
                     isolation.build_protected({"HOME": "relative"}, "darwin")
 
+    def test_new_client_dirs_are_protected_and_roo_code_is_gone(self):
+        with tempfile.TemporaryDirectory() as raw:
+            env = fake_roots(Path(raw))
+            make_tree(env)
+            protected = protected_fixture(env)
+            texts = {str(path) for path in protected.candidates}
+            home = Path(os.path.realpath(env["HOME"]))
+            self.assertIn(str(home / ".qoder"), texts)
+            self.assertNotIn("Roo Code", isolation.WINDOWS_CLIENT_DIRS)
+            for name in ("OpenHands Agent Canvas", "Qoder"):
+                self.assertIn(name, isolation.WINDOWS_CLIENT_DIRS)
+            self.assertNotIn("roo", isolation.POSIX_DOT_DIRS)
+            self.assertIn(".qoder", isolation.POSIX_DOT_DIRS)
+
     def test_relative_configured_root_fails_closed(self):
         with tempfile.TemporaryDirectory() as raw:
             env = fake_roots(Path(raw))
