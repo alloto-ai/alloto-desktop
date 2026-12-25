@@ -1,12 +1,13 @@
 //! Replacing the app on a Mac: copy the new version out of the disk image,
-//! check that it comes from the same developer, swap the two, open the new one.
+//! check that it comes from the same developer, swap the two, and open the new
+//! one as soon as this one has ended.
 
 use std::{
     ffi::{CString, OsStr},
     io,
-    os::unix::ffi::OsStrExt as _,
+    os::unix::{ffi::OsStrExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use alloto_updater::{Os, OsVersion, Target};
@@ -59,12 +60,33 @@ fn os_version(text: &str) -> Option<OsVersion> {
 
 pub(super) fn install(app: &Path, package: &Path, version: &str) -> Result<(), Issue> {
     replace(app, package, version)?;
-    // `-n`: this process still runs from the same place for a moment.
-    if let Err(issue) = run("/usr/bin/open", [OsStr::new("-n"), app.as_os_str()]) {
+    let open = [
+        OsStr::new("/usr/bin/open"),
+        OsStr::new("-n"),
+        app.as_os_str(),
+    ];
+    if let Err(error) = once_ended(std::process::id(), open) {
         let _ = swap(&package.with_file_name("Alloto.app"), app);
-        return Err(issue);
+        return Err(io_issue(error));
     }
     Ok(())
+}
+
+/// Run `command` when the process `old` has ended. The Dock keeps two icons for
+/// an app that ran twice at the same time, even after both have closed.
+fn once_ended<'a>(old: u32, command: impl IntoIterator<Item = &'a OsStr>) -> io::Result<()> {
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"while kill -0 "$0" 2>/dev/null; do sleep 0.1; done; exec "$@""#)
+        .arg(old.to_string())
+        .args(command)
+        // macOS ends what is left in an app's process group when the app quits.
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
 }
 
 /// Put the version inside `package` at `app`. The one it replaces stays beside
@@ -171,7 +193,11 @@ fn run<A: AsRef<OsStr>>(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::MetadataExt as _};
+    use std::{
+        fs,
+        os::unix::fs::MetadataExt as _,
+        time::{Duration, Instant},
+    };
 
     use super::*;
 
@@ -200,6 +226,24 @@ mod tests {
         for bad in ["", "x", "15.x", "1.2.3.4"] {
             assert_eq!(os_version(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_new_version_waits_until_the_old_one_has_ended() {
+        let opened = std::env::temp_dir().join(format!("alloto-once-ended-{}", std::process::id()));
+        let mut old = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        once_ended(old.id(), [OsStr::new("/usr/bin/touch"), opened.as_os_str()]).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let early = opened.exists();
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(!early, "both would run at the same time");
+
+        let end = Instant::now() + Duration::from_secs(10);
+        while !opened.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_file(&opened).expect("the new version never opened");
     }
 
     fn make_app(at: &Path, version: &str) {

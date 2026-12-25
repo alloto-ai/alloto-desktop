@@ -4,8 +4,8 @@
 //!   this computer. It never downloads one.
 //! * `download` fetches exactly that release, verifies its size, digest and
 //!   signature, and keeps it in the updater's own folder.
-//! * `restart` verifies the file again, puts the new version in place and
-//!   opens it. The window closes itself afterwards.
+//! * `restart` verifies the file again and puts the new version in place. The
+//!   window closes itself afterwards, and then the new version opens.
 //!
 //! Only a build with the release public key, running as an installed app, gets
 //! an updater ([`attach_ordinary`]). Every other build does nothing here.
