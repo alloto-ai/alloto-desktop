@@ -1,0 +1,7 @@
+﻿# Synthetic Goose Windows sample only; not a real user file.
+active_provider: other
+providers:
+  other:
+    enabled: true
+    model: other-model
+    configured: true

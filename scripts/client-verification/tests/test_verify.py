@@ -25,10 +25,10 @@ def manifest() -> dict:
 
 
 class ManifestTests(unittest.TestCase):
-    def test_the_twenty_one_names_match_the_code_registry_in_order(self) -> None:
+    def test_the_twenty_three_names_match_the_code_registry_in_order(self) -> None:
         names = [client["display_name"] for client in manifest()["clients"]]
         self.assertEqual(names, verify.registry_names())
-        self.assertEqual(len(names), 21)
+        self.assertEqual(len(names), 23)
 
     def test_dsh_declares_managed_files_detection_and_yaml_sample(self) -> None:
         clients = {client["id"]: client for client in manifest()["clients"]}
@@ -101,8 +101,10 @@ class ManifestTests(unittest.TestCase):
 
     def test_batch_two_clients_declare_their_paths_and_samples(self) -> None:
         clients = {client["id"]: client for client in manifest()["clients"]}
+        ids = [client["id"] for client in manifest()["clients"]]
+        start = ids.index("qwen-code")
         self.assertEqual(
-            [client["id"] for client in manifest()["clients"]][-6:],
+            ids[start : start + 6],
             [
                 "qwen-code",
                 "copilot-cli",
@@ -163,6 +165,108 @@ class ManifestTests(unittest.TestCase):
             "%USERPROFILE%\\.gemini\\config\\config.json",
             clients["antigravity"]["windows"]["config_candidates"],
         )
+
+    def test_batch_three_clients_declare_their_paths_and_samples(self) -> None:
+        data = manifest()["clients"]
+        clients = {client["id"]: client for client in data}
+        ids = [client["id"] for client in data]
+        self.assertEqual(
+            ids.index("hermes-agent"),
+            11,
+            "Hermes Agent keeps its existing position",
+        )
+        self.assertEqual(ids[-2:], ["omp", "goose"])
+
+        hermes = clients["hermes-agent"]
+        self.assertEqual(hermes["display_name"], "Hermes Agent")
+        self.assertEqual(hermes["kind"], "cli")
+        self.assertEqual(hermes["macos"]["commands"], ["hermes"])
+        self.assertEqual(
+            hermes["macos"]["config_candidates"],
+            ["~/.hermes/config.yaml", "~/.hermes/.env"],
+        )
+        self.assertEqual(
+            hermes["windows"]["wsl_config_candidates"],
+            ["~/.hermes/config.yaml", "~/.hermes/.env"],
+        )
+        for expected in (
+            "%LOCALAPPDATA%\\hermes\\config.yaml",
+            "%LOCALAPPDATA%\\hermes\\.env",
+        ):
+            self.assertIn(expected, hermes["windows"]["config_candidates"])
+        self.assertEqual(hermes["format"]["parser"], "yaml")
+
+        omp = clients["omp"]
+        self.assertEqual(omp["display_name"], "oh-my-pi")
+        self.assertEqual(omp["kind"], "cli")
+        self.assertEqual(omp["macos"]["commands"], ["omp"])
+        self.assertEqual(
+            omp["macos"]["config_candidates"],
+            [
+                "~/.omp/agent/models.yml",
+                "~/.omp/agent/models.yaml",
+                "~/.omp/agent/config.yml",
+            ],
+        )
+        self.assertEqual(
+            omp["windows"]["wsl_config_candidates"],
+            omp["macos"]["config_candidates"],
+        )
+        self.assertEqual(omp["format"]["parser"], "yaml")
+        self.assertEqual(
+            omp["install_reference"]["package"],
+            "@oh-my-pi/pi-coding-agent",
+        )
+
+        goose = clients["goose"]
+        self.assertEqual(goose["display_name"], "Goose")
+        self.assertEqual(goose["kind"], "desktop")
+        self.assertEqual(goose["macos"]["commands"], ["goose"])
+        self.assertIn("/Applications/Goose.app", goose["macos"]["app_bundles"])
+        self.assertEqual(
+            goose["macos"]["config_candidates"],
+            [
+                "~/.config/goose/custom_providers/alloto.json",
+                "~/.config/goose/config.yaml",
+            ],
+        )
+        self.assertEqual(goose["windows"]["registry_names"], ["Goose"])
+        self.assertIn(
+            "%APPDATA%\\Block\\goose\\config\\custom_providers\\alloto.json",
+            goose["windows"]["config_candidates"],
+        )
+        self.assertIn(
+            "%APPDATA%\\Block\\goose\\config\\config.yaml",
+            goose["windows"]["config_candidates"],
+        )
+        self.assertNotIn("wsl_config_candidates", goose["windows"])
+        self.assertEqual(goose["format"]["parser"], "json")
+
+        for client_id in ("hermes-agent", "omp", "goose"):
+            client = clients[client_id]
+            sample = VERIFY_DIR / client["format"]["sample"]
+            self.assertTrue(sample.is_file(), client_id)
+            text = sample.read_text(encoding="utf-8")
+            self.assertIn("api.example.invalid", text)
+            self.assertNotIn("api.alloto.ai", text)
+            result = verify.parse_format_sample(sample, client["format"]["parser"])
+            self.assertIn(result["status"], {"ok", "skipped"}, (client_id, result))
+
+        sidecars = {
+            "hermes.env": ("ALLOTO_API_KEY=", "SYNTHETIC-NOT-A-KEY"),
+            "omp-config.yml": ("modelRoles:", "default: alloto/alloto-sample-model"),
+            "goose-config.yaml": ("active_provider: alloto", "GOOSE_MODEL"),
+        }
+        for name, expected_parts in sidecars.items():
+            path = VERIFY_DIR / "fixtures" / "formats" / name
+            self.assertTrue(path.is_file(), name)
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("api.alloto.ai", text)
+            for part in expected_parts:
+                self.assertIn(part, text, name)
+        for name in ("omp-config.yml", "goose-config.yaml"):
+            result = verify.parse_format_sample(VERIFY_DIR / "fixtures" / "formats" / name, "yaml")
+            self.assertIn(result["status"], {"ok", "skipped"}, name)
 
     def test_ids_are_unique_and_expected_fields_exist(self) -> None:
         data = manifest()
@@ -1727,14 +1831,14 @@ class EmittedOutputValidationTests(FixtureHarness):
             out = self._emit(Path(tmp_name), "macos")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("valid: clients=21", completed.stdout)
+        self.assertIn("valid: clients=23", completed.stdout)
 
     def test_validator_accepts_the_real_emitted_windows_structure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
             out = self._emit(Path(tmp_name), "windows")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("manual_rows=34", completed.stdout)
+        self.assertIn("manual_rows=37", completed.stdout)
 
     def test_validator_rejects_rows_at_the_top_level(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:

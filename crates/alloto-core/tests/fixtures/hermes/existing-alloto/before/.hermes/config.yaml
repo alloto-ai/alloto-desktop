@@ -1,0 +1,11 @@
+# Synthetic Hermes Agent sample with an older alloto entry.
+providers:
+  alloto:
+    name: Old Alloto
+    api: https://old.example.invalid/v1
+    key_env: OLD_KEY
+    models:
+      - old-model
+model:
+  default: old-model
+  provider: custom:alloto

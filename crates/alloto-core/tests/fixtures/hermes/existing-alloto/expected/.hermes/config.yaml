@@ -1,0 +1,14 @@
+# Synthetic Hermes Agent sample with an older alloto entry.
+providers:
+  alloto:
+    name: Alloto
+    api: https://api.example.invalid/v1
+    key_env: ALLOTO_API_KEY
+    transport: chat_completions
+    models:
+      - deepseek-sample
+      - claude-sample
+      - gpt-sample
+model:
+  default: deepseek-sample
+  provider: custom:alloto

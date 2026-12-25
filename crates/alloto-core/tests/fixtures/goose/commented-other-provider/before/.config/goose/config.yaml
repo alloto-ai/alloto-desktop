@@ -1,0 +1,9 @@
+# Synthetic Goose config sample only; not a real user file.
+# Keep this comment, the other provider and the user's model selection.
+theme: dark
+active_provider: other
+providers:
+  other:
+    enabled: true
+    model: other-model
+    configured: true

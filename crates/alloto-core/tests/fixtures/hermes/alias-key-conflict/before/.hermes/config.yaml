@@ -1,0 +1,9 @@
+# Synthetic conflict sample: a derived .env alias carries ALLOTO_API_KEY.
+providers:
+  relay:
+    name: Relay
+    api: https://relay.example.invalid/v1
+    key_env: RELAY_KEY
+    transport: chat_completions
+    models:
+      - relay-model

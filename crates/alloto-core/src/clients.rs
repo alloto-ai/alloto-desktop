@@ -14,7 +14,7 @@ pub struct ClientSpec {
 }
 
 /// The clients listed in the README.
-pub const CLIENTS: [ClientSpec; 21] = [
+pub const CLIENTS: [ClientSpec; 23] = [
     ClientSpec {
         id: "claude-code",
         display_name: "Claude Code",
@@ -99,6 +99,14 @@ pub const CLIENTS: [ClientSpec; 21] = [
         id: "grok-build",
         display_name: "Grok Build",
     },
+    ClientSpec {
+        id: "omp",
+        display_name: "oh-my-pi",
+    },
+    ClientSpec {
+        id: "goose",
+        display_name: "Goose",
+    },
 ];
 
 #[cfg(test)]
@@ -116,9 +124,12 @@ mod tests {
     #[test]
     fn batch_two_clients_are_registered_in_brief_order() {
         let ids: Vec<&str> = CLIENTS.iter().map(|client| client.id).collect();
-        let tail = &ids[ids.len() - 6..];
+        let start = ids
+            .iter()
+            .position(|id| *id == "qwen-code")
+            .expect("Qwen Code is registered");
         assert_eq!(
-            tail,
+            &ids[start..start + 6],
             [
                 "qwen-code",
                 "copilot-cli",
@@ -128,5 +139,30 @@ mod tests {
                 "grok-build"
             ]
         );
+    }
+
+    #[test]
+    fn batch_three_clients_keep_hermes_order_and_append_omp_and_goose() {
+        let ids: Vec<&str> = CLIENTS.iter().map(|client| client.id).collect();
+        assert_eq!(
+            &ids[ids.len() - 2..],
+            ["omp", "goose"],
+            "new clients are appended after the existing registry"
+        );
+        let hermes = ids
+            .iter()
+            .position(|id| *id == "hermes-agent")
+            .expect("Hermes Agent retains its existing registry position");
+        assert_eq!(hermes, 11);
+        assert!(hermes < ids.len() - 2);
+        let omp = CLIENTS.iter().find(|client| client.id == "omp").unwrap();
+        assert_eq!(omp.display_name, "oh-my-pi");
+        let goose = CLIENTS.iter().find(|client| client.id == "goose").unwrap();
+        assert_eq!(goose.display_name, "Goose");
+        let hermes = CLIENTS
+            .iter()
+            .find(|client| client.id == "hermes-agent")
+            .unwrap();
+        assert_eq!(hermes.display_name, "Hermes Agent");
     }
 }

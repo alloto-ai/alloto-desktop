@@ -1,0 +1,5 @@
+# Synthetic anchors case (not a real user config).
+providers:
+  anchor: &shared
+    baseUrl: https://other.example.invalid/v1
+  alloto: *shared

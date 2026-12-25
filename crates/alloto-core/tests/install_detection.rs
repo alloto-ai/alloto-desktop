@@ -203,6 +203,53 @@ fn linux_evidence_collects_batch_two_commands() {
 }
 
 #[test]
+fn batch_three_commands_are_found_in_usual_path_folders() {
+    for (command, client_id) in [
+        ("omp", "omp"),
+        ("goose", "goose"),
+        ("hermes", "hermes-agent"),
+    ] {
+        let tree = TempTree::new("batch-three-cli");
+        tree.command("home/.local/bin", command);
+        let report = status_with(Platform::current(), &opened_from_finder(&tree));
+        assert!(report.error.is_none(), "{command}");
+        assert_eq!(
+            installed(&report, client_id, SCOPE_NATIVE),
+            Some(true),
+            "{command}"
+        );
+        assert_eq!(
+            installed(&report, "cursor", SCOPE_NATIVE),
+            Some(false),
+            "{command}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn goose_app_bundle_is_install_evidence_on_macos_only() {
+    let tree = TempTree::new("goose-bundle");
+    tree.dir("Applications/Goose.app");
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    assert_eq!(installed(&report, "goose", SCOPE_NATIVE), Some(true));
+    assert_eq!(installed(&report, "omp", SCOPE_NATIVE), Some(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_evidence_collects_batch_three_commands() {
+    let tree = TempTree::new("batch-three-linux");
+    for command in ["omp", "goose", "hermes"] {
+        tree.linux_command("distro/usr/local/bin", command);
+    }
+    let (commands, _) = linux_evidence(&tree.root.join("distro")).expect("evidence");
+    for command in ["omp", "goose", "hermes"] {
+        assert!(commands.iter().any(|name| name == command), "{command}");
+    }
+}
+
+#[test]
 fn codebuddy_command_line_is_found_on_the_path() {
     let tree = TempTree::new("codebuddy-cli");
     tree.command("home/.local/bin", "codebuddy");

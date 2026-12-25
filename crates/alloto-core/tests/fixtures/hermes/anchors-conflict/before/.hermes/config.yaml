@@ -1,0 +1,4 @@
+# Synthetic unsupported anchor sample.
+providers: &shared
+  other:
+    api: https://other.example.invalid/v1

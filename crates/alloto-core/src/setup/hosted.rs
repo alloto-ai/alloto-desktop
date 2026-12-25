@@ -69,13 +69,16 @@ const TMP: &str = "TMP";
 
 /// Client directory overrides would move a target's allowed roots outside the
 /// validated home, so any supplied value is refused, including an empty one.
-const CLIENT_OVERRIDES: [&str; 15] = [
+const CLIENT_OVERRIDES: [&str; 20] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "DSH_HOME",
     "OPENCODE_CONFIG_DIR",
     "KILO_CONFIG_DIR",
     "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_DIR",
+    "PI_PROFILE",
+    "OMP_PROFILE",
     "OPENCLAW_STATE_DIR",
     "OPENCLAW_CONFIG_PATH",
     "CODEBUDDY_CONFIG_DIR",
@@ -85,6 +88,8 @@ const CLIENT_OVERRIDES: [&str; 15] = [
     "COPILOT_PROVIDERS_CONFIG",
     "KIMI_CODE_HOME",
     "GROK_HOME",
+    "HERMES_HOME",
+    "GOOSE_PATH_ROOT",
 ];
 
 const XDG: [(&str, &str); 4] = [
@@ -584,6 +589,15 @@ mod tests {
             "COPILOT_PROVIDERS_CONFIG",
             "KIMI_CODE_HOME",
             "GROK_HOME",
+        ] {
+            assert!(CLIENT_OVERRIDES.contains(&name), "{name}");
+        }
+        for name in [
+            "HERMES_HOME",
+            "GOOSE_PATH_ROOT",
+            "OMP_PROFILE",
+            "PI_PROFILE",
+            "PI_CONFIG_DIR",
         ] {
             assert!(CLIENT_OVERRIDES.contains(&name), "{name}");
         }

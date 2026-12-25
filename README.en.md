@@ -3,8 +3,8 @@
 English | [简体中文](README.md)
 
 Puts your Alloto API key into Claude Code, Claude Desktop, the ChatGPT app / Codex, DeepSeek Harness,
-OpenCode, Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code and
-Grok Build, so you don't edit their settings by hand. For macOS and Windows.
+OpenCode, Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build,
+Hermes Agent, oh-my-pi and Goose, so you don't edit their settings by hand. For macOS and Windows.
 
 ## Download
 
@@ -47,10 +47,11 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 | Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness, OpenCode | Written for you, with Undo |
 | Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy (experimental) | Written for you, with Undo |
 | Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build (experimental) | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
+| Hermes Agent, oh-my-pi, Goose (experimental) | Written for you, with Undo |
 | Cursor, Cline | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
-Others: Roo Code, Cherry Studio and Hermes Agent.
+Others: Roo Code and Cherry Studio.
 
 Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way.
 
@@ -76,6 +77,9 @@ Clients inside WSL are not supported yet.
 | Zed | `~/.config/zed/settings.json` (follows `XDG_CONFIG_HOME` on Linux); `%APPDATA%\Zed\settings.json` on Windows | Adds a model provider named Alloto and makes it the default. The key is not written to the file: Zed keeps it in the system keychain, and after setup you paste it once in Zed's Settings → AI → LLM Providers → Alloto. Undo restores `settings.json` only; delete the stored key in Zed yourself |
 | Kimi Code | `~/.kimi-code/config.toml`; the folder in `KIMI_CODE_HOME` when set | Adds providers named `alloto`, `alloto-gpt` and `alloto-claude` by protocol, adds the models in your plan and makes one the default. Undo reports a conflict and changes nothing if your own entries still refer to Alloto's providers |
 | Grok Build | `~/.grok/config.toml`; the folder in `GROK_HOME` when set | Adds an entry for every model in your plan, each with your key, and makes one the default. After you sign in to xAI, its own campaigns may change the default model; `GROK_DEFAULT_MODEL` takes precedence when set. An organization's `requirements.toml` that restricts the available models and leaves Alloto out causes a conflict and nothing is changed |
+| Hermes Agent | `~/.hermes/config.yaml` and `.env` beside it; `%LOCALAPPDATA%\hermes` on Windows; `HERMES_HOME` when set: a leading `~` or `~/` (`~\` on Windows), `$HOME`, `${HOME}`, `%USERPROFILE%` or `%HOME%` expand to your current home folder only, and the result must be an absolute path | Writes `ALLOTO_API_KEY` in `.env`, adds a model provider named alloto in `config.yaml` and makes one model the default. Any `base_url`, `api_key` or `context_length` under `model` left for the previous provider is saved and removed, then put back on Undo. `custom_providers` and profiles under `profiles/` are left alone |
+| oh-my-pi | `~/.omp/agent/models.yml` and `~/.omp/agent/config.yml` (`models.yaml` when it already exists); the base folder `<base>` is `PI_CONFIG_DIR` joined under your home (relative spellings too; `~/.omp` when unset); a named profile is set by `OMP_PROFILE` (which wins over `PI_PROFILE`) and writes to `<base>/profiles/<name>/agent/`, ignoring `PI_CODING_AGENT_DIR`; the default profile can use an independent absolute `PI_CODING_AGENT_DIR` | Adds a model provider named alloto in `models.yml` with the service address, your key and the models in your plan; sets `modelRoles.default` in `config.yml` to Alloto's default model and leaves other roles alone |
+| Goose | `~/.config/goose/custom_providers/alloto.json` and `~/.config/goose/config.yaml`; `<XDG_CONFIG_HOME>/goose` on macOS and Linux when `XDG_CONFIG_HOME` is set to an absolute path; `%APPDATA%\Block\goose\config\` on Windows; `<GOOSE_PATH_ROOT>/config` when `GOOSE_PATH_ROOT` is set, taking priority over `XDG_CONFIG_HOME` | Writes a model provider named Alloto in `alloto.json`, and enables it and makes one model the default in `config.yaml` (uses the new layout when `providers` or `active_provider` is already present, otherwise the older `GOOSE_PROVIDER` and `GOOSE_MODEL` keys). If `GOOSE_PROVIDER` or `GOOSE_MODEL` is set in your environment, it takes precedence. The command line and desktop app share this configuration |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
@@ -130,6 +134,18 @@ Clients inside WSL are not supported yet.
 - Grok Build writes your key into every model entry. After you sign in to xAI, its own campaigns may change the default
   model; if `GROK_DEFAULT_MODEL` is set in your environment, it takes precedence. An organization's `requirements.toml`
   that restricts the available models and leaves Alloto out causes a conflict and nothing is changed.
+- Hermes Agent writes only the default profile: profiles under `profiles/` and any existing `custom_providers` are left
+  alone. Any `base_url`, `api_key` or `context_length` under `model` left for the previous provider is put back on Undo,
+  and a `model` written as a plain string is restored too. An empty `HERMES_HOME` counts as unset. A relative path, a
+  value with a `..` path segment, a leading `~` in any other form, and any variable not listed above or left unresolved
+  are refused, and nothing is written instead of falling back to the default folder.
+- oh-my-pi reads the model list and default model written at setup, so set it up again when the models
+  in your plan change; other `modelRoles` stay as they are, but a role pointing at an Alloto model that is no longer
+  offered reports a conflict and changes nothing, on setup or Undo.
+- Goose keeps its key in `custom_providers/alloto.json` rather than the system keychain. In `config.yaml`, when
+  `providers` or `active_provider` is already present, setup uses the new layout; when neither is present, it uses the
+  older `GOOSE_PROVIDER` and `GOOSE_MODEL` keys, never both. If `GOOSE_PROVIDER` or `GOOSE_MODEL` is set in your
+  environment, it takes precedence. The command line and desktop app share this configuration.
 
 The Alloto folder holds the backups and the `claude-desktop` folder above. There are keys in both, so don't share them:
 

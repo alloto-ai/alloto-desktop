@@ -88,10 +88,25 @@ From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 - `zed.svg` (Zed)
 - `kimi.svg` (Kimi Code)
 - `grok.svg` (Grok Build)
+- `goose.svg` (Goose; the official Goose mark, distributed by Lobe Icons and
+  also present in the local `3rd-magpie` copy)
 
-The `qwen.svg`, `copilot.svg`, `antigravity.svg`, `zed.svg`, `kimi.svg` and
-`grok.svg` marks are taken from the local `3rd-magpie` and `3rd-cc-switch`
-copies of Lobe Icons, licensed under the same MIT terms below.
+The `qwen.svg`, `copilot.svg`, `antigravity.svg`, `zed.svg`, `kimi.svg`,
+`grok.svg` and `goose.svg` marks are taken from the local `3rd-magpie` and
+`3rd-cc-switch` copies of Lobe Icons, licensed under the same MIT terms below.
+
+`omp.svg` is the monochrome omp mark from the local `3rd-magpie` icon set. Its
+geometry matches the official omp mark in
+<https://omp.sh/favicon.svg> and
+<https://github.com/can1357/oh-my-pi>
+(`assets/icon.svg`), used under the MIT License:
+
+Copyright (c) 2025 Mario Zechner
+Copyright (c) 2025-2026 Can Bölük
+Copyright (c) 2026 Stencil Labs, Inc.
+
+The MIT terms reproduced under cc-switch above apply to this mark and its
+attribution.
 
 These marks remain the trademarks of their respective owners. They are used
 here only to identify the third-party clients Alloto can configure, which is a

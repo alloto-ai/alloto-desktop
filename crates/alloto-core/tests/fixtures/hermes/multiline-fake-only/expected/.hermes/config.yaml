@@ -1,0 +1,28 @@
+# Synthetic Hermes Agent sample only. Not a real client file.
+model:
+  provider: custom:alloto
+  default: deepseek-sample
+  reasoning_effort: high
+# keep this comment
+providers:
+  other:
+    name: Other
+    api: https://other.example.invalid/v1
+    key_env: OTHER_KEY
+    transport: chat_completions
+    models:
+      - other-model
+  alloto:
+    name: Alloto
+    api: https://api.example.invalid/v1
+    key_env: ALLOTO_API_KEY
+    transport: chat_completions
+    models:
+      - deepseek-sample
+      - claude-sample
+      - gpt-sample
+custom_providers:
+  - name: Legacy
+    base_url: https://legacy.example.invalid/v1
+    key_env: LEGACY_KEY
+theme: dark

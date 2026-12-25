@@ -1,0 +1,11 @@
+active_provider: openai
+providers:
+  anthropic:
+    enabled: true
+    model: ''
+    configured: true
+  openai:
+    enabled: true
+    model: old-model
+    configured: true
+theme: SYNTHETIC-dark

@@ -1,0 +1,15 @@
+# Synthetic omp models for the existing-alloto case (not a real user config).
+providers:
+  other:
+    baseUrl: https://other.example.invalid/v1
+  # Old Alloto-style entry to be replaced.
+  alloto:
+    name: Old
+    baseUrl: https://old.example.invalid/v1
+    api: openai-completions
+    apiKey: SYNTHETIC-OLD-KEY
+    models:
+      - id: old-model
+        name: Old Model
+  after-other:
+    baseUrl: https://after.example.invalid/v1

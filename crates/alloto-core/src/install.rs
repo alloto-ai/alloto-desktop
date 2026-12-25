@@ -942,6 +942,8 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
         "zed" => (&["Zed"], &["Zed.app"], &["zed"], &[]),
         "kimi-code" => (&[], &[], &["kimi"], &[]),
         "grok-build" => (&[], &[], &["grok"], &[]),
+        "omp" => (&[], &[], &["omp"], &[]),
+        "goose" => (&["Goose"], &["Goose.app"], &["goose"], &[]),
         _ => (&[], &[], &[], &[]),
     };
     let packages: &'static [&'static str] = match client_id {
@@ -979,6 +981,8 @@ const COMMAND_NAMES: &[&str] = &[
     "zed",
     "kimi",
     "grok",
+    "omp",
+    "goose",
 ];
 
 /// Files a client creates the first time it runs: folder below the home
@@ -1800,6 +1804,31 @@ mod tests {
                 "{client_id}"
             );
         }
+    }
+
+    #[test]
+    fn batch_three_clients_are_detected_from_their_commands_and_goose_app_only() {
+        let host = Fixture::default().commands(&["omp", "Goose.CMD"]);
+        for client_id in ["omp", "goose"] {
+            for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+                assert!(
+                    is_installed(platform, &host, client_id),
+                    "{client_id} on {platform:?}"
+                );
+            }
+        }
+        assert!(!is_installed(Platform::MacOs, &host, "hermes-agent"));
+
+        let apps = Fixture::default().apps(&["Goose.app"]);
+        assert!(is_installed(Platform::MacOs, &apps, "goose"));
+        assert!(!is_installed(Platform::MacOs, &apps, "omp"));
+        assert!(!is_installed(Platform::Windows, &apps, "goose"));
+        assert!(!is_installed(Platform::Linux, &apps, "goose"));
+
+        let labels = Fixture::default().uninstall(&["Goose"]);
+        assert!(is_installed(Platform::Windows, &labels, "goose"));
+        assert!(!is_installed(Platform::MacOs, &labels, "goose"));
+        assert!(!is_installed(Platform::Windows, &labels, "omp"));
     }
 
     #[test]

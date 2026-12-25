@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code 和 Grok Build，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi 和 Goose，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -44,6 +44,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode | 点一下替换，可以撤销 |
 | Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy（实验性） | 点一下替换，可以撤销 |
 | Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build（实验性） | 点一下替换，可以撤销；Zed 替换后要在 Zed 里填一次密钥 |
+| Hermes Agent、oh-my-pi、Goose（实验性） | 点一下替换，可以撤销 |
 | Cursor、Cline | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
@@ -76,6 +77,8 @@ macOS 版已签名，并通过了 Apple 公证。
 - Zed
 - Kimi Code
 - Grok Build
+- oh-my-pi
+- Goose
 <!-- clients:end -->
 
 </details>
@@ -100,6 +103,9 @@ macOS 版已签名，并通过了 Apple 公证。
 | Zed | `~/.config/zed/settings.json`（Linux 设了 `XDG_CONFIG_HOME` 时跟着走）；Windows 是 `%APPDATA%\Zed\settings.json` | 加一个名叫 Alloto 的模型服务并设为默认；密钥不写进文件，存在系统钥匙串里，替换后要在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴一次；撤销只改回 `settings.json`，存下的密钥要在 Zed 里自己删 |
 | Kimi Code | `~/.kimi-code/config.toml`；设了 `KIMI_CODE_HOME` 时用那个文件夹 | 按协议加名叫 `alloto`、`alloto-gpt`、`alloto-claude` 的服务商和套餐里的模型并设为默认；撤销时如果你自己的条目还在引用 Alloto 的服务商，会报冲突，不会改动 |
 | Grok Build | `~/.grok/config.toml`；设了 `GROK_HOME` 时用那个文件夹 | 给套餐里的每个模型写一条配置并设为默认，每条都带 Key；登录 xAI 后它的活动设置可能改掉默认模型，设了 `GROK_DEFAULT_MODEL` 环境变量时以它为准；企业的 `requirements.toml` 限制了可选模型且不含 Alloto 时不会改，会报冲突 |
+| Hermes Agent | `~/.hermes/config.yaml` 和同目录的 `.env`；Windows 是 `%LOCALAPPDATA%\hermes`；设了 `HERMES_HOME` 时，开头的 `~` 或 `~/`（Windows 上 `~\` 也算）、`$HOME`、`${HOME}`、`%USERPROFILE%`、`%HOME%` 只展开为当前用户的主目录，结果必须是绝对路径 | 在 `.env` 写入 `ALLOTO_API_KEY`，在 `config.yaml` 加一个名叫 alloto 的模型服务并设为默认；`model` 下原来给上一家用的 `base_url`、`api_key`、`context_length` 会先记下来再移除，撤销时放回；不改 `custom_providers`，也不写 `profiles/` 里的配置档 |
+| oh-my-pi | `~/.omp/agent/models.yml`、`~/.omp/agent/config.yml`（已有 `models.yaml` 时写它）；基准目录 `<base>` 是 `PI_CONFIG_DIR` 拼在主目录下（相对写法也一样；没设时是 `~/.omp`）；命名配置档由 `OMP_PROFILE`（优先于 `PI_PROFILE`）指定，写 `<base>/profiles/<名字>/agent/`，忽略 `PI_CODING_AGENT_DIR`；默认配置可用独立的绝对路径 `PI_CODING_AGENT_DIR` | 在 `models.yml` 加一个名叫 alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；把 `config.yml` 的 `modelRoles.default` 改成 Alloto 的默认模型，其他角色不改 |
+| Goose | `~/.config/goose/custom_providers/alloto.json`、`~/.config/goose/config.yaml`；macOS 和 Linux 设了绝对路径的 `XDG_CONFIG_HOME` 时用 `<XDG_CONFIG_HOME>/goose`；Windows 是 `%APPDATA%\Block\goose\config\`；设了 `GOOSE_PATH_ROOT` 时用 `<GOOSE_PATH_ROOT>/config`，优先于 `XDG_CONFIG_HOME` | 在 `alloto.json` 写入名叫 Alloto 的模型服务，并在 `config.yaml` 里启用它、设为默认模型（已有 `providers` 或 `active_provider` 时用新写法，否则写旧的 `GOOSE_PROVIDER`、`GOOSE_MODEL`）；设了 `GOOSE_PROVIDER` 或 `GOOSE_MODEL` 环境变量时以它为准；命令行和桌面版共用 |
 
 - 每次替换前都会先备份，其他设置保持不变。
 - 替换后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
@@ -132,6 +138,9 @@ macOS 版已签名，并通过了 Apple 公证。
 - Zed 的密钥不写进配置文件，而是存在系统钥匙串里：替换后点「复制密钥」，在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴一次。撤销只改回 `settings.json`，Zed 里存下的密钥要在 Zed 里自己删。
 - Kimi Code 的配置一次写完。撤销时如果配置里还有你自己的条目在引用 Alloto 的服务商，会报冲突，不会改动。
 - Grok Build 给每个模型都写上 Key；登录 xAI 后，它自己的活动设置可能改掉默认模型；设了 `GROK_DEFAULT_MODEL` 环境变量时以它为准。企业的 `requirements.toml` 限制了可选模型、不含 Alloto 时报冲突，不会改动。
+- Hermes Agent 只写默认配置，不改 `profiles/` 下的配置档，也不改用户已有的 `custom_providers`。`model` 下原来给上一家用的 `base_url`、`api_key`、`context_length` 撤销时会放回；旧版把 `model` 写成字符串的也能恢复。`HERMES_HOME` 为空时等同没设；相对路径、带 `..` 路径段的值、开头 `~` 的其他写法，以及上面没列出或没写完整的变量都会拒绝，不会退回去写默认目录。
+- oh-my-pi 的模型列表和默认模型是替换时写进去的，套餐里的模型变了要重新替换一次；`modelRoles` 里的其他角色不改，但其他角色若指向 Alloto 已不再提供的模型，替换或撤销会报冲突，不会改动。
+- Goose 的密钥写在 `custom_providers/alloto.json` 里，不放进系统钥匙串。`config.yaml` 里已有 `providers` 或 `active_provider` 时用新写法，两个都没有时用旧的 `GOOSE_PROVIDER`、`GOOSE_MODEL`，两种写法不混用。设了 `GOOSE_PROVIDER` 或 `GOOSE_MODEL` 环境变量时以它为准。命令行和桌面版共用这份配置。
 
 备份和上面说的 `claude-desktop` 都在 Alloto 文件夹里，里面有 Key，不要发给别人：
 

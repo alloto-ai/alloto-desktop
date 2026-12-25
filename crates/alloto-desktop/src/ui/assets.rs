@@ -57,6 +57,8 @@ pub const LOGO_ANTIGRAVITY: &str = "logos/antigravity.svg";
 pub const LOGO_ZED: &str = "logos/zed.svg";
 pub const LOGO_KIMI_CODE: &str = "logos/kimi.svg";
 pub const LOGO_GROK_BUILD: &str = "logos/grok.svg";
+pub const LOGO_OMP: &str = "logos/omp.svg";
+pub const LOGO_GOOSE: &str = "logos/goose.svg";
 /// The blue whale, tinted with its brand color by `widgets::client_mark`.
 pub const LOGO_DSH: &str = "logos/dsh.svg";
 
@@ -99,6 +101,8 @@ const LOGOS: &[&str] = &[
     LOGO_ZED,
     LOGO_KIMI_CODE,
     LOGO_GROK_BUILD,
+    LOGO_OMP,
+    LOGO_GOOSE,
     LOGO_DSH,
 ];
 const BRAND: &[&str] = &[BRAND_RING, BRAND_SAIL, BRAND_SAIL_SMALL];
@@ -134,6 +138,8 @@ pub fn logo_path(client_id: &str) -> Option<&'static str> {
         "zed" => Some(LOGO_ZED),
         "kimi-code" => Some(LOGO_KIMI_CODE),
         "grok-build" => Some(LOGO_GROK_BUILD),
+        "omp" => Some(LOGO_OMP),
+        "goose" => Some(LOGO_GOOSE),
         "deepseek-harness" => Some(LOGO_DSH),
         _ => None,
     }
@@ -179,6 +185,8 @@ impl AssetSource for UiAssets {
             LOGO_ZED => include_bytes!("../../assets/logos/zed.svg"),
             LOGO_KIMI_CODE => include_bytes!("../../assets/logos/kimi.svg"),
             LOGO_GROK_BUILD => include_bytes!("../../assets/logos/grok.svg"),
+            LOGO_OMP => include_bytes!("../../assets/logos/omp.svg"),
+            LOGO_GOOSE => include_bytes!("../../assets/logos/goose.svg"),
             LOGO_DSH => include_bytes!("../../assets/logos/dsh.svg"),
             BRAND_RING => include_bytes!("../../assets/brand/ring.svg"),
             BRAND_SAIL => include_bytes!("../../assets/brand/sail.svg"),
@@ -295,6 +303,20 @@ mod tests {
             let text = std::str::from_utf8(&bytes).expect("svg is UTF-8");
             assert!(text.contains("<svg"), "{id}");
             assert!(text.contains("<title>"), "{id}");
+            assert!(text.contains(title), "{id}");
+        }
+    }
+
+    #[test]
+    fn batch_three_clients_use_their_own_bundled_marks() {
+        for (id, title) in [("omp", "omp"), ("goose", "Goose")] {
+            let path = logo_path(id).unwrap_or_else(|| panic!("{id} has a mark"));
+            assert!(LOGOS.contains(&path), "{id}");
+            let bytes = UiAssets.load(path).unwrap().unwrap();
+            let text = std::str::from_utf8(&bytes).expect("svg is UTF-8");
+            assert!(text.contains("<svg"), "{id}");
+            assert!(text.contains("<title>"), "{id}");
+            assert!(text.contains("fill=\"currentColor\""), "{id}");
             assert!(text.contains(title), "{id}");
         }
     }

@@ -4,11 +4,16 @@
 //! OneDrive-redirected profiles still work). A client may point Alloto at an
 //! explicit directory through the same environment variable the client itself
 //! honours (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DSH_HOME`, `OPENCODE_CONFIG_DIR`,
-//! `KILO_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `OPENCLAW_STATE_DIR`,
+//! `KILO_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `HERMES_HOME`, `OPENCLAW_STATE_DIR`,
 //! `CODEBUDDY_CONFIG_DIR`, `WORKBUDDY_CONFIG_DIR`, `QWEN_HOME`,
-//! `COPILOT_HOME`, `KIMI_CODE_HOME`, `GROK_HOME`), or at one configuration
-//! file (`OPENCLAW_CONFIG_PATH`, `COPILOT_PROVIDERS_CONFIG`); such an override
-//! must be an absolute path and becomes part of the target's allowed roots.
+//! `COPILOT_HOME`, `KIMI_CODE_HOME`, `GROK_HOME`, `GOOSE_PATH_ROOT`), or at one
+//! configuration file (`OPENCLAW_CONFIG_PATH`, `COPILOT_PROVIDERS_CONFIG`);
+//! such an override must be an absolute path and becomes part of the target's
+//! allowed roots. Hermes Agent also expands a leading `~` and the current-home
+//! variables. omp resolves `OMP_PROFILE` (which wins over `PI_PROFILE`, even
+//! when empty), `PI_CONFIG_DIR` (joined under the home folder the way its Node
+//! runtime does and required to stay there) and its default profile's
+//! `PI_CODING_AGENT_DIR` (an independent absolute override).
 //!
 //! WSL scopes are accepted as arguments but not resolved yet: setup returns a
 //! structured `unsupported_replace` error and never falls back to native.
@@ -121,7 +126,9 @@ impl TargetContext {
         platform: Platform,
     ) -> Result<Self, Issue> {
         let home = scope_home(&target.scope, native_home)?;
-        let dirs = client_dirs(native_home, platform, |name| std::env::var_os(name))?;
+        let dirs = client_dirs_for(target.client.as_str(), native_home, platform, |name| {
+            std::env::var_os(name)
+        })?;
         Ok(Self {
             client: target.client.clone(),
             scope: target.scope.clone(),
@@ -173,6 +180,42 @@ impl TargetContext {
             .get(self.client.as_str())
             .cloned()
             .unwrap_or_else(default)
+    }
+
+    /// Hermes Agent's home folder: `HERMES_HOME` when supplied, otherwise
+    /// `~/.hermes` (or `%LOCALAPPDATA%\hermes` on Windows). Only the default
+    /// configuration is managed, never profiles under this folder.
+    pub(crate) fn hermes_home(&self) -> PathBuf {
+        self.client_dir(|| match self.platform {
+            Platform::Windows => self.local_app_data().join("hermes"),
+            Platform::MacOs | Platform::Linux => self.home.join(".hermes"),
+        })
+    }
+
+    /// The agent folder omp reads: `<root>/agent` for the default profile,
+    /// `<root>/profiles/<name>/agent` for a named profile, where the root is
+    /// `PI_CONFIG_DIR` joined under the home when supplied and `~/.omp`
+    /// otherwise. `PI_CODING_AGENT_DIR` moves only the default profile and is
+    /// an independent absolute override.
+    #[allow(dead_code)] // wired when the batch 3 adapters are enabled
+    pub(crate) fn omp_agent_dir(&self) -> PathBuf {
+        self.client_dir(|| self.home.join(".omp").join("agent"))
+    }
+
+    /// Goose's configuration folder: `GOOSE_PATH_ROOT/config` when supplied;
+    /// otherwise `<XDG_CONFIG_HOME>/goose` on macOS and Linux when that
+    /// variable is absolute (Goose's etcetera XDG strategy), `~/.config/goose`
+    /// as the Unix default, or `%APPDATA%\Block\goose\config` on Windows.
+    #[allow(dead_code)] // wired when the batch 3 adapters are enabled
+    pub(crate) fn goose_config_dir(&self) -> PathBuf {
+        self.client_dir(|| match self.platform {
+            Platform::Windows => self
+                .app_support()
+                .join("Block")
+                .join("goose")
+                .join("config"),
+            Platform::MacOs | Platform::Linux => self.home.join(".config").join("goose"),
+        })
     }
 
     /// An exact file named by a client's file override, if one was supplied.
@@ -376,13 +419,32 @@ pub(crate) fn unsupported_wsl() -> Issue {
 
 /// Read the client-directory overrides once per target. A relative value is
 /// rejected by name; the value itself is never echoed.
+///
+/// The standalone form validates every legacy directory override; target
+/// resolution uses [`client_dirs_for`] so Hermes Agent, omp and Goose overrides
+/// are validated only for their own target.
+#[cfg(test)]
 fn client_dirs(
+    native_home: &Path,
+    platform: Platform,
+    variable_value: impl Fn(&str) -> Option<OsString>,
+) -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
+    client_dirs_for("", native_home, platform, variable_value)
+}
+
+fn client_dirs_for(
+    target_client: &str,
     native_home: &Path,
     platform: Platform,
     variable_value: impl Fn(&str) -> Option<OsString>,
 ) -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
     let mut dirs = BTreeMap::new();
     for (client, variable) in CLIENT_DIR_VARS {
+        // omp resolves the pi agent directory together with its profile rules
+        // below; a named profile ignores it entirely.
+        if target_client == "omp" && variable == "PI_CODING_AGENT_DIR" {
+            continue;
+        }
         let Some(raw) = variable_value(variable) else {
             continue;
         };
@@ -414,9 +476,27 @@ fn client_dirs(
         }
         dirs.insert(client, path);
     }
+    if target_client == "hermes-agent"
+        && let Some(path) = hermes_home_from_env(&variable_value, native_home)?
+    {
+        dirs.insert("hermes-agent", path);
+    }
+    if target_client == "omp" {
+        dirs.insert(
+            "omp",
+            omp_agent_dir_from_env(&variable_value, native_home, platform)?,
+        );
+    }
+    if target_client == "goose"
+        && let Some(path) = goose_config_dir_from_env(&variable_value)?
+    {
+        dirs.insert("goose", path);
+    }
     // OpenCode and Kilo Code keep their folder in the XDG one on every system.
     // A relative value counts as none there. Zed only follows the XDG folder
-    // on Linux; macOS and Windows use their own fixed locations.
+    // on Linux; macOS and Windows use their own fixed locations. Goose uses
+    // etcetera's XDG strategy on macOS and Linux, so it follows an absolute XDG
+    // folder on both unless GOOSE_PATH_ROOT already chose the folder.
     if let Some(base) = variable_value("XDG_CONFIG_HOME").map(PathBuf::from)
         && base.is_absolute()
     {
@@ -427,6 +507,9 @@ fn client_dirs(
         dirs.insert(KILO_XDG, kilo);
         if platform == Platform::Linux {
             dirs.entry("zed").or_insert_with(|| base.join("zed"));
+        }
+        if target_client == "goose" && matches!(platform, Platform::MacOs | Platform::Linux) {
+            dirs.entry("goose").or_insert_with(|| base.join("goose"));
         }
     }
     for (key, _client, variable) in CLIENT_FILE_VARS {
@@ -450,6 +533,391 @@ fn client_dirs(
         dirs.insert(key, path);
     }
     Ok(dirs)
+}
+
+/// A client directory variable that must be an absolute path without `..`.
+/// Unset or empty leaves the default in place.
+fn absolute_safe_override(raw: Option<OsString>, variable: &str) -> Result<Option<PathBuf>, Issue> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(Issue::new(
+            ErrorCode::UnsafePath,
+            format!("{variable} must be an absolute path without '..'."),
+        ));
+    }
+    Ok(Some(path))
+}
+
+fn hermes_home_issue() -> Issue {
+    Issue::new(
+        ErrorCode::UnsafePath,
+        "HERMES_HOME must expand to an absolute path without '..' or unresolved variables.",
+    )
+}
+
+/// Resolve `HERMES_HOME` the way Hermes Agent v1.1.1 does, restricted to the
+/// current home: a leading `~`, `$HOME`/`${HOME}` and
+/// `%USERPROFILE%`/`%HOME%` expand to the trusted native home. Any other
+/// substitution, a relative value, or `..` is refused rather than falling back
+/// to the default folder.
+fn hermes_home_from_env(
+    variable_value: &impl Fn(&str) -> Option<OsString>,
+    native_home: &Path,
+) -> Result<Option<PathBuf>, Issue> {
+    let Some(raw) = variable_value("HERMES_HOME") else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let path = match raw.to_str() {
+        Some(text) => expand_hermes_value(text, native_home)?,
+        None => PathBuf::from(&raw),
+    };
+    let path = normalized_components(&path);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(hermes_home_issue());
+    }
+    Ok(Some(path))
+}
+
+fn normalized_components(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        normalized.push(component.as_os_str());
+    }
+    normalized
+}
+
+fn trusted_home_variable(name: &str) -> bool {
+    name.eq_ignore_ascii_case("HOME") || name.eq_ignore_ascii_case("USERPROFILE")
+}
+
+fn expand_hermes_value(raw: &str, native_home: &Path) -> Result<PathBuf, Issue> {
+    let home: String = native_home.to_string_lossy().into_owned();
+    let mut text = raw.to_owned();
+    if text == "~" {
+        text = home.clone();
+    } else if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+        text = format!("{}/{}", home.trim_end_matches(['/', '\\']), rest);
+    } else if text.starts_with('~') {
+        return Err(hermes_home_issue());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < text.len() {
+        let ch = text[index..].chars().next().ok_or_else(hermes_home_issue)?;
+        match ch {
+            '$' => {
+                let rest = &text[index + 1..];
+                let (name, consumed) = if let Some(braced) = rest.strip_prefix('{') {
+                    let Some(end) = braced.find('}') else {
+                        return Err(hermes_home_issue());
+                    };
+                    (&braced[..end], 2 + end + 1)
+                } else {
+                    let len = rest
+                        .bytes()
+                        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                        .count();
+                    if len == 0 {
+                        return Err(hermes_home_issue());
+                    }
+                    (&rest[..len], 1 + len)
+                };
+                if !trusted_home_variable(name) {
+                    return Err(hermes_home_issue());
+                }
+                out.push_str(&home);
+                index += consumed;
+            }
+            '%' => {
+                let rest = &text[index + 1..];
+                let Some(end) = rest.find('%') else {
+                    return Err(hermes_home_issue());
+                };
+                let name = &rest[..end];
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    || !trusted_home_variable(name)
+                {
+                    return Err(hermes_home_issue());
+                }
+                out.push_str(&home);
+                index += 1 + end + 1;
+            }
+            _ => {
+                out.push(ch);
+                index += ch.len_utf8();
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(hermes_home_issue());
+    }
+    Ok(PathBuf::from(out))
+}
+
+fn omp_profile_issue() -> Issue {
+    Issue::new(ErrorCode::UnsafePath, "The omp profile name is not valid.")
+}
+
+fn omp_config_dir_issue() -> Issue {
+    Issue::new(
+        ErrorCode::UnsafePath,
+        "PI_CONFIG_DIR must resolve to a safe folder inside the home directory.",
+    )
+}
+
+/// Mimic omp's Node `path.join(os.homedir(), PI_CONFIG_DIR || ".omp")` without
+/// reading or changing the process environment, then require the joined root
+/// to stay inside the native home. Node's join treats a later absolute POSIX
+/// segment or root-relative Windows segment as relative to the home, so
+/// `.omp-work` and `/custom/omp` both stay under home. Traversal that leaves
+/// home, Windows device or reserved names, and drive-qualified paths fail
+/// closed instead of trusting host-specific `PathBuf::join` replacement.
+fn omp_config_root(
+    platform: Platform,
+    native_home: &Path,
+    raw: Option<OsString>,
+) -> Result<PathBuf, Issue> {
+    let Some(raw) = raw else {
+        return Ok(native_home.join(".omp"));
+    };
+    if raw.is_empty() {
+        return Ok(native_home.join(".omp"));
+    }
+    let text = raw.to_str().ok_or_else(omp_config_dir_issue)?;
+    if text.contains('\0') {
+        return Err(omp_config_dir_issue());
+    }
+    let windows = platform == Platform::Windows;
+    if windows {
+        if text.starts_with("\\\\") || text.starts_with("//") {
+            return Err(omp_config_dir_issue());
+        }
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err(omp_config_dir_issue());
+        }
+    }
+    if !native_home.is_absolute()
+        || native_home
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(omp_config_dir_issue());
+    }
+    let mut root = native_home.to_path_buf();
+    let parts: Vec<&str> = if windows {
+        text.split(['/', '\\']).collect()
+    } else {
+        text.split('/').collect()
+    };
+    for part in parts {
+        match part {
+            "" | "." => {}
+            ".." => {
+                root.pop();
+            }
+            name => {
+                if windows {
+                    validate_omp_windows_config_component(name)?;
+                }
+                root.push(name);
+            }
+        }
+    }
+    if !root.is_absolute() || !root.starts_with(native_home) {
+        return Err(omp_config_dir_issue());
+    }
+    Ok(root)
+}
+
+fn validate_omp_windows_config_component(name: &str) -> Result<(), Issue> {
+    if name
+        .chars()
+        .any(|ch| ch <= '\u{1f}' || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(omp_config_dir_issue());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(omp_config_dir_issue());
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    if matches!(
+        stem.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "conin$"
+            | "conout$"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    ) {
+        return Err(omp_config_dir_issue());
+    }
+    Ok(())
+}
+
+/// Whether a profile name is the documented safe `^[a-z0-9][a-z0-9._-]{0,63}$`
+/// single path component, excluding trailing dots and Windows reserved
+/// basenames (with or without an extension).
+fn valid_omp_profile_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[1..].iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+    }) {
+        return false;
+    }
+    if name.ends_with('.') {
+        return false;
+    }
+    let basename = name.split('.').next().unwrap_or(name);
+    !matches!(
+        basename,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Whether `path` is `<root>/profiles/<name>/agent`, the folder omp derives
+/// for a named profile and that a parent process may leave in
+/// `PI_CODING_AGENT_DIR`. The default profile must ignore such a stale value.
+fn is_profile_derived_agent_dir(path: &Path, root: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => parts.push(name),
+            _ => return false,
+        }
+    }
+    let profiles = std::ffi::OsStr::new("profiles");
+    let agent = std::ffi::OsStr::new("agent");
+    matches!(
+        parts.as_slice(),
+        [first, name, last] if *first == profiles && *last == agent && !name.is_empty()
+    )
+}
+
+/// Resolve omp's agent folder from `OMP_PROFILE`/`PI_PROFILE`, `PI_CONFIG_DIR`
+/// and, for the default profile only, `PI_CODING_AGENT_DIR`.
+fn omp_agent_dir_from_env(
+    variable_value: &impl Fn(&str) -> Option<OsString>,
+    native_home: &Path,
+    platform: Platform,
+) -> Result<PathBuf, Issue> {
+    // OMP_PROFILE wins over PI_PROFILE even when it is present and empty.
+    let profile_raw = match variable_value("OMP_PROFILE") {
+        Some(value) => Some(value),
+        None => variable_value("PI_PROFILE"),
+    };
+    let profile = match profile_raw {
+        None => None,
+        Some(raw) => {
+            let text = raw.into_string().map_err(|_| omp_profile_issue())?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed == "default" {
+                None
+            } else {
+                if !valid_omp_profile_name(trimmed) {
+                    return Err(omp_profile_issue());
+                }
+                Some(trimmed.to_owned())
+            }
+        }
+    };
+    let config_root = omp_config_root(platform, native_home, variable_value("PI_CONFIG_DIR"))?;
+    if let Some(name) = profile {
+        // A named profile ignores PI_CODING_AGENT_DIR, even an invalid or
+        // inherited value.
+        return Ok(config_root.join("profiles").join(name).join("agent"));
+    }
+    let default_agent = config_root.join("agent");
+    let Some(agent_override) =
+        absolute_safe_override(variable_value("PI_CODING_AGENT_DIR"), "PI_CODING_AGENT_DIR")?
+    else {
+        return Ok(default_agent);
+    };
+    let default_root = native_home.join(".omp");
+    if is_profile_derived_agent_dir(&agent_override, &config_root)
+        || is_profile_derived_agent_dir(&agent_override, &default_root)
+    {
+        return Ok(default_agent);
+    }
+    Ok(agent_override)
+}
+
+fn goose_config_dir_from_env(
+    variable_value: &impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<PathBuf>, Issue> {
+    let Some(root) = absolute_safe_override(variable_value("GOOSE_PATH_ROOT"), "GOOSE_PATH_ROOT")?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(root.join("config")))
 }
 
 /// Resolve a `DSH_HOME` value the way the harness does, except that a
@@ -1242,5 +1710,516 @@ mod tests {
             native.allowed_roots().len() > 2,
             "the native resolution still carries its app-data roots"
         );
+    }
+
+    fn test_home() -> PathBuf {
+        let separator = std::path::MAIN_SEPARATOR;
+        if cfg!(windows) {
+            PathBuf::from("C:")
+                .join(format!("{separator}Users"))
+                .join("fixture-user")
+        } else {
+            PathBuf::from("/home/fixture-user")
+        }
+    }
+
+    fn test_context_for(
+        id: &str,
+        home: &Path,
+        platform: Platform,
+        dirs: BTreeMap<&'static str, PathBuf>,
+    ) -> TargetContext {
+        TargetContext {
+            client: ClientId::parse(id).unwrap(),
+            scope: Scope::Native,
+            home: home.to_path_buf(),
+            state_root: home.join("state"),
+            platform,
+            dirs,
+            hosted: false,
+        }
+    }
+
+    #[test]
+    fn batch_three_hermes_home_expands_only_the_trusted_current_home() {
+        let home = test_home();
+        let resolve = |value: &str| {
+            client_dirs_for("hermes-agent", &home, Platform::MacOs, |name| {
+                (name == "HERMES_HOME").then(|| OsString::from(value))
+            })
+        };
+        for (env, expected) in [
+            ("~".to_owned(), home.clone()),
+            (
+                "~/custom/hermes".to_owned(),
+                home.join("custom").join("hermes"),
+            ),
+            (
+                "$HOME/custom/hermes".to_owned(),
+                home.join("custom").join("hermes"),
+            ),
+            (
+                "${HOME}/custom/hermes".to_owned(),
+                home.join("custom").join("hermes"),
+            ),
+            (
+                "%USERPROFILE%/custom/hermes".to_owned(),
+                home.join("custom").join("hermes"),
+            ),
+        ] {
+            let dirs = resolve(&env).unwrap_or_else(|error| panic!("{env}: {error:?}"));
+            assert_eq!(dirs.get("hermes-agent"), Some(&expected), "{env}");
+        }
+        let bad_values: Vec<String> = vec![
+            "relative/hermes".to_owned(),
+            format!("{}/../escape", home.display()),
+            "$OTHER/hermes".to_owned(),
+            "${OTHER}/hermes".to_owned(),
+            "%LOCALAPPDATA%/hermes".to_owned(),
+            "~someone/hermes".to_owned(),
+            "  ".to_owned(),
+        ];
+        for bad in &bad_values {
+            let error = resolve(bad.as_str()).expect_err("unsafe HERMES_HOME must be refused");
+            assert_eq!(error.code, ErrorCode::UnsafePath, "{bad}");
+            assert!(!error.message.contains("escape"), "echoed {bad}");
+            assert!(!error.message.contains("LOCALAPPDATA"), "echoed {bad}");
+            assert!(!error.message.contains("OTHER"), "echoed {bad}");
+        }
+
+        // An invalid HERMES_HOME is local to the Hermes Agent target.
+        let goose = client_dirs_for("goose", &home, Platform::MacOs, |name| {
+            (name == "HERMES_HOME").then(|| OsString::from("relative/hermes"))
+        })
+        .expect("other targets ignore HERMES_HOME");
+        assert!(!goose.contains_key("hermes-agent"));
+
+        for (platform, expected) in [
+            (Platform::MacOs, home.join(".hermes")),
+            (Platform::Linux, home.join(".hermes")),
+            (
+                Platform::Windows,
+                home.join("AppData").join("Local").join("hermes"),
+            ),
+        ] {
+            let context = test_context_for("hermes-agent", &home, platform, BTreeMap::new());
+            assert_eq!(context.hermes_home(), expected, "{platform:?}");
+        }
+        let hosted = TargetContext::resolve_hosted(
+            &Target::native("hermes-agent").unwrap(),
+            &home,
+            home.join("state"),
+            Platform::Windows,
+        )
+        .expect("hosted hermes context");
+        assert!(hosted.dirs.is_empty());
+        assert_eq!(
+            hosted.hermes_home(),
+            home.join("AppData").join("Local").join("hermes")
+        );
+        assert_eq!(
+            hosted.allowed_roots(),
+            vec![home.clone(), hosted.state_root.clone()]
+        );
+    }
+
+    #[test]
+    fn batch_three_omp_profiles_precedence_and_safe_directories() {
+        let home = test_home();
+        let resolve_on = |platform: Platform, vars: &[(&str, &str)]| {
+            client_dirs_for("omp", &home, platform, |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(*value))
+            })
+        };
+        let resolve = |vars: &[(&str, &str)]| resolve_on(Platform::MacOs, vars);
+        let omp_on = |platform: Platform, vars: &[(&str, &str)]| {
+            resolve_on(platform, vars)
+                .unwrap_or_else(|error| panic!("{vars:?}: {error:?}"))
+                .get("omp")
+                .cloned()
+                .expect("omp always has a resolved agent directory")
+        };
+        let omp = |vars: &[(&str, &str)]| omp_on(Platform::MacOs, vars);
+        let root = home.join(".omp");
+        let custom_root = home.join("custom-omp-root");
+        let agent = home.join("custom-agent-dir");
+
+        assert_eq!(omp(&[]), root.join("agent"));
+        assert_eq!(
+            omp(&[("PI_PROFILE", "work")]),
+            root.join("profiles").join("work").join("agent")
+        );
+        assert_eq!(
+            omp(&[("OMP_PROFILE", " work "), ("PI_PROFILE", "other")]),
+            root.join("profiles").join("work").join("agent")
+        );
+        // OMP_PROFILE wins over PI_PROFILE even when present and empty.
+        for default_marker in ["", "   ", "default"] {
+            assert_eq!(
+                omp(&[("OMP_PROFILE", default_marker), ("PI_PROFILE", "work")]),
+                root.join("agent"),
+                "{default_marker:?}"
+            );
+        }
+        let agent_text = agent.to_string_lossy().into_owned();
+        let stale_profile = root
+            .join("profiles")
+            .join("work")
+            .join("agent")
+            .to_string_lossy()
+            .into_owned();
+        let stale_custom_profile = custom_root
+            .join("profiles")
+            .join("work")
+            .join("agent")
+            .to_string_lossy()
+            .into_owned();
+        // Node's path.join(home, PI_CONFIG_DIR) uses a relative spelling under
+        // home for both the default and named profiles. An empty value keeps
+        // the built-in ".omp" root.
+        assert_eq!(
+            omp(&[
+                ("OMP_PROFILE", "work"),
+                ("PI_CONFIG_DIR", "custom-omp-root")
+            ]),
+            custom_root.join("profiles").join("work").join("agent")
+        );
+        assert_eq!(
+            omp(&[("PI_CONFIG_DIR", "custom-omp-root")]),
+            custom_root.join("agent")
+        );
+        assert_eq!(
+            omp(&[("PI_CONFIG_DIR", ".omp-work")]),
+            home.join(".omp-work").join("agent")
+        );
+        assert_eq!(
+            omp(&[("OMP_PROFILE", "work"), ("PI_CONFIG_DIR", ".omp-work"),]),
+            home.join(".omp-work")
+                .join("profiles")
+                .join("work")
+                .join("agent")
+        );
+        assert_eq!(omp(&[("PI_CONFIG_DIR", "")]), root.join("agent"));
+        // On POSIX, path.join(home, "/custom/omp") strips the later leading
+        // slash and stays inside home instead of replacing the root.
+        assert_eq!(
+            omp(&[("PI_CONFIG_DIR", "/custom/omp")]),
+            home.join("custom").join("omp").join("agent")
+        );
+        assert_eq!(omp(&[("PI_CODING_AGENT_DIR", &agent_text)]), agent);
+        // PI_CODING_AGENT_DIR remains an independent absolute override for the
+        // default profile, even beside a relative PI_CONFIG_DIR.
+        assert_eq!(
+            omp(&[
+                ("PI_CONFIG_DIR", ".omp-work"),
+                ("PI_CODING_AGENT_DIR", &agent_text),
+            ]),
+            agent
+        );
+        // A named profile ignores PI_CODING_AGENT_DIR, even a stale or
+        // relative inherited value.
+        assert_eq!(
+            omp(&[
+                ("OMP_PROFILE", "work"),
+                ("PI_CODING_AGENT_DIR", "relative-agent"),
+            ]),
+            root.join("profiles").join("work").join("agent")
+        );
+        assert_eq!(
+            omp(&[
+                ("OMP_PROFILE", "work"),
+                ("PI_CODING_AGENT_DIR", &agent_text)
+            ]),
+            root.join("profiles").join("work").join("agent")
+        );
+        // The default profile ignores a stale inherited profile-derived
+        // PI_CODING_AGENT_DIR and uses its own default agent folder.
+        assert_eq!(
+            omp(&[("PI_CODING_AGENT_DIR", &stale_profile)]),
+            root.join("agent")
+        );
+        assert_eq!(
+            omp(&[
+                ("PI_CONFIG_DIR", "custom-omp-root"),
+                ("PI_CODING_AGENT_DIR", &stale_custom_profile),
+            ]),
+            custom_root.join("agent")
+        );
+        let stale_relative = home
+            .join(".omp-work")
+            .join("profiles")
+            .join("work")
+            .join("agent")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            omp(&[
+                ("PI_CONFIG_DIR", ".omp-work"),
+                ("PI_CODING_AGENT_DIR", &stale_relative),
+            ]),
+            home.join(".omp-work").join("agent")
+        );
+
+        // Windows joins both slash kinds under home and fails closed on
+        // traversal, other drives, device syntax, reserved names and aliases.
+        for (value, root) in [
+            ("custom-omp-root", home.join("custom-omp-root")),
+            (".omp-work", home.join(".omp-work")),
+            (r"custom\omp", home.join("custom").join("omp")),
+            ("/custom/omp", home.join("custom").join("omp")),
+            (r"\custom\omp", home.join("custom").join("omp")),
+        ] {
+            assert_eq!(
+                omp_on(Platform::Windows, &[("PI_CONFIG_DIR", value)]),
+                root.join("agent"),
+                "{value}"
+            );
+        }
+        for value in [
+            r"..\escape",
+            r"a\..\..\escape",
+            r"C:\custom\omp",
+            r"D:\custom\omp",
+            r"C:relative",
+            r"\\server\share",
+            r"\\?\C:\custom",
+            r"\\.\pipe\custom",
+            r"sub/CON",
+            r"nul.txt",
+            "bad:name",
+            "trailing.",
+            "trailing ",
+            "bad?name",
+            "bad*name",
+            "bad|name",
+        ] {
+            let error = resolve_on(Platform::Windows, &[("PI_CONFIG_DIR", value)])
+                .expect_err("unsafe Windows PI_CONFIG_DIR");
+            assert_eq!(error.code, ErrorCode::UnsafePath, "{value}");
+            assert!(!error.message.contains(value), "echoed {value}");
+        }
+
+        let long_profile = "a".repeat(65);
+        for bad in [
+            "Work",
+            "-work",
+            ".work",
+            "_work",
+            "work.",
+            "work/escape",
+            "../work",
+            "con",
+            "con.txt",
+            "nul.backup",
+            "lpt1.log",
+            "com9",
+            long_profile.as_str(),
+            "工作",
+            "work name",
+        ] {
+            let error = resolve(&[("OMP_PROFILE", bad)]).expect_err("invalid profile");
+            assert_eq!(error.code, ErrorCode::UnsafePath, "{bad}");
+            assert!(!error.message.contains(bad), "echoed {bad}");
+        }
+        for vars in [
+            vec![("PI_PROFILE", "Work")],
+            vec![("PI_CONFIG_DIR", "../escape")],
+            vec![("PI_CONFIG_DIR", "a/../../escape")],
+            vec![("PI_CODING_AGENT_DIR", "relative-agent")],
+        ] {
+            let error = resolve(&vars).expect_err("unsafe omp override");
+            assert_eq!(error.code, ErrorCode::UnsafePath, "{vars:?}");
+        }
+        // Invalid omp variables do not break other targets.
+        for other in ["pi", "goose", "hermes-agent"] {
+            for vars in [
+                vec![("OMP_PROFILE", "../work")],
+                vec![("PI_CONFIG_DIR", "relative-config")],
+            ] {
+                client_dirs_for(other, &home, Platform::MacOs, |name| {
+                    vars.iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| OsString::from(*value))
+                })
+                .unwrap_or_else(|error| panic!("{other} {vars:?}: {error:?}"));
+            }
+        }
+        let resolved = resolve(&[("OMP_PROFILE", "work")]).unwrap();
+        assert!(!resolved.contains_key("pi"));
+        let context = test_context_for("omp", &home, Platform::MacOs, resolved);
+        assert_eq!(
+            context.omp_agent_dir(),
+            root.join("profiles").join("work").join("agent")
+        );
+        for platform in [Platform::MacOs, Platform::Linux, Platform::Windows] {
+            let plain = test_context_for("omp", &home, platform, BTreeMap::new());
+            assert_eq!(plain.omp_agent_dir(), root.join("agent"), "{platform:?}");
+        }
+        let hosted = TargetContext::resolve_hosted(
+            &Target::native("omp").unwrap(),
+            &home,
+            home.join("state"),
+            Platform::Windows,
+        )
+        .expect("hosted omp context");
+        assert!(hosted.dirs.is_empty());
+        assert_eq!(hosted.omp_agent_dir(), root.join("agent"));
+        assert_eq!(
+            hosted.allowed_roots(),
+            vec![home.clone(), hosted.state_root.clone()]
+        );
+    }
+
+    #[test]
+    fn batch_three_goose_root_xdg_platform_defaults_and_hosted_isolation() {
+        let home = test_home();
+        let xdg = home.join("xdg-config");
+        let root = home.join("goose-root");
+        let resolve = |platform: Platform, vars: &[(&str, &str)]| {
+            client_dirs_for("goose", &home, platform, |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(*value))
+            })
+        };
+        let xdg_text = xdg.to_string_lossy().into_owned();
+        let root_text = root.to_string_lossy().into_owned();
+
+        // GOOSE_PATH_ROOT maps to <root>/config on every platform and wins
+        // over the macOS/Linux XDG folder.
+        for platform in [Platform::MacOs, Platform::Linux, Platform::Windows] {
+            let dirs = resolve(
+                platform,
+                &[
+                    ("GOOSE_PATH_ROOT", &root_text),
+                    ("XDG_CONFIG_HOME", &xdg_text),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                dirs.get("goose"),
+                Some(&root.join("config")),
+                "{platform:?}"
+            );
+        }
+        // macOS and Linux follow an absolute XDG_CONFIG_HOME (Goose's etcetera
+        // XDG strategy); Windows and relative values keep the fixed default.
+        let mac = resolve(Platform::MacOs, &[("XDG_CONFIG_HOME", &xdg_text)]).unwrap();
+        assert_eq!(mac.get("goose"), Some(&xdg.join("goose")));
+        let linux = resolve(Platform::Linux, &[("XDG_CONFIG_HOME", &xdg_text)]).unwrap();
+        assert_eq!(linux.get("goose"), Some(&xdg.join("goose")));
+        let windows = resolve(Platform::Windows, &[("XDG_CONFIG_HOME", &xdg_text)]).unwrap();
+        assert!(!windows.contains_key("goose"));
+        for platform in [Platform::MacOs, Platform::Linux, Platform::Windows] {
+            let relative = resolve(platform, &[("XDG_CONFIG_HOME", "relative-xdg")]).unwrap();
+            assert!(!relative.contains_key("goose"), "{platform:?}");
+        }
+        let blank_root = resolve(Platform::MacOs, &[("GOOSE_PATH_ROOT", "")]).unwrap();
+        assert!(!blank_root.contains_key("goose"));
+        let blank_root_xdg = resolve(
+            Platform::MacOs,
+            &[("GOOSE_PATH_ROOT", ""), ("XDG_CONFIG_HOME", &xdg_text)],
+        )
+        .unwrap();
+        assert_eq!(blank_root_xdg.get("goose"), Some(&xdg.join("goose")));
+
+        // An invalid GOOSE_PATH_ROOT fails closed even when XDG is valid.
+        for bad in [
+            "relative-root".to_owned(),
+            format!("{}/../escape", root.display()),
+        ] {
+            let error = resolve(
+                Platform::MacOs,
+                &[("GOOSE_PATH_ROOT", &bad), ("XDG_CONFIG_HOME", &xdg_text)],
+            )
+            .expect_err("unsafe GOOSE_PATH_ROOT");
+            assert_eq!(error.code, ErrorCode::UnsafePath);
+            assert!(!error.message.contains("escape"));
+            assert!(!error.message.contains("relative-root"));
+        }
+        // An invalid GOOSE_PATH_ROOT is local to the Goose target.
+        for id in ["omp", "hermes-agent"] {
+            client_dirs_for(id, &home, Platform::MacOs, |name| {
+                (name == "GOOSE_PATH_ROOT").then(|| OsString::from("relative-root"))
+            })
+            .expect("other targets ignore GOOSE_PATH_ROOT");
+        }
+
+        for (platform, expected) in [
+            (Platform::MacOs, home.join(".config").join("goose")),
+            (Platform::Linux, home.join(".config").join("goose")),
+            (
+                Platform::Windows,
+                home.join("AppData")
+                    .join("Roaming")
+                    .join("Block")
+                    .join("goose")
+                    .join("config"),
+            ),
+        ] {
+            let context = test_context_for("goose", &home, platform, BTreeMap::new());
+            assert_eq!(context.goose_config_dir(), expected, "{platform:?}");
+        }
+        let mac_context = test_context_for("goose", &home, Platform::MacOs, mac);
+        assert_eq!(mac_context.goose_config_dir(), xdg.join("goose"));
+        assert!(mac_context.allowed_roots().contains(&xdg.join("goose")));
+        let linux_context = test_context_for("goose", &home, Platform::Linux, linux);
+        assert_eq!(linux_context.goose_config_dir(), xdg.join("goose"));
+        let windows_context = test_context_for("goose", &home, Platform::Windows, windows);
+        assert_eq!(
+            windows_context.goose_config_dir(),
+            home.join("AppData")
+                .join("Roaming")
+                .join("Block")
+                .join("goose")
+                .join("config")
+        );
+        let rooted = test_context_for(
+            "goose",
+            &home,
+            Platform::MacOs,
+            resolve(
+                Platform::MacOs,
+                &[
+                    ("GOOSE_PATH_ROOT", &root_text),
+                    ("XDG_CONFIG_HOME", &xdg_text),
+                ],
+            )
+            .unwrap(),
+        );
+        assert_eq!(rooted.goose_config_dir(), root.join("config"));
+        assert!(rooted.allowed_roots().contains(&root.join("config")));
+
+        // Hosted resolution never consults XDG or GOOSE_PATH_ROOT and stays
+        // inside the synthetic home and state on both supported platforms.
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let state = hosted_state_root(&home, platform);
+            let hosted = TargetContext::resolve_hosted(
+                &Target::native("goose").unwrap(),
+                &home,
+                state.clone(),
+                platform,
+            )
+            .expect("hosted goose context");
+            assert!(hosted.dirs.is_empty(), "{platform:?}");
+            let expected = match platform {
+                Platform::MacOs => home.join(".config").join("goose"),
+                Platform::Windows => home
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("Block")
+                    .join("goose")
+                    .join("config"),
+                Platform::Linux => unreachable!(),
+            };
+            assert_eq!(hosted.goose_config_dir(), expected, "{platform:?}");
+            assert_eq!(
+                hosted.allowed_roots(),
+                vec![home.clone(), state],
+                "{platform:?}"
+            );
+        }
     }
 }

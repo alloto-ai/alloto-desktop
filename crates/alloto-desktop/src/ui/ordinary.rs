@@ -1727,11 +1727,11 @@ mod tests {
     #[test]
     fn ordinary_setup_rejects_a_mixed_batch_as_a_whole() {
         let claude_code = Target::native(native_client("claude-code"));
-        let hermes_agent = Target::native(native_client("hermes-agent"));
-        let failures = setup_targets(&[claude_code.clone(), hermes_agent.clone()])
+        let unsupported = Target::native(native_client("cherry-studio"));
+        let failures = setup_targets(&[claude_code.clone(), unsupported.clone()])
             .expect_err("one unsupported target rejects the batch");
         assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].target, hermes_agent);
+        assert_eq!(failures[0].target, unsupported);
         assert_eq!(
             failures[0].issue.as_ref().expect("issue").code,
             ErrorCode::InvalidConfig
@@ -1748,7 +1748,7 @@ mod tests {
             "claude-code",
             "opencode",
             "kilo-code",
-            "hermes-agent",
+            "cherry-studio",
             "cursor",
             "cline",
         ]);
@@ -1790,7 +1790,7 @@ mod tests {
         assert_eq!(method("kilo-code"), method("claude-code"));
         assert_eq!(method("cursor"), ConfigureMethod::Steps);
         assert_eq!(method("cline"), ConfigureMethod::Steps);
-        assert_eq!(method("hermes-agent"), ConfigureMethod::Unsupported);
+        assert_eq!(method("cherry-studio"), ConfigureMethod::Unsupported);
     }
 
     #[test]
@@ -2254,6 +2254,9 @@ mod tests {
             "codebuddy",
             "workbuddy",
             "pi",
+            "hermes-agent",
+            "omp",
+            "goose",
         ] {
             assert_eq!(
                 core.setup_supported(&Target::native(native_client(client))),
@@ -2263,7 +2266,7 @@ mod tests {
         }
         for target in [
             Target::native(native_client("cursor")),
-            Target::native(native_client("hermes-agent")),
+            Target::native(native_client("cherry-studio")),
             Target::wsl(native_client("codex"), "Ubuntu"),
         ] {
             assert!(

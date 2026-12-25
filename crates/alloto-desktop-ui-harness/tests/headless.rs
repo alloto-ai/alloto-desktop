@@ -703,7 +703,7 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
 }
 
 #[gpui::test]
-async fn an_empty_machine_still_names_all_twenty_one_clients(cx: &mut TestAppContext) {
+async fn an_empty_machine_still_names_all_twenty_three_clients(cx: &mut TestAppContext) {
     let session = preview_session(
         Scenario::EmptyMachine,
         Screen::Clients,
@@ -713,7 +713,7 @@ async fn an_empty_machine_still_names_all_twenty_one_clients(cx: &mut TestAppCon
     draw(&window, cx);
     window
         .update(cx, |app, _window, cx| {
-            assert_eq!(app.session().others_count(), 21);
+            assert_eq!(app.session().others_count(), 23);
             app.session_mut().toggle_others();
             cx.notify();
         })
@@ -1003,6 +1003,8 @@ async fn uninstalled_rows_are_not_keyboard_targets(cx: &mut TestAppContext) {
                 "kilo-code",
                 "hermes-agent",
                 "workbuddy",
+                "omp",
+                "goose",
             ] {
                 assert!(
                     app.focus_handle_for(&format!("other-client-{client}"))
@@ -3827,7 +3829,7 @@ fn drain_background(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn mixed_claude_code_and_hermes_agent_mouse_and_keyboard_only_route_claude(
+async fn mixed_claude_code_and_cherry_studio_mouse_and_keyboard_only_route_claude(
     cx: &mut TestAppContext,
 ) {
     let (port, count, handle) = harness_loopback(vec![harness_response(
@@ -3837,7 +3839,7 @@ async fn mixed_claude_code_and_hermes_agent_mouse_and_keyboard_only_route_claude
     let configured = Rc::new(RefCell::new(Vec::new()));
     let core = MixedSetupCore::new(
         port,
-        harness_detection(&["claude-code", "hermes-agent"]),
+        harness_detection(&["claude-code", "cherry-studio"]),
         configured.clone(),
     );
     let api = Arc::new(SyntheticCredentials::persistent(None));
@@ -3853,27 +3855,27 @@ async fn mixed_claude_code_and_hermes_agent_mouse_and_keyboard_only_route_claude
     draw(&window, cx);
     settle(cx, &window);
 
-    let hermes_agent = ui::ClientId::from_static("hermes-agent");
+    let cherry_studio = ui::ClientId::from_static("cherry-studio");
     let claude_target = Target::native(ui::ClientId::from_static("claude-code"));
     window
         .read_with(cx, |app, _| {
             assert!(app.is_focus_mounted("btn-write-claude-code"));
-            assert!(app.focus_handle_for("btn-write-hermes-agent").is_none());
+            assert!(app.focus_handle_for("btn-write-cherry-studio").is_none());
             assert!(snapshot_contains(app.session(), "Claude Code — 替换"));
             assert!(snapshot_contains(app.session(), "1 个暂不支持"));
         })
         .expect("window read");
 
-    // Hermes Agent is named in the disclosure and stays inert there.
+    // Cherry Studio is named in the disclosure and stays inert there.
     click(cx, &window, "btn-other-clients");
     draw(&window, cx);
     settle(cx, &window);
-    click(cx, &window, "other-client-hermes-agent");
+    click(cx, &window, "other-client-cherry-studio");
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
             assert!(app.session().state.results.is_none());
-            assert!(app.focus_handle_for("btn-write-hermes-agent").is_none());
+            assert!(app.focus_handle_for("btn-write-cherry-studio").is_none());
         })
         .expect("window read");
 
@@ -3886,7 +3888,7 @@ async fn mixed_claude_code_and_hermes_agent_mouse_and_keyboard_only_route_claude
         .read_with(cx, |app, _| {
             let report = app.session().state.results.as_ref().expect("results");
             assert_eq!(
-                report.outcome_for(&Target::native(hermes_agent)),
+                report.outcome_for(&Target::native(cherry_studio)),
                 None,
                 "the unsupported target is never routed"
             );

@@ -1,0 +1,6 @@
+# Synthetic conflict sample: the .env quoting is ambiguous.
+providers:
+  other:
+    name: Other
+    api: https://other.example.invalid/v1
+    key_env: OTHER_KEY

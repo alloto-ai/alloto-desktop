@@ -1,0 +1,4 @@
+# Synthetic Goose migrated-config undo sample only; not a real user file.
+GOOSE_PROVIDER: other
+GOOSE_MODEL: other-model
+theme: SYNTHETIC-dark

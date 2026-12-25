@@ -1,0 +1,3 @@
+# Synthetic omp config.yml sample only; not a real user file.
+modelRoles:
+  default: alloto/alloto-sample-model

@@ -1,0 +1,4 @@
+# Synthetic Goose anchor sample only; not a real user file.
+active_provider: &provider alloto
+providers:
+  other: *provider
