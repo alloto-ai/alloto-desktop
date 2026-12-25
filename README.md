@@ -41,7 +41,7 @@ macOS 版已签名，并通过了 Apple 公证。
 
 | 客户端 | 怎么配置 |
 | --- | --- |
-| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex | 点一下替换，可以撤销 |
+| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、OpenCode | 点一下替换，可以撤销 |
 | Cursor、Cline | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
@@ -75,6 +75,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | Claude Code | `~/.claude/settings.json` | 在 `env` 里写入服务地址和 Key，并打开从 Alloto 读取模型列表的开关 |
 | Claude 桌面端 | 配置文件夹里的 `configLibrary`，Alloto 文件夹里的 `claude-desktop` | 加一条名叫 Alloto 的连接并选中它；Key 放在 `claude-desktop` 的小脚本里，由 Claude 自己来取 |
 | ChatGPT 客户端 / Codex | `~/.codex/config.toml` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型 |
+| OpenCode | `~/.config/opencode/opencode.jsonc`（只有 `opencode.json` 时改它） | 加一个名叫 Alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；再把默认模型改成 Alloto 的 |
 
 - 每次替换前都会先备份，其他设置保持不变。
 - 替换后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
@@ -90,6 +91,8 @@ macOS 版已签名，并通过了 Apple 公证。
 - 想让旧会话也用 Alloto，勾选 Codex 下面的「旧会话也改用 Alloto」。聊天内容不动，撤销时放回原来的服务；正开着的会话等
   ChatGPT 客户端退出后再改。很长的会话里，早先被 Codex 压缩掉的部分带不过来，模型会忘记。
 - Codex 选中的配置档（profile）自己指定了模型或服务时，程序不会改它，会告诉你原因。
+- OpenCode 新开的会话默认用 Alloto，旧会话仍用原来的模型，可以在模型菜单里换。模型列表是替换时写进去的，套餐里的模型变了要重新替换一次。
+  你给某个 agent 单独指定的模型、项目文件夹里的 OpenCode 配置都不会改。
 
 备份和上面说的 `claude-desktop` 都在 Alloto 文件夹里，里面有 Key，不要发给别人：
 

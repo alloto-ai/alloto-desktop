@@ -5,6 +5,65 @@
   "provider": {
     "legacy-keep": {
       "name": "Legacy keep"
+    },
+    "alloto": {
+      "models": {
+        "claude-sample": {
+          "attachment": true,
+          "limit": {
+            "context": 200000,
+            "output": 32000
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "name": "Claude Sample",
+          "provider": {
+            "npm": "@ai-sdk/anthropic"
+          },
+          "reasoning": true
+        },
+        "deepseek-sample": {
+          "limit": {
+            "context": 200000,
+            "output": 32000
+          },
+          "name": "DeepSeek Sample"
+        },
+        "gpt-sample": {
+          "attachment": true,
+          "limit": {
+            "context": 200000,
+            "output": 32000
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "name": "gpt-sample",
+          "provider": {
+            "npm": "@ai-sdk/openai"
+          },
+          "reasoning": true
+        }
+      },
+      "name": "Alloto",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "apiKey": "SYNTHETIC-NOT-A-KEY",
+        "baseURL": "https://api.example.invalid/v1"
+      }
     }
   },
   "providers": {
@@ -17,19 +76,7 @@
       "models": {
         "keep-model": { "name": "Keep model" }
       }
-    },
-    "alloto": {
-      "name": "Alloto",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": {
-        "baseURL": "https://api.example.invalid/v1",
-        "apiKey": "SYNTHETIC-NOT-A-KEY"
-      },
-      "models": {
-        "alloto-sample-model": { "name": "Alloto sample model" },
-        "alloto-sample-model-2": { "name": "alloto-sample-model-2" }
-      }
     }
   },
-  "model": "alloto/alloto-sample-model"
+  "model": "alloto/deepseek-sample"
 }

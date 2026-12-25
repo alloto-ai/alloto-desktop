@@ -8,7 +8,7 @@
   "setup_mode": "automatic",
   "expected_result": "write",
   "expected_absent": [".config/opencode/opencode.jsonc"],
-  "notes": "Synthetic filename-precedence sample. When only opencode.json exists the adapter must update that file; it must not create opencode.jsonc next to it and claim success.",
+  "notes": "Synthetic filename sample. When only opencode.json exists the adapter must update that file; it must not create opencode.jsonc next to it. `adapters/opencode.rs` checks that a write produces the expected tree exactly.",
   "provenance": {
     "reference_commit": "1e9f01c",
     "reference_path": "crates/alloto-core/src/setup/adapters/mod.rs",

@@ -144,6 +144,15 @@ fn a_client_outside_the_system_path_is_found_in_its_usual_folder() {
 }
 
 #[test]
+fn opencode_is_found_where_its_own_installer_puts_it() {
+    let tree = TempTree::new("opencode-installer");
+    tree.command("home/.opencode/bin", "opencode");
+    let report = status_with(Platform::current(), &opened_from_finder(&tree));
+    assert!(report.error.is_none());
+    assert_eq!(installed(&report, "opencode", SCOPE_NATIVE), Some(true));
+}
+
+#[test]
 fn homebrew_is_searched_whatever_the_path_says() {
     for platform in [Platform::MacOs, Platform::Linux] {
         let host = LocalHost::for_user(platform, None, Vec::new());

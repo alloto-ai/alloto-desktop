@@ -3,13 +3,14 @@
 //! Native home directories come from the OS (Known Folder API on Windows, so
 //! OneDrive-redirected profiles still work). A client may point Alloto at an
 //! explicit directory through the same environment variable the client itself
-//! honours (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`); such an override must be an
-//! absolute path and becomes part of the target's allowed roots.
+//! honours (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`); such an
+//! override must be an absolute path and becomes part of the target's allowed roots.
 //!
 //! WSL scopes are accepted as arguments but not resolved yet: setup returns a
 //! structured `unsupported_replace` error and never falls back to native.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use super::types::{ClientId, ErrorCode, Issue, Scope, Target};
@@ -17,9 +18,10 @@ use super::types::{ClientId, ErrorCode, Issue, Scope, Target};
 /// The client-owned directory environment variable, if the client documents
 /// one. Only variables whose absolute value replaces the default client
 /// directory are listed here.
-const CLIENT_DIR_VARS: [(&str, &str); 2] = [
+const CLIENT_DIR_VARS: [(&str, &str); 3] = [
     ("claude-code", "CLAUDE_CONFIG_DIR"),
     ("codex", "CODEX_HOME"),
+    ("opencode", "OPENCODE_CONFIG_DIR"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +80,7 @@ impl TargetContext {
         platform: Platform,
     ) -> Result<Self, Issue> {
         let home = scope_home(&target.scope, native_home)?;
-        let dirs = env_client_dirs()?;
+        let dirs = client_dirs(|name| std::env::var_os(name))?;
         Ok(Self {
             client: target.client.clone(),
             scope: target.scope.clone(),
@@ -295,10 +297,12 @@ pub(crate) fn unsupported_wsl() -> Issue {
 
 /// Read the client-directory overrides once per target. A relative value is
 /// rejected by name; the value itself is never echoed.
-fn env_client_dirs() -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
+fn client_dirs(
+    variable_value: impl Fn(&str) -> Option<OsString>,
+) -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
     let mut dirs = BTreeMap::new();
     for (client, variable) in CLIENT_DIR_VARS {
-        let Some(raw) = std::env::var_os(variable) else {
+        let Some(raw) = variable_value(variable) else {
             continue;
         };
         if raw.is_empty() {
@@ -316,6 +320,14 @@ fn env_client_dirs() -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
             ));
         }
         dirs.insert(client, path);
+    }
+    // OpenCode's folder is in the XDG one on every system. A relative value
+    // counts as none there.
+    if !dirs.contains_key("opencode")
+        && let Some(base) = variable_value("XDG_CONFIG_HOME").map(PathBuf::from)
+        && base.is_absolute()
+    {
+        dirs.insert("opencode", base.join("opencode"));
     }
     Ok(dirs)
 }
@@ -381,6 +393,29 @@ pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_follows_its_own_variable_and_then_the_shared_one() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let folder = |own: &str, shared: &str| {
+            client_dirs(|name| match name {
+                "OPENCODE_CONFIG_DIR" => Some(own.into()),
+                "XDG_CONFIG_HOME" => Some(shared.into()),
+                _ => None,
+            })
+            .map(|dirs| dirs.get("opencode").cloned())
+        };
+        let own = format!("{root}own");
+        let shared = format!("{root}shared");
+        assert_eq!(folder(&own, &shared).unwrap(), Some(PathBuf::from(&own)));
+        assert_eq!(
+            folder("", &shared).unwrap(),
+            Some(PathBuf::from(&shared).join("opencode"))
+        );
+        assert_eq!(folder("", "relative").unwrap(), None);
+        assert_eq!(folder("", "").unwrap(), None);
+        assert!(folder("relative", &shared).is_err());
+    }
 
     #[test]
     fn rejects_parent_traversal() {

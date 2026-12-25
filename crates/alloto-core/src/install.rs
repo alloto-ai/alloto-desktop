@@ -888,7 +888,7 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
         "claude-code" => (&[], &[], &["claude"], &[]),
         "claude-desktop" => (&["Claude", "Claude Desktop"], &["Claude.app"], &[], &[]),
         "codex" => (&["Codex"], &["Codex.app"], &["codex"], &[]),
-        "opencode" => (&["OpenCode"], &[], &["opencode"], &[]),
+        "opencode" => (&["OpenCode"], &["OpenCode.app"], &["opencode"], &[]),
         "kilo-code" => (&[], &[], &["kilo"], &["kilocode.kilo-code"]),
         "cline" => (&[], &[], &["cline"], &["saoudrizwan.claude-dev"]),
         "roo-code" => (&[], &[], &["roo"], &["rooveterinaryinc.roo-cline"]),
@@ -950,10 +950,11 @@ const FIRST_RUN_FILES: &[(&str, &str, &str)] = &[
 /// this process has the folder on its `PATH`.
 pub(crate) fn usual_command_dirs(platform: Platform, home: Option<&Path>) -> Vec<PathBuf> {
     let in_home: &[&str] = match platform {
-        Platform::Windows => &[".local/bin"],
+        Platform::Windows => &[".local/bin", ".opencode/bin"],
         Platform::MacOs | Platform::Linux => &[
             ".local/bin",
             ".claude/local",
+            ".opencode/bin",
             ".npm-global/bin",
             ".bun/bin",
             ".volta/bin",
@@ -1595,6 +1596,7 @@ mod tests {
             "Cherry Studio.app",
             "CodeBuddy.app",
             "WorkBuddy.app",
+            "OpenCode.app",
         ]);
         let report = status_with(Platform::MacOs, &host);
         assert_eq!(report.exit_code(), 0);
@@ -1605,13 +1607,14 @@ mod tests {
             "cherry-studio",
             "codebuddy",
             "workbuddy",
+            "opencode",
         ] {
             assert!(
                 is_installed(Platform::MacOs, &host, client_id),
                 "{client_id}"
             );
         }
-        for client_id in ["claude-code", "codex", "opencode", "cline", "roo-code"] {
+        for client_id in ["claude-code", "codex", "cline", "roo-code"] {
             assert!(
                 !is_installed(Platform::MacOs, &host, client_id),
                 "{client_id}"
@@ -1712,6 +1715,7 @@ mod tests {
             "codebuddy",
             "workbuddy",
             "codex",
+            "opencode",
         ] {
             assert!(
                 !json.contains(&format!("\"client_id\":\"{client_id}\"")),
@@ -1720,7 +1724,7 @@ mod tests {
         }
         // Clients that do not depend on application bundles are still present.
         assert!(json.contains("\"client_id\":\"claude-code\""));
-        assert!(json.contains("\"client_id\":\"opencode\""));
+        assert!(json.contains("\"client_id\":\"kilo-code\""));
         assert!(!json.contains("fixture"));
     }
 

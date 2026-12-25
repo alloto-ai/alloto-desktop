@@ -786,14 +786,14 @@ async fn unsupported_preview_client_stays_inert(cx: &mut TestAppContext) {
         .expect("window update/read");
     draw(&window, cx);
     settle(cx, &window);
-    click(cx, &window, "other-client-opencode");
+    click(cx, &window, "other-client-cherry-studio");
     draw(&window, cx);
 
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
             assert!(app.session().state.results.is_none());
-            assert!(app.focus_handle_for("btn-write-opencode").is_none());
+            assert!(app.focus_handle_for("btn-write-cherry-studio").is_none());
         })
         .expect("window update/read");
 }
@@ -889,13 +889,13 @@ async fn tab_reaches_the_button_of_every_supported_client(cx: &mut TestAppContex
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    for client in ["claude-code", "claude-desktop", "codex"] {
+    for client in ["claude-code", "claude-desktop", "codex", "opencode"] {
         tab_to(cx, &window, &format!("btn-write-{client}"));
     }
     window
         .read_with(cx, |app, _| {
             // Clients this build does not write are listed but are no targets.
-            for client in ["cherry-studio", "cursor", "opencode"] {
+            for client in ["cherry-studio", "cursor"] {
                 assert!(
                     app.focus_handle_for(&format!("btn-write-{client}"))
                         .is_none(),
@@ -3805,7 +3805,7 @@ fn drain_background(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
+async fn mixed_claude_code_and_kilo_code_mouse_and_keyboard_only_route_claude(
     cx: &mut TestAppContext,
 ) {
     let (port, count, handle) = harness_loopback(vec![harness_response(
@@ -3815,7 +3815,7 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
     let configured = Rc::new(RefCell::new(Vec::new()));
     let core = MixedSetupCore::new(
         port,
-        harness_detection(&["claude-code", "opencode"]),
+        harness_detection(&["claude-code", "kilo-code"]),
         configured.clone(),
     );
     let api = Arc::new(SyntheticCredentials::persistent(None));
@@ -3831,27 +3831,27 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
     draw(&window, cx);
     settle(cx, &window);
 
-    let opencode = ui::ClientId::from_static("opencode");
+    let kilo_code = ui::ClientId::from_static("kilo-code");
     let claude_target = Target::native(ui::ClientId::from_static("claude-code"));
     window
         .read_with(cx, |app, _| {
             assert!(app.is_focus_mounted("btn-write-claude-code"));
-            assert!(app.focus_handle_for("btn-write-opencode").is_none());
+            assert!(app.focus_handle_for("btn-write-kilo-code").is_none());
             assert!(snapshot_contains(app.session(), "Claude Code — 替换"));
             assert!(snapshot_contains(app.session(), "1 个暂不支持"));
         })
         .expect("window read");
 
-    // OpenCode is named in the disclosure and stays inert there.
+    // Kilo Code is named in the disclosure and stays inert there.
     click(cx, &window, "btn-other-clients");
     draw(&window, cx);
     settle(cx, &window);
-    click(cx, &window, "other-client-opencode");
+    click(cx, &window, "other-client-kilo-code");
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
             assert!(app.session().state.results.is_none());
-            assert!(app.focus_handle_for("btn-write-opencode").is_none());
+            assert!(app.focus_handle_for("btn-write-kilo-code").is_none());
         })
         .expect("window read");
 
@@ -3864,7 +3864,7 @@ async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
         .read_with(cx, |app, _| {
             let report = app.session().state.results.as_ref().expect("results");
             assert_eq!(
-                report.outcome_for(&Target::native(opencode)),
+                report.outcome_for(&Target::native(kilo_code)),
                 None,
                 "the unsupported target is never routed"
             );
@@ -4205,17 +4205,17 @@ async fn the_other_clients_open_and_close_completely(cx: &mut TestAppContext) {
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
     settle(cx, &window);
-    assert!(!has_debug_bounds(cx, &window, "other-client-opencode"));
+    assert!(!has_debug_bounds(cx, &window, "other-client-cherry-studio"));
 
     click(cx, &window, "btn-other-clients");
     draw(&window, cx);
     settle(cx, &window);
-    assert!(has_debug_bounds(cx, &window, "other-client-opencode"));
+    assert!(has_debug_bounds(cx, &window, "other-client-cherry-studio"));
 
     click(cx, &window, "btn-other-clients");
     draw(&window, cx);
     settle(cx, &window);
-    assert!(!has_debug_bounds(cx, &window, "other-client-opencode"));
+    assert!(!has_debug_bounds(cx, &window, "other-client-cherry-studio"));
 }
 
 /// The pointer fills the disclosure's row. The card does not cut that fill to
