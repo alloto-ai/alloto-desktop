@@ -229,6 +229,11 @@ impl Copy {
         }
     }
 
+    /// The row at the foot of the sidebar that opens the web console.
+    pub fn console_link(self) -> &'static str {
+        self.text("控制台", "Console")
+    }
+
     pub fn connection_status(self, connected: bool, models: usize) -> String {
         match (connected, self.language) {
             (false, Language::Chinese) => "未连接".to_owned(),

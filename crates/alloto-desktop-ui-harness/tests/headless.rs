@@ -3459,6 +3459,21 @@ async fn scrolling_to_bottom_reveals_the_last_control_on_every_page(cx: &mut Tes
 }
 
 #[gpui::test]
+async fn the_sidebar_opens_the_web_console_in_the_app_language(cx: &mut TestAppContext) {
+    for (setting, url) in [
+        (LanguageSetting::Chinese, "https://alloto.ai/zh/console"),
+        (LanguageSetting::English, "https://alloto.ai/console"),
+    ] {
+        let session = preview_session(Scenario::Full, Screen::Clients, setting);
+        let window = cx.add_window(|_, _| AllotoApp::new(session));
+        draw(&window, cx);
+        tab_to(cx, &window, "btn-console");
+        press(cx, &window, "enter");
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+    }
+}
+
+#[gpui::test]
 async fn narrow_windows_have_no_horizontal_overflow(cx: &mut TestAppContext) {
     for (screen, selectors) in [
         (
@@ -3474,6 +3489,7 @@ async fn narrow_windows_have_no_horizontal_overflow(cx: &mut TestAppContext) {
                 "client-row-codex",
                 "btn-view-steps-cursor",
                 "btn-other-clients",
+                "btn-console",
             ][..],
         ),
         (
