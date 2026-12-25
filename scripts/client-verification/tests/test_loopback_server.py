@@ -75,6 +75,20 @@ def parse_sse(payload: bytes) -> list[tuple[str, dict]]:
     return events
 
 
+def parse_data_sse(payload: bytes) -> list[dict]:
+    chunks: list[dict] = []
+    for block in payload.decode("utf-8").split("\n\n"):
+        if not block.strip():
+            continue
+        if not block.startswith("data: "):
+            raise AssertionError(f"unexpected SSE block: {block!r}")
+        data = block[len("data: ") :]
+        if data == "[DONE]":
+            continue
+        chunks.append(json.loads(data))
+    return chunks
+
+
 def raw_exchange(server: loopback.LoopbackServer, payload: bytes) -> bytes:
     with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
         sock.sendall(payload)
@@ -274,6 +288,56 @@ class RouteTests(unittest.TestCase):
             },
         )
 
+    def test_chat_completions_route_streams_a_minimal_openai_shape(self) -> None:
+        server = start_server(self)
+        status, headers, payload = request(
+            server,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": loopback.TEST_MODEL,
+                "stream": True,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        )
+
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["content-type"].startswith("text/event-stream"))
+        self.assertTrue(payload.endswith(b"data: [DONE]\n\n"))
+        for block in payload.decode("utf-8").split("\n\n"):
+            if block.strip():
+                self.assertTrue(block.startswith("data: "))
+                self.assertNotIn("event:", block)
+        chunks = parse_data_sse(payload)
+        self.assertEqual(
+            [chunk["object"] for chunk in chunks],
+            ["chat.completion.chunk"] * 3,
+        )
+        self.assertTrue(
+            all(chunk["model"] == loopback.TEST_MODEL for chunk in chunks)
+        )
+        self.assertEqual(
+            chunks[0]["choices"][0]["delta"],
+            {"role": "assistant", "content": ""},
+        )
+        self.assertEqual(
+            chunks[1]["choices"][0]["delta"],
+            {"content": loopback.TEST_OUTPUT_TEXT},
+        )
+        self.assertEqual(chunks[2]["choices"][0]["finish_reason"], "stop")
+        self.assertNotIn(loopback.TEST_API_KEY.encode(), payload)
+        self.assertEqual(
+            server.evidence[-1],
+            {
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "authenticated": True,
+                "model": loopback.TEST_MODEL,
+                "status": 200,
+                "rejected": None,
+            },
+        )
+
 
 class RejectionTests(unittest.TestCase):
     def test_rejects_a_wrong_or_missing_key_without_echoing_it(self) -> None:
@@ -326,6 +390,32 @@ class RejectionTests(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertNotIn(wrong_model.encode(), payload)
+
+        status, _, payload = request(
+            server,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": wrong_model,
+                "stream": True,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertNotIn(wrong_model.encode(), payload)
+        self.assertEqual(server.evidence[-1]["rejected"], "model")
+
+        status, _, payload = request(
+            server,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": loopback.TEST_MODEL,
+                "stream": True,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        )
+        self.assertEqual(status, 200)
 
         status, _, payload = request(
             server,

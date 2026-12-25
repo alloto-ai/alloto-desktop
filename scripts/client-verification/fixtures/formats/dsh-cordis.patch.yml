@@ -1,0 +1,17 @@
+# Synthetic DeepSeek Harness profile patch sample only; not a real user file.
+# It shows the YAML sequence and the two managed ids this verifier documents.
+- id: llm-pi-ai
+  config:
+    providers:
+      alloto-sample:
+        displayName: Alloto Sample
+        apiKeyEnv: ALLOTO_SAMPLE_API_KEY
+        api: openai-completions
+        baseURL: https://api.example.invalid/v1
+        models:
+          - id: alloto-sample-model
+            name: Alloto Sample Model
+- id: agent-default-model
+  config:
+    provider: alloto-sample
+    model: alloto-sample-model

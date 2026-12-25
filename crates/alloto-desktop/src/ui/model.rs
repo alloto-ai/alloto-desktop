@@ -22,6 +22,28 @@ use super::credentials::{
 };
 use super::preferences::{LoadedPreferences, PreferenceApi, PreferenceError, SettingsChanges};
 
+/// Stable registry id of DeepSeek Harness.
+pub const DSH_CLIENT_ID: &str = "deepseek-harness";
+
+/// The model new DeepSeek Harness sessions use when the account offers it.
+/// The adapter falls back to the first model in the catalog when it does not.
+pub const DSH_PREFERRED_MODEL: &str = "deepseek-v4.1-flash";
+
+/// The default model a DeepSeek Harness write chooses from the catalog: the
+/// preferred model when present, otherwise the first one.
+fn dsh_default_from<'a>(models: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut first = None;
+    for model in models {
+        if model == DSH_PREFERRED_MODEL {
+            return Some(model.to_owned());
+        }
+        if first.is_none() {
+            first = Some(model.to_owned());
+        }
+    }
+    first
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Screen {
     Key,
@@ -512,6 +534,9 @@ pub struct UiSession {
     evidence_request: u64,
     /// The accepted Test whose key and models each client got in this run.
     written_with: BTreeMap<Target, u64>,
+    /// The default model the last accepted DeepSeek Harness write set for new
+    /// sessions, when this run knows it.
+    dsh_default: Option<String>,
     preferences: Option<std::sync::Arc<dyn PreferenceApi>>,
     /// True only after a durable read succeeded. A failed read keeps the store
     /// attached but leaves every switch non-interactive, so a blank default can
@@ -654,6 +679,7 @@ impl UiSession {
             key_continue_unsaved: false,
             evidence_request: 0,
             written_with: BTreeMap::new(),
+            dsh_default: None,
             preferences: None,
             preferences_loaded: false,
             preferences_write_uncertain: false,
@@ -2087,6 +2113,16 @@ impl UiSession {
             .catalog
             .clone()
             .filter(|_| self.capabilities().demo_token && self.manual.is_some());
+        let dsh_default = handoff
+            .as_ref()
+            .and_then(|(_, catalog)| {
+                dsh_default_from(catalog.models().iter().map(|model| model.id.as_str()))
+            })
+            .or_else(|| {
+                preview.as_ref().and_then(|catalog| {
+                    dsh_default_from(catalog.models.iter().map(|model| model.id.as_str()))
+                })
+            });
         // The client may have changed since its button was drawn, so it is
         // checked again before any route is reached.
         if (handoff.is_some() || preview.is_some()) && !self.is_setup_supported(target) {
@@ -2107,14 +2143,14 @@ impl UiSession {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return false;
         };
-        self.record_write(report);
+        self.record_write(report, dsh_default);
         self.state.notice = None;
         true
     }
 
     /// Merge one write's outcomes into the rows and read the files again, so
     /// the list and the backups match what is on disk now.
-    fn record_write(&mut self, mut report: Report) {
+    fn record_write(&mut self, mut report: Report, dsh_default: Option<String>) {
         // One row per client + scope keeps the summary and the detail equal.
         report.dedupe_outcomes();
         self.observe_network(report.network);
@@ -2124,6 +2160,15 @@ impl UiSession {
             if outcome.target == Self::codex() {
                 self.earlier_chats_restored = 0;
             }
+        }
+        if report.outcomes.iter().any(|outcome| {
+            outcome.target.client.as_str() == DSH_CLIENT_ID
+                && matches!(
+                    outcome.status,
+                    OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
+                )
+        }) {
+            self.dsh_default = dsh_default;
         }
         let issue = report.issue.clone();
         match self.state.results.as_mut() {
@@ -2273,6 +2318,9 @@ impl UiSession {
                 self.written_with.remove(&outcome.target);
                 if outcome.target == Self::codex() {
                     self.earlier_chats_restored = 0;
+                }
+                if outcome.target.client.as_str() == DSH_CLIENT_ID {
+                    self.dsh_default = None;
                 }
             }
         }
@@ -3326,6 +3374,21 @@ impl UiSession {
         lines.extend(self.clients_notes());
     }
 
+    /// The default model shown under DeepSeek Harness after setup: only the
+    /// model a successful write in this run set. A fresh catalog is not proof
+    /// of what the installed snapshot holds, so a reopened app says only that
+    /// Alloto is the default.
+    pub fn dsh_default_model(&self) -> Option<String> {
+        let dsh = Target::native(ClientId::from_static(DSH_CLIENT_ID));
+        if !matches!(
+            self.row_state(&dsh),
+            RowState::Written | RowState::NeedsRestart
+        ) {
+            return None;
+        }
+        self.dsh_default.clone()
+    }
+
     /// The small line under a client's name: why it failed, what is left to
     /// do, or the file a write changes.
     pub fn row_detail(&self, status: &ClientStatus, target: &Target) -> Option<(Tone, String)> {
@@ -3334,6 +3397,15 @@ impl UiSession {
         let written = matches!(state, RowState::Written | RowState::NeedsRestart);
         if written && self.is_out_of_date(target) {
             return Some((Tone::Warn, copy.write_again().to_owned()));
+        }
+        if matches!(state, RowState::Written | RowState::NeedsRestart)
+            && target.client.as_str() == DSH_CLIENT_ID
+            && target.scope.is_native()
+        {
+            return Some((
+                Tone::Warn,
+                copy.dsh_replaced(self.dsh_default_model().as_deref()),
+            ));
         }
         match (state, self.outcome(target).map(|outcome| outcome.status)) {
             (RowState::Failed, _) => self
@@ -3359,11 +3431,19 @@ impl UiSession {
             (RowState::NotWritten, Some(OutcomeStatus::Undone)) => {
                 Some((Tone::Warn, self.undone_text(target)))
             }
-            (RowState::Written | RowState::NotWritten, _) => status
-                .config_path
-                .clone()
-                .filter(|_| target.scope.is_native())
-                .map(|path| (Tone::Quiet, path)),
+            (RowState::Written | RowState::NotWritten, _) => {
+                if target.client.as_str() == DSH_CLIENT_ID && target.scope.is_native() {
+                    return Some((
+                        Tone::Quiet,
+                        copy.dsh_profiles_display(status.config_path.as_deref()),
+                    ));
+                }
+                status
+                    .config_path
+                    .clone()
+                    .filter(|_| target.scope.is_native())
+                    .map(|path| (Tone::Quiet, path))
+            }
         }
     }
 

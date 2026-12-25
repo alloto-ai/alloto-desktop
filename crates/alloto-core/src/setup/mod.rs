@@ -16,6 +16,7 @@
 
 mod adapters;
 mod codex_chats;
+mod dsh_restore;
 mod execute;
 mod fsops;
 #[cfg(feature = "test-endpoint")]
@@ -26,7 +27,12 @@ mod paths;
 mod store;
 mod text;
 mod types;
+mod yaml;
 
+/// The registered client id of the harness adapter.
+pub(crate) const DSH_CLIENT_ID: &str = adapters::dsh_ids::CLIENT_ID;
+
+pub use adapters::dsh::default_model as dsh_default_model;
 pub use codex_chats::{ChatSync, EarlierChats};
 pub use execute::{
     ClientFile, backup_inventory, client_file, codex_chats, configure, fetch_models,

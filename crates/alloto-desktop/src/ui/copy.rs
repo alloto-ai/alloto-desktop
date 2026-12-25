@@ -536,6 +536,55 @@ impl Copy {
         }
     }
 
+    /// Where DeepSeek Harness keeps the profiles Alloto writes, under its name
+    /// before setup.
+    pub fn dsh_profiles_path(self) -> &'static str {
+        if self.is_windows() {
+            "%USERPROFILE%\\.dsh\\profiles"
+        } else {
+            "~/.dsh/profiles"
+        }
+    }
+
+    /// The profiles folder shown under DeepSeek Harness: the resolved path from
+    /// the config path the core reports when it names one, otherwise the short
+    /// default. The default location keeps the short `~/.dsh/profiles` form.
+    pub fn dsh_profiles_display(self, config_path: Option<&str>) -> String {
+        let fallback = self.dsh_profiles_path();
+        let Some(path) = config_path.map(str::trim).filter(|path| !path.is_empty()) else {
+            return fallback.to_owned();
+        };
+        let Some(profiles) = dsh_profiles_from_config_path(path) else {
+            return fallback.to_owned();
+        };
+        if is_default_dsh_profiles(&profiles) {
+            fallback.to_owned()
+        } else {
+            profiles
+        }
+    }
+
+    /// The line under DeepSeek Harness once it uses Alloto. `model` is the
+    /// default that was written; when it is unknown the line still names
+    /// Alloto without guessing a model.
+    pub fn dsh_replaced(self, model: Option<&str>) -> String {
+        match (self.language, model) {
+            (Language::Chinese, Some(model)) => {
+                format!("新会话默认用 {model}（Alloto），其他模型在模型选择器里选。")
+            }
+            (Language::Chinese, None) => {
+                "新会话默认用 Alloto，其他模型在模型选择器里选。".to_owned()
+            }
+            (Language::English, Some(model)) => format!(
+                "New sessions use {model} (Alloto) by default. Pick other models in the model picker."
+            ),
+            (Language::English, None) => {
+                "New sessions use Alloto by default. Pick other models in the model picker."
+                    .to_owned()
+            }
+        }
+    }
+
     pub fn scope_label(self, scope: &Scope) -> String {
         match scope {
             Scope::Native => self.text("本机", "This computer").to_owned(),
@@ -1498,4 +1547,26 @@ impl Copy {
             },
         }
     }
+}
+
+/// The profiles folder inside a DeepSeek Harness path the core reports; anything
+/// that does not name the folder is not guessed.
+fn dsh_profiles_from_config_path(path: &str) -> Option<String> {
+    let mut offset = 0usize;
+    let mut found = None;
+    for part in path.split(['/', '\\']) {
+        if part.eq_ignore_ascii_case("profiles") {
+            found = Some(path[..offset + part.len()].to_owned());
+        }
+        offset += part.len() + 1;
+    }
+    found
+}
+
+fn is_default_dsh_profiles(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "~/.dsh/profiles" | "%userprofile%/.dsh/profiles"
+    )
 }

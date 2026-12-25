@@ -48,7 +48,7 @@ fn readme_lists_exactly_the_registered_clients_in_order() {
         listed, registered,
         "README client list must match alloto_core::CLIENTS exactly"
     );
-    assert_eq!(listed.len(), 13, "the D0 list has thirteen clients");
+    assert_eq!(listed.len(), 14, "the client registry has fourteen clients");
 }
 
 #[test]

@@ -13,8 +13,8 @@ pub struct ClientSpec {
     pub display_name: &'static str,
 }
 
-/// The thirteen clients named in the D0 plan and README.
-pub const CLIENTS: [ClientSpec; 13] = [
+/// The fourteen clients listed in the README.
+pub const CLIENTS: [ClientSpec; 14] = [
     ClientSpec {
         id: "claude-code",
         display_name: "Claude Code",
@@ -26,6 +26,10 @@ pub const CLIENTS: [ClientSpec; 13] = [
     ClientSpec {
         id: "codex",
         display_name: "ChatGPT 客户端 / Codex",
+    },
+    ClientSpec {
+        id: "deepseek-harness",
+        display_name: "DeepSeek Harness",
     },
     ClientSpec {
         id: "opencode",

@@ -716,6 +716,22 @@ pub fn is_installed_native(client_id: &str) -> bool {
     is_installed(platform, &NativeHost::new(platform), client_id)
 }
 
+/// Whether the native Windows uninstall registry names exactly this display
+/// name. Other platforms have no uninstall registry and answer false.
+pub(crate) fn native_uninstall_has(label: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows::uninstall_display_names()
+            .map(|names| labels_match(&names, &[label]))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = label;
+        false
+    }
+}
+
 fn row(client_id: &str, scope: &str, installed: bool) -> ClientInstall {
     ClientInstall {
         client_id: client_id.to_owned(),
@@ -888,6 +904,12 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
         "claude-code" => (&[], &[], &["claude"], &[]),
         "claude-desktop" => (&["Claude", "Claude Desktop"], &["Claude.app"], &[], &[]),
         "codex" => (&["Codex"], &["Codex.app"], &["codex"], &[]),
+        id if id == crate::setup::DSH_CLIENT_ID => (
+            &["DeepSeek Harness"],
+            &["DeepSeek Harness.app"],
+            &["dsh", "DeepSeek Harness"],
+            &[],
+        ),
         "opencode" => (&["OpenCode"], &[], &["opencode"], &[]),
         "kilo-code" => (&[], &[], &["kilo"], &["kilocode.kilo-code"]),
         "cline" => (&[], &[], &["cline"], &["saoudrizwan.claude-dev"]),
@@ -932,7 +954,16 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
 /// The only command names the detector looks for. A `PATH` directory is never
 /// listed; these fixed names are stat'ed one by one.
 const COMMAND_NAMES: &[&str] = &[
-    "claude", "codex", "opencode", "openclaw", "hermes", "kilo", "cline", "roo",
+    "claude",
+    "codex",
+    "dsh",
+    "DeepSeek Harness",
+    "opencode",
+    "openclaw",
+    "hermes",
+    "kilo",
+    "cline",
+    "roo",
 ];
 
 /// Files a client creates the first time it runs: folder below the home
@@ -1515,7 +1546,7 @@ mod tests {
                 .map(|row| row.client_id.as_str())
                 .collect();
             assert_eq!(ids, CLIENTS.map(|client| client.id));
-            assert_eq!(report.results.len(), 13);
+            assert_eq!(report.results.len(), 14);
             assert!(report.results.iter().all(|row| !row.installed));
             assert!(report.error.is_none());
             assert!(!is_installed(platform, &NoUninstallLookup, "codex"));
@@ -1545,6 +1576,24 @@ mod tests {
     }
 
     #[test]
+    fn dsh_is_detected_from_its_command_app_bundle_and_windows_uninstall_label() {
+        let client = crate::setup::DSH_CLIENT_ID;
+        let command = Fixture::default().commands(&["dsh"]);
+        assert!(is_installed(Platform::MacOs, &command, client));
+        assert!(is_installed(Platform::Linux, &command, client));
+        assert!(is_installed(Platform::Windows, &command, client));
+
+        let app = Fixture::default().apps(&["DeepSeek Harness.app"]);
+        assert!(is_installed(Platform::MacOs, &app, client));
+        assert!(!is_installed(Platform::Windows, &app, client));
+
+        let label = Fixture::default().uninstall(&["DeepSeek Harness"]);
+        assert!(is_installed(Platform::Windows, &label, client));
+        assert!(!is_installed(Platform::MacOs, &label, client));
+        assert!(!is_installed(Platform::MacOs, &Fixture::default(), client));
+    }
+
+    #[test]
     fn windows_uses_only_recognized_uninstall_labels_and_preserves_the_json_schema() {
         // These strings are fixture labels, not paths to resolve or inspect.
         let host = Fixture::default().uninstall(&[
@@ -1571,7 +1620,7 @@ mod tests {
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["command"], "status");
         let rows = value["results"].as_array().unwrap();
-        assert_eq!(rows.len(), 13);
+        assert_eq!(rows.len(), 14);
         for (row, client) in rows.iter().zip(&CLIENTS) {
             assert_eq!(row.as_object().unwrap().len(), 3);
             assert_eq!(row["client_id"], client.id);
@@ -1783,13 +1832,13 @@ mod tests {
             .iter()
             .filter(|row| row.scope == SCOPE_NATIVE)
             .count();
-        assert_eq!(native, 13);
+        assert_eq!(native, 14);
         let wsl_rows: Vec<&ClientInstall> = detection
             .rows
             .iter()
             .filter(|row| row.scope != SCOPE_NATIVE)
             .collect();
-        assert_eq!(wsl_rows.len(), 8 * 2);
+        assert_eq!(wsl_rows.len(), 9 * 2);
         assert!(
             wsl_rows
                 .iter()
@@ -1824,7 +1873,7 @@ mod tests {
         let host = Fixture::default().fail_wsl(EvidenceError::Unavailable);
         let detection = detect(Platform::Windows, &host);
         assert!(!detection.complete());
-        assert_eq!(detection.rows.len(), 13);
+        assert_eq!(detection.rows.len(), 14);
         assert!(detection.rows.iter().all(|row| row.scope == SCOPE_NATIVE));
         let report = status_with(Platform::Windows, &host);
         let error = report
@@ -1861,7 +1910,7 @@ mod tests {
                 .iter()
                 .filter(|row| row.scope == "wsl:Ubuntu-22.04")
                 .count(),
-            8
+            9
         );
         assert!(detection.rows.iter().all(|row| row.scope != "wsl:Debian"));
         assert!(
@@ -1963,7 +2012,7 @@ mod tests {
         let complete = detect(Platform::MacOs, &Fixture::default());
         assert!(complete.complete());
         assert!(complete.issues.is_empty());
-        assert_eq!(complete.rows.len(), 13);
+        assert_eq!(complete.rows.len(), 14);
 
         let incomplete = detect(
             Platform::MacOs,

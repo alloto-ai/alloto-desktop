@@ -2,8 +2,8 @@
 
 English | [简体中文](README.md)
 
-Puts your Alloto API key into Claude Code, Claude Desktop and the ChatGPT app / Codex, so you don't edit their settings by
-hand. For macOS and Windows.
+Puts your Alloto API key into Claude Code, Claude Desktop, the ChatGPT app / Codex and DeepSeek Harness, so you don't edit
+their settings by hand. For macOS and Windows.
 
 ## Download
 
@@ -43,7 +43,7 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 
 | Client | How it is set up |
 | --- | --- |
-| Claude Code, Claude Desktop, ChatGPT app / Codex | Written for you, with Undo |
+| Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness | Written for you, with Undo |
 | Cursor, Cline | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
@@ -58,6 +58,7 @@ Clients inside WSL are not supported yet.
 | Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env`, and turns on reading the model list from Alloto |
 | Claude Desktop | `configLibrary` in its settings folder, `claude-desktop` in the Alloto folder | Adds a connection named Alloto and selects it. The key is in a small script in `claude-desktop`, and Claude gets it from there |
 | ChatGPT app / Codex | `~/.codex/config.toml` | Adds a model provider named Alloto, with the service address and your key, and selects it and a model |
+| DeepSeek Harness | `~/.dsh/.credentials.yaml`, `~/.dsh/profiles/web/cordis.patch.yml`, `~/.dsh/profiles/desktop/cordis.patch.yml` | Adds your key, a model provider named Alloto, and makes Alloto the default for new sessions in both the web and desktop apps |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
@@ -76,6 +77,11 @@ Clients inside WSL are not supported yet.
   same, and Undo puts them back. Sessions that are open change after you quit the ChatGPT app. In very long sessions, the
   parts Codex compacted earlier do not carry over, so the model forgets them.
 - If the Codex profile you selected sets its own model or provider, the app leaves it alone and tells you why.
+- DeepSeek Harness keeps its settings in `~/.dsh`, or the folder in `DSH_HOME` when set. You do not have to restart it:
+  new sessions use Alloto. Setup writes the model list as it was at that moment. New sessions use DeepSeek V4.1 Flash when
+  your plan has it, otherwise the first model in the list. Pick other models in the model picker; set it up again to pick
+  up models added to your plan later.
+- Your original DeepSeek key and login stay as they are. You can switch back to them in the model picker at any time.
 
 The Alloto folder holds the backups and the `claude-desktop` folder above. There are keys in both, so don't share them:
 

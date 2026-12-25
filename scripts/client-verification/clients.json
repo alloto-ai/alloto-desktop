@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "slice": 2,
-  "purpose": "Read-only, fixture-first metadata for the thirteen Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
+  "purpose": "Read-only, fixture-first metadata for the fourteen Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
   "safety": {
     "executes_client_binaries": false,
     "installs_packages": false,
@@ -164,6 +164,70 @@
         "manager": "npm",
         "package": "@openai/codex",
         "source": "https://developers.openai.com/codex (official npm package)"
+      }
+    },
+    {
+      "id": "deepseek-harness",
+      "display_name": "DeepSeek Harness",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "dsh"
+        ],
+        "app_bundles": [
+          "/Applications/DeepSeek Harness.app",
+          "~/Applications/DeepSeek Harness.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.dsh/.credentials.yaml",
+          "~/.dsh/profiles/web/cordis.patch.yml",
+          "~/.dsh/profiles/desktop/cordis.patch.yml",
+          "~/.dsh/cordis.patch.yml"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "dsh"
+        ],
+        "app_globs": [
+          "%LOCALAPPDATA%\\Programs\\DeepSeek Harness\\*.exe"
+        ],
+        "registry_names": [
+          "DeepSeek Harness"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.dsh\\.credentials.yaml",
+          "%USERPROFILE%\\.dsh\\profiles\\web\\cordis.patch.yml",
+          "%USERPROFILE%\\.dsh\\profiles\\desktop\\cordis.patch.yml",
+          "%USERPROFILE%\\.dsh\\cordis.patch.yml"
+        ],
+        "wsl_config_candidates": [
+          "~/.dsh/.credentials.yaml",
+          "~/.dsh/profiles/web/cordis.patch.yml",
+          "~/.dsh/profiles/desktop/cordis.patch.yml",
+          "~/.dsh/cordis.patch.yml"
+        ]
+      },
+      "format": {
+        "parser": "yaml",
+        "sample": "fixtures/formats/dsh-cordis.patch.yml",
+        "note": "Synthetic YAML sequence showing the two managed ids; it is not a real profile file. Parsed only if the runner's Python already has PyYAML; otherwise the synthetic parse is reported as skipped."
+      },
+      "reload_expectation": {
+        "text": "New DeepSeek Harness sessions are expected to read the web or desktop profile; already-running sessions are expected to keep the profile they loaded.",
+        "source": "Product contract and D1 plan starting point; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "A real GET /models and a new-session default-model check require a running DeepSeek Harness client and a local gateway; this slice sends no client API traffic.",
+        "Whether a running DeepSeek Harness session reloads its profile or needs a restart is not observed here.",
+        "The installed macOS and Windows desktop bundles are detected by name and registry metadata only; neither app is launched by this slice."
+      ],
+      "install_reference": {
+        "manager": "npm",
+        "package": "@deepseek-ai/dsh",
+        "source": "https://github.com/deepseek-ai/dsh (official npm package)"
       }
     },
     {

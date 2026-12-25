@@ -25,10 +25,60 @@ def manifest() -> dict:
 
 
 class ManifestTests(unittest.TestCase):
-    def test_the_thirteen_names_match_the_code_registry_in_order(self) -> None:
+    def test_the_fourteen_names_match_the_code_registry_in_order(self) -> None:
         names = [client["display_name"] for client in manifest()["clients"]]
         self.assertEqual(names, verify.registry_names())
-        self.assertEqual(len(names), 13)
+        self.assertEqual(len(names), 14)
+
+    def test_dsh_declares_managed_files_detection_and_yaml_sample(self) -> None:
+        clients = {client["id"]: client for client in manifest()["clients"]}
+        dsh = clients["deepseek-harness"]
+        self.assertEqual(dsh["display_name"], "DeepSeek Harness")
+        self.assertEqual(dsh["kind"], "cli")
+        self.assertIn("dsh", dsh["macos"]["commands"])
+        self.assertEqual(
+            dsh["macos"]["app_bundles"],
+            [
+                "/Applications/DeepSeek Harness.app",
+                "~/Applications/DeepSeek Harness.app",
+            ],
+        )
+        self.assertIn("dsh", dsh["windows"]["commands"])
+        self.assertEqual(dsh["windows"]["registry_names"], ["DeepSeek Harness"])
+        for expected in (
+            "~/.dsh/.credentials.yaml",
+            "~/.dsh/profiles/web/cordis.patch.yml",
+            "~/.dsh/profiles/desktop/cordis.patch.yml",
+        ):
+            self.assertIn(expected, dsh["macos"]["config_candidates"])
+            self.assertIn(expected, dsh["windows"]["wsl_config_candidates"])
+        for expected in (
+            "%USERPROFILE%\\.dsh\\.credentials.yaml",
+            "%USERPROFILE%\\.dsh\\profiles\\web\\cordis.patch.yml",
+            "%USERPROFILE%\\.dsh\\profiles\\desktop\\cordis.patch.yml",
+        ):
+            self.assertIn(expected, dsh["windows"]["config_candidates"])
+        self.assertEqual(dsh["format"]["parser"], "yaml")
+        sample = VERIFY_DIR / dsh["format"]["sample"]
+        self.assertTrue(sample.is_file())
+        text = sample.read_text(encoding="utf-8")
+        self.assertIn("id: agent-default-model", text)
+        self.assertIn("api: openai-completions", text)
+        self.assertIn("api.example.invalid", text)
+        self.assertNotIn("api.alloto.ai", text)
+        result = verify.parse_format_sample(sample, "yaml")
+        self.assertIn(result["status"], {"ok", "skipped"})
+        if result["status"] == "ok":
+            import yaml
+
+            parsed = yaml.safe_load(text)
+            self.assertIsInstance(parsed, list)
+            self.assertEqual(
+                [entry["id"] for entry in parsed][1:], ["agent-default-model"]
+            )
+            self.assertEqual(
+                set(parsed[0]["config"]["providers"]), {"alloto-sample"}
+            )
 
     def test_ids_are_unique_and_expected_fields_exist(self) -> None:
         data = manifest()
@@ -1593,14 +1643,14 @@ class EmittedOutputValidationTests(FixtureHarness):
             out = self._emit(Path(tmp_name), "macos")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("valid: clients=13", completed.stdout)
+        self.assertIn("valid: clients=14", completed.stdout)
 
     def test_validator_accepts_the_real_emitted_windows_structure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
             out = self._emit(Path(tmp_name), "windows")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("manual_rows=20", completed.stdout)
+        self.assertIn("manual_rows=22", completed.stdout)
 
     def test_validator_rejects_rows_at_the_top_level(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:

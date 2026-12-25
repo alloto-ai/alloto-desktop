@@ -12,14 +12,19 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+use super::adapters::dsh_ids::CLIENT_ID;
 use super::types::{ClientId, ErrorCode, Issue, Scope, Target};
 
 /// The client-owned directory environment variable, if the client documents
 /// one. Only variables whose absolute value replaces the default client
-/// directory are listed here.
-const CLIENT_DIR_VARS: [(&str, &str); 2] = [
+/// directory are listed here. `DSH_HOME` additionally treats a blank value as
+/// unset, expands a leading `~`, and refuses a non-blank relative value
+/// because the harness resolves it against a startup directory Alloto cannot
+/// know.
+const CLIENT_DIR_VARS: [(&str, &str); 3] = [
     ("claude-code", "CLAUDE_CONFIG_DIR"),
     ("codex", "CODEX_HOME"),
+    (CLIENT_ID, "DSH_HOME"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +83,7 @@ impl TargetContext {
         platform: Platform,
     ) -> Result<Self, Issue> {
         let home = scope_home(&target.scope, native_home)?;
-        let dirs = env_client_dirs()?;
+        let dirs = env_client_dirs(native_home)?;
         Ok(Self {
             client: target.client.clone(),
             scope: target.scope.clone(),
@@ -295,16 +300,28 @@ pub(crate) fn unsupported_wsl() -> Issue {
 
 /// Read the client-directory overrides once per target. A relative value is
 /// rejected by name; the value itself is never echoed.
-fn env_client_dirs() -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
+fn env_client_dirs(native_home: &Path) -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
     let mut dirs = BTreeMap::new();
     for (client, variable) in CLIENT_DIR_VARS {
         let Some(raw) = std::env::var_os(variable) else {
             continue;
         };
-        if raw.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(raw);
+        let path = if client == CLIENT_ID {
+            match raw.to_str() {
+                Some(text) => match dsh_home_override(Some(text), native_home)? {
+                    Some(path) => path,
+                    None => continue,
+                },
+                // A non-UTF-8 value cannot carry a supported tilde prefix; it
+                // is still checked as an absolute path below.
+                None => PathBuf::from(&raw),
+            }
+        } else {
+            if raw.is_empty() {
+                continue;
+            }
+            PathBuf::from(raw)
+        };
         if !path.is_absolute()
             || path
                 .components()
@@ -318,6 +335,50 @@ fn env_client_dirs() -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
         dirs.insert(client, path);
     }
     Ok(dirs)
+}
+
+/// Resolve a `DSH_HOME` value the way the harness does, except that a
+/// non-blank relative value is refused instead of being resolved against an
+/// unknown startup directory. Returns `None` for unset or blank values.
+pub(crate) fn dsh_home_override(
+    raw: Option<&str>,
+    native_home: &Path,
+) -> Result<Option<PathBuf>, Issue> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let path = expand_tilde_path(raw, native_home);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(Issue::new(
+            ErrorCode::UnsafePath,
+            "DSH_HOME must be an absolute path without '..'; a relative value is refused.",
+        ));
+    }
+    Ok(Some(path))
+}
+
+fn expand_tilde_path(raw: &str, native_home: &Path) -> PathBuf {
+    if raw == "~" {
+        return native_home.to_path_buf();
+    }
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"));
+    let Some(rest) = rest else {
+        return PathBuf::from(raw);
+    };
+    let mut path = native_home.to_path_buf();
+    for part in rest.split(['/', '\\']) {
+        if !part.is_empty() {
+            path.push(part);
+        }
+    }
+    path
 }
 
 /// Confirm a path stays under an allowed root and does not traverse a symlink.
@@ -402,6 +463,52 @@ mod tests {
         assert_eq!(
             scope_home(&Scope::Native, Path::new("/tmp/home")).unwrap(),
             Path::new("/tmp/home")
+        );
+    }
+
+    #[test]
+    fn dsh_home_blank_tilde_and_relative_values_follow_the_settled_rules() {
+        let home = PathBuf::from("/tmp/home");
+        assert_eq!(dsh_home_override(None, &home).unwrap(), None);
+        assert_eq!(dsh_home_override(Some(""), &home).unwrap(), None);
+        assert_eq!(dsh_home_override(Some("   "), &home).unwrap(), None);
+        assert_eq!(dsh_home_override(Some("\t\n"), &home).unwrap(), None);
+        assert_eq!(
+            dsh_home_override(Some("~"), &home).unwrap(),
+            Some(home.clone())
+        );
+        assert_eq!(
+            dsh_home_override(Some("~/custom/dsh"), &home).unwrap(),
+            Some(home.join("custom").join("dsh"))
+        );
+        assert_eq!(
+            dsh_home_override(Some("~\\custom\\dsh"), &home).unwrap(),
+            Some(home.join("custom").join("dsh"))
+        );
+        assert_eq!(
+            dsh_home_override(Some("/opt/dsh-home"), &home).unwrap(),
+            Some(PathBuf::from("/opt/dsh-home"))
+        );
+        for relative in [
+            "my-relative",
+            "./local-dir",
+            "~/../escape",
+            "~/../escape\\local-dir",
+        ] {
+            let error = dsh_home_override(Some(relative), &home).unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsafePath, "{relative}");
+            assert!(!error.message.contains(relative), "echoed the value");
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            dsh_home_override(Some("C:\\dsh"), &home).unwrap(),
+            Some(PathBuf::from("C:\\dsh"))
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            dsh_home_override(Some("C:\\dsh"), &home).unwrap_err().code,
+            ErrorCode::UnsafePath,
+            "a Windows absolute path is not absolute here"
         );
     }
 

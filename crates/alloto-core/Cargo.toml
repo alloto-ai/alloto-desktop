@@ -13,6 +13,9 @@ sha2 = "0.11"
 # Format-preserving edits for Codex's TOML config. Claude Code's JSONC is
 # edited by the small lossless parser in `setup/jsonc.rs`.
 toml_edit = "0.22"
+# Source-span YAML events for the DeepSeek Harness config editor. Alloto splices
+# the original text by span; it never re-serializes untouched entries.
+saphyr-parser = "0.4.1"
 # Codex keeps the provider of each chat in a SQLite database, and packs the
 # files of quiet chats with zstd. SQLite is built in, because the one a system
 # ships can be older than the database's layout.

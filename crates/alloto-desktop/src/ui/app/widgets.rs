@@ -855,10 +855,15 @@ pub(super) fn hint(text: impl Into<SharedString>, theme: Theme) -> Div {
         .child(text.into())
 }
 
+/// DeepSeek Harness' blue whale, the same in both appearances.
+pub(super) const DSH_BRAND: u32 = 0x4D6BFE;
+
 /// A client's mark in one color.
 pub(super) fn client_mark(client: ClientId, size: f32, theme: Theme) -> Option<gpui::Svg> {
     let id = client.as_str();
-    let tone = if id.starts_with("claude") {
+    let tone = if id == crate::ui::model::DSH_CLIENT_ID {
+        DSH_BRAND
+    } else if id.starts_with("claude") {
         theme.claude
     } else {
         theme.text
@@ -894,4 +899,18 @@ pub(super) fn logo(client: ClientId, codex_alone: bool, theme: Theme) -> AnyElem
         .bg(color(theme.app_bg))
         .child(mark)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsh_mark_keeps_its_brand_blue_in_both_appearances() {
+        assert_eq!(DSH_BRAND, 0x4D6BFE);
+        let dsh = ClientId::from_static(crate::ui::model::DSH_CLIENT_ID);
+        for theme in [Theme::dark(), Theme::light()] {
+            assert!(client_mark(dsh, 17., theme).is_some());
+        }
+    }
 }
