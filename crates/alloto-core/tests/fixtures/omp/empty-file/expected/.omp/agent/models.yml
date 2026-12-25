@@ -1,0 +1,22 @@
+providers:
+  alloto:
+    name: Alloto
+    baseUrl: https://api.example.invalid/v1
+    api: openai-completions
+    apiKey: SYNTHETIC-NOT-A-KEY
+    models:
+      - id: deepseek-sample
+        name: DeepSeek Sample
+        contextWindow: 200000
+        maxTokens: 32000
+      - id: claude-sample
+        name: Claude Sample
+        contextWindow: 200000
+        maxTokens: 32000
+        api: anthropic-messages
+        baseUrl: https://api.example.invalid
+      - id: gpt-sample
+        name: gpt-sample
+        contextWindow: 200000
+        maxTokens: 32000
+        api: openai-responses

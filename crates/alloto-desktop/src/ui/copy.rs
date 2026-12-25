@@ -722,6 +722,10 @@ impl Copy {
             "qwen-code"
             | "copilot-cli"
             | "grok-build" => self.restart_client(client, false),
+            "goose" => self.text(
+                "重新打开 Goose 后生效。设了 GOOSE_PROVIDER 或 GOOSE_MODEL 环境变量时以它为准。",
+                "Reopen Goose to apply it. If GOOSE_PROVIDER or GOOSE_MODEL is set in your environment, it takes precedence.",
+            ),
             _ => self.reopen_client(),
         }
     }
@@ -729,8 +733,8 @@ impl Copy {
     /// The clients added together are still being checked against their real apps.
     pub fn experimental_setup_note(self) -> &'static str {
         self.text(
-            "Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build 的替换还是实验功能，替换后请确认客户端里能看到 Alloto 的模型。",
-            "Setup for Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code and Grok Build is still experimental. After setup, check that the client lists Alloto's models.",
+            "Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose 的替换还是实验功能，替换后请确认客户端里能看到 Alloto 的模型。",
+            "Setup for Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build, Hermes Agent, oh-my-pi and Goose is still experimental. After setup, check that the client lists Alloto's models.",
         )
     }
 
@@ -1750,6 +1754,9 @@ pub fn is_experimental_client(client: ClientId) -> bool {
             | "zed"
             | "kimi-code"
             | "grok-build"
+            | "hermes-agent"
+            | "omp"
+            | "goose"
     )
 }
 
@@ -1799,8 +1806,29 @@ mod tests {
                 copy.replaced_hint(client("copilot-cli"))
                     .contains("COPILOT_PROVIDER_*")
             );
-            assert_ne!(copy.experimental_setup_note(), reopen);
+            assert_eq!(copy.replaced_hint(client("hermes-agent")), reopen);
+            assert_eq!(copy.replaced_hint(client("omp")), reopen);
+            let goose = copy.replaced_hint(client("goose"));
+            assert_ne!(goose, reopen);
+            assert!(goose.contains("GOOSE_PROVIDER"));
+            assert!(goose.contains("GOOSE_MODEL"));
+            assert!(goose.contains("Goose"));
+            let note = copy.experimental_setup_note();
+            assert_ne!(note, reopen);
+            assert!(note.contains("Hermes Agent"));
+            assert!(note.contains("Goose"));
+            assert!(note.contains("oh-my-pi"));
         }
+        let chinese = Copy::new(Language::Chinese);
+        assert!(
+            chinese
+                .replaced_hint(client("goose"))
+                .contains("设了 GOOSE_PROVIDER 或 GOOSE_MODEL 环境变量时以它为准")
+        );
+        let english = Copy::new(Language::English);
+        assert!(english.replaced_hint(client("goose")).contains(
+            "If GOOSE_PROVIDER or GOOSE_MODEL is set in your environment, it takes precedence"
+        ));
     }
 
     #[test]
@@ -1856,7 +1884,7 @@ mod tests {
     }
 
     #[test]
-    fn experimental_labels_cover_both_batches_only() {
+    fn experimental_labels_cover_all_three_batches_only() {
         let experimental = [
             "kilo-code",
             "pi",
@@ -1869,6 +1897,9 @@ mod tests {
             "zed",
             "kimi-code",
             "grok-build",
+            "hermes-agent",
+            "omp",
+            "goose",
         ];
         for id in experimental {
             assert!(is_experimental_client(client(id)), "{id}");

@@ -1,0 +1,12 @@
+# Synthetic omp models.yml sample only; not a real user file.
+providers:
+  alloto:
+    name: Alloto
+    baseUrl: https://api.example.invalid/v1
+    api: "openai-completions"
+    apiKey: SYNTHETIC-NOT-A-KEY
+    models:
+      - id: alloto-sample-model
+        name: Alloto sample model
+        contextWindow: 200000
+        maxTokens: 32000

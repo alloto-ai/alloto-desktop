@@ -1,0 +1,4 @@
+# Synthetic omp config for the existing-alloto case (not a real user config).
+modelRoles:
+  default: old/old-model
+  smol: old/small-model

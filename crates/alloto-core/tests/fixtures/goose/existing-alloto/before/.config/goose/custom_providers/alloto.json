@@ -1,0 +1,14 @@
+{
+  "name": "alloto",
+  "engine": "openai",
+  "display_name": "My Old Provider",
+  "base_url": "https://old.example.invalid/v1",
+  "models": [{"name": "old-model", "context_limit": 4096}],
+  "requires_auth": true,
+  "api_key_env": "OLD_KEY",
+  "auth": {"command": "/usr/local/bin/fake-token", "args": []},
+  "headers": {
+    "Authorization": "Bearer OLD-SYNTHETIC-KEY",
+    "X-Tenant": "SYNTHETIC-TENANT"
+  }
+}

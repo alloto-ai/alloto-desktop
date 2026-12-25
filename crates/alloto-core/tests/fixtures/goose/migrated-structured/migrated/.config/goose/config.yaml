@@ -1,0 +1,11 @@
+active_provider: alloto
+providers:
+  anthropic:
+    enabled: true
+    model: ''
+    configured: true
+  alloto:
+    enabled: true
+    model: deepseek-sample
+    configured: true
+theme: SYNTHETIC-dark

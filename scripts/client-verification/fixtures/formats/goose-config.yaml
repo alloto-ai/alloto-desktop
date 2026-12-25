@@ -1,0 +1,9 @@
+# Synthetic Goose config.yaml sample only; not a real user file.
+# New layout used when providers or active_provider is already present.
+# A file with neither uses the older GOOSE_PROVIDER and GOOSE_MODEL keys.
+active_provider: alloto
+providers:
+  alloto:
+    enabled: true
+    model: alloto-sample-model
+    configured: true

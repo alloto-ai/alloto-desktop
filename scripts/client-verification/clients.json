@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "slice": 2,
-  "purpose": "Read-only, fixture-first metadata for the twenty-one Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
+  "purpose": "Read-only, fixture-first metadata for the twenty-three Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
   "safety": {
     "executes_client_binaries": false,
     "installs_packages": false,
@@ -592,7 +592,8 @@
         "app_bundles": [],
         "extension_globs": [],
         "config_candidates": [
-          "~/.hermes/config.yaml"
+          "~/.hermes/config.yaml",
+          "~/.hermes/.env"
         ]
       },
       "windows": {
@@ -604,24 +605,28 @@
         "extension_globs": [],
         "config_candidates": [
           "%LOCALAPPDATA%\\hermes\\config.yaml",
-          "%USERPROFILE%\\.hermes\\config.yaml"
+          "%LOCALAPPDATA%\\hermes\\.env",
+          "%USERPROFILE%\\.hermes\\config.yaml",
+          "%USERPROFILE%\\.hermes\\.env"
         ],
         "wsl_config_candidates": [
-          "~/.hermes/config.yaml"
+          "~/.hermes/config.yaml",
+          "~/.hermes/.env"
         ]
       },
       "format": {
         "parser": "yaml",
         "sample": "fixtures/formats/hermes-config.yaml",
-        "note": "Parsed only if the runner's Python already has PyYAML; otherwise the synthetic parse is reported as skipped."
+        "note": "Synthetic Hermes config sample; the companion .env key line is shown separately in fixtures/formats/hermes.env and is not parsed by this verifier. Parsed only if the runner's Python already has PyYAML; otherwise the synthetic parse is reported as skipped."
       },
       "reload_expectation": {
-        "text": "The CLI is expected to read config.yaml at start.",
+        "text": "The CLI is expected to read config.yaml and .env at start.",
         "source": "Official docs and D1 plan starting point; not verified by this slice"
       },
       "interactive_gaps": [
         "Installing Hermes and completing onboarding require the official installer, credentials, and on Windows WSL2; not attempted.",
-        "A real provider/model request is not exercised."
+        "A real provider/model request is not exercised.",
+        "The providers.alloto block, the selected default model, and the saved-and-restored previous model fields are not observed by this slice."
       ],
       "install_reference": {
         "manager": "none",
@@ -1065,6 +1070,114 @@
       "install_reference": {
         "manager": "none",
         "reason": "Installed by the vendor's own installer; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "omp",
+      "display_name": "oh-my-pi",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "omp"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.omp/agent/models.yml",
+          "~/.omp/agent/models.yaml",
+          "~/.omp/agent/config.yml"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "omp"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.omp\\agent\\models.yml",
+          "%USERPROFILE%\\.omp\\agent\\models.yaml",
+          "%USERPROFILE%\\.omp\\agent\\config.yml"
+        ],
+        "wsl_config_candidates": [
+          "~/.omp/agent/models.yml",
+          "~/.omp/agent/models.yaml",
+          "~/.omp/agent/config.yml"
+        ]
+      },
+      "format": {
+        "parser": "yaml",
+        "sample": "fixtures/formats/omp-models.yml",
+        "note": "Synthetic omp models.yml sample; the companion config.yml default role is shown separately in fixtures/formats/omp-config.yml and is not parsed by this verifier. Parsed only if the runner's Python already has PyYAML; otherwise the synthetic parse is reported as skipped."
+      },
+      "reload_expectation": {
+        "text": "The CLI is expected to read models.yml and config.yml at launch; reload behavior is not verified by this slice.",
+        "source": "Official omp documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "A real model request requires an Alloto key and is not exercised here.",
+        "Whether omp lists the provider and default model is not observed by this slice.",
+        "Profile directories and the PI_CODING_AGENT_DIR, PI_CONFIG_DIR, OMP_PROFILE and PI_PROFILE overrides are not observed by this slice."
+      ],
+      "install_reference": {
+        "manager": "npm",
+        "package": "@oh-my-pi/pi-coding-agent",
+        "source": "https://github.com/can1357/oh-my-pi (official npm package)"
+      }
+    },
+    {
+      "id": "goose",
+      "display_name": "Goose",
+      "kind": "desktop",
+      "macos": {
+        "commands": [
+          "goose"
+        ],
+        "app_bundles": [
+          "/Applications/Goose.app",
+          "~/Applications/Goose.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.config/goose/custom_providers/alloto.json",
+          "~/.config/goose/config.yaml"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "goose"
+        ],
+        "app_globs": [
+          "%LOCALAPPDATA%\\Programs\\Goose\\*.exe"
+        ],
+        "registry_names": [
+          "Goose"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "%APPDATA%\\Block\\goose\\config\\custom_providers\\alloto.json",
+          "%APPDATA%\\Block\\goose\\config\\config.yaml"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/goose-alloto.json",
+        "note": "Synthetic Goose custom provider JSON sample; the companion config.yaml new and old layouts are shown separately in fixtures/formats/goose-config.yaml and are not parsed by this verifier."
+      },
+      "reload_expectation": {
+        "text": "Goose is expected to read its provider files at launch; reload behavior is not verified by this slice.",
+        "source": "Official Goose documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "A real model request requires an Alloto key and is not exercised here.",
+        "Whether Goose lists the provider and model, and which config.yaml layout it uses, is not observed by this slice.",
+        "GOOSE_PROVIDER and GOOSE_MODEL environment variable precedence is not observed by this slice.",
+        "The Goose desktop app is not installed or launched by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop app and CLI; this slice does not install or launch it."
       }
     }
   ]

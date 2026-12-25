@@ -1,0 +1,4 @@
+﻿# Synthetic Windows BOM sample.
+providers:
+  other:
+    api: https://other.example.invalid/v1

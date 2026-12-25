@@ -1,0 +1,8 @@
+{
+  "name": "user_other",
+  "engine": "openai",
+  "display_name": "Synthetic User Other",
+  "base_url": "https://other.example.invalid/v1",
+  "models": [{"name": "m", "context_limit": 1000}],
+  "requires_auth": false
+}

@@ -1,0 +1,8 @@
+{
+  "name": "alloto",
+  "engine": "openai",
+  "display_name": "Synthetic Someone Else",
+  "base_url": "https://elsewhere.example.invalid/v1",
+  "models": [{"name": "m", "context_limit": 1000}],
+  "requires_auth": false
+}

@@ -559,6 +559,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.replaced_hint(ClientId::from_static("qwen-code")),
         copy.replaced_hint(ClientId::from_static("copilot-cli")),
         copy.replaced_hint(ClientId::from_static("grok-build")),
+        copy.replaced_hint(ClientId::from_static("goose")),
         copy.by_hand(),
         copy.unsupported_heading(),
         copy.backup_note(),
@@ -831,14 +832,14 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
     );
     assert_eq!(ids(session.manual_clients()), ["cursor", "cline"]);
     assert_eq!(session.unsupported_clients().len(), 1);
-    assert_eq!(session.uninstalled_count(), 13);
-    assert_eq!(session.others_count(), 14);
+    assert_eq!(session.uninstalled_count(), 15);
+    assert_eq!(session.others_count(), 16);
 
     let closed = session.text_snapshot();
     assert!(
         closed
             .iter()
-            .any(|line| line == "另外 1 个暂不支持，13 个没有检测到")
+            .any(|line| line == "另外 1 个暂不支持，15 个没有检测到")
     );
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
@@ -857,6 +858,8 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
         "Zed",
         "Kimi Code",
         "Grok Build",
+        "oh-my-pi",
+        "Goose",
     ] {
         assert!(open.iter().any(|line| line == name), "missing {name}");
     }
@@ -904,7 +907,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         .submit_key()
         .expect("empty machine still has models");
     assert!(session.installed_clients().is_empty());
-    assert_eq!(session.uninstalled_count(), 21);
+    assert_eq!(session.uninstalled_count(), 23);
     assert!(
         write_all(&mut session).is_none(),
         "no installed target selected"
@@ -934,6 +937,8 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         "Zed",
         "Kimi Code",
         "Grok Build",
+        "oh-my-pi",
+        "Goose",
     ] {
         assert!(
             expanded.iter().any(|line| line == client),
@@ -5782,7 +5787,7 @@ fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
         "the omitted client is not invented as an uninstalled row"
     );
     assert_eq!(session.installed_clients().len(), 2);
-    assert_eq!(session.uninstalled_count(), 18);
+    assert_eq!(session.uninstalled_count(), 20);
     assert!(
         session
             .state
@@ -7648,6 +7653,9 @@ impl BatchTwoCore {
             "zed" => Some("~/.config/zed/settings.json"),
             "kimi-code" => Some("~/.kimi-code/config.toml"),
             "grok-build" => Some("~/.grok/config.toml"),
+            "hermes-agent" => Some("~/.hermes/config.yaml"),
+            "omp" => Some("~/.omp/agent/models.yml"),
+            "goose" => Some("~/.config/goose/config.yaml"),
             _ => None,
         }
     }
@@ -8129,4 +8137,36 @@ fn qwen_and_copilot_notes_explain_env_overrides_and_copilot_restart() {
         "{notes:?}"
     );
     assert!(copy.experimental_setup_note().contains("Grok Build"));
+}
+
+#[test]
+fn batch_three_clients_reopen_and_goose_explains_env_precedence() {
+    let (mut session, _changed) =
+        batch_two_session(&["hermes-agent", "omp", "goose"], &[], ZED_CATALOG);
+    let copy = session.copy();
+    for id in ["hermes-agent", "omp"] {
+        let target = Target::native(ClientId::from_static(id));
+        session.write_target(&target).expect("written");
+        assert_eq!(session.row_state(&target), RowState::Written);
+        assert_eq!(
+            row_text(&session, &target).as_deref(),
+            Some(copy.reopen_client())
+        );
+    }
+    let goose = Target::native(ClientId::from_static("goose"));
+    session.write_target(&goose).expect("written");
+    assert_eq!(session.row_state(&goose), RowState::Written);
+    let goose_text = row_text(&session, &goose).expect("a hint");
+    assert_eq!(goose_text, copy.replaced_hint(goose.client));
+    assert!(goose_text.contains("GOOSE_PROVIDER"));
+    assert!(goose_text.contains("GOOSE_MODEL"));
+
+    let note = copy.experimental_setup_note();
+    assert!(note.contains("Hermes Agent"));
+    assert!(note.contains("Goose"));
+    assert!(note.contains("oh-my-pi"));
+    assert!(
+        session.clients_notes().iter().any(|line| line == note),
+        "experimental note must be visible"
+    );
 }

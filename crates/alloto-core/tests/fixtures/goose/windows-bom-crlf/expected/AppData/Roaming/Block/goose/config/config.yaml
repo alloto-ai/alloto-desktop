@@ -1,0 +1,11 @@
+﻿# Synthetic Goose Windows sample only; not a real user file.
+active_provider: alloto
+providers:
+  other:
+    enabled: true
+    model: other-model
+    configured: true
+  alloto:
+    enabled: true
+    model: deepseek-sample
+    configured: true

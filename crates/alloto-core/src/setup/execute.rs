@@ -510,7 +510,15 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
     // was restored from a backup, say) is simply not carried forward.
     if matches!(
         context.client.as_str(),
-        "codebuddy" | "workbuddy" | "qwen-code" | "grok-build" | "kimi-code" | "antigravity"
+        "codebuddy"
+            | "workbuddy"
+            | "qwen-code"
+            | "grok-build"
+            | "kimi-code"
+            | "antigravity"
+            | "hermes-agent"
+            | "omp"
+            | "goose"
     ) && existing.as_ref().is_some_and(|record| {
         !record.is_applied() || store.validate_record(context, record).is_err()
     }) {
@@ -829,6 +837,30 @@ fn execute_plan_locked(
             };
             return Err(issue);
         }
+    }
+    if context.client.as_str() == "hermes-agent" {
+        let [config, env] = adapters::projected_pair_paths(context)
+            .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+        let write_for = |path: &Path| {
+            plan.writes
+                .iter()
+                .find(|write| {
+                    write.path == path
+                        && write.private
+                        && write.format == ManagedFormat::HermesAgent
+                })
+                .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))
+        };
+        if plan.writes.len() != 2 || !plan.opaque_moves.is_empty() {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
+        let config_write = write_for(&config)?;
+        let env_write = write_for(&env)?;
+        adapters::hermes::validate_applied_pair(
+            [&config, &env],
+            [&config_write.bytes, &env_write.bytes],
+            [&config_write.managed, &env_write.managed],
+        )?;
     }
     for path in &plan.opaque_moves {
         ensure_safe_path(&context.allowed_roots(), path)?;
@@ -2409,6 +2441,38 @@ fn undo_record_inner(
         }
     }
     plans.sort_by_key(|(index, _, _)| *index);
+
+    // Check exact, merged and absent outputs together before staging either file.
+    if let Some(paths) = adapters::projected_pair_paths(context) {
+        let bytes_for = |path: &Path| match plans
+            .iter()
+            .find(|(_, file, _)| Path::new(&file.path) == path)
+        {
+            Some((
+                _,
+                _,
+                UndoFilePlan::Config {
+                    restore: Restore::Exact(bytes) | Restore::Merged(bytes),
+                    ..
+                },
+            )) => Ok(Some(bytes.as_slice())),
+            Some((
+                _,
+                _,
+                UndoFilePlan::Config {
+                    restore: Restore::Absent,
+                    ..
+                },
+            ))
+            | None => Ok(None),
+            _ => Err(Issue::code(ErrorCode::RecoveryRequired)),
+        };
+        let paths = paths.each_ref().map(PathBuf::as_path);
+        let bytes = [bytes_for(paths[0])?, bytes_for(paths[1])?];
+        if let Err(issue) = adapters::validate_undo_pair(context, paths, bytes) {
+            return Ok(conflict_row(Some(issue)));
+        }
+    }
 
     let mutation_id = new_mutation_id();
     let rollback_dir = if legacy {
@@ -6643,6 +6707,42 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
+    fn batch_three_hosted_contexts_stay_inside_the_synthetic_home() {
+        for client in ["hermes-agent", "omp", "goose"] {
+            let temp = test_tempdir();
+            let home = temp.path().join("runner-home");
+            let target = Target::native(client).expect("registry id");
+            let state = paths::hosted_state_root(&home, Platform::MacOs);
+            let context =
+                TargetContext::resolve_hosted(&target, &home, state, Platform::MacOs).unwrap();
+            let key = ApiKey::parse("sk-synthetic-hosted-b3").unwrap();
+            let row = configure_one_at(&key, &catalog(&key), &context);
+            assert_eq!(row.state, RowState::Configured, "{client}: {row:?}");
+            let primary = adapters::config_path(&context).unwrap();
+            assert!(
+                primary.starts_with(&home),
+                "{client}: {}",
+                primary.display()
+            );
+            for path in adapters::potential_paths(&context) {
+                assert!(path.starts_with(&home), "{client}: {}", path.display());
+                assert!(path.exists(), "{client}: {}", path.display());
+            }
+            undo_client(&context);
+            for path in adapters::potential_paths(&context) {
+                assert!(path.starts_with(&home), "{client}: {}", path.display());
+                assert!(!path.exists(), "{client}: {}", path.display());
+            }
+            assert!(
+                context.state_root.starts_with(&home),
+                "{client}: {}",
+                context.state_root.display()
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
     fn batch_two_full_catalogs_fit_the_record_and_undo() {
         let models: Vec<Model> = (0..181)
             .map(|index| Model {
@@ -6846,26 +6946,580 @@ mod tests {
         assert_eq!(status.state, RowState::Configured);
         assert!(status.can_undo);
 
-        let hermes = test_context(
-            "hermes-agent",
+        let unsupported = test_context(
+            "cursor",
             &claude.home,
-            &temp.path().join("hermes-state"),
+            &temp.path().join("unsupported-state"),
             Platform::MacOs,
         );
-        let hermes_row = configure_one_at(&key, &catalog, &hermes);
-        assert_eq!(hermes_row.state, RowState::Error);
+        let unsupported_row = configure_one_at(&key, &catalog, &unsupported);
+        assert_eq!(unsupported_row.state, RowState::Error);
         assert_eq!(
-            hermes_row.error.as_ref().map(|issue| issue.code),
+            unsupported_row.error.as_ref().map(|issue| issue.code),
             Some(ErrorCode::InvalidConfig)
         );
         assert!(
-            !hermes.state_root.exists(),
+            !unsupported.state_root.exists(),
             "an unsupported client must not create setup state"
         );
         assert_eq!(
             std::fs::read(&settings).unwrap(),
             after_claude,
             "the unsupported row must not change the configured client"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn batch_three_preflight_refuses_invalid_yaml_before_any_state_or_write() {
+        let key = ApiKey::parse("sk-synthetic-preflight").unwrap();
+        let catalog = catalog(&key);
+        for (client, relative, body) in [
+            (
+                "hermes-agent",
+                ".hermes/config.yaml",
+                "providers: {alloto: {api: https://api.alloto.ai/v1}}\n",
+            ),
+            (
+                "omp",
+                ".omp/agent/models.yml",
+                "providers: &alloto\n  alloto: {}\n",
+            ),
+            (
+                "goose",
+                ".config/goose/config.yaml",
+                "providers: {alloto: {enabled: true}}\n",
+            ),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let state = temp.path().join("state");
+            let path = home.join(relative);
+            write_private_fixture(&path, body.as_bytes());
+            let context = test_context(client, &home, &state, Platform::MacOs);
+            let row = configure_one_at(&key, &catalog, &context);
+            assert_eq!(row.state, RowState::Error, "{client}: {row:?}");
+            assert!(
+                matches!(
+                    row.error.as_ref().map(|issue| issue.code),
+                    Some(ErrorCode::Conflict | ErrorCode::InvalidConfig)
+                ),
+                "{client}: {row:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), body.as_bytes(), "{client}");
+            assert!(
+                !state.exists(),
+                "{client}: a refused preflight must not create setup state"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn goose_private_provider_json_undo_is_whole_file_and_conflicts_after_user_edit() {
+        for edited in [false, true] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let state = temp.path().join("state");
+            let context = test_context("goose", &home, &state, Platform::MacOs);
+            let key = ApiKey::parse("sk-synthetic-goose").unwrap();
+            let row = configure_one_at(&key, &catalog(&key), &context);
+            assert_eq!(row.state, RowState::Configured, "{row:?}");
+
+            let config = home.join(".config/goose/config.yaml");
+            let provider = home
+                .join(".config/goose/custom_providers")
+                .join("alloto.json");
+            let config_before = std::fs::read(&config).unwrap();
+            let provider_before = std::fs::read(&provider).unwrap();
+            assert!(String::from_utf8_lossy(&provider_before).contains("alloto"));
+            if edited {
+                let mut changed = provider_before.clone();
+                changed.extend_from_slice(b"\n");
+                write_private_fixture(&provider, &changed);
+            }
+
+            let target = Target::new(context.client.clone(), context.scope.clone());
+            let report = undo_internal_at(Selection::Targets(vec![target]), state.clone(), &|_| {
+                Ok(context.clone())
+            });
+            let row = &report.results[0];
+            if edited {
+                assert_eq!(row.state, RowState::Conflict, "{row:?}");
+                assert_eq!(
+                    row.error.as_ref().map(|issue| issue.code),
+                    Some(ErrorCode::Conflict)
+                );
+                assert_eq!(
+                    std::fs::read(&provider).unwrap(),
+                    {
+                        let mut changed = provider_before.clone();
+                        changed.extend_from_slice(b"\n");
+                        changed
+                    },
+                    "the edited provider JSON must not be deleted or changed"
+                );
+                assert_eq!(
+                    std::fs::read(&config).unwrap(),
+                    config_before,
+                    "the rest of the undo must not be partly applied"
+                );
+                assert!(
+                    Store::for_context(&context)
+                        .load_record(&context.key())
+                        .unwrap()
+                        .is_some(),
+                    "the record stays active after a refused undo"
+                );
+            } else {
+                assert_eq!(row.state, RowState::NotConfigured, "{row:?}");
+                assert!(row.error.is_none(), "{row:?}");
+                assert!(
+                    !provider.exists(),
+                    "an untouched Alloto-created JSON is removed"
+                );
+                assert!(
+                    !config.exists(),
+                    "an untouched Alloto-created YAML is removed"
+                );
+                assert!(
+                    Store::for_context(&context)
+                        .load_record(&context.key())
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn batch_three_clients_configure_and_undo_through_the_executor() {
+        for client in ["hermes-agent", "omp", "goose"] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let state = temp.path().join("state");
+            let context = test_context(client, &home, &state, Platform::MacOs);
+            let key = ApiKey::parse("sk-synthetic-batch3").unwrap();
+            let row = configure_one_at(&key, &catalog(&key), &context);
+            assert_eq!(row.state, RowState::Configured, "{client}: {row:?}");
+            assert!(
+                client_file_in(&context).unwrap().points_at_alloto,
+                "{client} should point at Alloto after configure"
+            );
+            let record = Store::for_context(&context)
+                .load_record(&context.key())
+                .unwrap()
+                .expect("active record");
+            assert!(record.is_applied(), "{client}");
+            assert!(record.files.iter().all(|file| file.private), "{client}");
+            undo_client(&context);
+            let paths = adapters::potential_paths(&context);
+            assert!(!paths.is_empty(), "{client}");
+            assert!(
+                paths.iter().all(|path| !path.exists()),
+                "{client}: undo removes the files Alloto created"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn hermes_undo_checks_final_yaml_and_dotenv_before_any_mutation() {
+        let key = ApiKey::parse("sk-synthetic-hermes-projected").unwrap();
+        let cfg = "providers:\n  relay:\n    api: ${RELAY_URL}\n    key_env: ${RELAY_NAME}\n";
+        let baseline = b"ALLOTO_API_KEY=synthetic-saved\nRELAY_NAME=RELAY_KEY\nRELAY_KEY=independent\nRELAY_URL=https://foreign.example.invalid/v1\n";
+        for (edit_yaml, alias, allowed) in [
+            (Some(""), "RELAY_KEY=${ALLOTO_API_KEY}", false),
+            (Some("theme: dark\n"), "RELAY_KEY=${ALLOTO_API_KEY}", false),
+            (Some(""), "REL\0AY_KEY=${ALLOTO_API_KEY}", false),
+            (Some("theme: dark\n"), "RELAY_KEY=still-independent", true),
+            (None, "RELAY_KEY=${ALLOTO_API_KEY}", true),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let state = temp.path().join("state");
+            let context = test_context("hermes-agent", &home, &state, Platform::MacOs);
+            let dir = home.join(".hermes");
+            std::fs::create_dir_all(&dir).unwrap();
+            let yaml = dir.join("config.yaml");
+            let env = dir.join(".env");
+            write_private_fixture(&yaml, cfg.as_bytes());
+            write_private_fixture(&env, baseline);
+            let row = configure_one_at(&key, &catalog(&key), &context);
+            assert_eq!(row.state, RowState::Configured, "{row:?}");
+            let applied = std::fs::read_to_string(&yaml).unwrap();
+            if let Some(edit) = edit_yaml {
+                write_private_fixture(&yaml, format!("{applied}{edit}").as_bytes());
+            } else {
+                std::fs::remove_file(&yaml).unwrap();
+            }
+            let edited_env = std::fs::read_to_string(&env)
+                .unwrap()
+                .replace("RELAY_KEY=independent", alias);
+            write_private_fixture(&env, edited_env.as_bytes());
+            let store = Store::for_context(&context);
+            let record_path = store.record_path(&context.key());
+            let journal_before = std::fs::read(store.journal_path()).unwrap();
+            let record_before = std::fs::read(&record_path).unwrap();
+            let record = store.load_record(&context.key()).unwrap().unwrap();
+            let row = undo_one_with_context(&record, &context);
+            if allowed {
+                assert!(row.undo_completed, "{row:?}");
+                let expected = String::from_utf8(baseline.to_vec())
+                    .unwrap()
+                    .replace("RELAY_KEY=independent", alias);
+                assert_eq!(std::fs::read_to_string(&env).unwrap(), expected);
+                if let Some(edit) = edit_yaml {
+                    assert_eq!(
+                        std::fs::read_to_string(&yaml).unwrap(),
+                        format!("{cfg}{edit}")
+                    );
+                } else {
+                    assert!(!yaml.exists());
+                }
+            } else {
+                assert_eq!(row.state, RowState::Conflict, "{row:?}");
+                let issue = row.error.unwrap();
+                assert_eq!(issue.code, ErrorCode::Conflict);
+                assert!(!issue.message.contains("synthetic-"));
+                assert_eq!(
+                    std::fs::read_to_string(&yaml).unwrap(),
+                    format!("{applied}{}", edit_yaml.unwrap())
+                );
+                assert_eq!(std::fs::read_to_string(&env).unwrap(), edited_env);
+                assert_eq!(std::fs::read(&record_path).unwrap(), record_before);
+                assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal_before);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn hermes_exact_restore_refuses_an_unsafe_saved_pair() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("hermes-agent", &home, &state, Platform::MacOs);
+        let dir = home.join(".hermes");
+        let yaml = dir.join("config.yaml");
+        let env = dir.join(".env");
+        write_private_fixture(&yaml, b"providers:\n  alloto:\n    api: https://foreign.example.invalid/v1\n    key_env: ALLOTO_API_KEY\n");
+        write_private_fixture(&env, b"ALLOTO_API_KEY=synthetic-saved\n");
+        let record = configure_temp(&context);
+        let store = Store::for_context(&context);
+        let yaml_before = std::fs::read(&yaml).unwrap();
+        let env_before = std::fs::read(&env).unwrap();
+        let journal_before = std::fs::read(store.journal_path()).unwrap();
+        let row = undo_record_inner(
+            &record,
+            &context,
+            &store,
+            UndoPolicy::ExactOnly,
+            &adapters::antigravity::GatewayEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(row.state, RowState::Error, "{row:?}");
+        assert!(!row.undo_completed);
+        assert_eq!(row.error.unwrap().code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read(&yaml).unwrap(), yaml_before);
+        assert_eq!(std::fs::read(&env).unwrap(), env_before);
+        assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal_before);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn hermes_recovery_does_not_credit_a_misrouted_terminal_pair() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("hermes-agent", &home, &state, Platform::MacOs);
+        let store = Store::for_context(&context);
+        let initial = configure_temp(&context);
+        let yaml = home.join(".hermes/config.yaml");
+        let original = std::fs::read_to_string(&yaml).unwrap();
+        let mut pending = initial.clone();
+        pending.status = "pending".to_owned();
+        pending.phase = "written".to_owned();
+
+        // The interrupted writer's identities and file hashes match, but the
+        // routing is unsafe (e.g. a transaction from the older planner).
+        let config = pending
+            .files
+            .iter_mut()
+            .find(|file| file.path().ends_with("config.yaml"))
+            .unwrap();
+        let bytes = original.replace(
+            "  alloto:\n",
+            "  relay:\n    api: https://foreign.example.invalid/v1\n    key_env: ALLOTO_API_KEY\n  alloto:\n",
+        );
+        std::fs::write(config.path(), &bytes).unwrap();
+        config.after_hash = Some(fsops::hash_bytes(bytes.as_bytes()).hex());
+        let mut active = pending.clone();
+        active.status = "applied".to_owned();
+        active.phase = "applied".to_owned();
+        store.save_record(&active).unwrap();
+        store.journal_begin(&pending).unwrap();
+        let before = std::fs::read(store.journal_path()).unwrap();
+        let issue = store.recover_target(&context).unwrap_err();
+        assert_eq!(issue.code, ErrorCode::RecoveryRequired);
+        assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+        assert_eq!(store.pending_target_keys().unwrap(), [context.key()].into());
+        assert_eq!(std::fs::read_to_string(&yaml).unwrap(), bytes);
+
+        std::fs::write(&yaml, original).unwrap();
+        store.save_record(&initial).unwrap();
+        let mut valid_pending = initial;
+        valid_pending.status = "pending".to_owned();
+        valid_pending.phase = "written".to_owned();
+        store.journal_begin(&valid_pending).unwrap();
+        store.recover_target(&context).unwrap();
+        assert!(store.pending_target_keys().unwrap().is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn omp_undo_refuses_a_stranded_role_before_any_mutation() {
+        let key = ApiKey::parse("sk-synthetic-omp-undo").unwrap();
+        let catalog = catalog(&key);
+        for (from, to) in [
+            ("alloto/alloto-model-a", "alloto/claude-model-a"),
+            (
+                "modelRoles:\n",
+                "modelRoles:\n  smol: alloto/claude-model-a\n",
+            ),
+            (
+                "modelRoles:\n",
+                "modelPresets:\n  dormant:\n    modelRoles:\n      smol: 'other/small, alloto/claude-model-a:high'\nmodelRoles:\n",
+            ),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let state = temp.path().join("state");
+            let context = test_context("omp", &home, &state, Platform::MacOs);
+            let row = configure_one_at(&key, &catalog, &context);
+            assert_eq!(row.state, RowState::Configured, "{row:?}");
+            let store = Store::for_context(&context);
+            let record = store
+                .load_record(&context.key())
+                .unwrap()
+                .expect("active record");
+            let models_path = home.join(".omp/agent/models.yml");
+            let config_path = home.join(".omp/agent/config.yml");
+            let models_before = std::fs::read(&models_path).unwrap();
+            let configured_config = std::fs::read_to_string(&config_path).unwrap();
+            let edited = configured_config.replace(from, to);
+            assert_ne!(edited, configured_config);
+            write_private_fixture(&config_path, edited.as_bytes());
+            let config_before = std::fs::read(&config_path).unwrap();
+            let record_before = std::fs::read(store.record_path(&context.key())).unwrap();
+            let journal_before = std::fs::read(store.journal_path()).unwrap();
+            let state_before = std::fs::read_dir(&state)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+
+            let row = undo_record_inner(
+                &record,
+                &context,
+                &store,
+                UndoPolicy::AllowMerge,
+                &adapters::antigravity::GatewayEnv::default(),
+            )
+            .unwrap();
+            assert_eq!(row.state, RowState::Conflict, "{row:?}");
+            assert!(!row.undo_completed);
+            let issue = row.error.expect("conflict");
+            assert_eq!(issue.code, ErrorCode::Conflict);
+            assert!(!issue.message.contains("claude-model-a"));
+            assert!(!issue.message.contains("sk-synthetic-omp-undo"));
+            assert_eq!(std::fs::read(&models_path).unwrap(), models_before);
+            assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+            assert_eq!(
+                std::fs::read(store.record_path(&context.key())).unwrap(),
+                record_before,
+                "the active record must not be rewritten"
+            );
+            assert_eq!(
+                store
+                    .load_record(&context.key())
+                    .unwrap()
+                    .unwrap()
+                    .mutation_id,
+                record.mutation_id
+            );
+            assert!(store.pending_target_keys().unwrap().is_empty());
+            assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal_before);
+            let state_after = std::fs::read_dir(&state)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            assert_eq!(state_after, state_before, "no state entry is added");
+
+            // The exact-only route refuses the same edited merge before any
+            // mutation too.
+            let issue = undo_record_inner(
+                &record,
+                &context,
+                &store,
+                UndoPolicy::ExactOnly,
+                &adapters::antigravity::GatewayEnv::default(),
+            )
+            .unwrap_err();
+            assert_eq!(issue.code, ErrorCode::Conflict);
+            assert_eq!(std::fs::read(&models_path).unwrap(), models_before);
+            assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+            assert!(store.pending_target_keys().unwrap().is_empty());
+
+            // A later choice that points at another provider remains a valid
+            // undo: the restored models file has no Alloto role to strand.
+            let other = configured_config
+                .replace("alloto/alloto-model-a", "other/model")
+                .replace("smol: alloto/claude-model-a", "smol: other/small");
+            write_private_fixture(&config_path, other.as_bytes());
+            let row = undo_record_inner(
+                &record,
+                &context,
+                &store,
+                UndoPolicy::AllowMerge,
+                &adapters::antigravity::GatewayEnv::default(),
+            )
+            .unwrap();
+            assert_eq!(row.state, RowState::NotConfigured, "{row:?}");
+            assert!(row.undo_completed, "{row:?}");
+            assert!(!models_path.exists());
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), other);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn omp_undo_keeps_a_preexisting_alias_the_restored_models_provide() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("omp", &home, &state, Platform::MacOs);
+        let models_before = "providers:\n  alloto:\n    name: Old\n    baseUrl: https://old.example.invalid/v1\n    api: openai-completions\n    apiKey: SYNTHETIC-OLD-KEY\n    models:\n      - id: claude-model-a\n        name: Claude A\n";
+        let config_before = "theme: dark\nmodelRoles:\n  default: old/model\n  smol: alloto/claude-model-a\n  slow: other/slow\n";
+        let folder = home.join(".omp/agent");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_private_fixture(&folder.join("models.yml"), models_before.as_bytes());
+        write_private_fixture(&folder.join("config.yml"), config_before.as_bytes());
+        let key = ApiKey::parse("sk-synthetic-omp-valid-undo").unwrap();
+        let row = configure_one_at(&key, &catalog(&key), &context);
+        assert_eq!(row.state, RowState::Configured, "{row:?}");
+        let configured = std::fs::read_to_string(folder.join("config.yml")).unwrap();
+        assert!(
+            configured.contains("  smol: alloto/claude-model-a\n"),
+            "{configured}"
+        );
+        assert!(configured.contains("  slow: other/slow\n"), "{configured}");
+        assert!(
+            configured.contains("  default: alloto/alloto-model-a\n"),
+            "{configured}"
+        );
+
+        let row = undo_one_with_context(
+            &Store::for_context(&context)
+                .load_record(&context.key())
+                .unwrap()
+                .unwrap(),
+            &context,
+        );
+        assert_eq!(row.state, RowState::NotConfigured, "{row:?}");
+        assert!(row.undo_completed, "{row:?}");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("models.yml")).unwrap(),
+            models_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("config.yml")).unwrap(),
+            config_before
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn omp_reconfigure_refuses_a_catalog_shrink_that_would_strand_a_role() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("omp", &home, &state, Platform::MacOs);
+        let config_before = "theme: dark\nmodelRoles:\n  default: old/model\n  slow: other/slow\nmodelPresets:\n  dormant:\n    modelRoles:\n      smol: alloto/alloto-model-a, alloto/claude-model-a:max\n      advisor: null\n";
+        let folder = home.join(".omp/agent");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_private_fixture(&folder.join("config.yml"), config_before.as_bytes());
+        let key = ApiKey::parse("sk-synthetic-omp-shrink").unwrap();
+        let catalog_with = |ids: &[&str]| {
+            Catalog::new(
+                ids.iter()
+                    .map(|id| Model {
+                        id: (*id).to_owned(),
+                        name: None,
+                    })
+                    .collect(),
+                Endpoint::production(),
+                &key,
+            )
+        };
+        let full = catalog_with(&["alloto-model-a", "claude-model-a"]);
+        let shrunk = catalog_with(&["alloto-model-a"]);
+        let row = configure_one_at(&key, &full, &context);
+        assert_eq!(row.state, RowState::Configured, "{row:?}");
+        let store = Store::for_context(&context);
+        let record_before = store
+            .load_record(&context.key())
+            .unwrap()
+            .expect("active record");
+        let models_before = std::fs::read(folder.join("models.yml")).unwrap();
+        let config_before = std::fs::read(folder.join("config.yml")).unwrap();
+        let record_bytes = std::fs::read(store.record_path(&context.key())).unwrap();
+        let journal_before = std::fs::read(store.journal_path()).unwrap();
+
+        let row = configure_one_at(&key, &shrunk, &context);
+        assert_eq!(row.state, RowState::Error, "{row:?}");
+        let issue = row.error.expect("conflict");
+        assert_eq!(issue.code, ErrorCode::Conflict);
+        assert!(!issue.message.contains("claude-model-a"));
+        assert!(!issue.message.contains("sk-synthetic-omp-shrink"));
+        assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal_before);
+        assert_eq!(
+            std::fs::read(folder.join("models.yml")).unwrap(),
+            models_before
+        );
+        assert_eq!(
+            std::fs::read(folder.join("config.yml")).unwrap(),
+            config_before
+        );
+        assert_eq!(
+            std::fs::read(store.record_path(&context.key())).unwrap(),
+            record_bytes
+        );
+        assert_eq!(
+            store
+                .load_record(&context.key())
+                .unwrap()
+                .unwrap()
+                .mutation_id,
+            record_before.mutation_id
+        );
+
+        // A catalog that still provides the alias can replace and keeps both
+        // the alias and the unrelated role.
+        let row = configure_one_at(&key, &full, &context);
+        assert_eq!(row.state, RowState::Configured, "{row:?}");
+        let config_after = std::fs::read_to_string(folder.join("config.yml")).unwrap();
+        assert!(
+            config_after.contains("      smol: alloto/alloto-model-a, alloto/claude-model-a:max\n"),
+            "{config_after}"
+        );
+        assert!(
+            config_after.contains("  slow: other/slow\n"),
+            "{config_after}"
+        );
+        assert!(
+            config_after.contains("  default: alloto/alloto-model-a\n"),
+            "{config_after}"
         );
     }
 

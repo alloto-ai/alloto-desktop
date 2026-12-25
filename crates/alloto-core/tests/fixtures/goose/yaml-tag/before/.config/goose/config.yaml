@@ -1,0 +1,4 @@
+# Synthetic Goose tag sample only; not a real user file.
+providers: !custom
+  alloto:
+    enabled: true

@@ -1,0 +1,5 @@
+# Synthetic Goose migrated-config undo sample only; not a real user file.
+GOOSE_PROVIDER: openai
+GOOSE_MODEL: old-model
+theme: SYNTHETIC-dark
+anthropic_configured: true

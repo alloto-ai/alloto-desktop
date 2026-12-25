@@ -1,0 +1,4 @@
+﻿# Synthetic windows-bom-crlf case (not a real user config).
+modelRoles:
+  smol: other/other-model
+  default: alloto/deepseek-sample

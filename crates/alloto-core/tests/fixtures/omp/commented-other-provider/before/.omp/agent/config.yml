@@ -1,0 +1,8 @@
+# Synthetic omp config for the commented-other-provider case (not a real user config).
+theme:
+  dark: titanium
+modelRoles:
+  smol: other/other-model
+  slow: other/slow-model
+tools:
+  approvalMode: write

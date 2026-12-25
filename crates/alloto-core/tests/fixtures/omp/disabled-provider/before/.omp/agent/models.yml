@@ -1,0 +1,4 @@
+# Synthetic disabled-provider case (not a real user config).
+providers:
+  other:
+    baseUrl: https://other.example.invalid/v1

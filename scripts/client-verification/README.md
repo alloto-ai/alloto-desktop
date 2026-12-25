@@ -1,7 +1,7 @@
 # Client verification (slice 2: manual matrix and intake)
 
 This directory holds the manual, hosted-only observation harness for the
-twenty-one clients in `crates/alloto-core/src/clients.rs`. It is deliberately
+twenty-three clients in `crates/alloto-core/src/clients.rs`. It is deliberately
 outside the required CI gate:
 
 - `.github/workflows/client-verification.yml` runs only on `workflow_dispatch`;

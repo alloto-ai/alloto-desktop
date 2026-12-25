@@ -1,0 +1,12 @@
+# Synthetic omp models for the commented-other-provider case (not a real user config).
+providers:
+  # Keep this provider and every comment around it.
+  other:
+    name: Other
+    baseUrl: https://other.example.invalid/v1
+    api: openai-completions
+    apiKey: SYNTHETIC-OTHER-KEY
+    models:
+      - id: other-model
+        name: Other Model
+# trailing comment

@@ -17,8 +17,11 @@ pub(super) mod codebuddy;
 mod copilot;
 pub(crate) mod dsh;
 pub(crate) mod dsh_ids;
+pub(super) mod goose;
 pub(super) mod grok;
+pub(super) mod hermes;
 pub(super) mod kimi;
+pub(crate) mod omp;
 pub(crate) mod openclaw;
 mod opencode;
 mod pi;
@@ -38,7 +41,7 @@ use super::text::TextStyle;
 use super::types::{ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, SetupMode};
 
 /// Clients with an adapter in this batch.
-pub const IMPLEMENTED: [&str; 16] = [
+pub const IMPLEMENTED: [&str; 19] = [
     "claude-code",
     "claude-desktop",
     "codex",
@@ -55,6 +58,9 @@ pub const IMPLEMENTED: [&str; 16] = [
     "copilot-cli",
     "grok-build",
     "kimi-code",
+    "hermes-agent",
+    "omp",
+    "goose",
 ];
 
 pub struct Wire<'a> {
@@ -205,6 +211,7 @@ pub fn mode(client: &ClientId) -> SetupMode {
         // finishes the connection by pasting the key inside Zed.
         "zed" => SetupMode::ConfirmInClient,
         id if id == dsh_ids::CLIENT_ID => SetupMode::Automatic,
+        "hermes-agent" | "omp" | "goose" => SetupMode::Automatic,
         _ => SetupMode::ManualSteps,
     }
 }
@@ -240,6 +247,7 @@ pub fn installed(context: &TargetContext) -> bool {
             "workbuddy" => &["WorkBuddy", "WorkBuddyAI", "WorkBuddy AI"],
             "antigravity" => &["Antigravity"],
             "zed" => &["Zed"],
+            "goose" => &["Goose"],
             _ => &[],
         };
         if uninstall_labels
@@ -293,6 +301,13 @@ fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
         "zed" => mac_app_bundles(context, &["Zed.app"]),
         "kimi-code" => vec![context.client_dir(|| context.home.join(".kimi-code"))],
         "grok-build" => vec![context.client_dir(|| context.home.join(".grok"))],
+        "hermes-agent" => vec![context.hermes_home()],
+        "omp" => vec![context.omp_agent_dir()],
+        "goose" => {
+            let mut markers = mac_app_bundles(context, &["Goose.app"]);
+            markers.push(context.goose_config_dir());
+            dedup(markers)
+        }
         // Only the app itself: its data folder outlives an uninstall.
         "claude-desktop" => mac_app_bundles(context, &["Claude.app"]),
         // The command and the app bundle are the install evidence; its home
@@ -334,6 +349,9 @@ fn commands(client: &str) -> &'static [&'static str] {
         "zed" => &["zed"],
         "kimi-code" => &["kimi"],
         "grok-build" => &["grok"],
+        "hermes-agent" => &["hermes"],
+        "omp" => &["omp"],
+        "goose" => &["goose"],
         _ => &[],
     }
 }
@@ -364,6 +382,27 @@ pub fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
     plan_with_record(context, wire, None)
 }
 
+pub(super) fn projected_pair_paths(context: &TargetContext) -> Option<[PathBuf; 2]> {
+    match context.client.as_str() {
+        "hermes-agent" => Some(hermes::paths(context)),
+        "omp" => Some(omp::paths(context)),
+        _ => None,
+    }
+}
+
+pub(super) fn validate_undo_pair(
+    context: &TargetContext,
+    [first, second]: [&Path; 2],
+    bytes: [Option<&[u8]>; 2],
+) -> Result<(), Issue> {
+    match context.client.as_str() {
+        "hermes-agent" => hermes::validate_undo_pair([first, second], bytes),
+        "omp" => omp::validate_final_files(bytes[0], bytes[1])
+            .map_err(|issue| issue.at_path(second.display().to_string())),
+        _ => Err(Issue::code(ErrorCode::RecoveryRequired)),
+    }
+}
+
 pub(super) fn plan_with_record(
     context: &TargetContext,
     wire: &Wire<'_>,
@@ -386,6 +425,9 @@ pub(super) fn plan_with_record(
         "copilot-cli" => copilot::plan(context, wire),
         "grok-build" => grok::plan_with_record(context, wire, existing),
         "kimi-code" => kimi::plan_with_record(context, wire, existing),
+        "hermes-agent" => hermes::plan(context, wire),
+        "omp" => omp::plan(context, wire),
+        "goose" => goose::plan(context, wire),
         other => Err(Issue::new(
             ErrorCode::InvalidConfig,
             format!("No adapter is enabled for client {other}."),
@@ -401,6 +443,24 @@ pub(crate) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), 
         "codebuddy" | "workbuddy" => codebuddy::preflight(context, wire),
         "antigravity" => antigravity::preflight(context, wire),
         "grok-build" => grok::preflight(context, wire),
+        "hermes-agent" => preflight_via_plan(context, wire, hermes::plan),
+        "omp" => preflight_via_plan(context, wire, omp::plan),
+        "goose" => goose::preflight(context, wire),
+        _ => Ok(()),
+    }
+}
+
+/// A read-only preflight for adapters whose planner itself checks every
+/// conflict before returning bytes. A target with an unfinished journal is
+/// left to recovery first.
+fn preflight_via_plan(
+    context: &TargetContext,
+    wire: &Wire<'_>,
+    plan: fn(&TargetContext, &Wire<'_>) -> Result<Plan, Issue>,
+) -> Result<(), Issue> {
+    let pending = super::store::Store::new(&context.state_root).pending_target_keys();
+    match pending {
+        Ok(keys) if !keys.contains(&context.key()) => plan(context, wire).map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -449,6 +509,9 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
         "copilot-cli" => copilot::paths(context).to_vec(),
         "grok-build" => grok::paths(context).to_vec(),
         "kimi-code" => kimi::paths(context).to_vec(),
+        "hermes-agent" => hermes::paths(context).to_vec(),
+        "omp" => omp::paths(context).to_vec(),
+        "goose" => goose::paths(context).to_vec(),
         _ => Vec::new(),
     }
 }
@@ -525,6 +588,11 @@ pub fn detect_configured(context: &TargetContext) -> bool {
             grok::address(context).is_some_and(|url| url == Endpoint::production().v1())
         }
         "kimi-code" => kimi::address(context).is_some_and(|url| url == Endpoint::production().v1()),
+        "hermes-agent" => {
+            hermes::address(context).is_some_and(|url| url == Endpoint::production().v1())
+        }
+        "omp" => omp::address(context).is_some_and(|url| url == Endpoint::production().v1()),
+        "goose" => goose::detect_configured(context),
         _ => false,
     }
 }
@@ -547,6 +615,9 @@ pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
         "copilot-cli" => Some(copilot::path(context)),
         "grok-build" => Some(grok::path(context)),
         "kimi-code" => Some(kimi::path(context)),
+        "hermes-agent" => Some(hermes::path(context)),
+        "omp" => Some(omp::path(context)),
+        "goose" => Some(goose::path(context)),
         _ => None,
     }
 }
@@ -1127,6 +1198,9 @@ pub(crate) fn restore_managed(
         ManagedFormat::QwenCode => qwen::restore(current, baseline, managed),
         ManagedFormat::GrokBuild => grok::restore(current, baseline, managed),
         ManagedFormat::KimiCode => kimi::restore(current, baseline, managed),
+        ManagedFormat::HermesAgent => hermes::restore(current, baseline, managed),
+        ManagedFormat::Omp => omp::restore(current, baseline, managed),
+        ManagedFormat::Goose => goose::restore(current, baseline, managed),
         ManagedFormat::None => Err(whole_file_changed()),
     }
 }
@@ -1191,6 +1265,20 @@ pub(super) fn validate_receipt_write(write: &PlannedWrite) -> Result<(), Issue> 
                 ..super::store::FileRecord::default()
             };
             kimi::validate_file_applied(&write.bytes, &file)
+        }
+        ManagedFormat::Goose => {
+            if !goose::managed_proof_valid(&write.managed) {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            }
+            let after = super::fsops::hash_bytes(&write.bytes);
+            let file = super::store::FileRecord {
+                path: write.path.display().to_string(),
+                after_hash: Some(after.hex()),
+                managed_format: write.format,
+                managed: write.managed.clone(),
+                ..super::store::FileRecord::default()
+            };
+            goose::validate_file_applied(&write.bytes, &file)
         }
         _ => Ok(()),
     }
@@ -2063,6 +2151,150 @@ experimental_bearer_token = "sk-test-synthetic-0123456789"
     }
 
     #[test]
+    fn batch_three_wired_clients_are_implemented_with_their_paths_and_markers() {
+        let registry: Vec<&str> = crate::CLIENTS.iter().map(|client| client.id).collect();
+        for (id, command) in [
+            ("hermes-agent", "hermes"),
+            ("omp", "omp"),
+            ("goose", "goose"),
+        ] {
+            let client = ClientId::parse(id).unwrap();
+            assert!(registry.contains(&id), "{id}");
+            assert!(implemented(&client), "{id}");
+            assert_eq!(mode(&client), SetupMode::Automatic, "{id}");
+            assert_eq!(commands(id), &[command], "{id}");
+        }
+        assert!(IMPLEMENTED.iter().all(|id| registry.contains(id)));
+
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let hermes = test_context("hermes-agent", &home, &state, Platform::MacOs);
+        assert_eq!(
+            config_path(&hermes),
+            Some(home.join(".hermes").join("config.yaml"))
+        );
+        assert_eq!(
+            potential_paths(&hermes),
+            vec![
+                home.join(".hermes").join("config.yaml"),
+                home.join(".hermes").join(".env"),
+            ]
+        );
+        let omp = test_context("omp", &home, &state, Platform::MacOs);
+        assert_eq!(
+            config_path(&omp),
+            Some(home.join(".omp").join("agent").join("models.yml"))
+        );
+        assert_eq!(
+            potential_paths(&omp),
+            vec![
+                home.join(".omp").join("agent").join("models.yml"),
+                home.join(".omp").join("agent").join("config.yml"),
+            ]
+        );
+        let goose = test_context("goose", &home, &state, Platform::MacOs);
+        assert_eq!(
+            config_path(&goose),
+            Some(home.join(".config").join("goose").join("config.yaml"))
+        );
+        assert_eq!(
+            potential_paths(&goose),
+            vec![
+                home.join(".config").join("goose").join("config.yaml"),
+                home.join(".config")
+                    .join("goose")
+                    .join("custom_providers")
+                    .join("alloto.json"),
+            ]
+        );
+
+        // Directory overrides chosen by the path layer move every client file.
+        for (id, dir, relative) in [
+            (
+                "hermes-agent",
+                temp.path().join("custom-hermes"),
+                vec!["config.yaml", ".env"],
+            ),
+            (
+                "omp",
+                temp.path().join("custom-omp"),
+                vec!["models.yml", "config.yml"],
+            ),
+            (
+                "goose",
+                temp.path().join("custom-goose"),
+                vec!["config.yaml", "custom_providers/alloto.json"],
+            ),
+        ] {
+            let mut context = test_context(id, &home, &state, Platform::MacOs);
+            context.dirs.insert(
+                match id {
+                    "omp" => "omp",
+                    "goose" => "goose",
+                    id => id,
+                },
+                dir.clone(),
+            );
+            let expected: Vec<PathBuf> = relative.iter().map(|name| dir.join(name)).collect();
+            assert_eq!(potential_paths(&context), expected, "{id}");
+            assert_eq!(config_path(&context), Some(expected[0].clone()), "{id}");
+        }
+
+        for (id, relative) in [("hermes-agent", ".hermes"), ("omp", ".omp/agent")] {
+            let context = test_context(id, &home, &state, Platform::MacOs);
+            let expected = home.join(relative);
+            assert_eq!(install_markers(&context), vec![expected.clone()], "{id}");
+            std::fs::create_dir_all(&expected).unwrap();
+            assert!(installed(&context), "{id}");
+        }
+        let goose_context = test_context("goose", &home, &state, Platform::MacOs);
+        let goose_dir = home.join(".config").join("goose");
+        assert!(install_markers(&goose_context).contains(&goose_dir));
+        assert!(
+            install_markers(&goose_context).contains(&home.join("Applications").join("Goose.app"))
+        );
+        std::fs::create_dir_all(&goose_dir).unwrap();
+        assert!(installed(&goose_context));
+    }
+
+    #[test]
+    fn batch_three_adapters_plan_private_writes_with_their_managed_formats() {
+        for (client, expected) in [
+            (
+                "hermes-agent",
+                vec![ManagedFormat::HermesAgent, ManagedFormat::HermesAgent],
+            ),
+            ("omp", vec![ManagedFormat::Omp, ManagedFormat::Omp]),
+            ("goose", vec![ManagedFormat::Goose, ManagedFormat::None]),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let state = temp.path().join("state");
+            let plan = plan_for(client, &home, &state).unwrap();
+            let formats: Vec<ManagedFormat> =
+                plan.writes.iter().map(|write| write.format).collect();
+            assert_eq!(formats, expected, "{client}");
+            assert!(
+                plan.writes.iter().all(|write| write.private),
+                "{client}: files holding a key stay owner-only"
+            );
+            assert!(
+                plan.writes.iter().all(|write| !write.path.exists()),
+                "{client}: planning must not create a file"
+            );
+            for write in &plan.writes {
+                if write.format == ManagedFormat::None {
+                    assert!(write.managed.is_empty(), "{client}");
+                } else {
+                    assert!(!write.managed.is_empty(), "{client}");
+                }
+            }
+            assert!(!state.exists(), "{client}: planning must not create state");
+        }
+    }
+
+    #[test]
     fn batch_one_adapters_plan_private_writes_in_their_own_format() {
         for (client, format, expected_files) in [
             ("kilo-code", ManagedFormat::OpenCode, 1usize),
@@ -2500,5 +2732,16 @@ mod restore_tests {
         )
         .unwrap();
         assert_eq!(String::from_utf8(restored).unwrap(), moved);
+    }
+
+    #[test]
+    fn a_whole_file_without_managed_fields_conflicts_when_edited_instead_of_deleting() {
+        let error = restore_managed(ManagedFormat::None, b"edited", Some(b"original"), &[])
+            .expect_err("an edited file without managed fields must conflict");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        let error = restore_managed(ManagedFormat::None, b"edited", None, &[]).expect_err(
+            "even an Alloto-created file without managed fields must conflict when edited",
+        );
+        assert_eq!(error.code, ErrorCode::Conflict);
     }
 }

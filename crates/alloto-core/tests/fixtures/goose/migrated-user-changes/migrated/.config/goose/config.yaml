@@ -1,0 +1,16 @@
+active_provider: alloto
+providers:
+  anthropic:
+    enabled: true
+    model: ''
+    configured: true
+    note: SYNTHETIC-user-field
+  alloto:
+    enabled: true
+    model: claude-sample
+    configured: true
+  third:
+    enabled: true
+    model: third-model
+    configured: true
+theme: SYNTHETIC-dark

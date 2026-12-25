@@ -1,0 +1,5 @@
+# Synthetic Goose legacy flat config sample only; not a real user file.
+# Neither providers nor active_provider exists, so the old keys are written.
+theme: dark
+GOOSE_PROVIDER: alloto
+GOOSE_MODEL: deepseek-sample

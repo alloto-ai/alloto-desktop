@@ -73,6 +73,13 @@ pub enum ManagedFormat {
     KimiCode,
     /// Grok Build's `config.toml` model tables and default model.
     GrokBuild,
+    /// Hermes Agent's `config.yaml` provider and `model` selection, and its
+    /// `.env` key line, told apart by which managed field a file carries.
+    HermesAgent,
+    /// omp's `models.yml` provider and `config.yml` default model role.
+    Omp,
+    /// Goose's `config.yaml` provider selection and model.
+    Goose,
 }
 
 /// One configuration field Alloto wrote. `path` is an adapter-defined locator
@@ -267,11 +274,33 @@ fn buddy_ownership_valid(record: &Record, file: &FileRecord, path: &Path) -> boo
     }
 }
 
+/// Goose's provider JSON is wholly owned with no managed fields, while its
+/// `config.yaml` carries the complete per-layout proof. A configure record must
+/// use exactly those two shapes for the two files; undo records stay generic.
+fn goose_file_valid(record: &Record, file: &FileRecord, path: &Path) -> bool {
+    if record.client_id.as_str() != "goose" || record.operation != "configure" {
+        return true;
+    }
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("config.yaml") => {
+            file.managed_format == ManagedFormat::Goose
+                && super::adapters::goose::managed_proof_valid(&file.managed)
+        }
+        Some("alloto.json") => {
+            file.managed_format == ManagedFormat::None && file.managed.is_empty()
+        }
+        _ => false,
+    }
+}
+
 /// Re-prove an applied Qwen Code record's manifest against the exact bytes on
 /// disk before recovery or success trusts it.
 fn verify_applied_receipt(file: &FileRecord) -> Result<(), Issue> {
     match file.managed_format {
-        ManagedFormat::QwenCode | ManagedFormat::GrokBuild | ManagedFormat::KimiCode => {}
+        ManagedFormat::QwenCode
+        | ManagedFormat::GrokBuild
+        | ManagedFormat::KimiCode
+        | ManagedFormat::Goose => {}
         _ => return Ok(()),
     }
     let Some(bytes) = fsops::read_optional(&file.path())? else {
@@ -281,6 +310,7 @@ fn verify_applied_receipt(file: &FileRecord) -> Result<(), Issue> {
         ManagedFormat::QwenCode => super::adapters::qwen::validate_file_applied(&bytes, file),
         ManagedFormat::GrokBuild => super::adapters::grok::validate_file_applied(&bytes, file),
         ManagedFormat::KimiCode => super::adapters::kimi::validate_file_applied(&bytes, file),
+        ManagedFormat::Goose => super::adapters::goose::validate_file_applied(&bytes, file),
         _ => unreachable!("checked above"),
     };
     checked.map_err(|_| Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()))
@@ -667,12 +697,24 @@ impl Store {
         let allowed = super::adapters::potential_paths(context);
         let auth = super::adapters::credential_path(context);
         let roots = context.allowed_roots();
+        let hermes_configure =
+            record.client_id == "hermes-agent" && record.operation == "configure";
+        if record.client_id == "hermes-agent"
+            && (!record.opaque.is_empty() || (hermes_configure && record.files.len() != 2))
+        {
+            return Err(recovery());
+        }
         let mut paths = std::collections::HashSet::new();
         for (index, file) in record.files.iter().enumerate() {
             let path = file.path();
             if !allowed.contains(&path)
                 || !paths.insert(path.clone())
                 || !buddy_ownership_valid(record, file, &path)
+                || !goose_file_valid(record, file, &path)
+                || (hermes_configure
+                    && (!file.private
+                        || file.managed_format != ManagedFormat::HermesAgent
+                        || !super::adapters::hermes::configure_fields_match(&path, &file.managed)))
             {
                 return Err(recovery());
             }
@@ -1480,6 +1522,9 @@ impl Store {
                     // missing auth proof leaves the journal pending instead of
                     // appending a commit.
                     verify_undo_terminal(&record, credential.as_deref())?;
+                    if !hermes_recovery_pair(&context, &record)? {
+                        return Err(recovery());
+                    }
                     sync_record_parents(&record)?;
                     fsops::sync_directory(&self.targets_dir())?;
                     fsops::sync_directory(&self.history_dir())?;
@@ -1496,11 +1541,14 @@ impl Store {
                     // A saved configure record is not trusted alone: re-prove
                     // every final file and retained official auth.
                     verify_configure_terminal(&active, credential.as_deref())?;
+                    if !hermes_recovery_pair(&context, &active)? {
+                        return Err(recovery());
+                    }
                     sync_record_parents(&record)?;
                     fsops::sync_directory(&self.targets_dir())?;
                     return Ok(true);
                 }
-                self.try_finalize(&record, credential.as_deref())
+                self.try_finalize(&context, &record, credential.as_deref())
             })();
             match outcome {
                 Ok(committed) => {
@@ -1529,7 +1577,12 @@ impl Store {
         Ok(report)
     }
 
-    fn try_finalize(&self, record: &Record, credential: Option<&Path>) -> Result<bool, Issue> {
+    fn try_finalize(
+        &self,
+        context: &TargetContext,
+        record: &Record,
+        credential: Option<&Path>,
+    ) -> Result<bool, Issue> {
         // A record journaled only as "staged" may have empty stage files but
         // no proof that its bytes reached the destination. Roll it back. A
         // legacy record without any phase is already rejected by validation.
@@ -1558,6 +1611,9 @@ impl Store {
         {
             return Err(recovery());
         }
+        // Re-prove a fully published Hermes pair before even repairing modes.
+        // Partial publications follow the existing identity/hash-verified rollback.
+        let pair_terminal = hermes_recovery_pair(context, record)?;
         let mut all_after = true;
         for file in &record.files {
             if record.is_v2()
@@ -1588,6 +1644,9 @@ impl Store {
         // record pending for a later safe retry instead.
         let protected = client_files_terminal(record, credential)?;
         if all_after || protected {
+            if !pair_terminal {
+                return Err(recovery());
+            }
             // Client files are already at the terminal state. From here on
             // any failure leaves the record pending: rolling back would
             // discard committed bytes or a later user edit.
@@ -1610,6 +1669,72 @@ impl Store {
         rollback_record(record, credential)?;
         Ok(false)
     }
+}
+
+/// A terminal Hermes recovery can only credit the exact journaled bytes and
+/// missing siblings. This does not reinterpret a partial transaction's rollback.
+fn hermes_recovery_pair(context: &TargetContext, record: &Record) -> Result<bool, Issue> {
+    if record.client_id != "hermes-agent" {
+        return Ok(true);
+    }
+    let paths = super::adapters::projected_pair_paths(context).ok_or_else(recovery)?;
+    let mut bytes = [None, None];
+    let mut files = [None, None];
+    let mut terminal = true;
+    for (index, path) in paths.iter().enumerate() {
+        let Some(file) = record
+            .files
+            .iter()
+            .find(|file| Path::new(&file.path) == path)
+        else {
+            // Undo omits a sibling the user already removed. A new file
+            // there is not part of the journal's projection.
+            super::paths::ensure_safe_path(&context.allowed_roots(), path)?;
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return Err(recovery().at_path(path.display().to_string())),
+            }
+        };
+        files[index] = Some(file);
+        let pinned = fsops::read_pinned_verified(path, &file.parents)?;
+        if file.expects_absent() {
+            terminal &= pinned.is_none();
+        } else if let (Some((identity, hash)), Some(stage), Some(after)) =
+            (pinned, file.stage_identity_value(), file.after())
+            && (identity, hash) == (stage, after)
+        {
+            let Some((data, opened, actual)) = fsops::read_verified_bytes(path)? else {
+                return Err(recovery());
+            };
+            if (opened, actual) != (identity, hash) {
+                return Err(recovery());
+            }
+            bytes[index] = Some(data);
+        } else {
+            terminal = false;
+        }
+    }
+    if !terminal {
+        return Ok(false);
+    }
+    let paths = paths.each_ref().map(PathBuf::as_path);
+    let bytes = bytes.each_ref().map(|bytes| bytes.as_deref());
+    let result = if record.operation == "configure" {
+        let ([Some(config), Some(env)], [Some(config_file), Some(env_file)]) = (bytes, files)
+        else {
+            return Err(recovery());
+        };
+        super::adapters::hermes::validate_applied_pair(
+            paths,
+            [config, env],
+            [&config_file.managed, &env_file.managed],
+        )
+    } else {
+        super::adapters::hermes::validate_undo_pair(paths, bytes)
+    };
+    result
+        .map(|()| true)
+        .map_err(|issue| Issue::new(ErrorCode::RecoveryRequired, issue.message))
 }
 
 fn record_bytes(record: &Record) -> Result<Vec<u8>, Issue> {
@@ -4277,6 +4402,12 @@ mod validation_tests {
             0o700
         );
         let store = Store::new(&temp.path().join("state"));
+        let context = crate::setup::execute::test_context(
+            "codex",
+            temp.path(),
+            &store.root,
+            super::super::paths::Platform::current(),
+        );
         let config = temp.path().join("config");
         let live = temp.path().join("credential");
         let official = temp.path().join("official-backup");
@@ -4339,7 +4470,10 @@ mod validation_tests {
                 fs::remove_file(&rollback).unwrap();
             }
             assert_eq!(
-                store.try_finalize(&undo, Some(&live)).unwrap_err().code,
+                store
+                    .try_finalize(&context, &undo, Some(&live))
+                    .unwrap_err()
+                    .code,
                 ErrorCode::RecoveryRequired
             );
             assert!(!live.exists());
@@ -4351,7 +4485,7 @@ mod validation_tests {
         }
 
         fs::rename(&recorded, &rollback).unwrap();
-        assert!(store.try_finalize(&undo, Some(&live)).unwrap());
+        assert!(store.try_finalize(&context, &undo, Some(&live)).unwrap());
         assert_eq!(fsops::identity(&live).unwrap(), official_identity);
         assert!(!official.exists());
         assert_eq!(fsops::identity(&rollback).unwrap(), rollback_identity);
@@ -4463,6 +4597,27 @@ mod validation_tests {
             assert_eq!(parsed, format);
             let fields = [ManagedField {
                 path: "model".to_owned(),
+                value_hash: managed_value_hash("value"),
+            }];
+            assert!(managed_fields_valid(format, &fields), "{name}");
+            assert!(!managed_fields_valid(format, &[]), "{name}");
+            assert!(format != ManagedFormat::None, "{name}");
+        }
+    }
+
+    #[test]
+    fn batch_three_managed_formats_round_trip_and_require_fields_except_none() {
+        for (format, name) in [
+            (ManagedFormat::HermesAgent, "hermes_agent"),
+            (ManagedFormat::Omp, "omp"),
+            (ManagedFormat::Goose, "goose"),
+        ] {
+            let serialized = serde_json::to_string(&format).unwrap();
+            assert_eq!(serialized, format!("\"{name}\""));
+            let parsed: ManagedFormat = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(parsed, format);
+            let fields = [ManagedField {
+                path: "model.default".to_owned(),
                 value_hash: managed_value_hash("value"),
             }];
             assert!(managed_fields_valid(format, &fields), "{name}");

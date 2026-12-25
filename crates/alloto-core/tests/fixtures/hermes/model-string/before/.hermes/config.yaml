@@ -1,0 +1,5 @@
+# Synthetic old string model form.
+model: "other/old-model" # keep comment
+providers:
+  other:
+    api: https://other.example.invalid/v1

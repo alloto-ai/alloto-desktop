@@ -1,6 +1,12 @@
-# Synthetic Hermes config sample only.
-model: alloto-sample-model
+# Synthetic Hermes config sample only; not a real user file.
 providers:
   alloto:
-    base_url: https://api.example.invalid/v1
-    api_key: SYNTHETIC-NOT-A-KEY
+    name: Alloto
+    api: https://api.example.invalid/v1
+    key_env: ALLOTO_API_KEY
+    transport: chat_completions
+    models:
+      alloto-sample-model: {}
+model:
+  default: alloto-sample-model
+  provider: custom:alloto

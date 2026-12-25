@@ -1,0 +1,20 @@
+{
+  "name": "alloto",
+  "engine": "openai",
+  "display_name": "Alloto",
+  "base_url": "https://api.example.invalid/v1",
+  "models": [
+    {
+      "name": "alloto-sample-model",
+      "context_limit": 200000
+    }
+  ],
+  "supports_streaming": true,
+  "dynamic_models": false,
+  "skip_canonical_filtering": true,
+  "requires_auth": false,
+  "api_key_env": "",
+  "headers": {
+    "Authorization": "Bearer SYNTHETIC-NOT-A-KEY"
+  }
+}

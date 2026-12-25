@@ -1,0 +1,5 @@
+# Synthetic flow case (not a real user config).
+providers:
+  alloto:
+    baseUrl: https://other.example.invalid/v1
+    models: []

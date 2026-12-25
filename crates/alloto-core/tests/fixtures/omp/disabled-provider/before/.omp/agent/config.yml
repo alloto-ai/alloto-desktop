@@ -1,0 +1,3 @@
+# Synthetic disabled-provider case (not a real user config).
+disabledProviders:
+  - alloto
