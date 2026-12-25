@@ -45,7 +45,8 @@ use super::model::{
 use super::motion;
 use super::theme::{Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 use widgets::{
-    Button, Look, brand_mark, card, hint, icon, mix, sans, spinner, spring, window_drag_strip,
+    Button, Look, brand_mark, card, hint, icon, mix, sans, spinner, spring, website_url,
+    window_drag_strip,
 };
 
 /// Smallest ordinary-window size covered by the headless layout harness.
@@ -1024,28 +1025,58 @@ impl AllotoApp {
             self.demo_badge.then(|| copy.demo_data_badge()),
             |this, badge| this.child(hint(badge, theme).px(px(10.))),
         )
-        .children(self.update_card(look, cx))
         .child(
             div()
-                .debug_selector(|| "connection-status".to_owned())
                 .flex()
-                .items_center()
-                .gap(px(8.))
-                .border_t_1()
-                .border_color(color(theme.line))
-                .px(px(10.))
-                .pt(px(12.))
-                .child(div().flex_none().size(px(6.)).rounded_full().with_spring(
-                    "connection-dot",
-                    spring(connected),
-                    move |dot, on| dot.bg(mix(theme.muted, theme.success, on.0)),
-                ))
-                .child(hint(
-                    copy.connection_status(connected, self.session.model_count()),
-                    theme,
-                )),
+                .flex_col()
+                .gap(px(12.))
+                .children(self.update_card(look, cx))
+                .child(self.console_row(look, cx))
+                .child(
+                    div()
+                        .debug_selector(|| "connection-status".to_owned())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .border_t_1()
+                        .border_color(color(theme.line))
+                        .px(px(10.))
+                        .pt(px(12.))
+                        .child(div().flex_none().size(px(6.)).rounded_full().with_spring(
+                            "connection-dot",
+                            spring(connected),
+                            move |dot, on| dot.bg(mix(theme.muted, theme.success, on.0)),
+                        ))
+                        .child(hint(
+                            copy.connection_status(connected, self.session.model_count()),
+                            theme,
+                        )),
+                ),
         )
         .into_any_element()
+    }
+
+    /// Opens the web console in the browser. It looks like a sidebar entry but
+    /// is not one: no page of the app is behind it.
+    fn console_row(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let Look { copy, theme } = look;
+        let url = website_url(copy.language, "console");
+        self.tap("btn-console", cx)
+            .surface(
+                theme,
+                8.,
+                Some(theme.active_bg),
+                cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)),
+            )
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(NAV_HEIGHT))
+            .px(px(10.))
+            .text_color(color(theme.muted))
+            .child(icon(assets::ICON_EXTERNAL, 16., color(theme.muted)))
+            .child(copy.console_link())
+            .into_any_element()
     }
 
     /// Outside the settings page an update is mentioned only once a restart is
