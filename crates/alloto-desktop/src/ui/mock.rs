@@ -370,6 +370,10 @@ impl CoreApi for FakeCore {
                     ConfigureMethod::AutomaticRestart => {
                         (OutcomeStatus::NeedsRestart, Some(Self::backup_for(target)))
                     }
+                    ConfigureMethod::Confirm if target.client.as_str() == "zed" => (
+                        OutcomeStatus::AwaitingConfirmation,
+                        Some(Self::backup_for(target)),
+                    ),
                     ConfigureMethod::Confirm => (OutcomeStatus::AwaitingConfirmation, None),
                     ConfigureMethod::Steps => (OutcomeStatus::ManualSteps, None),
                     ConfigureMethod::Unsupported => (OutcomeStatus::Failed, None),
@@ -383,7 +387,8 @@ impl CoreApi for FakeCore {
                 let can_undo = matches!(
                     status,
                     OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
-                );
+                ) || (status == OutcomeStatus::AwaitingConfirmation
+                    && target.client.as_str() == "zed");
                 if can_undo && !stats.recorded_targets.contains(target) {
                     stats.recorded_targets.push(target.clone());
                 }

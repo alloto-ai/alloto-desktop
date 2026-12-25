@@ -1,0 +1,18 @@
+# Synthetic Grok Build existing Alloto sample only.
+[models]
+default = "alloto-old"
+
+[model."alloto-deepseek-sample"]
+# the user's own table with the same name
+model = "deepseek-sample"
+name = "My DeepSeek"
+base_url = "https://mine.example.invalid/v1"
+api_key = "SYNTHETIC-OTHER-NOT-A-KEY"
+
+[model."alloto-old"]
+model = "old"
+base_url = "https://old.example.invalid/v1"
+api_key = "SYNTHETIC-OTHER-NOT-A-KEY"
+
+[ui]
+theme = "dark"

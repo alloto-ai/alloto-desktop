@@ -11,13 +11,19 @@
 //! Official credentials are never changed, copied or passed on. Codex's
 //! `auth.json` is only asked which kind of sign-in it holds.
 
+pub(super) mod antigravity;
 mod claude_key;
 pub(super) mod codebuddy;
+mod copilot;
 pub(crate) mod dsh;
 pub(crate) mod dsh_ids;
+pub(super) mod grok;
+pub(super) mod kimi;
 pub(crate) mod openclaw;
 mod opencode;
 mod pi;
+pub(super) mod qwen;
+mod zed;
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +38,7 @@ use super::text::TextStyle;
 use super::types::{ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, SetupMode};
 
 /// Clients with an adapter in this batch.
-pub const IMPLEMENTED: [&str; 10] = [
+pub const IMPLEMENTED: [&str; 16] = [
     "claude-code",
     "claude-desktop",
     "codex",
@@ -43,6 +49,12 @@ pub const IMPLEMENTED: [&str; 10] = [
     "codebuddy",
     "workbuddy",
     "pi",
+    "antigravity",
+    "zed",
+    "qwen-code",
+    "copilot-cli",
+    "grok-build",
+    "kimi-code",
 ];
 
 pub struct Wire<'a> {
@@ -185,8 +197,13 @@ pub fn implemented(client: &ClientId) -> bool {
 pub fn mode(client: &ClientId) -> SetupMode {
     match client.as_str() {
         "claude-code" | "codex" | "opencode" | "kilo-code" | "openclaw" | "codebuddy"
-        | "workbuddy" | "pi" => SetupMode::Automatic,
+        | "workbuddy" | "pi" | "qwen-code" | "copilot-cli" | "antigravity" | "kimi-code"
+        | "grok-build" => SetupMode::Automatic,
         "claude-desktop" => SetupMode::RestartRequired,
+        // Zed's settings file is written like any other, but its key lives in
+        // the system keychain. Alloto never writes the keychain, so the user
+        // finishes the connection by pasting the key inside Zed.
+        "zed" => SetupMode::ConfirmInClient,
         id if id == dsh_ids::CLIENT_ID => SetupMode::Automatic,
         _ => SetupMode::ManualSteps,
     }
@@ -204,7 +221,11 @@ pub fn default_action(context: &TargetContext) -> Option<NextAction> {
             .is_file(),
         _ => false,
     };
-    restart.then_some(NextAction::Restart)
+    if restart {
+        Some(NextAction::Restart)
+    } else {
+        (mode(&context.client) == SetupMode::ConfirmInClient).then_some(NextAction::ConfirmInClient)
+    }
 }
 
 /// Read-only install evidence: the client's own directory, the default
@@ -217,6 +238,8 @@ pub fn installed(context: &TargetContext) -> bool {
             id if id == dsh_ids::CLIENT_ID => &["DeepSeek Harness"],
             "codebuddy" => &["CodeBuddy", "Tencent CodeBuddy"],
             "workbuddy" => &["WorkBuddy", "WorkBuddyAI", "WorkBuddy AI"],
+            "antigravity" => &["Antigravity"],
+            "zed" => &["Zed"],
             _ => &[],
         };
         if uninstall_labels
@@ -264,6 +287,12 @@ fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
             &["WorkBuddy.app", "WorkBuddy AI.app", "WorkBuddyAI.app"],
         ),
         "pi" => vec![pi::folder(context)],
+        "qwen-code" => vec![context.client_dir(|| context.home.join(".qwen"))],
+        "copilot-cli" => vec![context.client_dir(|| context.home.join(".copilot"))],
+        "antigravity" => mac_app_bundles(context, &["Antigravity.app"]),
+        "zed" => mac_app_bundles(context, &["Zed.app"]),
+        "kimi-code" => vec![context.client_dir(|| context.home.join(".kimi-code"))],
+        "grok-build" => vec![context.client_dir(|| context.home.join(".grok"))],
         // Only the app itself: its data folder outlives an uninstall.
         "claude-desktop" => mac_app_bundles(context, &["Claude.app"]),
         // The command and the app bundle are the install evidence; its home
@@ -299,6 +328,12 @@ fn commands(client: &str) -> &'static [&'static str] {
         "openclaw" => &["openclaw"],
         "codebuddy" => &["codebuddy"],
         "pi" => &["pi"],
+        "qwen-code" => &["qwen"],
+        "copilot-cli" => &["copilot"],
+        "antigravity" => &["agy"],
+        "zed" => &["zed"],
+        "kimi-code" => &["kimi"],
+        "grok-build" => &["grok"],
         _ => &[],
     }
 }
@@ -345,6 +380,12 @@ pub(super) fn plan_with_record(
         "openclaw" => openclaw::plan(context, wire),
         "codebuddy" | "workbuddy" => codebuddy::plan_with_record(context, wire, existing),
         "pi" => pi::plan(context, wire),
+        "antigravity" => antigravity::plan_with_record(context, wire, existing),
+        "zed" => zed::plan(context, wire),
+        "qwen-code" => qwen::plan_with_record(context, wire, existing),
+        "copilot-cli" => copilot::plan(context, wire),
+        "grok-build" => grok::plan_with_record(context, wire, existing),
+        "kimi-code" => kimi::plan_with_record(context, wire, existing),
         other => Err(Issue::new(
             ErrorCode::InvalidConfig,
             format!("No adapter is enabled for client {other}."),
@@ -358,6 +399,8 @@ pub(crate) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), 
     match context.client.as_str() {
         id if id == dsh_ids::CLIENT_ID => dsh::preflight(context, wire),
         "codebuddy" | "workbuddy" => codebuddy::preflight(context, wire),
+        "antigravity" => antigravity::preflight(context, wire),
+        "grok-build" => grok::preflight(context, wire),
         _ => Ok(()),
     }
 }
@@ -400,6 +443,12 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
         "openclaw" => openclaw::paths(context).to_vec(),
         "codebuddy" | "workbuddy" => codebuddy::potential_paths(context),
         "pi" => pi::paths(context).to_vec(),
+        "antigravity" => antigravity::paths(context).to_vec(),
+        "zed" => zed::paths(context).to_vec(),
+        "qwen-code" => qwen::paths(context).to_vec(),
+        "copilot-cli" => copilot::paths(context).to_vec(),
+        "grok-build" => grok::paths(context).to_vec(),
+        "kimi-code" => kimi::paths(context).to_vec(),
         _ => Vec::new(),
     }
 }
@@ -467,6 +516,15 @@ pub fn detect_configured(context: &TargetContext) -> bool {
         }
         "codebuddy" | "workbuddy" => codebuddy::detect_configured(context),
         "pi" => pi::address(context).is_some_and(|url| url == Endpoint::production().v1()),
+        "antigravity" => antigravity::address(context)
+            .is_some_and(|url| url.trim_end_matches('/') == Endpoint::PRODUCTION),
+        "zed" => zed::address(context).is_some_and(|url| url == Endpoint::production().v1()),
+        "qwen-code" => qwen::detect_configured(context),
+        "copilot-cli" => copilot::detect_configured(context),
+        "grok-build" => {
+            grok::address(context).is_some_and(|url| url == Endpoint::production().v1())
+        }
+        "kimi-code" => kimi::address(context).is_some_and(|url| url == Endpoint::production().v1()),
         _ => false,
     }
 }
@@ -483,6 +541,12 @@ pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
         "openclaw" => Some(openclaw::path(context)),
         "codebuddy" | "workbuddy" => codebuddy::config_path(context),
         "pi" => Some(pi::path(context)),
+        "antigravity" => Some(antigravity::path(context)),
+        "zed" => Some(zed::path(context)),
+        "qwen-code" => Some(qwen::path(context)),
+        "copilot-cli" => Some(copilot::path(context)),
+        "grok-build" => Some(grok::path(context)),
+        "kimi-code" => Some(kimi::path(context)),
         _ => None,
     }
 }
@@ -1054,7 +1118,81 @@ pub(crate) fn restore_managed(
         ManagedFormat::OpenClaw => openclaw::restore(current, baseline, managed),
         ManagedFormat::CodeBuddy | ManagedFormat::WorkBuddy => Err(whole_file_changed()),
         ManagedFormat::Pi => pi::restore(current, baseline, managed),
+        ManagedFormat::Antigravity => antigravity::restore(current, baseline, managed),
+        ManagedFormat::Zed => zed::restore(current, baseline, managed),
+        ManagedFormat::CopilotCli => copilot::restore(current, baseline, managed),
+        // Qwen Code, Grok Build and Kimi Code receipt-aware restores are
+        // dispatched per file by the executor; these generic entries refuse
+        // instead of guessing.
+        ManagedFormat::QwenCode => qwen::restore(current, baseline, managed),
+        ManagedFormat::GrokBuild => grok::restore(current, baseline, managed),
+        ManagedFormat::KimiCode => kimi::restore(current, baseline, managed),
         ManagedFormat::None => Err(whole_file_changed()),
+    }
+}
+
+/// Re-prove a planned write's entry receipt against the exact bytes it would
+/// write, before the executor reserves a stage or journals the mutation.
+pub(super) fn validate_receipt_write(write: &PlannedWrite) -> Result<(), Issue> {
+    match write.format {
+        ManagedFormat::QwenCode => {
+            let ownership = write
+                .buddy_ownership
+                .as_ref()
+                .ok_or_else(qwen::missing_ownership)?;
+            let after = super::fsops::hash_bytes(&write.bytes);
+            if !qwen::ownership_record_valid(ownership, &write.managed, Some(after)) {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            }
+            let file = super::store::FileRecord {
+                path: write.path.display().to_string(),
+                after_hash: Some(after.hex()),
+                managed_format: write.format,
+                managed: write.managed.clone(),
+                buddy_ownership: write.buddy_ownership.clone(),
+                ..super::store::FileRecord::default()
+            };
+            qwen::validate_file_applied(&write.bytes, &file)
+        }
+        ManagedFormat::GrokBuild => {
+            let ownership = write
+                .buddy_ownership
+                .as_ref()
+                .ok_or_else(grok::missing_ownership)?;
+            let after = super::fsops::hash_bytes(&write.bytes);
+            if !grok::ownership_record_valid(ownership, &write.managed, Some(after)) {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            }
+            let file = super::store::FileRecord {
+                path: write.path.display().to_string(),
+                after_hash: Some(after.hex()),
+                managed_format: write.format,
+                managed: write.managed.clone(),
+                buddy_ownership: write.buddy_ownership.clone(),
+                ..super::store::FileRecord::default()
+            };
+            grok::validate_file_applied(&write.bytes, &file)
+        }
+        ManagedFormat::KimiCode => {
+            let ownership = write
+                .buddy_ownership
+                .as_ref()
+                .ok_or_else(kimi::missing_ownership)?;
+            let after = super::fsops::hash_bytes(&write.bytes);
+            if !kimi::ownership_record_valid(ownership, &write.managed, Some(after)) {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            }
+            let file = super::store::FileRecord {
+                path: write.path.display().to_string(),
+                after_hash: Some(after.hex()),
+                managed_format: write.format,
+                managed: write.managed.clone(),
+                buddy_ownership: write.buddy_ownership.clone(),
+                ..super::store::FileRecord::default()
+            };
+            kimi::validate_file_applied(&write.bytes, &file)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1424,6 +1562,10 @@ mod tests {
         assert_eq!(action("codex"), None, "command line only");
         write_fixture(home, ".codex/.codex-global-state.json", "{}");
         assert_eq!(action("codex"), Some(NextAction::Restart));
+        // Zed cannot be finished from Alloto: the user pastes the key in Zed.
+        assert_eq!(action("zed"), Some(NextAction::ConfirmInClient));
+        // A client without its own keychain hand-off has nothing left to do.
+        assert_eq!(action("qwen-code"), None);
     }
 
     #[test]
@@ -1811,6 +1953,113 @@ experimental_bearer_token = "sk-test-synthetic-0123456789"
             assert!(registry.contains(&id), "{id}");
         }
         assert!(IMPLEMENTED.iter().all(|id| registry.contains(id)));
+    }
+
+    #[test]
+    fn batch_two_wired_clients_are_implemented_with_their_stable_ids_and_paths() {
+        let registry: Vec<&str> = crate::CLIENTS.iter().map(|client| client.id).collect();
+        for id in [
+            "qwen-code",
+            "copilot-cli",
+            "grok-build",
+            "kimi-code",
+            "antigravity",
+            "zed",
+        ] {
+            let client = ClientId::parse(id).unwrap();
+            assert!(registry.contains(&id), "{id}");
+            assert!(implemented(&client), "{id}");
+        }
+        assert!(IMPLEMENTED.iter().all(|id| registry.contains(id)));
+
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let qwen = test_context("qwen-code", &home, &state, Platform::MacOs);
+        assert_eq!(
+            config_path(&qwen),
+            Some(home.join(".qwen").join("settings.json"))
+        );
+        let grok = test_context("grok-build", &home, &state, Platform::MacOs);
+        assert_eq!(
+            config_path(&grok),
+            Some(home.join(".grok").join("config.toml"))
+        );
+        let kimi = test_context("kimi-code", &home, &state, Platform::MacOs);
+        assert_eq!(
+            config_path(&kimi),
+            Some(home.join(".kimi-code").join("config.toml"))
+        );
+        let mut copilot = test_context("copilot-cli", &home, &state, Platform::MacOs);
+        assert_eq!(
+            config_path(&copilot),
+            Some(home.join(".copilot").join("providers.json"))
+        );
+        assert_eq!(
+            potential_paths(&copilot),
+            vec![
+                home.join(".copilot").join("providers.json"),
+                home.join(".copilot").join("settings.json"),
+            ]
+        );
+        let custom = temp.path().join("elsewhere").join("custom-providers.json");
+        copilot.dirs.insert(
+            super::super::paths::COPILOT_PROVIDERS_CONFIG_KEY,
+            custom.clone(),
+        );
+        assert_eq!(config_path(&copilot), Some(custom.clone()));
+        assert_eq!(
+            potential_paths(&copilot),
+            vec![custom, home.join(".copilot").join("settings.json")],
+            "only the exact providers file moves with the file override"
+        );
+    }
+
+    #[test]
+    fn batch_two_clients_have_their_modes_commands_and_install_markers() {
+        let registry: Vec<&str> = crate::CLIENTS.iter().map(|client| client.id).collect();
+        for (id, command, expected_mode) in [
+            ("qwen-code", "qwen", SetupMode::Automatic),
+            ("copilot-cli", "copilot", SetupMode::Automatic),
+            ("antigravity", "agy", SetupMode::Automatic),
+            ("zed", "zed", SetupMode::ConfirmInClient),
+            ("kimi-code", "kimi", SetupMode::Automatic),
+            ("grok-build", "grok", SetupMode::Automatic),
+        ] {
+            let client = ClientId::parse(id).unwrap();
+            assert!(registry.contains(&id), "{id}");
+            assert_eq!(mode(&client), expected_mode, "{id}");
+            assert_eq!(commands(id), &[command], "{id}");
+        }
+
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        for (id, relative) in [
+            ("qwen-code", ".qwen"),
+            ("copilot-cli", ".copilot"),
+            ("kimi-code", ".kimi-code"),
+            ("grok-build", ".grok"),
+        ] {
+            let context = test_context(id, &home, &state, Platform::MacOs);
+            let expected = home.join(relative);
+            assert_eq!(install_markers(&context), vec![expected.clone()], "{id}");
+            std::fs::create_dir_all(&expected).unwrap();
+            assert!(installed(&context), "{id}");
+        }
+        for (id, app) in [("antigravity", "Antigravity.app"), ("zed", "Zed.app")] {
+            let context = test_context(id, &home, &state, Platform::MacOs);
+            let bundle = home.join("Applications").join(app);
+            assert!(install_markers(&context).contains(&bundle), "{id}");
+            std::fs::create_dir_all(&bundle).unwrap();
+            assert!(installed(&context), "{id}");
+        }
+
+        // A directory override moves the install marker with the client.
+        let override_dir = temp.path().join("custom-qwen");
+        let mut context = test_context("qwen-code", &home, &state, Platform::MacOs);
+        context.dirs.insert("qwen-code", override_dir.clone());
+        assert_eq!(install_markers(&context), vec![override_dir]);
     }
 
     #[test]

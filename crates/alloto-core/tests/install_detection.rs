@@ -163,6 +163,46 @@ fn pi_is_found_in_its_own_managed_folder() {
 }
 
 #[test]
+fn batch_two_commands_are_found_in_usual_path_folders() {
+    for (command, client_id) in [
+        ("qwen", "qwen-code"),
+        ("copilot", "copilot-cli"),
+        ("agy", "antigravity"),
+        ("zed", "zed"),
+        ("kimi", "kimi-code"),
+        ("grok", "grok-build"),
+    ] {
+        let tree = TempTree::new("batch-two-cli");
+        tree.command("home/.local/bin", command);
+        let report = status_with(Platform::current(), &opened_from_finder(&tree));
+        assert!(report.error.is_none(), "{command}");
+        assert_eq!(
+            installed(&report, client_id, SCOPE_NATIVE),
+            Some(true),
+            "{command}"
+        );
+        assert_eq!(
+            installed(&report, "cursor", SCOPE_NATIVE),
+            Some(false),
+            "{command}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_evidence_collects_batch_two_commands() {
+    let tree = TempTree::new("batch-two-linux");
+    for command in ["qwen", "copilot", "agy", "zed", "kimi", "grok"] {
+        tree.linux_command("distro/usr/local/bin", command);
+    }
+    let (commands, _) = linux_evidence(&tree.root.join("distro")).expect("evidence");
+    for command in ["qwen", "copilot", "agy", "zed", "kimi", "grok"] {
+        assert!(commands.iter().any(|name| name == command), "{command}");
+    }
+}
+
+#[test]
 fn codebuddy_command_line_is_found_on_the_path() {
     let tree = TempTree::new("codebuddy-cli");
     tree.command("home/.local/bin", "codebuddy");

@@ -1,0 +1,50 @@
+{
+  // Synthetic Qwen Code settings sample only. Not a real client file.
+  "theme": "dark",
+  "modelProviders": {
+    "openai": [
+      { "id": "user-model", "name": "User Model", "baseUrl": "https://user.example.invalid/v1", "envKey": "USER_KEY" },
+      {
+        "baseUrl": "https://api.example.invalid/v1",
+        "envKey": "ALLOTO_API_KEY",
+        "generationConfig": {
+          "contextWindowSize": 200000
+        },
+        "id": "deepseek-sample",
+        "name": "DeepSeek Sample"
+      },
+      {
+        "baseUrl": "https://api.example.invalid/v1",
+        "envKey": "ALLOTO_API_KEY",
+        "generationConfig": {
+          "contextWindowSize": 200000
+        },
+        "id": "gpt-sample",
+        "name": "gpt-sample",
+        "wireApi": "responses"
+      }
+    ],
+    "anthropic": [
+      {
+        "baseUrl": "https://api.example.invalid",
+        "envKey": "ALLOTO_API_KEY",
+        "generationConfig": {
+          "contextWindowSize": 200000
+        },
+        "id": "claude-sample",
+        "name": "Claude Sample"
+      }
+    ]
+  },
+  "env": {
+    "ALLOTO_API_KEY": "SYNTHETIC-NOT-A-KEY"
+  },
+  "security": {
+    "auth": {
+      "selectedType": "openai"
+    }
+  },
+  "model": {
+    "name": "deepseek-sample"
+  }
+}

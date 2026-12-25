@@ -1,0 +1,11 @@
+﻿# Synthetic Grok Build window CRLF/BOM sample only.
+[models]
+default = "grok"
+
+[features]
+campaigns = false
+
+[model.mine]
+model = "mine"
+base_url = "https://mine.example.invalid/v1"
+api_key = "SYNTHETIC-OTHER-NOT-A-KEY"

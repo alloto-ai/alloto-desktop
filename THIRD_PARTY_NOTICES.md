@@ -82,6 +82,16 @@ From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 - `codebuddy.svg` (Tencent CodeBuddy; also used for WorkBuddy, which has the
   same mark. The mark is cut out of the tile of the color version.)
 - `pi.svg` (pi coding agent)
+- `qwen.svg` (Qwen Code)
+- `copilot.svg` (GitHub Copilot CLI)
+- `antigravity.svg` (Antigravity)
+- `zed.svg` (Zed)
+- `kimi.svg` (Kimi Code)
+- `grok.svg` (Grok Build)
+
+The `qwen.svg`, `copilot.svg`, `antigravity.svg`, `zed.svg`, `kimi.svg` and
+`grok.svg` marks are taken from the local `3rd-magpie` and `3rd-cc-switch`
+copies of Lobe Icons, licensed under the same MIT terms below.
 
 These marks remain the trademarks of their respective owners. They are used
 here only to identify the third-party clients Alloto can configure, which is a

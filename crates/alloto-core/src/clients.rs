@@ -14,7 +14,7 @@ pub struct ClientSpec {
 }
 
 /// The clients listed in the README.
-pub const CLIENTS: [ClientSpec; 15] = [
+pub const CLIENTS: [ClientSpec; 21] = [
     ClientSpec {
         id: "claude-code",
         display_name: "Claude Code",
@@ -75,6 +75,30 @@ pub const CLIENTS: [ClientSpec; 15] = [
         id: "pi",
         display_name: "pi",
     },
+    ClientSpec {
+        id: "qwen-code",
+        display_name: "Qwen Code",
+    },
+    ClientSpec {
+        id: "copilot-cli",
+        display_name: "Copilot CLI",
+    },
+    ClientSpec {
+        id: "antigravity",
+        display_name: "Antigravity",
+    },
+    ClientSpec {
+        id: "zed",
+        display_name: "Zed",
+    },
+    ClientSpec {
+        id: "kimi-code",
+        display_name: "Kimi Code",
+    },
+    ClientSpec {
+        id: "grok-build",
+        display_name: "Grok Build",
+    },
 ];
 
 #[cfg(test)]
@@ -87,5 +111,22 @@ mod tests {
         for id in ["kilo-code", "pi", "openclaw", "codebuddy", "workbuddy"] {
             assert!(ids.contains(&id), "{id}");
         }
+    }
+
+    #[test]
+    fn batch_two_clients_are_registered_in_brief_order() {
+        let ids: Vec<&str> = CLIENTS.iter().map(|client| client.id).collect();
+        let tail = &ids[ids.len() - 6..];
+        assert_eq!(
+            tail,
+            [
+                "qwen-code",
+                "copilot-cli",
+                "antigravity",
+                "zed",
+                "kimi-code",
+                "grok-build"
+            ]
+        );
     }
 }

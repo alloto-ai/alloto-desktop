@@ -317,7 +317,7 @@ impl AllotoApp {
             RowState::NeedsConfirmation => Tone::Warn,
             RowState::Failed => Tone::Bad,
         };
-        copy.row_state(state).map(|label| {
+        copy.row_state_for(target.client, state).map(|label| {
             chip(
                 label,
                 Some(tone),
@@ -356,6 +356,24 @@ impl AllotoApp {
                 move |this, window, cx| this.start_write(target.clone(), window, cx),
             )
         });
+        let copy_key = self.session.can_copy_zed_key(target).then(|| {
+            let id = format!("btn-copy-zed-key-{key}");
+            let copied = self.copied_zed.as_ref() == Some(target);
+            let (label, mark) = if copied {
+                (ButtonLabel::Copied, assets::ICON_CHECK)
+            } else {
+                (ButtonLabel::CopyKey, assets::ICON_COPY)
+            };
+            let target = target.clone();
+            self.button(
+                Button::outline(id, look.label(label))
+                    .icon(mark)
+                    .enabled(idle),
+                look,
+                cx,
+                move |this, _, cx| this.copy_zed_key(target.clone(), cx),
+            )
+        });
         let undo = self.session.can_undo(target).then(|| {
             let target = target.clone();
             self.button(
@@ -370,7 +388,35 @@ impl AllotoApp {
                 },
             )
         });
-        write.into_iter().chain(undo).collect()
+        write.into_iter().chain(copy_key).chain(undo).collect()
+    }
+
+    /// Copy the verified key for a pending native Zed row. Only this explicit
+    /// click writes the clipboard; the row stays waiting afterwards.
+    fn copy_zed_key(&mut self, target: Target, cx: &mut Context<Self>) {
+        let copied = self.session.copy_zed_key(&target, |value| {
+            cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
+        });
+        if !copied {
+            cx.notify();
+            return;
+        }
+        self.copied_zed = Some(target);
+        self.zed_copies += 1;
+        let copy = self.zed_copies;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(motion::COPIED_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.zed_copies == copy {
+                    this.copied_zed = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Clients the user fills in by hand, then the ones that are not offered.

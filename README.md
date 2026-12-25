@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy 和 WorkBuddy，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code 和 Grok Build，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -43,6 +43,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | --- | --- |
 | Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode | 点一下替换，可以撤销 |
 | Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy（实验性） | 点一下替换，可以撤销 |
+| Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build（实验性） | 点一下替换，可以撤销；Zed 替换后要在 Zed 里填一次密钥 |
 | Cursor、Cline | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
@@ -69,6 +70,12 @@ macOS 版已签名，并通过了 Apple 公证。
 - CodeBuddy
 - WorkBuddy
 - pi
+- Qwen Code
+- Copilot CLI
+- Antigravity
+- Zed
+- Kimi Code
+- Grok Build
 <!-- clients:end -->
 
 </details>
@@ -87,6 +94,12 @@ macOS 版已签名，并通过了 Apple 公证。
 | OpenClaw | `~/.openclaw/openclaw.json`；设了 `OPENCLAW_CONFIG_PATH`、`OPENCLAW_STATE_DIR` 时跟着走 | 加一个名叫 alloto 的模型服务并设为默认；正在运行的 Gateway 会自动重读 |
 | CodeBuddy | `~/.codebuddy/models.json`（设了 `CODEBUDDY_CONFIG_DIR` 时用那个文件夹）；默认模型写在 `settings.json` | 把 Alloto 的模型加进模型列表，命令行版默认用 Alloto 的模型；桌面版要在模型菜单里选 |
 | WorkBuddy | 国内版 `~/.workbuddy/models.json`，国际版 `~/.workbuddy-ai/models.json`（设了 `WORKBUDDY_CONFIG_DIR` 时用那个文件夹） | 把 Alloto 的模型加进模型列表；不改默认模型，在 WorkBuddy 的模型菜单里选 Alloto 的模型 |
+| Qwen Code | `~/.qwen/settings.json`；设了 `QWEN_HOME` 时用那个文件夹 | 把 Key 写进 `env.ALLOTO_API_KEY`，按协议把套餐里的模型加到 `modelProviders` 并设为默认；进程环境变量里设了 `ALLOTO_API_KEY` 时以它为准 |
+| Copilot CLI | `~/.copilot/providers.json`、`~/.copilot/settings.json`；设了 `COPILOT_HOME` 时用那个文件夹，设了 `COPILOT_PROVIDERS_CONFIG` 时写那个文件 | 加 `alloto`、`alloto-gpt`、`alloto-claude` 三个服务商和套餐里的模型并设为默认；改完要重启；用 `COPILOT_PROVIDER_*` 环境变量接了别家时，写好这个文件后那些变量不再生效 |
+| Antigravity | `~/.gemini/config/config.json`；装了 2.29 及更早的桌面版时也写 `~/.antigravity/settings.json` | 打开 Alloto 网关并设为默认模型，桌面版和 agy 一起切过去；开了网关不能同时使用 Google 登录；管理员下发的 `admin_settings.json` 优先，有它时不会改；设了 `AGY_LLM_GATEWAY_*` 环境变量时以它为准 |
+| Zed | `~/.config/zed/settings.json`（Linux 设了 `XDG_CONFIG_HOME` 时跟着走）；Windows 是 `%APPDATA%\Zed\settings.json` | 加一个名叫 Alloto 的模型服务并设为默认；密钥不写进文件，存在系统钥匙串里，替换后要在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴一次；撤销只改回 `settings.json`，存下的密钥要在 Zed 里自己删 |
+| Kimi Code | `~/.kimi-code/config.toml`；设了 `KIMI_CODE_HOME` 时用那个文件夹 | 按协议加名叫 `alloto`、`alloto-gpt`、`alloto-claude` 的服务商和套餐里的模型并设为默认；撤销时如果你自己的条目还在引用 Alloto 的服务商，会报冲突，不会改动 |
+| Grok Build | `~/.grok/config.toml`；设了 `GROK_HOME` 时用那个文件夹 | 给套餐里的每个模型写一条配置并设为默认，每条都带 Key；登录 xAI 后它的活动设置可能改掉默认模型，设了 `GROK_DEFAULT_MODEL` 环境变量时以它为准；企业的 `requirements.toml` 限制了可选模型且不含 Alloto 时不会改，会报冲突 |
 
 - 每次替换前都会先备份，其他设置保持不变。
 - 替换后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
@@ -113,6 +126,12 @@ macOS 版已签名，并通过了 Apple 公证。
 - OpenClaw 正在运行的 Gateway 会自动重读。配置文件里的注释、尾逗号和其他设置都会保留；解析不了的写法不会改。
 - CodeBuddy 的模型列表改了会自动重读。文件里有注释时不会改，项目文件夹里的 `.codebuddy/models.json` 也不会动。默认模型只对命令行版有效，桌面版请在模型菜单里选 Alloto 的模型。
 - WorkBuddy 的模型列表改了会自动重读。在 WorkBuddy 的模型菜单里选 Alloto 的模型；国内版和国际版装了哪个就写哪个。
+- Qwen Code 要重新打开后生效。进程环境变量里设了 `ALLOTO_API_KEY` 时以它为准。模型列表和默认模型是替换时写进去的，套餐里的模型变了要重新替换一次；文件里已有顶层 `providers` 时不会改。
+- Copilot CLI 改完要重启。用 `COPILOT_PROVIDER_*` 环境变量接了别家时，写好这个文件后那些变量不再生效。VS Code 里的 Copilot 不读这份文件，不会改它。
+- Antigravity 替换后会打开 Alloto 网关，不能同时使用 Google 登录，桌面版和 agy 会一起切过去。管理员下发的 `admin_settings.json` 优先，有它时不会改；设了 `AGY_LLM_GATEWAY_*` 环境变量时以它为准。
+- Zed 的密钥不写进配置文件，而是存在系统钥匙串里：替换后点「复制密钥」，在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴一次。撤销只改回 `settings.json`，Zed 里存下的密钥要在 Zed 里自己删。
+- Kimi Code 的配置一次写完。撤销时如果配置里还有你自己的条目在引用 Alloto 的服务商，会报冲突，不会改动。
+- Grok Build 给每个模型都写上 Key；登录 xAI 后，它自己的活动设置可能改掉默认模型；设了 `GROK_DEFAULT_MODEL` 环境变量时以它为准。企业的 `requirements.toml` 限制了可选模型、不含 Alloto 时报冲突，不会改动。
 
 备份和上面说的 `claude-desktop` 都在 Alloto 文件夹里，里面有 Key，不要发给别人：
 

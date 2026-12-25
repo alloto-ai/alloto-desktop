@@ -111,7 +111,7 @@ pub enum ConfigureMethod {
 pub fn configure_method(client: ClientId) -> ConfigureMethod {
     match client.as_str() {
         "claude-desktop" => ConfigureMethod::AutomaticRestart,
-        "cherry-studio" => ConfigureMethod::Confirm,
+        "cherry-studio" | "zed" => ConfigureMethod::Confirm,
         "cursor" | "cline" => ConfigureMethod::Steps,
         _ => ConfigureMethod::Automatic,
     }
@@ -331,6 +331,7 @@ pub struct Issue {
     pub file: Option<String>,
     pub line: Option<u32>,
     pub detail: Option<String>,
+    pub reason: Option<alloto_core::setup::IssueReason>,
 }
 
 impl Issue {
@@ -340,6 +341,7 @@ impl Issue {
             file: None,
             line: None,
             detail: None,
+            reason: None,
         }
     }
 

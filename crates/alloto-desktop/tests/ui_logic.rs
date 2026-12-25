@@ -549,6 +549,16 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.write_failure(Some(&Issue::new(ErrorCode::NoModels)))
             .leak(),
         copy.confirm_in_client(),
+        copy.zed_waiting_for_key(),
+        copy.zed_paste_guidance(),
+        copy.zed_undo_next_step(),
+        copy.antigravity_before_replace(),
+        copy.antigravity_admin_conflict(),
+        copy.kimi_code_conflict(),
+        copy.grok_build_conflict(),
+        copy.replaced_hint(ClientId::from_static("qwen-code")),
+        copy.replaced_hint(ClientId::from_static("copilot-cli")),
+        copy.replaced_hint(ClientId::from_static("grok-build")),
         copy.by_hand(),
         copy.unsupported_heading(),
         copy.backup_note(),
@@ -630,6 +640,16 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         strings.push(copy.key_problem(&Issue::new(code)));
     }
 
+    // The only allowed parentheses point at a third-party app's English UI.
+    let third_party_terms = [
+        "Settings（设置）",
+        "Models（模型）",
+        "LLM Providers（模型服务商）",
+        "Override OpenAI Base URL（覆盖 OpenAI 基础地址）",
+        "API Provider（接口类型）",
+        "OpenAI Compatible（兼容 OpenAI）",
+        "Base URL（基础地址）",
+    ];
     for text in &strings {
         for forbidden in ["试运行", "预览", "假数据", "本预览", "模拟"] {
             assert!(
@@ -637,21 +657,16 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
                 "formal copy still contains {forbidden}: {text}"
             );
         }
+        let mut stripped = text.clone();
+        for term in third_party_terms {
+            stripped = stripped.replace(term, "");
+        }
         assert!(
-            !has_english_word_with_chinese_parentheses(text),
+            !has_english_word_with_chinese_parentheses(&stripped),
             "formal copy kept an English button word: {text}"
         );
     }
 
-    // The only allowed parentheses point at a third-party app's English UI.
-    let third_party_terms = [
-        "Settings（设置）",
-        "Models（模型）",
-        "Override OpenAI Base URL（覆盖 OpenAI 基础地址）",
-        "API Provider（接口类型）",
-        "OpenAI Compatible（兼容 OpenAI）",
-        "Base URL（基础地址）",
-    ];
     let steps = manual_step_text(copy);
     for step in &steps {
         let mut stripped = step.clone();
@@ -816,14 +831,14 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
     );
     assert_eq!(ids(session.manual_clients()), ["cursor", "cline"]);
     assert_eq!(session.unsupported_clients().len(), 1);
-    assert_eq!(session.uninstalled_count(), 7);
-    assert_eq!(session.others_count(), 8);
+    assert_eq!(session.uninstalled_count(), 13);
+    assert_eq!(session.others_count(), 14);
 
     let closed = session.text_snapshot();
     assert!(
         closed
             .iter()
-            .any(|line| line == "另外 1 个暂不支持，7 个没有检测到")
+            .any(|line| line == "另外 1 个暂不支持，13 个没有检测到")
     );
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
@@ -831,7 +846,18 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 
     session.toggle_others();
     let open = session.text_snapshot();
-    for name in ["Cherry Studio", "WorkBuddy", "DeepSeek Harness", "pi"] {
+    for name in [
+        "Cherry Studio",
+        "WorkBuddy",
+        "DeepSeek Harness",
+        "pi",
+        "Qwen Code",
+        "Copilot CLI",
+        "Antigravity",
+        "Zed",
+        "Kimi Code",
+        "Grok Build",
+    ] {
         assert!(open.iter().any(|line| line == name), "missing {name}");
     }
 
@@ -878,7 +904,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         .submit_key()
         .expect("empty machine still has models");
     assert!(session.installed_clients().is_empty());
-    assert_eq!(session.uninstalled_count(), 15);
+    assert_eq!(session.uninstalled_count(), 21);
     assert!(
         write_all(&mut session).is_none(),
         "no installed target selected"
@@ -902,6 +928,12 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         "WorkBuddy",
         "DeepSeek Harness",
         "pi",
+        "Qwen Code",
+        "Copilot CLI",
+        "Antigravity",
+        "Zed",
+        "Kimi Code",
+        "Grok Build",
     ] {
         assert!(
             expanded.iter().any(|line| line == client),
@@ -5750,7 +5782,7 @@ fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
         "the omitted client is not invented as an uninstalled row"
     );
     assert_eq!(session.installed_clients().len(), 2);
-    assert_eq!(session.uninstalled_count(), 12);
+    assert_eq!(session.uninstalled_count(), 18);
     assert!(
         session
             .state
@@ -7540,4 +7572,561 @@ fn reopened_dsh_row_never_claims_a_model_from_a_fresh_catalog() {
         session.dsh_default_model().as_deref(),
         Some(DSH_PREFERRED_MODEL)
     );
+}
+
+// ---- Batch 2 UI seams ------------------------------------------------------
+
+const ZED_SAMPLE_KEY: &str = "sk-zed-sample-key";
+
+/// Validates through the literal loopback model endpoint so the session holds
+/// a real key-bound catalog for `verified_handoff`.
+struct BatchTwoValidator {
+    port: u16,
+}
+
+impl KeyValidator for BatchTwoValidator {
+    fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        let parsed = model_api::ApiKey::parse(key.expose())
+            .map_err(|_| Issue::new(ErrorCode::InvalidKey))?;
+        let endpoint = model_api::Endpoint::test_loopback(self.port)
+            .map_err(|_| Issue::new(ErrorCode::InvalidKey))?;
+        let shared = model_api::fetch_models_at(&parsed, &endpoint)
+            .map_err(|_| Issue::new(ErrorCode::Network))?;
+        let models = shared
+            .models()
+            .iter()
+            .map(|model| Model {
+                id: model.id.clone(),
+                display_name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+            })
+            .collect();
+        Ok(KeyValidation {
+            catalog: Catalog { models },
+            shared_catalog: Some(shared),
+            endpoint: Some(ValidatedEndpoint {
+                base_url: endpoint.v1(),
+                network: NetworkState::Online,
+            }),
+        })
+    }
+}
+
+/// The preview core plus a small set of supported native batch-2 rows. It only
+/// exercises the UI state machine; no client file is read or written.
+struct BatchTwoCore {
+    inner: FakeCore,
+    installed: Vec<&'static str>,
+    initially_configured: Vec<&'static str>,
+    port: Option<u16>,
+    changed: Rc<Cell<bool>>,
+}
+
+impl BatchTwoCore {
+    fn new(
+        installed: &[&'static str],
+        initially_configured: &[&'static str],
+        port: Option<u16>,
+    ) -> (Self, Rc<Cell<bool>>) {
+        let changed = Rc::new(Cell::new(false));
+        (
+            Self {
+                inner: FakeCore::new(Scenario::EmptyMachine),
+                installed: installed.to_vec(),
+                initially_configured: initially_configured.to_vec(),
+                port,
+                changed: changed.clone(),
+            },
+            changed,
+        )
+    }
+
+    fn config_path(client: &str) -> Option<&'static str> {
+        match client {
+            "qwen-code" => Some("~/.qwen/settings.json"),
+            "copilot-cli" => Some("~/.copilot/providers.json"),
+            "antigravity" => Some("~/.gemini/config/config.json"),
+            "zed" => Some("~/.config/zed/settings.json"),
+            "kimi-code" => Some("~/.kimi-code/config.toml"),
+            "grok-build" => Some("~/.grok/config.toml"),
+            _ => None,
+        }
+    }
+}
+
+impl CoreApi for BatchTwoCore {
+    fn status(&self) -> Report {
+        let mut report = self.inner.status();
+        for status in &mut report.clients {
+            let id = status.client.as_str();
+            if !self.installed.contains(&id) {
+                continue;
+            }
+            status.installed = true;
+            status.scopes = vec![Scope::Native];
+            status.method = ui::contract::configure_method(status.client);
+            status.config_path = Self::config_path(id).map(str::to_owned);
+            let still_configured = status.configured || self.initially_configured.contains(&id);
+            status.configured = still_configured && !(id == "zed" && self.changed.get());
+            if status.configured {
+                let target = Target::native(status.client);
+                if !report
+                    .backups
+                    .iter()
+                    .any(|backup| backup.reference.target == target)
+                {
+                    report.backups.push(Backup {
+                        reference: BackupRef {
+                            mutation_id: format!("backup-{id}-native"),
+                            target,
+                        },
+                        path: format!("~/.alloto/backups/{id}/native/2026-12-26T01-00-00.bak"),
+                        created_at: "2026-12-26 01:00".to_owned(),
+                    });
+                }
+            }
+        }
+        report
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn configure_validated(
+        &mut self,
+        key: &ApiKey,
+        catalog: &model_api::Catalog,
+        targets: &[Target],
+    ) -> Option<Report> {
+        let presentation = Catalog {
+            models: catalog
+                .models()
+                .iter()
+                .map(|model| Model {
+                    id: model.id.clone(),
+                    display_name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+                })
+                .collect(),
+        };
+        Some(self.configure(key, &presentation, targets))
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        let report = self.inner.undo(selection);
+        for outcome in &report.outcomes {
+            if outcome.status == OutcomeStatus::Undone {
+                self.initially_configured
+                    .retain(|id| *id != outcome.target.client.as_str());
+            }
+        }
+        report
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        (target.scope.is_native() && self.installed.contains(&target.client.as_str()))
+            || self.inner.setup_supported(target)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            demo_token: false,
+            configure: true,
+            undo: true,
+            sync_models: false,
+            automatic_sync_models: false,
+            check_updates: false,
+        }
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        self.port
+            .map(|port| Arc::new(BatchTwoValidator { port }) as Arc<dyn KeyValidator>)
+    }
+}
+
+/// One explicit Test through the loopback endpoint, leaving the session
+/// connected with a real verified handoff and on the Clients screen.
+fn batch_two_session(
+    installed: &[&'static str],
+    initially_configured: &[&'static str],
+    reply: &str,
+) -> (UiSession, Rc<Cell<bool>>) {
+    let (port, count, handle) = loopback_sequence(vec![json_reply(reply)]);
+    let (core, changed) = BatchTwoCore::new(installed, initially_configured, Some(port));
+    let api = Arc::new(SyntheticCredentials::session_only());
+    let mut session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api)
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    session
+        .paste_key_text(ZED_SAMPLE_KEY)
+        .expect("synthetic draft key");
+    let job = session.begin_key_test().expect("one explicit Test starts");
+    assert!(session.apply_key_test(job.execute()));
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(requests[0].starts_with("GET /v1/models HTTP/1.1"));
+    assert_eq!(session.state.key_state, KeyState::Valid);
+    session.set_screen(Screen::Clients);
+    (session, changed)
+}
+
+const ZED_CATALOG: &str = r#"{"data":[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5"}]}"#;
+
+#[test]
+fn zed_write_waits_for_key_inside_zed_and_undo_reminds_to_remove_it_there() {
+    let (mut session, _changed) = batch_two_session(&["zed"], &[], ZED_CATALOG);
+    let zed = Target::native(ClientId::from_static("zed"));
+    let copy = session.copy();
+
+    assert_eq!(session.row_state(&zed), RowState::NotWritten);
+    assert_eq!(session.write_label(&zed), Some(ButtonLabel::Replace));
+    assert!(!session.can_copy_zed_key(&zed));
+
+    session.write_target(&zed).expect("zed is written");
+    assert_eq!(session.row_state(&zed), RowState::NeedsConfirmation);
+    assert_eq!(session.write_label(&zed), None);
+    assert!(session.can_undo(&zed), "the core proved can_undo");
+    assert!(session.can_copy_zed_key(&zed));
+    assert_eq!(
+        row_text(&session, &zed).as_deref(),
+        Some(copy.zed_paste_guidance())
+    );
+
+    let snapshot = session.text_snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line == "Zed — 等待在 Zed 里填密钥"),
+        "{snapshot:?}"
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line == copy.zed_paste_guidance()),
+        "{snapshot:?}"
+    );
+    assert!(!snapshot.iter().any(|line| line == "Zed — 已替换"));
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line == copy.experimental_setup_note())
+    );
+
+    // An explicit Copy key click hands the verified key to the callback only.
+    let mut copied = ClipboardStandIn::default();
+    assert!(session.copy_zed_key(&zed, |value| copied.write(value)));
+    assert_eq!(copied.entries, vec![ZED_SAMPLE_KEY.to_owned()]);
+    assert_eq!(session.row_state(&zed), RowState::NeedsConfirmation);
+    assert_eq!(
+        row_text(&session, &zed).as_deref(),
+        Some(copy.zed_paste_guidance())
+    );
+    assert!(session.key_for_copy().is_none());
+    assert!(
+        !session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains(ZED_SAMPLE_KEY))
+    );
+    // Copying does not prove the key was pasted; reopening or rescanning keeps
+    // the row waiting.
+    session.rescan();
+    assert_eq!(session.row_state(&zed), RowState::NeedsConfirmation);
+    assert_eq!(
+        row_text(&session, &zed).as_deref(),
+        Some(copy.zed_paste_guidance())
+    );
+    assert!(session.can_copy_zed_key(&zed));
+
+    // Undo restores settings.json and reminds the user to remove Zed's key.
+    session.undo_target(zed.clone());
+    assert_eq!(session.row_state(&zed), RowState::NotWritten);
+    assert_eq!(session.write_label(&zed), Some(ButtonLabel::Replace));
+    assert!(!session.can_undo(&zed));
+    assert!(!session.can_copy_zed_key(&zed));
+    let mut untouched = ClipboardStandIn::default();
+    assert!(!session.copy_zed_key(&zed, |value| untouched.write(value)));
+    assert!(untouched.entries.is_empty());
+    assert_eq!(
+        row_text(&session, &zed).as_deref(),
+        Some(copy.zed_undo_next_step())
+    );
+    assert!(
+        copy.zed_undo_next_step()
+            .contains("Zed 里存下的密钥要在 Zed 里自己删")
+    );
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line == copy.zed_undo_next_step())
+    );
+}
+
+#[test]
+fn reopened_zed_stays_waiting_and_undo_needs_a_real_backup() {
+    let (session, _changed) = batch_two_session(&["zed"], &["zed"], ZED_CATALOG);
+    let zed = Target::native(ClientId::from_static("zed"));
+    let copy = session.copy();
+
+    assert_eq!(session.row_state(&zed), RowState::NeedsConfirmation);
+    assert_eq!(
+        row_text(&session, &zed).as_deref(),
+        Some(copy.zed_paste_guidance())
+    );
+    assert!(session.can_undo(&zed), "the listed backup proves undo");
+    assert!(session.can_copy_zed_key(&zed));
+    let snapshot = session.text_snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.starts_with("Zed — 等待在 Zed 里填密钥"))
+    );
+    assert!(!snapshot.iter().any(|line| line.contains("Zed — 已替换")));
+
+    // Without a real backup for this target, the reopened row stays pending
+    // but offers no Undo.
+    let (mut core, _changed) = BatchTwoCore::new(&["zed"], &[], None);
+    core.initially_configured.clear();
+    // Mark configured in status without listing a backup by wrapping the
+    // status report.
+    struct NoBackupCore(BatchTwoCore);
+    impl CoreApi for NoBackupCore {
+        fn status(&self) -> Report {
+            let mut report = self.0.status();
+            report
+                .backups
+                .retain(|backup| backup.reference.target.client.as_str() != "zed");
+            for status in &mut report.clients {
+                if status.client.as_str() == "zed" {
+                    status.installed = true;
+                    status.scopes = vec![Scope::Native];
+                    status.method = ui::contract::configure_method(status.client);
+                    status.configured = true;
+                    status.config_path = Some("~/.config/zed/settings.json".to_owned());
+                }
+            }
+            report
+        }
+        fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+            self.0.fetch_models(key)
+        }
+        fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+            self.0.configure(key, catalog, targets)
+        }
+        fn undo(&mut self, selection: Selection) -> Report {
+            self.0.undo(selection)
+        }
+        fn setup_supported(&self, target: &Target) -> bool {
+            self.0.setup_supported(target)
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.0.capabilities()
+        }
+    }
+    let mut no_backup = UiSession::new(Box::new(NoBackupCore(core)), Language::Chinese);
+    no_backup.set_screen(Screen::Clients);
+    assert_eq!(no_backup.row_state(&zed), RowState::NeedsConfirmation);
+    assert!(!no_backup.can_undo(&zed), "no backup means no Undo");
+}
+
+#[test]
+fn zed_copy_key_refuses_non_zed_wsl_demo_and_unverified_evidence() {
+    let (mut session, _changed) =
+        batch_two_session(&["zed", "antigravity"], &["antigravity"], ZED_CATALOG);
+    let zed = Target::native(ClientId::from_static("zed"));
+    let antigravity = Target::native(ClientId::from_static("antigravity"));
+    let zed_wsl = Target::wsl(ClientId::from_static("zed"), "Ubuntu");
+
+    // Not pending yet.
+    let mut sink = ClipboardStandIn::default();
+    assert!(!session.copy_zed_key(&zed, |value| sink.write(value)));
+    assert!(sink.entries.is_empty());
+
+    // Non-Zed and WSL rows never qualify.
+    assert!(!session.can_copy_zed_key(&antigravity));
+    assert!(!session.copy_zed_key(&antigravity, |value| sink.write(value)));
+    assert!(!session.can_copy_zed_key(&zed_wsl));
+    assert!(!session.copy_zed_key(&zed_wsl, |value| sink.write(value)));
+    assert!(sink.entries.is_empty());
+
+    // Make Zed pending by writing it, then withdraw evidence by changing key.
+    session.write_target(&zed).expect("zed is written");
+    assert!(session.can_copy_zed_key(&zed));
+    session.change_key();
+    assert!(!session.can_copy_zed_key(&zed));
+    assert!(!session.copy_zed_key(&zed, |value| sink.write(value)));
+    assert!(sink.entries.is_empty());
+    assert!(session.key_for_copy().is_none());
+
+    // A simulated preview session never qualifies even when the row is pending.
+    let (core, _changed_core) = BatchTwoCore::new(&["zed"], &["zed"], None);
+    let mut preview = UiSession::new(Box::new(core), Language::Chinese);
+    preview.mark_preview(false);
+    preview.set_test_key_input("sk-preview-demo");
+    preview.submit_key().expect("preview key validates");
+    preview.set_screen(Screen::Clients);
+    assert_eq!(preview.row_state(&zed), RowState::NeedsConfirmation);
+    assert!(!preview.can_copy_zed_key(&zed));
+    assert!(!preview.copy_zed_key(&zed, |value| sink.write(value)));
+    assert!(sink.entries.is_empty());
+}
+
+#[test]
+fn zed_rescan_drops_the_pending_row_when_the_config_is_gone() {
+    let (mut session, changed) = batch_two_session(&["zed"], &[], ZED_CATALOG);
+    let zed = Target::native(ClientId::from_static("zed"));
+    session.write_target(&zed).expect("zed is written");
+    assert_eq!(session.row_state(&zed), RowState::NeedsConfirmation);
+    assert!(session.can_undo(&zed));
+
+    changed.set(true);
+    session.rescan();
+    assert_eq!(session.row_state(&zed), RowState::NotWritten);
+    assert!(!session.can_undo(&zed));
+    assert!(!session.can_copy_zed_key(&zed));
+}
+
+#[test]
+fn antigravity_warning_is_visible_before_replace_and_conflicts_are_specific() {
+    use alloto_core::setup::IssueReason;
+    let (mut session, _changed) = batch_two_session(
+        &["antigravity", "kimi-code", "grok-build"],
+        &[],
+        ZED_CATALOG,
+    );
+    let antigravity = Target::native(ClientId::from_static("antigravity"));
+    let copy = session.copy();
+
+    assert_eq!(session.row_state(&antigravity), RowState::NotWritten);
+    assert_eq!(
+        row_text(&session, &antigravity).as_deref(),
+        Some(copy.antigravity_before_replace())
+    );
+    let warning = copy.antigravity_before_replace();
+    assert!(warning.contains("Google"));
+    assert!(warning.contains("admin_settings.json"));
+    assert!(warning.contains("AGY_LLM_GATEWAY_*"));
+    let snapshot = session.text_snapshot();
+    assert!(snapshot.iter().any(|line| line == "Antigravity — 替换"));
+    assert!(snapshot.iter().any(|line| line == warning));
+
+    for (id, expected) in [
+        ("antigravity", copy.antigravity_admin_conflict()),
+        ("kimi-code", copy.kimi_code_conflict()),
+        ("grok-build", copy.grok_build_conflict()),
+    ] {
+        let target = Target::native(ClientId::from_static(id));
+        let mut failed = session.state.status.clone();
+        let mut issue = Issue::new(ErrorCode::Conflict);
+        if id == "antigravity" {
+            issue.reason = Some(IssueReason::AntigravityAdminSettings);
+        }
+        failed.outcomes = vec![TargetOutcome {
+            target: target.clone(),
+            status: OutcomeStatus::Failed,
+            issue: Some(issue),
+            backup: None,
+            note: None,
+            can_undo: false,
+        }];
+        session.state.results = Some(failed);
+        assert_eq!(session.row_state(&target), RowState::Failed);
+        assert!(!session.can_undo(&target));
+        assert_eq!(
+            row_text(&session, &target).as_deref(),
+            Some(expected),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn antigravity_upgrade_exposes_only_the_proven_undo_and_localizes_the_repair() {
+    use alloto_core::setup::IssueReason;
+    let (mut session, _) = batch_two_session(&["antigravity"], &["antigravity"], ZED_CATALOG);
+    let target = Target::native(ClientId::from_static("antigravity"));
+    let mut issue = Issue::new(ErrorCode::Conflict).with_file("~/.antigravity/settings.json", None);
+    issue.reason = Some(IssueReason::AntigravityUndoLegacy);
+    let mut failed = session.state.status.clone();
+    failed.outcomes = vec![TargetOutcome {
+        target: target.clone(),
+        status: OutcomeStatus::Failed,
+        issue: Some(issue),
+        backup: None,
+        note: None,
+        can_undo: true, // the core verified the previous record and its backups
+    }];
+    session.state.results = Some(failed);
+    assert_eq!(session.row_state(&target), RowState::Failed);
+    assert!(session.can_undo(&target));
+    assert_eq!(session.write_label(&target), None, "Undo, not Retry");
+    assert!(!session.can_write(&target));
+    assert!(session.write_target(&target).is_none());
+    let zh = row_text(&session, &target).unwrap();
+    assert!(
+        zh.contains("旧版") && zh.contains("先点“撤销”") && !zh.contains("admin_settings.json")
+    );
+    session.set_language_setting(LanguageSetting::English);
+    let en = row_text(&session, &target).unwrap();
+    assert!(en.contains("older") && en.contains("Undo first") && !en.contains("administrator"));
+
+    let verified = session.state.results.clone();
+    // Neither a configured file nor a previously listed backup grants a
+    // repair button when this refusal did not verify that Undo is available.
+    let outcome = &mut session.state.results.as_mut().unwrap().outcomes[0];
+    outcome.can_undo = false;
+    assert!(!session.can_undo(&target));
+    assert!(!row_text(&session, &target).unwrap().contains("Undo first"));
+
+    // An unrelated conflict at the same path must not be mistaken for
+    // verified legacy ownership or an administrator's file.
+    let outcome = &mut session.state.results.as_mut().unwrap().outcomes[0];
+    outcome.issue.as_mut().unwrap().reason = None;
+    assert!(!session.can_undo(&target));
+    assert_eq!(session.write_label(&target), Some(ButtonLabel::Retry));
+    let text = row_text(&session, &target).unwrap();
+    assert!(!text.contains("administrator") && !text.contains("Undo first"));
+
+    // The exposed action uses the existing scoped Undo flow.
+    session.state.results = verified;
+    session.undo_target(target.clone());
+    assert_eq!(
+        session.outcome(&target).unwrap().status,
+        OutcomeStatus::Undone
+    );
+    assert!(!session.can_undo(&target));
+    assert_eq!(session.write_label(&target), Some(ButtonLabel::Replace));
+}
+
+#[test]
+fn qwen_and_copilot_notes_explain_env_overrides_and_copilot_restart() {
+    let (mut session, _changed) =
+        batch_two_session(&["qwen-code", "copilot-cli"], &[], ZED_CATALOG);
+    let copy = session.copy();
+    for (id, env, restart) in [
+        ("qwen-code", "ALLOTO_API_KEY", "Qwen Code"),
+        ("copilot-cli", "COPILOT_PROVIDER_*", "Copilot CLI"),
+    ] {
+        let target = Target::native(ClientId::from_static(id));
+        session.write_target(&target).expect("written");
+        assert_eq!(session.row_state(&target), RowState::Written);
+        let text = row_text(&session, &target).expect("a hint");
+        assert_eq!(text, copy.replaced_hint(target.client));
+        assert!(text.contains(env), "{id}: {text}");
+        assert!(text.contains(restart), "{id}: {text}");
+        assert!(session.can_undo(&target));
+    }
+    let notes = session.clients_notes();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note == copy.experimental_setup_note()),
+        "{notes:?}"
+    );
+    assert!(copy.experimental_setup_note().contains("Grok Build"));
 }

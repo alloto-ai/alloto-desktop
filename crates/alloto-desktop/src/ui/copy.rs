@@ -147,6 +147,7 @@ button_labels! {
     Back => "Back", "返回";
     FilledIn => "Done", "我填好了";
     Copy => "Copy", "复制";
+    CopyKey => "Copy key", "复制密钥";
     Copied => "Copied", "已复制";
     RefreshModels => "Refresh models", "刷新模型";
     Downloads => "Downloads", "下载页";
@@ -609,6 +610,87 @@ impl Copy {
         }
     }
 
+    /// The pill in a client row. Zed has its own waiting state because the key
+    /// is pasted inside Zed rather than written by Alloto.
+    pub fn row_state_for(self, client: ClientId, state: RowState) -> Option<&'static str> {
+        if client.as_str() == "zed" && state == RowState::NeedsConfirmation {
+            return Some(self.zed_waiting_for_key());
+        }
+        self.row_state(state)
+    }
+
+    /// Zed keeps the key in its own keychain. The row stays in this state
+    /// until the user pastes the key there; copying or reopening does not
+    /// prove the key was pasted.
+    pub fn zed_waiting_for_key(self) -> &'static str {
+        self.text("等待在 Zed 里填密钥", "Waiting for key in Zed")
+    }
+
+    /// Where the key copied for Zed is pasted.
+    pub fn zed_paste_guidance(self) -> &'static str {
+        self.text(
+            "在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴。",
+            "Paste it in Zed's Settings → AI → LLM Providers → Alloto.",
+        )
+    }
+
+    /// Undo only restores settings.json; Zed keeps the pasted key itself.
+    pub fn zed_undo_next_step(self) -> &'static str {
+        self.text(
+            "已把 settings.json 改回原来的。Zed 里存下的密钥要在 Zed 里自己删。",
+            "settings.json is back to how it was. Delete the key stored in Zed yourself.",
+        )
+    }
+
+    /// Shown under Antigravity before setup: its gateway replaces Google
+    /// sign-in for the desktop app and agy, and admin settings or environment
+    /// variables take precedence.
+    pub fn antigravity_before_replace(self) -> &'static str {
+        self.text(
+            "替换后会启用 Alloto 网关，不能同时使用 Google 登录，桌面版和 agy 会一起切到 Alloto。管理员下发的 admin_settings.json 优先，有它时不会改；设了 AGY_LLM_GATEWAY_* 环境变量时以它为准。",
+            "Setting this up turns on the Alloto gateway: you cannot use Google sign-in at the same time, and the desktop app and agy switch to Alloto together. An administrator's admin_settings.json takes precedence, and the app leaves everything alone when it is present; if AGY_LLM_GATEWAY_* environment variables are set, they take precedence.",
+        )
+    }
+
+    /// Antigravity was left alone because an administrator's settings win.
+    pub fn antigravity_admin_conflict(self) -> &'static str {
+        self.text(
+            "检测到管理员下发的 admin_settings.json，它的优先级更高，这次没有改动任何文件。请让管理员配置 Alloto，或移除这份文件后重试。",
+            "An administrator's admin_settings.json takes precedence, so nothing was modified. Ask your administrator to configure Alloto, or remove that file and try again.",
+        )
+    }
+
+    pub fn antigravity_undo_legacy(self, can_undo: bool) -> &'static str {
+        if can_undo {
+            self.text(
+                "Antigravity 升级后不再读取旧版 settings.json，但旧版接入还留在该文件中。本次没有改动；请先点“撤销”，再重新替换。",
+                "This Antigravity version no longer reads the older settings.json, but the previous setup is still saved there. Nothing was modified. Choose Undo first, then Replace again.",
+            )
+        } else {
+            self.text(
+                "Antigravity 升级后不再读取旧版 settings.json，但旧版接入还留在该文件中。本次没有改动，也未能验证可用的撤销备份。",
+                "This Antigravity version no longer reads the older settings.json, but the previous setup is still saved there. Nothing was modified, and no Undo backup could be verified.",
+            )
+        }
+    }
+
+    /// Kimi Code refuses an Undo that would break the user's own entries.
+    pub fn kimi_code_conflict(self) -> &'static str {
+        self.text(
+            "Kimi Code 的配置里还有你自己的条目在用 Alloto 的服务商，撤销会让它们失效，所以这次没有改动。",
+            "Your own Kimi Code entries still use Alloto's provider, so Undo would break them; nothing was modified.",
+        )
+    }
+
+    /// Grok Build refuses to write when an organization's requirements leave
+    /// Alloto out.
+    pub fn grok_build_conflict(self) -> &'static str {
+        self.text(
+            "企业的 requirements.toml 限制了可选模型，里面没有 Alloto，所以这次没有改动。",
+            "Your organization's requirements.toml restricts the available models and does not include Alloto, so nothing was modified.",
+        )
+    }
+
     pub fn writing(self) -> &'static str {
         self.text("替换中", "Writing")
     }
@@ -637,6 +719,9 @@ impl Copy {
                 "Pick an Alloto model in WorkBuddy's model menu.",
             ),
             "kilo-code" => self.restart_client(client, false),
+            "qwen-code"
+            | "copilot-cli"
+            | "grok-build" => self.restart_client(client, false),
             _ => self.reopen_client(),
         }
     }
@@ -644,8 +729,8 @@ impl Copy {
     /// The clients added together are still being checked against their real apps.
     pub fn experimental_setup_note(self) -> &'static str {
         self.text(
-            "Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy 的替换还是实验功能，替换后请确认客户端里能看到 Alloto 的模型。",
-            "Setup for Kilo Code, pi, OpenClaw, CodeBuddy and WorkBuddy is still experimental. After setup, check that the client lists Alloto's models.",
+            "Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build 的替换还是实验功能，替换后请确认客户端里能看到 Alloto 的模型。",
+            "Setup for Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code and Grok Build is still experimental. After setup, check that the client lists Alloto's models.",
         )
     }
 
@@ -706,6 +791,18 @@ impl Copy {
             ("kilo-code", _) => self.text(
                 "Kilo Code 命令行版要重启后才生效。",
                 "Restart the Kilo Code command line to apply it.",
+            ),
+            ("qwen-code", _) => self.text(
+                "重新打开 Qwen Code 后生效。进程环境变量里设了 ALLOTO_API_KEY 时以它为准。",
+                "Reopen Qwen Code to apply it. If ALLOTO_API_KEY is set in your environment, it takes precedence.",
+            ),
+            ("copilot-cli", _) => self.text(
+                "Copilot CLI 要重启后才生效。用 COPILOT_PROVIDER_* 环境变量接了别家时，写好这个文件后那些变量不再生效。",
+                "Restart Copilot CLI to apply it. If you use COPILOT_PROVIDER_* environment variables for another provider, they stop taking effect once this file is set up.",
+            ),
+            ("grok-build", _) => self.text(
+                "重新打开 Grok Build 后生效。登录 xAI 后，它自己的活动设置可能改掉默认模型；设了 GROK_DEFAULT_MODEL 环境变量时以它为准。",
+                "Reopen Grok Build to apply it. After you sign in to xAI, its own campaigns may change the default model; if GROK_DEFAULT_MODEL is set in your environment, it takes precedence.",
             ),
             _ => self.text(
                 "完全退出这个客户端，再打开后生效。",
@@ -1449,6 +1546,26 @@ impl Copy {
     /// Known errors are explained only in the UI language. Never append the raw
     /// English code or an English upstream message here.
     pub fn error(self, issue: &Issue) -> ErrorText {
+        use alloto_core::setup::IssueReason;
+        match issue.reason {
+            Some(IssueReason::AntigravityAdminSettings) => return ErrorText {
+                title: self.text("Antigravity 由管理员配置", "Antigravity is managed by an administrator").to_owned(),
+                guidance: self.antigravity_admin_conflict().to_owned(),
+                original: None,
+            },
+            Some(IssueReason::AntigravityGatewayCredentials) => return ErrorText {
+                title: self.text(
+                    "无法确认 Antigravity 网关和密钥匹配",
+                    "Antigravity's gateway and key could not be verified as a pair",
+                ).to_owned(),
+                guidance: self.text(
+                    "本次没有改动。请恢复配置中密钥原来对应的网关，或检查 AGY_LLM_GATEWAY_URL 和 AGY_LLM_GATEWAY_API_KEY：清除覆盖，或为指定网关提供对应的密钥后重试。",
+                    "Nothing was modified. Restore the gateway that belongs to the configured key, or check AGY_LLM_GATEWAY_URL and AGY_LLM_GATEWAY_API_KEY: clear the overrides or supply a matching pair, then retry.",
+                ).to_owned(),
+                original: None,
+            },
+            _ => {}
+        }
         let detail = issue.detail.as_deref().unwrap_or("");
         match self.language {
             Language::Chinese => match issue.code {
@@ -1617,6 +1734,25 @@ fn is_default_dsh_profiles(path: &str) -> bool {
     )
 }
 
+/// Clients in the experimental setup batch. Their setup is still being checked
+/// against the real apps; the list and its note use this one set.
+pub fn is_experimental_client(client: ClientId) -> bool {
+    matches!(
+        client.as_str(),
+        "kilo-code"
+            | "pi"
+            | "openclaw"
+            | "codebuddy"
+            | "workbuddy"
+            | "qwen-code"
+            | "copilot-cli"
+            | "antigravity"
+            | "zed"
+            | "kimi-code"
+            | "grok-build"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1634,11 +1770,111 @@ mod tests {
                 assert_ne!(copy.replaced_hint(client(id)), reopen, "{id}");
             }
             assert_eq!(copy.replaced_hint(client("pi")), reopen);
+            assert_eq!(copy.replaced_hint(client("kimi-code")), reopen);
+            assert_eq!(
+                copy.replaced_hint(client("grok-build")),
+                copy.restart_client(client("grok-build"), false)
+            );
+            assert!(
+                copy.replaced_hint(client("grok-build"))
+                    .contains("GROK_DEFAULT_MODEL")
+            );
+            assert!(copy.replaced_hint(client("grok-build")).contains("xAI"));
             assert_eq!(
                 copy.replaced_hint(client("kilo-code")),
                 copy.restart_client(client("kilo-code"), false)
             );
+            for id in ["qwen-code", "copilot-cli"] {
+                assert_ne!(copy.replaced_hint(client(id)), reopen, "{id}");
+                assert_eq!(
+                    copy.replaced_hint(client(id)),
+                    copy.restart_client(client(id), false)
+                );
+            }
+            assert!(
+                copy.replaced_hint(client("qwen-code"))
+                    .contains("ALLOTO_API_KEY")
+            );
+            assert!(
+                copy.replaced_hint(client("copilot-cli"))
+                    .contains("COPILOT_PROVIDER_*")
+            );
             assert_ne!(copy.experimental_setup_note(), reopen);
+        }
+    }
+
+    #[test]
+    fn zed_has_its_own_pending_copy_and_undo_text() {
+        for language in [Language::Chinese, Language::English] {
+            let copy = Copy::for_platform(language, CopyPlatform::MacOs);
+            let zed = client("zed");
+            assert_eq!(
+                copy.row_state_for(zed, RowState::NeedsConfirmation),
+                Some(copy.zed_waiting_for_key())
+            );
+            assert_eq!(
+                copy.row_state_for(client("cherry-studio"), RowState::NeedsConfirmation),
+                copy.row_state(RowState::NeedsConfirmation)
+            );
+            assert_eq!(
+                copy.row_state_for(zed, RowState::Written),
+                copy.row_state(RowState::Written)
+            );
+            assert_ne!(copy.zed_waiting_for_key(), copy.confirm_in_client());
+            assert_ne!(copy.zed_paste_guidance(), copy.confirm_in_client());
+            assert_ne!(copy.zed_undo_next_step(), copy.undo_next_step());
+            assert_ne!(copy.antigravity_before_replace(), copy.reopen_client());
+            assert_ne!(
+                copy.antigravity_admin_conflict(),
+                copy.write_failure(Some(&Issue::new(ErrorCode::Conflict)))
+            );
+            assert_ne!(
+                copy.kimi_code_conflict(),
+                copy.write_failure(Some(&Issue::new(ErrorCode::Conflict)))
+            );
+            assert_ne!(
+                copy.grok_build_conflict(),
+                copy.write_failure(Some(&Issue::new(ErrorCode::Conflict)))
+            );
+        }
+        let chinese = Copy::new(Language::Chinese);
+        assert_eq!(chinese.zed_waiting_for_key(), "等待在 Zed 里填密钥");
+        assert!(chinese.zed_paste_guidance().contains(
+            "在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴"
+        ));
+        assert!(
+            chinese
+                .antigravity_before_replace()
+                .contains("AGY_LLM_GATEWAY_*")
+        );
+        assert!(
+            chinese
+                .antigravity_before_replace()
+                .contains("admin_settings.json")
+        );
+        assert!(chinese.antigravity_before_replace().contains("Google"));
+    }
+
+    #[test]
+    fn experimental_labels_cover_both_batches_only() {
+        let experimental = [
+            "kilo-code",
+            "pi",
+            "openclaw",
+            "codebuddy",
+            "workbuddy",
+            "qwen-code",
+            "copilot-cli",
+            "antigravity",
+            "zed",
+            "kimi-code",
+            "grok-build",
+        ];
+        for id in experimental {
+            assert!(is_experimental_client(client(id)), "{id}");
+        }
+        for id in ["claude-code", "codex", "opencode", "cursor", "cline"] {
+            assert!(!is_experimental_client(client(id)), "{id}");
         }
     }
 }

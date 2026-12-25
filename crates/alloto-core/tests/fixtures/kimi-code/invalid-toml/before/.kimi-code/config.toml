@@ -1,0 +1,3 @@
+# Synthetic Kimi Code sample only. This file is not valid TOML.
+[providers.other
+base_url = "https://other.example.invalid/v1"

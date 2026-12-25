@@ -69,7 +69,7 @@ cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
 These use GPUI's real test application platform and draw every screen in both
 languages. They assert the key fetch happens once, the validated catalog is
 reused for `configure`, each result is shown in its own row, the empty machine
-still names all thirteen clients, language switching rerenders, and the fixed
+still names all twenty-one clients, language switching rerenders, and the fixed
 offline scenario explains `--scenario full` instead of asking for a real
 request.
 

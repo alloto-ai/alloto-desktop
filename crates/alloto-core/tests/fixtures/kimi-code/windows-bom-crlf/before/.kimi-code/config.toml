@@ -1,0 +1,13 @@
+﻿# Synthetic Kimi Code sample only. Windows BOM and CRLF line ends.
+default_model = "other/one"
+
+[providers.other]
+type = "openai"
+base_url = "https://other.example.invalid/v1"
+api_key = "SYNTHETIC-OTHER-KEY"
+
+[models."other/one"]
+provider = "other"
+model = "one"
+max_context_size = 64000
+display_name = "Other One"

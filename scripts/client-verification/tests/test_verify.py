@@ -25,10 +25,10 @@ def manifest() -> dict:
 
 
 class ManifestTests(unittest.TestCase):
-    def test_the_fifteen_names_match_the_code_registry_in_order(self) -> None:
+    def test_the_twenty_one_names_match_the_code_registry_in_order(self) -> None:
         names = [client["display_name"] for client in manifest()["clients"]]
         self.assertEqual(names, verify.registry_names())
-        self.assertEqual(len(names), 15)
+        self.assertEqual(len(names), 21)
 
     def test_dsh_declares_managed_files_detection_and_yaml_sample(self) -> None:
         clients = {client["id"]: client for client in manifest()["clients"]}
@@ -98,6 +98,71 @@ class ManifestTests(unittest.TestCase):
         self.assertNotIn("api.alloto.ai", text)
         result = verify.parse_format_sample(sample, "json")
         self.assertEqual(result["status"], "ok")
+
+    def test_batch_two_clients_declare_their_paths_and_samples(self) -> None:
+        clients = {client["id"]: client for client in manifest()["clients"]}
+        self.assertEqual(
+            [client["id"] for client in manifest()["clients"]][-6:],
+            [
+                "qwen-code",
+                "copilot-cli",
+                "antigravity",
+                "zed",
+                "kimi-code",
+                "grok-build",
+            ],
+        )
+        expected = {
+            "qwen-code": ("cli", "json", ["~/.qwen/settings.json"], ["qwen"]),
+            "copilot-cli": (
+                "cli",
+                "json",
+                [
+                    "~/.copilot/providers.json",
+                    "~/.copilot/settings.json",
+                ],
+                ["copilot"],
+            ),
+            "antigravity": (
+                "desktop",
+                "json",
+                [
+                    "~/.gemini/config/config.json",
+                    "~/.antigravity/settings.json",
+                ],
+                ["agy"],
+            ),
+            "zed": ("desktop", "jsonc", ["~/.config/zed/settings.json"], ["zed"]),
+            "kimi-code": ("cli", "toml", ["~/.kimi-code/config.toml"], ["kimi"]),
+            "grok-build": ("cli", "toml", ["~/.grok/config.toml"], ["grok"]),
+        }
+        for client_id, (kind, parser, candidates, commands) in expected.items():
+            with self.subTest(client=client_id):
+                client = clients[client_id]
+                self.assertEqual(client["kind"], kind)
+                self.assertEqual(client["macos"]["commands"], commands)
+                self.assertEqual(client["macos"]["config_candidates"], candidates)
+                self.assertEqual(client["format"]["parser"], parser)
+                sample = VERIFY_DIR / client["format"]["sample"]
+                self.assertTrue(sample.is_file())
+                text = sample.read_text(encoding="utf-8")
+                self.assertIn("api.example.invalid", text)
+                self.assertNotIn("api.alloto.ai", text)
+                result = verify.parse_format_sample(sample, parser if parser != "jsonc" else "jsonc")
+                self.assertEqual(result["status"], "ok", (client_id, result))
+                if kind == "cli":
+                    self.assertTrue(client["windows"]["wsl_config_candidates"])
+                else:
+                    self.assertNotIn("wsl_config_candidates", client["windows"])
+        # Zed and Antigravity share a desktop row and never claim a Windows template on a WSL path.
+        self.assertEqual(
+            clients["zed"]["windows"]["config_candidates"],
+            ["%APPDATA%\\Zed\\settings.json"],
+        )
+        self.assertIn(
+            "%USERPROFILE%\\.gemini\\config\\config.json",
+            clients["antigravity"]["windows"]["config_candidates"],
+        )
 
     def test_ids_are_unique_and_expected_fields_exist(self) -> None:
         data = manifest()
@@ -1662,14 +1727,14 @@ class EmittedOutputValidationTests(FixtureHarness):
             out = self._emit(Path(tmp_name), "macos")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("valid: clients=15", completed.stdout)
+        self.assertIn("valid: clients=21", completed.stdout)
 
     def test_validator_accepts_the_real_emitted_windows_structure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
             out = self._emit(Path(tmp_name), "windows")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("manual_rows=24", completed.stdout)
+        self.assertIn("manual_rows=34", completed.stdout)
 
     def test_validator_rejects_rows_at_the_top_level(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:

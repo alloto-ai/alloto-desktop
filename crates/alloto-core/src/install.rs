@@ -936,6 +936,12 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
             &[],
         ),
         "pi" => (&[], &[], &["pi"], &[]),
+        "qwen-code" => (&[], &[], &["qwen"], &[]),
+        "copilot-cli" => (&[], &[], &["copilot"], &[]),
+        "antigravity" => (&["Antigravity"], &["Antigravity.app"], &["agy"], &[]),
+        "zed" => (&["Zed"], &["Zed.app"], &["zed"], &[]),
+        "kimi-code" => (&[], &[], &["kimi"], &[]),
+        "grok-build" => (&[], &[], &["grok"], &[]),
         _ => (&[], &[], &[], &[]),
     };
     let packages: &'static [&'static str] = match client_id {
@@ -967,6 +973,12 @@ const COMMAND_NAMES: &[&str] = &[
     "roo",
     "codebuddy",
     "pi",
+    "qwen",
+    "copilot",
+    "agy",
+    "zed",
+    "kimi",
+    "grok",
 ];
 
 /// Files a client creates the first time it runs: folder below the home
@@ -1551,7 +1563,7 @@ mod tests {
                 .map(|row| row.client_id.as_str())
                 .collect();
             assert_eq!(ids, CLIENTS.map(|client| client.id));
-            assert_eq!(report.results.len(), 15);
+            assert_eq!(report.results.len(), CLIENTS.len());
             assert!(report.results.iter().all(|row| !row.installed));
             assert!(report.error.is_none());
             assert!(!is_installed(platform, &NoUninstallLookup, "codex"));
@@ -1625,7 +1637,7 @@ mod tests {
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["command"], "status");
         let rows = value["results"].as_array().unwrap();
-        assert_eq!(rows.len(), 15);
+        assert_eq!(rows.len(), CLIENTS.len());
         for (row, client) in rows.iter().zip(&CLIENTS) {
             assert_eq!(row.as_object().unwrap().len(), 3);
             assert_eq!(row["client_id"], client.id);
@@ -1723,6 +1735,71 @@ mod tests {
         let json = status_with(Platform::MacOs, &host).to_json().unwrap();
         assert!(!json.contains("Codex.CMD"));
         assert!(!json.contains("opencode.exe"));
+    }
+
+    #[test]
+    fn batch_two_clients_are_detected_from_commands_and_mac_bundles_only() {
+        let host = Fixture::default()
+            .commands(&["qwen.CMD", "copilot", "agy.exe", "zed", "kimi.ps1", "grok"]);
+        for client_id in [
+            "qwen-code",
+            "copilot-cli",
+            "antigravity",
+            "zed",
+            "kimi-code",
+            "grok-build",
+        ] {
+            assert!(
+                is_installed(Platform::MacOs, &host, client_id),
+                "{client_id}"
+            );
+            assert!(
+                is_installed(Platform::Windows, &host, client_id),
+                "{client_id}"
+            );
+            assert!(
+                is_installed(Platform::Linux, &host, client_id),
+                "{client_id}"
+            );
+        }
+        assert!(!is_installed(Platform::MacOs, &host, "cursor"));
+
+        let apps = Fixture::default().apps(&["Antigravity.app", "Zed.app"]);
+        for client_id in ["antigravity", "zed"] {
+            assert!(
+                is_installed(Platform::MacOs, &apps, client_id),
+                "{client_id}"
+            );
+            assert!(
+                !is_installed(Platform::Windows, &apps, client_id),
+                "{client_id}"
+            );
+        }
+        for client_id in ["qwen-code", "copilot-cli", "kimi-code", "grok-build"] {
+            assert!(
+                !is_installed(Platform::MacOs, &apps, client_id),
+                "{client_id}"
+            );
+        }
+        // A same-named uninstall label is evidence only for the desktop apps.
+        let labels =
+            Fixture::default().uninstall(&["Qwen Code", "Copilot CLI", "Zed", "Antigravity"]);
+        for client_id in ["antigravity", "zed"] {
+            assert!(
+                is_installed(Platform::Windows, &labels, client_id),
+                "{client_id}"
+            );
+            assert!(
+                !is_installed(Platform::MacOs, &labels, client_id),
+                "{client_id}"
+            );
+        }
+        for client_id in ["qwen-code", "copilot-cli", "kimi-code", "grok-build"] {
+            assert!(
+                !is_installed(Platform::Windows, &labels, client_id),
+                "{client_id}"
+            );
+        }
     }
 
     #[test]
@@ -1855,13 +1932,20 @@ mod tests {
             .iter()
             .filter(|row| row.scope == SCOPE_NATIVE)
             .count();
-        assert_eq!(native, 15);
+        assert_eq!(native, CLIENTS.len());
         let wsl_rows: Vec<&ClientInstall> = detection
             .rows
             .iter()
             .filter(|row| row.scope != SCOPE_NATIVE)
             .collect();
-        assert_eq!(wsl_rows.len(), 11 * 2);
+        let wsl_clients = CLIENTS
+            .iter()
+            .filter(|client| {
+                let names = client_evidence(client.id);
+                !names.commands.is_empty() || !names.extensions.is_empty()
+            })
+            .count();
+        assert_eq!(wsl_rows.len(), wsl_clients * 2);
         assert!(
             wsl_rows
                 .iter()
@@ -1896,7 +1980,7 @@ mod tests {
         let host = Fixture::default().fail_wsl(EvidenceError::Unavailable);
         let detection = detect(Platform::Windows, &host);
         assert!(!detection.complete());
-        assert_eq!(detection.rows.len(), 15);
+        assert_eq!(detection.rows.len(), CLIENTS.len());
         assert!(detection.rows.iter().all(|row| row.scope == SCOPE_NATIVE));
         let report = status_with(Platform::Windows, &host);
         let error = report
@@ -1927,13 +2011,20 @@ mod tests {
             },
         ]);
         let detection = detect(Platform::Windows, &host);
+        let wsl_clients = CLIENTS
+            .iter()
+            .filter(|client| {
+                let names = client_evidence(client.id);
+                !names.commands.is_empty() || !names.extensions.is_empty()
+            })
+            .count();
         assert_eq!(
             detection
                 .rows
                 .iter()
                 .filter(|row| row.scope == "wsl:Ubuntu-22.04")
                 .count(),
-            11
+            wsl_clients
         );
         assert!(detection.rows.iter().all(|row| row.scope != "wsl:Debian"));
         assert!(
@@ -2035,7 +2126,7 @@ mod tests {
         let complete = detect(Platform::MacOs, &Fixture::default());
         assert!(complete.complete());
         assert!(complete.issues.is_empty());
-        assert_eq!(complete.rows.len(), 15);
+        assert_eq!(complete.rows.len(), CLIENTS.len());
 
         let incomplete = detect(
             Platform::MacOs,

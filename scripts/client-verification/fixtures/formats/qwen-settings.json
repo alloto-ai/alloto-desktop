@@ -1,0 +1,26 @@
+{
+  "env": {
+    "ALLOTO_API_KEY": "SYNTHETIC-NOT-A-KEY"
+  },
+  "modelProviders": {
+    "openai": [
+      {
+        "id": "alloto-sample-model",
+        "name": "Alloto sample model",
+        "envKey": "ALLOTO_API_KEY",
+        "baseUrl": "https://api.example.invalid/v1",
+        "generationConfig": {
+          "contextWindowSize": 200000
+        }
+      }
+    ]
+  },
+  "security": {
+    "auth": {
+      "selectedType": "openai"
+    }
+  },
+  "model": {
+    "name": "alloto-sample-model"
+  }
+}

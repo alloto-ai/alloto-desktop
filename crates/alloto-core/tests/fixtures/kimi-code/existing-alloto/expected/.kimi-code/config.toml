@@ -1,0 +1,43 @@
+# Synthetic Kimi Code sample only.
+# A pre-existing hand-written alloto provider and alias come back on undo.
+default_model = "alloto/deepseek-sample"
+
+[providers.alloto]
+type = "openai"
+base_url = "https://api.example.invalid/v1"
+api_key = "SYNTHETIC-NOT-A-KEY"
+
+[providers.alloto-gpt]
+type = "openai_responses"
+base_url = "https://api.example.invalid/v1"
+api_key = "SYNTHETIC-NOT-A-KEY"
+
+[providers.alloto-claude]
+type = "anthropic"
+base_url = "https://api.example.invalid"
+api_key = "SYNTHETIC-NOT-A-KEY"
+
+[models."alloto/old"]
+provider = "alloto"
+model = "old"
+max_context_size = 8000
+display_name = "Old"
+
+[models."alloto/deepseek-sample"]
+provider = "alloto"
+model = "deepseek-sample"
+max_context_size = 200000
+display_name = "DeepSeek Sample"
+
+[models."alloto/claude-sample"]
+provider = "alloto-claude"
+model = "claude-sample"
+max_context_size = 200000
+display_name = "Claude Sample"
+max_output_size = 32000
+
+[models."alloto/gpt-sample"]
+provider = "alloto-gpt"
+model = "gpt-sample"
+max_context_size = 200000
+display_name = "gpt-sample"

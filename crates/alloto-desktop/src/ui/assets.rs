@@ -51,6 +51,12 @@ pub const LOGO_CHERRY_STUDIO: &str = "logos/cherrystudio.svg";
 pub const LOGO_HERMES: &str = "logos/hermes.svg";
 pub const LOGO_CODEBUDDY: &str = "logos/codebuddy.svg";
 pub const LOGO_PI: &str = "logos/pi.svg";
+pub const LOGO_QWEN_CODE: &str = "logos/qwen.svg";
+pub const LOGO_COPILOT_CLI: &str = "logos/copilot.svg";
+pub const LOGO_ANTIGRAVITY: &str = "logos/antigravity.svg";
+pub const LOGO_ZED: &str = "logos/zed.svg";
+pub const LOGO_KIMI_CODE: &str = "logos/kimi.svg";
+pub const LOGO_GROK_BUILD: &str = "logos/grok.svg";
 /// The blue whale, tinted with its brand color by `widgets::client_mark`.
 pub const LOGO_DSH: &str = "logos/dsh.svg";
 
@@ -87,6 +93,12 @@ const LOGOS: &[&str] = &[
     LOGO_HERMES,
     LOGO_CODEBUDDY,
     LOGO_PI,
+    LOGO_QWEN_CODE,
+    LOGO_COPILOT_CLI,
+    LOGO_ANTIGRAVITY,
+    LOGO_ZED,
+    LOGO_KIMI_CODE,
+    LOGO_GROK_BUILD,
     LOGO_DSH,
 ];
 const BRAND: &[&str] = &[BRAND_RING, BRAND_SAIL, BRAND_SAIL_SMALL];
@@ -116,6 +128,12 @@ pub fn logo_path(client_id: &str) -> Option<&'static str> {
         // Tencent ships both products with the same mark.
         "codebuddy" | "workbuddy" => Some(LOGO_CODEBUDDY),
         "pi" => Some(LOGO_PI),
+        "qwen-code" => Some(LOGO_QWEN_CODE),
+        "copilot-cli" => Some(LOGO_COPILOT_CLI),
+        "antigravity" => Some(LOGO_ANTIGRAVITY),
+        "zed" => Some(LOGO_ZED),
+        "kimi-code" => Some(LOGO_KIMI_CODE),
+        "grok-build" => Some(LOGO_GROK_BUILD),
         "deepseek-harness" => Some(LOGO_DSH),
         _ => None,
     }
@@ -155,6 +173,12 @@ impl AssetSource for UiAssets {
             LOGO_HERMES => include_bytes!("../../assets/logos/hermes.svg"),
             LOGO_CODEBUDDY => include_bytes!("../../assets/logos/codebuddy.svg"),
             LOGO_PI => include_bytes!("../../assets/logos/pi.svg"),
+            LOGO_QWEN_CODE => include_bytes!("../../assets/logos/qwen.svg"),
+            LOGO_COPILOT_CLI => include_bytes!("../../assets/logos/copilot.svg"),
+            LOGO_ANTIGRAVITY => include_bytes!("../../assets/logos/antigravity.svg"),
+            LOGO_ZED => include_bytes!("../../assets/logos/zed.svg"),
+            LOGO_KIMI_CODE => include_bytes!("../../assets/logos/kimi.svg"),
+            LOGO_GROK_BUILD => include_bytes!("../../assets/logos/grok.svg"),
             LOGO_DSH => include_bytes!("../../assets/logos/dsh.svg"),
             BRAND_RING => include_bytes!("../../assets/brand/ring.svg"),
             BRAND_SAIL => include_bytes!("../../assets/brand/sail.svg"),
@@ -253,6 +277,26 @@ mod tests {
         assert!(text.contains("viewBox=\"0 0 24 24\""));
         assert!(text.contains("fill=\"currentColor\""));
         assert!(text.contains("<title>Pi</title>"));
+    }
+
+    #[test]
+    fn batch_two_clients_use_their_own_bundled_marks() {
+        for (id, title) in [
+            ("qwen-code", "Qwen"),
+            ("copilot-cli", "Copilot"),
+            ("antigravity", "Antigravity"),
+            ("zed", "Zed"),
+            ("kimi-code", "Kimi"),
+            ("grok-build", "Grok"),
+        ] {
+            let path = logo_path(id).unwrap_or_else(|| panic!("{id} has a mark"));
+            assert!(LOGOS.contains(&path), "{id}");
+            let bytes = UiAssets.load(path).unwrap().unwrap();
+            let text = std::str::from_utf8(&bytes).expect("svg is UTF-8");
+            assert!(text.contains("<svg"), "{id}");
+            assert!(text.contains("<title>"), "{id}");
+            assert!(text.contains(title), "{id}");
+        }
     }
 
     #[test]

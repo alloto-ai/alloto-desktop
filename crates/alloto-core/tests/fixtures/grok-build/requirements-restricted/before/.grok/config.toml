@@ -1,0 +1,5 @@
+[models]
+default = "grok"
+
+[ui]
+theme = "dark"

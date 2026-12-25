@@ -50,6 +50,14 @@ impl ErrorCode {
     }
 }
 
+/// In-process detail for localizing a conflict without inspecting its message or path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueReason {
+    AntigravityAdminSettings,
+    AntigravityUndoLegacy,
+    AntigravityGatewayCredentials,
+}
+
 /// A safe, serializable error. It never carries the key or file contents.
 #[derive(Debug, Clone, Serialize)]
 pub struct Issue {
@@ -59,6 +67,8 @@ pub struct Issue {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
+    #[serde(skip)]
+    pub reason: Option<IssueReason>,
 }
 
 impl Issue {
@@ -68,6 +78,7 @@ impl Issue {
             message: message.into(),
             path: None,
             line: None,
+            reason: None,
         }
     }
 
@@ -78,6 +89,11 @@ impl Issue {
 
     pub fn at_line(mut self, line: usize) -> Self {
         self.line = Some(line);
+        self
+    }
+
+    pub(crate) fn with_reason(mut self, reason: IssueReason) -> Self {
+        self.reason = Some(reason);
         self
     }
 

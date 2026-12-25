@@ -1,0 +1,4 @@
+# Synthetic enterprise policy sample only.
+[models]
+allowed_models = ["grok-*"]
+default = "grok"

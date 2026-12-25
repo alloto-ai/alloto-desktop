@@ -1,0 +1,32 @@
+{
+  // Synthetic Zed settings sample only. Not a real client file.
+  "theme": "One Dark",
+  "vim_mode": true,
+  "ui_font_size": 15,
+  "language_models": {
+    "openai": {
+      "available_models": [
+        { "name": "keep-model", "display_name": "Keep model", "max_tokens": 8192 }
+      ],
+    },
+    "openai_compatible": {
+      "Keep": {
+        "api_url": "https://keep.example.invalid/v1",
+        "available_models": [],
+      },
+    },
+  },
+  "agent": {
+    "default_model": {
+      "provider": "Keep",
+      "model": "keep-model",
+    },
+    "inline_assistant_model": {
+      "provider": "Keep",
+      "model": "keep-inline",
+    },
+  },
+  "terminal": {
+    "font_size": 13,
+  },
+}

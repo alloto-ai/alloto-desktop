@@ -1,0 +1,38 @@
+# Synthetic Grok Build existing Alloto sample only.
+[models]
+default = "alloto-deepseek-sample"
+
+[model."alloto-deepseek-sample"]
+model = "deepseek-sample"
+name = "DeepSeek Sample"
+base_url = "https://api.example.invalid/v1"
+api_key = "SYNTHETIC-NOT-A-KEY"
+api_backend = "chat_completions"
+context_window = 200000
+max_completion_tokens = 32000
+
+[model."alloto-old"]
+model = "old"
+base_url = "https://old.example.invalid/v1"
+api_key = "SYNTHETIC-OTHER-NOT-A-KEY"
+
+[model."alloto-claude-sample"]
+model = "claude-sample"
+name = "Claude Sample"
+base_url = "https://api.example.invalid/v1"
+api_key = "SYNTHETIC-NOT-A-KEY"
+api_backend = "messages"
+context_window = 200000
+max_completion_tokens = 32000
+
+[model."alloto-gpt-sample"]
+model = "gpt-sample"
+name = "gpt-sample"
+base_url = "https://api.example.invalid/v1"
+api_key = "SYNTHETIC-NOT-A-KEY"
+api_backend = "responses"
+context_window = 200000
+max_completion_tokens = 32000
+
+[ui]
+theme = "dark"

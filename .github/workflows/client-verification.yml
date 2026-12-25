@@ -1,4 +1,4 @@
-# Manual, metadata-only client verification for the fifteen Alloto desktop clients.
+# Manual, metadata-only client verification for the twenty-one Alloto desktop clients.
 #
 # This workflow is intentionally dispatch-only. It is not part of ci.yml, it is
 # not a required check, and it does not run on pull requests, pushes, schedules,
