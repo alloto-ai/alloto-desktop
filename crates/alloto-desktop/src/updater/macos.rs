@@ -74,10 +74,19 @@ pub(super) fn install(app: &Path, package: &Path, version: &str) -> Result<(), I
 
 /// Run `command` when the process `old` has ended. The Dock keeps two icons for
 /// an app that ran twice at the same time, even after both have closed.
+///
+/// `old` is about to quit by itself. A window that waits for the graphics card
+/// can hold that up, so after three seconds it is told to end.
 fn once_ended<'a>(old: u32, command: impl IntoIterator<Item = &'a OsStr>) -> io::Result<()> {
     Command::new("/bin/sh")
         .arg("-c")
-        .arg(r#"while kill -0 "$0" 2>/dev/null; do sleep 0.1; done; exec "$@""#)
+        .arg(
+            r#"n=0
+            while kill -0 "$0" 2>/dev/null; do
+                n=$((n + 1)); [ $n -ne 30 ] || kill "$0"; sleep 0.1
+            done
+            exec "$@""#,
+        )
         .arg(old.to_string())
         .args(command)
         // macOS ends what is left in an app's process group when the app quits.
@@ -195,7 +204,7 @@ fn run<A: AsRef<OsStr>>(
 mod tests {
     use std::{
         fs,
-        os::unix::fs::MetadataExt as _,
+        os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _},
         time::{Duration, Instant},
     };
 
@@ -228,22 +237,40 @@ mod tests {
         }
     }
 
+    /// Start something that stays open, and what is to follow it.
+    fn old_and_new(name: &str) -> (std::process::Child, PathBuf) {
+        let opened = std::env::temp_dir().join(format!("alloto-{name}-{}", std::process::id()));
+        let old = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        once_ended(old.id(), [OsStr::new("/usr/bin/touch"), opened.as_os_str()]).unwrap();
+        (old, opened)
+    }
+
+    fn opens(opened: &Path) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !opened.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_file(opened).expect("the new version never opened");
+    }
+
     #[test]
     fn the_new_version_waits_until_the_old_one_has_ended() {
-        let opened = std::env::temp_dir().join(format!("alloto-once-ended-{}", std::process::id()));
-        let mut old = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-        once_ended(old.id(), [OsStr::new("/usr/bin/touch"), opened.as_os_str()]).unwrap();
+        let (mut old, opened) = old_and_new("ends");
         std::thread::sleep(Duration::from_millis(500));
         let early = opened.exists();
         old.kill().unwrap();
         old.wait().unwrap();
         assert!(!early, "both would run at the same time");
+        opens(&opened);
+    }
 
-        let end = Instant::now() + Duration::from_secs(10);
-        while !opened.exists() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        fs::remove_file(&opened).expect("the new version never opened");
+    #[test]
+    fn an_old_version_that_does_not_quit_is_ended() {
+        let (mut old, opened) = old_and_new("stuck");
+        let start = Instant::now();
+        assert_eq!(old.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(start.elapsed() > Duration::from_secs(2), "no time to quit");
+        opens(&opened);
     }
 
     fn make_app(at: &Path, version: &str) {
