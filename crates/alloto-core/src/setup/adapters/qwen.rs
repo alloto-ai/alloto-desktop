@@ -378,8 +378,12 @@ fn object_member_str<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
     }
 }
 
+/// The canonical JSON text of a value. Whitespace and key order do not change
+/// it, so ownership follows the applied value rather than its layout.
 fn canonical(value: &Value) -> String {
-    serde_json::to_string(value).expect("JSON serialization cannot fail")
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    serde_json::to_string(&sorted).expect("JSON serialization cannot fail")
 }
 
 fn entry_hash(value: &Value) -> String {
@@ -408,6 +412,10 @@ fn entry_model(model: &Model, group: Group, endpoint: &Endpoint) -> Value {
     if group == Group::Openai && model.id.starts_with("gpt-") {
         entry["wireApi"] = json!("responses");
     }
+    // Keep the generated entry's bytes identical whether or not
+    // `preserve_order` is unified in by another crate. User-owned entries are
+    // spliced by span and keep their own key order.
+    entry.sort_all_objects();
     entry
 }
 
@@ -2721,6 +2729,40 @@ mod tests {
             restored(&write.bytes, Some(before.as_bytes()), write),
             Some(before.as_bytes().to_vec())
         );
+    }
+
+    #[test]
+    fn entry_hash_ignores_key_order_at_every_object_level() {
+        let first = serde_json::from_str(
+            r#"{"id":"x","name":"X","envKey":"ALLOTO_API_KEY","baseUrl":"https://api.alloto.ai/v1","generationConfig":{"contextWindowSize":200000},"extra":{"b":2,"a":1}}"#,
+        )
+        .unwrap();
+        let second = serde_json::from_str(
+            r#"{"extra":{"a":1,"b":2},"generationConfig":{"contextWindowSize":200000},"baseUrl":"https://api.alloto.ai/v1","envKey":"ALLOTO_API_KEY","name":"X","id":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(canonical(&first), canonical(&second));
+        assert_eq!(entry_hash(&first), entry_hash(&second));
+    }
+
+    #[test]
+    fn undo_still_owns_a_reordered_alloto_entry_and_keeps_user_order() {
+        let (_temp, context) = context_for(&[]);
+        let plan = plan_for(&context).unwrap();
+        let write = &plan.writes[0];
+        let current = format!(
+            "{{\n  // user comment\n  \"theme\": \"dark\",\n  \"user\": {{ \"z\": 1, \"a\": 2 }},\n  \"modelProviders\": {{\n    \"openai\": [\n      {{\n        \"name\": \"DeepSeek Sample\",\n        \"generationConfig\": {{ \"contextWindowSize\": 200000 }},\n        \"id\": \"deepseek-sample\",\n        \"baseUrl\": \"https://api.alloto.ai/v1\",\n        \"envKey\": \"ALLOTO_API_KEY\"\n      }}\n    ]\n  }},\n  \"env\": {{ \"ALLOTO_API_KEY\": \"{KEY}\" }},\n  \"security\": {{ \"auth\": {{ \"selectedType\": \"openai\" }} }},\n  \"model\": {{ \"name\": \"deepseek-sample\" }}\n}}\n"
+        );
+        let after = restored_text(&current, None, write).unwrap();
+        assert!(after.contains("// user comment"), "{after}");
+        assert!(after.contains("\"theme\": \"dark\""), "{after}");
+        assert!(
+            after.contains("\"user\": { \"z\": 1, \"a\": 2 }"),
+            "unrelated user key order and bytes stay intact: {after}"
+        );
+        assert!(!after.contains("modelProviders"), "{after}");
+        assert!(!after.contains(KEY_ENV), "{after}");
+        assert!(!after.contains(KEY), "{after}");
     }
 
     #[test]

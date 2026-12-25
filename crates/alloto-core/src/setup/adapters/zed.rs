@@ -136,10 +136,14 @@ fn provider(wire: &Wire<'_>, base: &str) -> Value {
     })
 }
 
-/// The canonical JSON text of a value. Whitespace and key order do not change
-/// it, so ownership follows the applied value rather than its layout.
+/// The canonical JSON text of a value. Whitespace and object key order do not
+/// change it: a clone is sorted recursively by key, so ownership follows the
+/// applied value however an app orders its objects. Arrays keep their order,
+/// and the document the user has on disk is never rewritten to hash it.
 fn canonical(value: &Value) -> String {
-    serde_json::to_string(value).expect("a JSON value always serializes")
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    serde_json::to_string(&sorted).expect("a JSON value always serializes")
 }
 
 /// The value at `path` as strict JSON. JSON5-only edits inside it (comments,
@@ -552,6 +556,52 @@ mod tests {
         lines
     }
 
+    /// Serialize a value with every object's keys reversed, recursively.
+    /// Arrays keep their order.
+    fn reversed_json(value: &Value) -> String {
+        match value {
+            Value::Object(map) => {
+                let members: Vec<String> = map
+                    .iter()
+                    .rev()
+                    .map(|(key, value)| {
+                        format!(
+                            "{}: {}",
+                            serde_json::to_string(key).unwrap(),
+                            reversed_json(value)
+                        )
+                    })
+                    .collect();
+                format!("{{ {} }}", members.join(", "))
+            }
+            Value::Array(items) => {
+                let items: Vec<String> = items.iter().map(reversed_json).collect();
+                format!("[{}]", items.join(", "))
+            }
+            other => serde_json::to_string(other).unwrap(),
+        }
+    }
+
+    fn node_json(document: &Doc, path: &[&str]) -> Value {
+        let node = document.get(path).unwrap();
+        serde_json::from_str(&document.source()[node.start..node.end]).unwrap()
+    }
+
+    /// Replace the value at `path` with the same value whose object keys are
+    /// in reverse order at every depth, as an app rewriting an unchanged
+    /// block would. Everything outside the block stays byte-for-byte.
+    fn reorder_block(text: &str, path: &[&str]) -> String {
+        let document = Doc::parse(text).unwrap();
+        let node = document.get(path).unwrap();
+        let value = node_json(&document, path);
+        format!(
+            "{}{}{}",
+            &document.source()[..node.start],
+            reversed_json(&value),
+            &document.source()[node.end..]
+        )
+    }
+
     #[test]
     fn a_new_file_gets_the_provider_and_default_model_without_the_key() {
         let (_temp, context) = home(&[]);
@@ -643,9 +693,7 @@ mod tests {
             value["agent"]["default_model"],
             json!({ "provider": "Alloto", "model": "deepseek-sample" })
         );
-        let provider_text =
-            serde_json::to_string(&value["language_models"]["openai_compatible"]["Alloto"])
-                .unwrap();
+        let provider_text = canonical(&value["language_models"]["openai_compatible"]["Alloto"]);
         assert_eq!(
             write.managed[0].value_hash,
             managed_value_hash(&provider_text),
@@ -656,7 +704,7 @@ mod tests {
             managed_value_hash("https://api.alloto.ai/v1"),
             "the provider hash is not just the api_url"
         );
-        let default_text = serde_json::to_string(&value["agent"]["default_model"]).unwrap();
+        let default_text = canonical(&value["agent"]["default_model"]);
         assert_eq!(
             write.managed[1].value_hash,
             managed_value_hash(&default_text),
@@ -1070,6 +1118,85 @@ mod tests {
         assert!(left.contains("\"user-added\""), "{left}");
         assert!(left.contains("\"Alloto\""), "{left}");
         assert!(!left.contains("\"default_model\""), "{left}");
+    }
+
+    #[test]
+    fn undo_treats_reordered_provider_and_default_objects_as_unchanged() {
+        let before = "{\n  // mine\n  \"theme\": \"One Dark\",\n  \"agent\": {\n    \"default_model\": { \"provider\": \"Keep\", \"model\": \"keep-model\" },\n  },\n}\n";
+        let (_temp, context) = home(&[(MAC, before)]);
+        let (text, _, managed) = written(&context);
+        // An app rewrites the two Alloto blocks with object keys in reverse
+        // order at every depth: the provider's nested capability and model
+        // objects and the default model. The values, strings and array order
+        // are unchanged.
+        let reordered = reorder_block(&reorder_block(&text, &PROVIDER_PATH), &DEFAULT_MODEL_PATH);
+        assert_ne!(reordered, text);
+        let original = Doc::parse(&text).unwrap();
+        let changed = Doc::parse(&reordered).unwrap();
+        let original_provider = node_json(&original, &PROVIDER_PATH);
+        let changed_provider = node_json(&changed, &PROVIDER_PATH);
+        assert_eq!(original_provider, changed_provider);
+        let model_names = |value: &Value| -> Vec<String> {
+            value["available_models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|model| model["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            model_names(&changed_provider),
+            ["deepseek-sample", "claude-sample", "gpt-sample"],
+            "arrays keep their order"
+        );
+        assert_eq!(
+            changed.get_str(&["agent", "default_model", "provider"]),
+            Some("Alloto")
+        );
+        assert_eq!(
+            changed.get_str(&["agent", "default_model", "model"]),
+            Some("deepseek-sample")
+        );
+
+        // The reordered blocks are still Alloto's, so undo removes them and
+        // gives back the original bytes.
+        let left = undone_text(&reordered, Some(before), &managed).unwrap();
+        assert!(!left.contains("\"Alloto\""), "{left}");
+        assert_eq!(left, before);
+
+        // A file Alloto made disappears when its reordered blocks are unchanged.
+        let (_temp, context) = home(&[]);
+        let (text, _, managed) = written(&context);
+        let reordered = reorder_block(&reorder_block(&text, &PROVIDER_PATH), &DEFAULT_MODEL_PATH);
+        assert_ne!(reordered, text);
+        assert_eq!(undone_text(&reordered, None, &managed), None);
+
+        // A real value edit inside a reordered block is still the user's and
+        // stays; the untouched default still goes back.
+        let before = "{\n  \"theme\": \"One Dark\",\n  \"agent\": {\n    \"default_model\": { \"provider\": \"Keep\", \"model\": \"keep-model\" },\n  },\n}\n";
+        let (_temp, context) = home(&[(MAC, before)]);
+        let (text, _, managed) = written(&context);
+        let reordered = reorder_block(&reorder_block(&text, &PROVIDER_PATH), &DEFAULT_MODEL_PATH);
+        let edited = reordered.replace("\"max_tokens\": 200000", "\"max_tokens\": 123456");
+        assert_ne!(edited, reordered);
+        let left = undone_text(&edited, Some(before), &managed).unwrap();
+        let document = Doc::parse(&left).unwrap();
+        assert_eq!(
+            document.get_str(&["language_models", "openai_compatible", "Alloto", "api_url"]),
+            Some("https://api.alloto.ai/v1"),
+            "a semantically edited provider block stays"
+        );
+        assert!(left.contains("\"max_tokens\": 123456"), "{left}");
+        assert_eq!(
+            document.get_str(&["agent", "default_model", "provider"]),
+            Some("Keep"),
+            "the unchanged default goes back"
+        );
+        assert_eq!(
+            document.get_str(&["agent", "default_model", "model"]),
+            Some("keep-model")
+        );
+        assert_eq!(document.get_str(&["theme"]), Some("One Dark"));
     }
 
     #[test]

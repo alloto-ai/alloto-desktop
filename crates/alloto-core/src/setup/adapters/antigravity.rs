@@ -569,9 +569,14 @@ fn models_value(wire: &Wire<'_>, primary: &str) -> Value {
 
 /// The canonical JSON text of a value. Whitespace and key order do not change
 /// it, so ownership follows the complete value Alloto wrote rather than the
-/// layout `agy` or the desktop app later gave it.
+/// layout `agy` or the desktop app later gave it. Object keys are sorted
+/// recursively (in both `serde_json` map modes; arrays keep their order), so
+/// the digest is identical whether or not the `preserve_order` feature is
+/// unified into the build.
 fn canonical(value: &Value) -> Result<String, Issue> {
-    serde_json::to_string(value)
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    serde_json::to_string(&sorted)
         .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))
 }
 
@@ -897,8 +902,7 @@ fn node_value(document: &Doc, path: &[&str]) -> Option<Value> {
 /// order and surrounding unmanaged members do not affect ownership.
 fn node_is_written(document: &Doc, path: &[&str], field: &ManagedField) -> bool {
     node_value(document, path).is_some_and(|value| {
-        serde_json::to_string(&value)
-            .is_ok_and(|text| managed_value_hash(&text) == field.value_hash)
+        canonical(&value).is_ok_and(|text| managed_value_hash(&text) == field.value_hash)
     })
 }
 
@@ -1288,7 +1292,7 @@ mod tests {
         let value = parse(text.as_bytes());
         assert_eq!(
             write.managed[2].value_hash,
-            managed_value_hash(&serde_json::to_string(&value["gateway"]["apiKey"]).unwrap()),
+            managed_value_hash(&canonical(&value["gateway"]["apiKey"]).unwrap()),
             "the third managed digest proves the key value without storing it"
         );
         let gateway = &value["gateway"];
@@ -1535,6 +1539,52 @@ mod tests {
     }
 
     #[test]
+    fn canonical_digest_ignores_object_key_order_but_not_array_order() {
+        let left = json!({
+            "gateway": {
+                "enabled": true,
+                "url": "https://api.alloto.ai",
+                "apiKey": KEY,
+                "wireProtocol": "openai"
+            },
+            "models": {
+                "defaultModelId": "one",
+                "list": [
+                    { "modelId": "one", "displayName": "One" },
+                    { "modelId": "two", "displayName": "Two" }
+                ]
+            }
+        });
+        let reordered: Value = serde_json::from_str(
+            r#"{ "models": { "list": [ { "displayName": "One", "modelId": "one" }, { "displayName": "Two", "modelId": "two" } ], "defaultModelId": "one" }, "gateway": { "wireProtocol": "openai", "apiKey": "SYNTHETIC-NOT-A-KEY", "url": "https://api.alloto.ai", "enabled": true } }"#,
+        )
+        .unwrap();
+        let expected = r#"{"gateway":{"apiKey":"SYNTHETIC-NOT-A-KEY","enabled":true,"url":"https://api.alloto.ai","wireProtocol":"openai"},"models":{"defaultModelId":"one","list":[{"displayName":"One","modelId":"one"},{"displayName":"Two","modelId":"two"}]}}"#;
+        assert_eq!(
+            canonical(&left).unwrap(),
+            expected,
+            "objects are sorted recursively and arrays keep their order"
+        );
+        assert_eq!(
+            canonical(&reordered).unwrap(),
+            expected,
+            "the digest text does not depend on source key order or the map feature"
+        );
+        assert_eq!(
+            managed_value_hash(&canonical(&left).unwrap()),
+            managed_value_hash(&canonical(&reordered).unwrap())
+        );
+
+        let mut swapped = left.clone();
+        swapped["models"]["list"].as_array_mut().unwrap().reverse();
+        assert_ne!(
+            canonical(&left).unwrap(),
+            canonical(&swapped).unwrap(),
+            "array order is part of the value"
+        );
+    }
+
+    #[test]
     fn a_model_or_default_changed_later_is_kept_with_its_gateway() {
         let before = "{\n  \"models\": {\n    \"defaultModelId\": \"old-model\",\n    \"list\": []\n  }\n}\n";
         let (_temp, context) = home(Platform::MacOs, &[(NEW_FILE, before)]);
@@ -1616,8 +1666,10 @@ mod tests {
         let value = parse(text.as_bytes());
 
         let gateway = value["gateway"].as_object().unwrap();
+        let mut keys = gateway.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
         assert_eq!(
-            gateway.keys().map(String::as_str).collect::<Vec<_>>(),
+            keys,
             ["apiKey", "enabled", "url", "wireProtocol"],
             "only the four intended gateway fields are written"
         );
@@ -1629,7 +1681,7 @@ mod tests {
 
         assert_eq!(
             managed[0].value_hash,
-            managed_value_hash(&serde_json::to_string(&value["gateway"]).unwrap()),
+            managed_value_hash(&canonical(&value["gateway"]).unwrap()),
             "the gateway digest covers the whole written value"
         );
         assert_ne!(
