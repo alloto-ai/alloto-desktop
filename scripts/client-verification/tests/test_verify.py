@@ -25,10 +25,10 @@ def manifest() -> dict:
 
 
 class ManifestTests(unittest.TestCase):
-    def test_the_fourteen_names_match_the_code_registry_in_order(self) -> None:
+    def test_the_fifteen_names_match_the_code_registry_in_order(self) -> None:
         names = [client["display_name"] for client in manifest()["clients"]]
         self.assertEqual(names, verify.registry_names())
-        self.assertEqual(len(names), 14)
+        self.assertEqual(len(names), 15)
 
     def test_dsh_declares_managed_files_detection_and_yaml_sample(self) -> None:
         clients = {client["id"]: client for client in manifest()["clients"]}
@@ -79,6 +79,25 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(
                 set(parsed[0]["config"]["providers"]), {"alloto-sample"}
             )
+
+    def test_pi_declares_models_settings_and_json_sample(self) -> None:
+        clients = {client["id"]: client for client in manifest()["clients"]}
+        pi = clients["pi"]
+        self.assertEqual(pi["display_name"], "pi")
+        self.assertEqual(pi["kind"], "cli")
+        self.assertIn("pi", pi["macos"]["commands"])
+        self.assertIn("pi", pi["windows"]["commands"])
+        for expected in ("~/.pi/agent/models.json", "~/.pi/agent/settings.json"):
+            self.assertIn(expected, pi["macos"]["config_candidates"])
+            self.assertIn(expected, pi["windows"]["wsl_config_candidates"])
+        self.assertEqual(pi["format"]["parser"], "json")
+        sample = VERIFY_DIR / pi["format"]["sample"]
+        self.assertTrue(sample.is_file())
+        text = sample.read_text(encoding="utf-8")
+        self.assertIn("https://api.example.invalid/v1", text)
+        self.assertNotIn("api.alloto.ai", text)
+        result = verify.parse_format_sample(sample, "json")
+        self.assertEqual(result["status"], "ok")
 
     def test_ids_are_unique_and_expected_fields_exist(self) -> None:
         data = manifest()
@@ -1643,14 +1662,14 @@ class EmittedOutputValidationTests(FixtureHarness):
             out = self._emit(Path(tmp_name), "macos")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("valid: clients=14", completed.stdout)
+        self.assertIn("valid: clients=15", completed.stdout)
 
     def test_validator_accepts_the_real_emitted_windows_structure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
             out = self._emit(Path(tmp_name), "windows")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("manual_rows=22", completed.stdout)
+        self.assertIn("manual_rows=24", completed.stdout)
 
     def test_validator_rejects_rows_at_the_top_level(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:

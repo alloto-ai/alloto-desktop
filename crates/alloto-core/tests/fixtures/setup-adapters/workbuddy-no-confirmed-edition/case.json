@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "workbuddy",
+  "label": "WorkBuddy with no confirmed edition fails closed",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "failure",
+  "expected_absent": [".workbuddy/models.json", ".workbuddy-ai/models.json"],
+  "failure": {
+    "kind": "no_confirmed_edition",
+    "summary": "Neither edition folder exists and no WORKBUDDY_CONFIG_DIR override is set. Shared WorkBuddy app detection is not an edition, so the adapter writes nothing and returns an actionable error that names the override variable and asks the user to open the installed edition once."
+  },
+  "notes": "Synthetic failure sample. The unrelated file only keeps the before tree non-empty; no WorkBuddy folder exists, so neither edition may be created.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/mod.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/workbuddy-models.json"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/workbuddy-models.json"]
+}

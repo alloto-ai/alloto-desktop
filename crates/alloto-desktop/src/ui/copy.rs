@@ -620,6 +620,35 @@ impl Copy {
         )
     }
 
+    /// The line after a successful write: what to do next in this client.
+    /// Most clients ask for a reopen; some have their own step.
+    pub fn replaced_hint(self, client: ClientId) -> &'static str {
+        match client.as_str() {
+            "openclaw" => self.text(
+                "OpenClaw 正在运行的 Gateway 会自动重读。",
+                "A running OpenClaw Gateway reloads it automatically.",
+            ),
+            "codebuddy" => self.text(
+                "CodeBuddy 命令行版默认用 Alloto；桌面版要在模型菜单里选 Alloto 的模型。",
+                "The CodeBuddy command line uses Alloto by default; in the desktop app, pick an Alloto model in its model menu.",
+            ),
+            "workbuddy" => self.text(
+                "在 WorkBuddy 的模型菜单里选 Alloto 的模型。",
+                "Pick an Alloto model in WorkBuddy's model menu.",
+            ),
+            "kilo-code" => self.restart_client(client, false),
+            _ => self.reopen_client(),
+        }
+    }
+
+    /// The clients added together are still being checked against their real apps.
+    pub fn experimental_setup_note(self) -> &'static str {
+        self.text(
+            "Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy 的替换还是实验功能，替换后请确认客户端里能看到 Alloto 的模型。",
+            "Setup for Kilo Code, pi, OpenClaw, CodeBuddy and WorkBuddy is still experimental. After setup, check that the client lists Alloto's models.",
+        )
+    }
+
     /// The key was changed or the models were refreshed after the write.
     pub fn write_again(self) -> &'static str {
         self.text(
@@ -673,6 +702,10 @@ impl Copy {
             ("codex", false) => self.text(
                 "退出 Codex 再打开。新会话才用 Alloto，旧会话仍用原来的服务。",
                 "Quit Codex, then open it again. New sessions use Alloto; old ones keep their original service.",
+            ),
+            ("kilo-code", _) => self.text(
+                "Kilo Code 命令行版要重启后才生效。",
+                "Restart the Kilo Code command line to apply it.",
             ),
             _ => self.text(
                 "完全退出这个客户端，再打开后生效。",
@@ -1582,4 +1615,30 @@ fn is_default_dsh_profiles(path: &str) -> bool {
         normalized.as_str(),
         "~/.dsh/profiles" | "%userprofile%/.dsh/profiles"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(id: &'static str) -> ClientId {
+        ClientId::from_static(id)
+    }
+
+    #[test]
+    fn each_new_client_gets_its_own_next_step() {
+        for language in [Language::Chinese, Language::English] {
+            let copy = Copy::for_platform(language, CopyPlatform::MacOs);
+            let reopen = copy.reopen_client();
+            for id in ["openclaw", "codebuddy", "workbuddy", "kilo-code"] {
+                assert_ne!(copy.replaced_hint(client(id)), reopen, "{id}");
+            }
+            assert_eq!(copy.replaced_hint(client("pi")), reopen);
+            assert_eq!(
+                copy.replaced_hint(client("kilo-code")),
+                copy.restart_client(client("kilo-code"), false)
+            );
+            assert_ne!(copy.experimental_setup_note(), reopen);
+        }
+    }
 }

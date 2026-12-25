@@ -13,8 +13,8 @@ pub struct ClientSpec {
     pub display_name: &'static str,
 }
 
-/// The fourteen clients listed in the README.
-pub const CLIENTS: [ClientSpec; 14] = [
+/// The clients listed in the README.
+pub const CLIENTS: [ClientSpec; 15] = [
     ClientSpec {
         id: "claude-code",
         display_name: "Claude Code",
@@ -71,4 +71,21 @@ pub const CLIENTS: [ClientSpec; 14] = [
         id: "workbuddy",
         display_name: "WorkBuddy",
     },
+    ClientSpec {
+        id: "pi",
+        display_name: "pi",
+    },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_one_clients_are_registered() {
+        let ids: Vec<&str> = CLIENTS.iter().map(|client| client.id).collect();
+        for id in ["kilo-code", "pi", "openclaw", "codebuddy", "workbuddy"] {
+            assert!(ids.contains(&id), "{id}");
+        }
+    }
+}

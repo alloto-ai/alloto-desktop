@@ -2,8 +2,9 @@
 
 English | [简体中文](README.md)
 
-Puts your Alloto API key into Claude Code, Claude Desktop, the ChatGPT app / Codex, DeepSeek Harness and
-OpenCode, so you don't edit their settings by hand. For macOS and Windows.
+Puts your Alloto API key into Claude Code, Claude Desktop, the ChatGPT app / Codex, DeepSeek Harness,
+OpenCode, Kilo Code, pi, OpenClaw, CodeBuddy and WorkBuddy, so you don't edit their settings by hand. For macOS
+and Windows.
 
 ## Download
 
@@ -44,10 +45,13 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 | Client | How it is set up |
 | --- | --- |
 | Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness, OpenCode | Written for you, with Undo |
+| Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy (experimental) | Written for you, with Undo |
 | Cursor, Cline | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
-Others: Kilo Code, Roo Code, Cherry Studio, OpenClaw, Hermes Agent, CodeBuddy and WorkBuddy.
+Others: Roo Code, Cherry Studio and Hermes Agent.
+
+Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way.
 
 Clients inside WSL are not supported yet.
 
@@ -60,6 +64,11 @@ Clients inside WSL are not supported yet.
 | ChatGPT app / Codex | `~/.codex/config.toml` | Adds a model provider named Alloto, with the service address and your key, and selects it and a model |
 | DeepSeek Harness | `~/.dsh/.credentials.yaml`, `~/.dsh/profiles/web/cordis.patch.yml`, `~/.dsh/profiles/desktop/cordis.patch.yml` | Adds your key, a model provider named Alloto, and makes Alloto the default for new sessions in both the web and desktop apps |
 | OpenCode | `~/.config/opencode/opencode.jsonc`, or `opencode.json` if that is the only one | Adds a model provider named Alloto, with the service address, your key and the models in your plan, and makes one of them the default |
+| Kilo Code | `~/.config/kilo/kilo.jsonc`, or `kilo.json` if that is the only one; `KILO_CONFIG_DIR` when set | Adds a model provider named alloto, with the service address, your key and the models in your plan, and makes one of them the default |
+| pi | `~/.pi/agent/models.json` and `~/.pi/agent/settings.json`; the folder in `PI_CODING_AGENT_DIR` when set | Adds a model provider named Alloto with the service address, your key and the models in your plan, and makes one of them the default. `auth.json` is left alone |
+| OpenClaw | `~/.openclaw/openclaw.json`; follows `OPENCLAW_CONFIG_PATH` and `OPENCLAW_STATE_DIR` when set | Adds a model provider named alloto and makes it the default. A running Gateway reloads it automatically |
+| CodeBuddy | `~/.codebuddy/models.json`, or the folder in `CODEBUDDY_CONFIG_DIR`; the default model goes in `settings.json` | Adds Alloto's models to the list and makes one the default for the command line; in the desktop app, pick an Alloto model in its model menu |
+| WorkBuddy | `~/.workbuddy/models.json` for the China edition or `~/.workbuddy-ai/models.json` for the global edition; the folder in `WORKBUDDY_CONFIG_DIR` when set | Adds Alloto's models to the list. The default model is not changed: pick an Alloto model in WorkBuddy's model menu |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
@@ -86,6 +95,18 @@ Clients inside WSL are not supported yet.
 - New OpenCode sessions use Alloto by default. Old ones keep their model, and you can change it in the model menu. The list
   of models is written during setup, so set OpenCode up again when the models in your plan change. Models you chose for one
   agent and OpenCode settings in a project folder stay as they are.
+- Restart the Kilo Code command line to apply it. The command line, VS Code, JetBrains and the desktop app share this
+  file. If `.kilo/`, `.kilocode/` or `KILO_CONFIG_DIR` in your home folder already sets a model, the app leaves
+  everything alone and tells you why.
+- pi reads the model list and default model written at setup, so set pi up again when the models in your plan change.
+  `auth.json` and your existing logins stay as they are.
+- A running OpenClaw Gateway reloads the change automatically. Comments, trailing commas and your other settings stay as
+  they are; a file this version cannot parse is left alone.
+- CodeBuddy reloads its model list after the change. A file with comments is left alone, and so is `.codebuddy/models.json`
+  in a project folder. The default model applies to the command line only; in the desktop app, pick an Alloto model in
+  its model menu.
+- WorkBuddy reloads its model list after the change. Pick an Alloto model in WorkBuddy's model menu; the China or global
+  edition it finds is the one it writes.
 
 The Alloto folder holds the backups and the `claude-desktop` folder above. There are keys in both, so don't share them:
 

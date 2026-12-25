@@ -2,8 +2,9 @@
 //!
 //! Claude Code (JSONC settings), Codex (TOML config, shared by its command line
 //! and the ChatGPT app), Claude Desktop (a connection profile, the list that
-//! selects it and the script that gives it the key) and OpenCode (JSONC
-//! configuration). Adapters only produce
+//! selects it and the script that gives it the key), OpenCode and Kilo Code
+//! (JSONC provider configuration), OpenClaw (JSON5 configuration), CodeBuddy
+//! and WorkBuddy (strict-JSON model lists) adapters. Adapters only produce
 //! desired file contents plus the managed-field record used by undo; the
 //! executor owns locking, baselines, backups, atomic replacement and recovery.
 //!
@@ -11,9 +12,12 @@
 //! `auth.json` is only asked which kind of sign-in it holds.
 
 mod claude_key;
+pub(super) mod codebuddy;
 pub(crate) mod dsh;
 pub(crate) mod dsh_ids;
+pub(crate) mod openclaw;
 mod opencode;
+mod pi;
 
 use std::path::{Path, PathBuf};
 
@@ -21,18 +25,24 @@ use serde_json::json;
 
 use super::fsops::ContentHash;
 use super::jsonc::{Doc, Kind};
-use super::paths::{Platform, TargetContext};
-use super::store::{ManagedField, ManagedFormat, managed_value_hash};
+use super::paths::Platform;
+use super::paths::TargetContext;
+use super::store::{BuddyOwnership, ManagedField, ManagedFormat, Record, managed_value_hash};
 use super::text::TextStyle;
 use super::types::{ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, SetupMode};
 
 /// Clients with an adapter in this batch.
-pub const IMPLEMENTED: [&str; 5] = [
+pub const IMPLEMENTED: [&str; 10] = [
     "claude-code",
     "claude-desktop",
     "codex",
     dsh_ids::CLIENT_ID,
     "opencode",
+    "kilo-code",
+    "openclaw",
+    "codebuddy",
+    "workbuddy",
+    "pi",
 ];
 
 pub struct Wire<'a> {
@@ -88,6 +98,7 @@ pub struct PlannedWrite {
     pub opaque: bool,
     pub format: ManagedFormat,
     pub managed: Vec<ManagedField>,
+    pub buddy_ownership: Option<BuddyOwnership>,
 }
 
 #[derive(Default)]
@@ -128,6 +139,7 @@ impl Plan {
             opaque: false,
             format,
             managed,
+            buddy_ownership: None,
         });
         self
     }
@@ -148,6 +160,7 @@ impl Plan {
             opaque: true,
             format: ManagedFormat::None,
             managed: Vec::new(),
+            buddy_ownership: None,
         });
         self
     }
@@ -171,7 +184,8 @@ pub fn implemented(client: &ClientId) -> bool {
 
 pub fn mode(client: &ClientId) -> SetupMode {
     match client.as_str() {
-        "claude-code" | "codex" | "opencode" => SetupMode::Automatic,
+        "claude-code" | "codex" | "opencode" | "kilo-code" | "openclaw" | "codebuddy"
+        | "workbuddy" | "pi" => SetupMode::Automatic,
         "claude-desktop" => SetupMode::RestartRequired,
         id if id == dsh_ids::CLIENT_ID => SetupMode::Automatic,
         _ => SetupMode::ManualSteps,
@@ -197,19 +211,44 @@ pub fn default_action(context: &TargetContext) -> Option<NextAction> {
 /// directory when an override is in use, or its command on `PATH` or in one of
 /// the usual install folders. No client is started and no file is opened.
 pub fn installed(context: &TargetContext) -> bool {
-    if context.client.as_str() == dsh_ids::CLIENT_ID
-        && context.platform == Platform::Windows
-        && !context.hosted
-        && crate::install::native_uninstall_has("DeepSeek Harness")
-    {
-        return true;
+    let client = context.client.as_str();
+    if context.platform == Platform::Windows && !context.hosted {
+        let uninstall_labels: &[&str] = match client {
+            id if id == dsh_ids::CLIENT_ID => &["DeepSeek Harness"],
+            "codebuddy" => &["CodeBuddy", "Tencent CodeBuddy"],
+            "workbuddy" => &["WorkBuddy", "WorkBuddyAI", "WorkBuddy AI"],
+            _ => &[],
+        };
+        if uninstall_labels
+            .iter()
+            .any(|label| crate::install::native_uninstall_has(label))
+        {
+            return true;
+        }
     }
     install_markers(context)
         .iter()
         .any(|path| std::fs::symlink_metadata(path).is_ok())
-        || commands(context.client.as_str())
+        || commands(client)
             .iter()
             .any(|command| command_found(context, command))
+}
+
+/// The usual macOS locations of an installed app. Only the app itself counts:
+/// its data folder outlives an uninstall.
+fn mac_app_bundles(context: &TargetContext, names: &[&str]) -> Vec<PathBuf> {
+    match context.platform {
+        Platform::MacOs => names
+            .iter()
+            .flat_map(|name| {
+                [
+                    PathBuf::from("/Applications").join(name),
+                    context.home.join("Applications").join(name),
+                ]
+            })
+            .collect(),
+        Platform::Windows | Platform::Linux => Vec::new(),
+    }
 }
 
 fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
@@ -217,21 +256,16 @@ fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
         "claude-code" => dedup(vec![claude_code_dir(context), context.home.join(".claude")]),
         "codex" => dedup(vec![codex_home(context), context.home.join(".codex")]),
         "opencode" => vec![opencode::folder(context)],
+        "kilo-code" => vec![opencode::kilo_folder(context)],
+        "openclaw" => vec![openclaw::folder(context)],
+        "codebuddy" => mac_app_bundles(context, &["CodeBuddy.app", "CodeBuddy CN.app"]),
+        "workbuddy" => mac_app_bundles(
+            context,
+            &["WorkBuddy.app", "WorkBuddy AI.app", "WorkBuddyAI.app"],
+        ),
+        "pi" => vec![pi::folder(context)],
         // Only the app itself: its data folder outlives an uninstall.
-        "claude-desktop" => match context.platform {
-            Platform::MacOs => vec![
-                PathBuf::from("/Applications/Claude.app"),
-                context.home.join("Applications/Claude.app"),
-            ],
-            Platform::Windows => [
-                "AnthropicClaude/claude.exe",
-                "Packages/Claude_pzs8sxrjxfjjc",
-                "Packages/AnthropicPBC.Claude_fnn82j28hfe8t",
-            ]
-            .map(|path| context.local_app_data().join(path))
-            .to_vec(),
-            Platform::Linux => Vec::new(),
-        },
+        "claude-desktop" => mac_app_bundles(context, &["Claude.app"]),
         // The command and the app bundle are the install evidence; its home
         // folder is created by the first run and outlives an uninstall.
         id if id == dsh_ids::CLIENT_ID => match context.platform {
@@ -261,6 +295,10 @@ fn commands(client: &str) -> &'static [&'static str] {
         "codex" => &["codex"],
         id if id == dsh_ids::CLIENT_ID => &["dsh", "DeepSeek Harness"],
         "opencode" => &["opencode"],
+        "kilo-code" => &["kilo"],
+        "openclaw" => &["openclaw"],
+        "codebuddy" => &["codebuddy"],
+        "pi" => &["pi"],
         _ => &[],
     }
 }
@@ -286,7 +324,16 @@ fn command_found(context: &TargetContext, command: &str) -> bool {
 }
 
 /// Build the plan for one client.
+#[cfg(test)]
 pub fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+    plan_with_record(context, wire, None)
+}
+
+pub(super) fn plan_with_record(
+    context: &TargetContext,
+    wire: &Wire<'_>,
+    existing: Option<&Record>,
+) -> Result<Plan, Issue> {
     validate_paths(context, &potential_paths(context))?;
     match context.client.as_str() {
         "claude-code" => claude_code(context, wire),
@@ -294,6 +341,10 @@ pub fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
         "claude-desktop" => claude_desktop(context, wire),
         id if id == dsh_ids::CLIENT_ID => dsh::plan(context, wire),
         "opencode" => opencode::plan(context, wire),
+        "kilo-code" => opencode::kilo_plan(context, wire),
+        "openclaw" => openclaw::plan(context, wire),
+        "codebuddy" | "workbuddy" => codebuddy::plan_with_record(context, wire, existing),
+        "pi" => pi::plan(context, wire),
         other => Err(Issue::new(
             ErrorCode::InvalidConfig,
             format!("No adapter is enabled for client {other}."),
@@ -306,6 +357,7 @@ pub fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
 pub(crate) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), Issue> {
     match context.client.as_str() {
         id if id == dsh_ids::CLIENT_ID => dsh::preflight(context, wire),
+        "codebuddy" | "workbuddy" => codebuddy::preflight(context, wire),
         _ => Ok(()),
     }
 }
@@ -344,6 +396,10 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
         ],
         id if id == dsh_ids::CLIENT_ID => dsh::potential_paths(context),
         "opencode" => opencode::paths(context).to_vec(),
+        "kilo-code" => opencode::kilo_paths(context).to_vec(),
+        "openclaw" => openclaw::paths(context).to_vec(),
+        "codebuddy" | "workbuddy" => codebuddy::potential_paths(context),
+        "pi" => pi::paths(context).to_vec(),
         _ => Vec::new(),
     }
 }
@@ -357,8 +413,17 @@ pub(crate) fn credential_path(context: &TargetContext) -> Option<PathBuf> {
 }
 
 fn validate_paths(context: &TargetContext, paths: &[PathBuf]) -> Result<(), Issue> {
+    let roots = context.allowed_roots();
     for path in paths {
-        super::paths::ensure_safe_path(&context.allowed_roots(), path)?;
+        // OpenClaw reports its own linked config file as a structured
+        // conflict, so only its final component may be a link here; every
+        // parent folder still has to be link-free and inside the roots. This
+        // planning-only allowance is never used by record validation or undo.
+        if context.client.as_str() == "openclaw" {
+            super::paths::ensure_safe_path_allow_leaf_link(&roots, path)?;
+        } else {
+            super::paths::ensure_safe_path(&roots, path)?;
+        }
     }
     Ok(())
 }
@@ -394,6 +459,14 @@ pub fn detect_configured(context: &TargetContext) -> bool {
         "opencode" => {
             opencode::address(context).is_some_and(|url| url == Endpoint::production().v1())
         }
+        "kilo-code" => {
+            opencode::kilo_address(context).is_some_and(|url| url == Endpoint::production().v1())
+        }
+        "openclaw" => {
+            openclaw::address(context).is_some_and(|url| url == Endpoint::production().v1())
+        }
+        "codebuddy" | "workbuddy" => codebuddy::detect_configured(context),
+        "pi" => pi::address(context).is_some_and(|url| url == Endpoint::production().v1()),
         _ => false,
     }
 }
@@ -406,6 +479,10 @@ pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
         "claude-desktop" => Some(claude_desktop_list_path(context)),
         id if id == dsh_ids::CLIENT_ID => Some(dsh::dsh_home(context).join("profiles")),
         "opencode" => Some(opencode::path(context)),
+        "kilo-code" => Some(opencode::kilo_path(context)),
+        "openclaw" => Some(openclaw::path(context)),
+        "codebuddy" | "workbuddy" => codebuddy::config_path(context),
+        "pi" => Some(pi::path(context)),
         _ => None,
     }
 }
@@ -974,6 +1051,9 @@ pub(crate) fn restore_managed(
         ManagedFormat::Own => Ok(None),
         ManagedFormat::ProfileList => restore_profile_list(current, baseline),
         ManagedFormat::OpenCode => opencode::restore(current, baseline, managed),
+        ManagedFormat::OpenClaw => openclaw::restore(current, baseline, managed),
+        ManagedFormat::CodeBuddy | ManagedFormat::WorkBuddy => Err(whole_file_changed()),
+        ManagedFormat::Pi => pi::restore(current, baseline, managed),
         ManagedFormat::None => Err(whole_file_changed()),
     }
 }
@@ -1666,6 +1746,199 @@ experimental_bearer_token = "sk-test-synthetic-0123456789"
         assert_eq!(
             plan.writes[0].path,
             override_dir.join("claude").join("settings.json")
+        );
+    }
+
+    #[test]
+    fn kilo_fixture_is_what_the_kilo_plan_writes() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/setup-adapters/kilo-code-json-filename");
+        let home = fixtures.join("before");
+        let state = test_tempdir();
+        let context = test_context(
+            "kilo-code",
+            &home,
+            &state.path().join("state"),
+            Platform::MacOs,
+        );
+        let key = ApiKey::parse("SYNTHETIC-NOT-A-KEY").unwrap();
+        let endpoint = Endpoint::production();
+        let models = [
+            Model {
+                id: "deepseek-sample".to_owned(),
+                name: Some("DeepSeek Sample".to_owned()),
+            },
+            Model {
+                id: "claude-sample".to_owned(),
+                name: Some("Claude Sample".to_owned()),
+            },
+            Model {
+                id: "gpt-sample".to_owned(),
+                name: None,
+            },
+        ];
+        let plan = plan(
+            &context,
+            &Wire {
+                key: &key,
+                endpoint: &endpoint,
+                models: &models,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.writes.len(), 1, "kilo.json is updated in place");
+        assert!(plan.writes[0].path.ends_with(".config/kilo/kilo.json"));
+        assert!(
+            !home.join(".config/kilo/kilo.jsonc").exists(),
+            "the fixture directory must stay untouched"
+        );
+        let written: serde_json::Value = serde_json::from_slice(&plan.writes[0].bytes).unwrap();
+        let expected_text =
+            std::fs::read_to_string(fixtures.join("expected/.config/kilo/kilo.json"))
+                .unwrap()
+                .replace("https://api.example.invalid/v1", "https://api.alloto.ai/v1");
+        let expected: serde_json::Value = serde_json::from_str(&expected_text).unwrap();
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn batch_one_clients_are_implemented() {
+        let registry: Vec<&str> = crate::CLIENTS.iter().map(|client| client.id).collect();
+        for id in ["kilo-code", "pi", "openclaw", "codebuddy", "workbuddy"] {
+            let client = ClientId::parse(id).unwrap();
+            assert!(implemented(&client), "{id}");
+            assert_eq!(mode(&client), SetupMode::Automatic, "{id}");
+            assert!(registry.contains(&id), "{id}");
+        }
+        assert!(IMPLEMENTED.iter().all(|id| registry.contains(id)));
+    }
+
+    #[test]
+    fn batch_one_adapters_plan_private_writes_in_their_own_format() {
+        for (client, format, expected_files) in [
+            ("kilo-code", ManagedFormat::OpenCode, 1usize),
+            ("pi", ManagedFormat::Pi, 2),
+            ("openclaw", ManagedFormat::OpenClaw, 1),
+            ("codebuddy", ManagedFormat::CodeBuddy, 2),
+            ("workbuddy", ManagedFormat::WorkBuddy, 1),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let state = temp.path().join("state");
+            if client == "workbuddy" {
+                // An edition folder is the only signal that picks WorkBuddy's target.
+                std::fs::create_dir_all(home.join(".workbuddy")).unwrap();
+            }
+            let plan = plan_for(client, &home, &state).unwrap();
+            assert_eq!(plan.writes.len(), expected_files, "{client}");
+            assert!(
+                plan.writes.iter().all(|write| write.private),
+                "{client}: files holding a key stay owner-only"
+            );
+            assert!(
+                plan.writes.iter().all(|write| write.format == format),
+                "{client}"
+            );
+            assert!(
+                plan.writes.iter().all(|write| !write.path.exists()),
+                "{client}: planning must not create a file"
+            );
+            assert!(
+                !config_path(&test_context(client, &home, &state, Platform::MacOs))
+                    .unwrap()
+                    .exists(),
+                "{client}"
+            );
+        }
+    }
+
+    #[test]
+    fn codebuddy_install_preflight_recognizes_both_macos_bundles() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("codebuddy", &home, &state, Platform::MacOs);
+        let markers = install_markers(&context);
+        assert_eq!(markers.len(), 4, "{markers:?}");
+        for expected in [
+            PathBuf::from("/Applications/CodeBuddy.app"),
+            home.join("Applications/CodeBuddy.app"),
+            PathBuf::from("/Applications/CodeBuddy CN.app"),
+            home.join("Applications/CodeBuddy CN.app"),
+        ] {
+            assert!(markers.contains(&expected), "{expected:?}");
+        }
+        let app = home.join("Applications/CodeBuddy CN.app");
+        std::fs::create_dir_all(&app).unwrap();
+        assert!(installed(&context));
+        for platform in [Platform::Windows, Platform::Linux] {
+            let context = test_context("codebuddy", &home, &state, platform);
+            assert!(install_markers(&context).is_empty(), "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn workbuddy_without_an_edition_is_an_actionable_no_write_conflict() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let error = plan_for("workbuddy", &home, &state).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(
+            error.message.contains("WORKBUDDY_CONFIG_DIR"),
+            "{}",
+            error.message
+        );
+        assert!(!home.join(".workbuddy").exists());
+        assert!(!home.join(".workbuddy-ai").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openclaw_leaves_a_linked_config_untouched_and_reports_a_conflict() {
+        use std::os::unix::fs::symlink;
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".openclaw")).unwrap();
+        let target = temp.path().join("real-openclaw.json");
+        let original = "{ \"gateway\": { \"mode\": \"local\" } }\n";
+        std::fs::write(&target, original).unwrap();
+        let link = home.join(".openclaw/openclaw.json");
+        symlink(&target, &link).unwrap();
+
+        let error = plan_for("openclaw", &home, &state).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself stays as the user made it"
+        );
+        assert_eq!(
+            std::fs::read_dir(home.join(".openclaw")).unwrap().count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openclaw_still_refuses_a_symlinked_parent_folder() {
+        use std::os::unix::fs::symlink;
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join("real-openclaw")).unwrap();
+        std::fs::write(home.join("real-openclaw/openclaw.json"), "{}\n").unwrap();
+        symlink(home.join("real-openclaw"), home.join(".openclaw")).unwrap();
+
+        let error = plan_for("openclaw", &home, &state).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(
+            std::fs::read_to_string(home.join("real-openclaw/openclaw.json")).unwrap(),
+            "{}\n"
         );
     }
 }

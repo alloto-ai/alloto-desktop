@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "openclaw",
+  "label": "OpenClaw JSON5 config with comments, an object default model and an allow list",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "write",
+  "expected_absent": [],
+  "notes": "Synthetic OpenClaw sample only. Not a real client file. The write adds models.providers.alloto, changes only agents.defaults.model.primary, adds alloto/* to the non-empty allow list, and keeps comments, single quotes, unquoted keys, trailing commas and the per-agent model untouched. adapters/openclaw.rs checks that a write produces the expected tree and that undo puts the original back.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/openclaw.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/openclaw.json"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/openclaw.json"]
+}

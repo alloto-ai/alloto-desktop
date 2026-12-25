@@ -1,0 +1,15 @@
+{
+  // Synthetic OpenClaw plain JSON sample only. Not a real client file.
+  "models": {
+    "providers": {
+      "keep": {
+        "baseUrl": "https://keep.example.invalid/v1"
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": "keep/keep-model"
+    }
+  }
+}

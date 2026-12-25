@@ -501,6 +501,14 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
     // A write replaces whatever the last one left, so no state of the client's
     // own files stops it. A record that no longer proves anything (the folder
     // was restored from a backup, say) is simply not carried forward.
+    if matches!(context.client.as_str(), "codebuddy" | "workbuddy")
+        && existing.as_ref().is_some_and(|record| {
+            !record.is_applied() || store.validate_record(context, record).is_err()
+        })
+    {
+        return Row::new(&context.client, &context.scope, RowState::Error)
+            .with_error(Issue::code(ErrorCode::RecoveryRequired));
+    }
     let existing = existing
         .filter(|record| record.is_applied() && store.validate_record(context, record).is_ok())
         .map(|record| {
@@ -514,7 +522,7 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
             record
         });
 
-    let plan = match adapters::plan(context, &wire) {
+    let plan = match adapters::plan_with_record(context, &wire, existing.as_ref()) {
         Ok(plan) => plan,
         Err(issue) => {
             return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
@@ -565,6 +573,7 @@ enum Baseline {
 fn baseline_for(
     existing: Option<&FileRecord>,
     write: &adapters::PlannedWrite,
+    model_undo: Option<&adapters::codebuddy::ModelUndo>,
 ) -> Result<Baseline, Issue> {
     let Some(input) = write.input.as_deref() else {
         return Ok(Baseline::Absent);
@@ -583,6 +592,43 @@ fn baseline_for(
             _ => Ok(Baseline::Fresh(input.to_vec())),
         };
     };
+    if matches!(
+        file.managed_format,
+        ManagedFormat::CodeBuddy | ManagedFormat::WorkBuddy
+    ) {
+        let original = recorded_baseline(file)?;
+        let unchanged = file.after() == Some(fsops::hash_bytes(input));
+        let restored = if is_buddy_models(file) {
+            let ownership = file
+                .buddy_ownership
+                .as_ref()
+                .ok_or_else(adapters::codebuddy::missing_ownership)?;
+            if unchanged {
+                adapters::codebuddy::validate_applied_models(
+                    input,
+                    ownership,
+                    file.managed_format == ManagedFormat::WorkBuddy,
+                )?;
+                return Ok(Baseline::Carried);
+            }
+            restore_buddy_models(file, input, original.as_deref())?
+        } else {
+            adapters::codebuddy::restore_settings(
+                input,
+                original.as_deref(),
+                &file.managed,
+                unchanged,
+                |selection, applied| {
+                    model_undo.is_some_and(|models| models.affects(selection, applied))
+                },
+            )?
+        };
+        return Ok(if unchanged && restored == original {
+            Baseline::Carried
+        } else {
+            restored.map_or(Baseline::Absent, Baseline::Fresh)
+        });
+    }
     let original = match recorded_baseline(file) {
         Ok(_) if file.after() == Some(fsops::hash_bytes(input)) => return Ok(Baseline::Carried),
         Ok(original) => original,
@@ -594,7 +640,7 @@ fn baseline_for(
 }
 
 /// The proven bytes a file had before Alloto, or `None` when it did not exist.
-fn recorded_baseline(file: &FileRecord) -> Result<Option<Vec<u8>>, Issue> {
+pub(super) fn recorded_baseline(file: &FileRecord) -> Result<Option<Vec<u8>>, Issue> {
     let Some(backup) = file.backup_path() else {
         return Ok(None);
     };
@@ -686,6 +732,20 @@ fn check_dsh_reconfigure_endpoint(
     Ok(())
 }
 
+/// A pre-mutation guard rejected the record before it was journaled or any
+/// client file moved. The reserved restore stages have no RAII guard, so remove
+/// exactly the inodes Alloto created; staged files clean themselves on drop.
+fn discard_reserved_stages(record: &Record) {
+    for file in &record.files {
+        if let (Some(path), Some(identity)) = (
+            file.restore_stage_path_path(),
+            file.restore_stage_identity_value(),
+        ) {
+            let _ = fsops::remove_object_if_matches(&path, identity);
+        }
+    }
+}
+
 fn execute_plan_locked(
     context: &TargetContext,
     store: &Store,
@@ -726,17 +786,7 @@ fn execute_plan_locked(
         let managed_ok = if write.opaque {
             write.format == ManagedFormat::None && write.managed.is_empty()
         } else {
-            match write.format {
-                ManagedFormat::None => write.managed.is_empty(),
-                _ => {
-                    let mut managed_paths = HashSet::new();
-                    !write.managed.is_empty()
-                        && write
-                            .managed
-                            .iter()
-                            .all(|field| managed_paths.insert(&field.path))
-                }
-            }
+            super::store::managed_fields_valid(write.format, &write.managed)
         };
         if !managed_ok {
             return Err(Issue::new(
@@ -754,20 +804,35 @@ fn execute_plan_locked(
             fsops::ensure_retention_eligible(path)?;
         }
     }
-    let mut dsh_baselines = if let Some(existing) = existing
-        && context.client.as_str() == super::adapters::dsh_ids::CLIENT_ID
-    {
-        let baselines = plan
-            .writes
-            .iter()
-            .map(|write| {
-                baseline_for(
-                    existing.files.iter().find(|file| file.path() == write.path),
-                    write,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        check_dsh_reconfigure_endpoint(context, existing, &plan, &baselines)?;
+    let mut baselines = if let Some(existing) = existing
+        && matches!(
+            context.client.as_str(),
+            "codebuddy" | "workbuddy" | adapters::dsh_ids::CLIENT_ID
+        ) {
+        let mut model_undo = None;
+        let mut baselines = Vec::with_capacity(plan.writes.len());
+        for write in &plan.writes {
+            let previous = existing.files.iter().find(|file| file.path() == write.path);
+            let baseline = baseline_for(previous, write, model_undo.as_ref())?;
+            if let (Some(file), Some(input)) = (previous, write.input.as_deref())
+                && file.managed_format == ManagedFormat::CodeBuddy
+                && is_buddy_models(file)
+            {
+                let original = match &baseline {
+                    Baseline::Carried => recorded_baseline(file)?,
+                    Baseline::Fresh(bytes) => Some(bytes.clone()),
+                    Baseline::Absent => None,
+                };
+                model_undo = Some(adapters::codebuddy::ModelUndo::between(
+                    input,
+                    original.as_deref(),
+                )?);
+            }
+            baselines.push(baseline);
+        }
+        if context.client.as_str() == adapters::dsh_ids::CLIENT_ID {
+            check_dsh_reconfigure_endpoint(context, existing, &plan, &baselines)?;
+        }
         baselines.into_iter()
     } else {
         Vec::new().into_iter()
@@ -863,9 +928,9 @@ fn execute_plan_locked(
                 )
                 .at_path(write.path.display().to_string()));
             }
-            let baseline = match dsh_baselines.next() {
+            let baseline = match baselines.next() {
                 Some(baseline) => baseline,
-                None => baseline_for(existing_file, write)?,
+                None => baseline_for(existing_file, write, None)?,
             };
             match (baseline, existing_file) {
                 (Baseline::Carried, Some(file)) => {
@@ -1003,6 +1068,7 @@ fn execute_plan_locked(
             displacement_parents: displacement_parents.clone(),
             managed_format: write.format,
             managed: write.managed.clone(),
+            buddy_ownership: write.buddy_ownership.clone(),
         });
         staged.push(Some(staged_file));
     }
@@ -1066,6 +1132,22 @@ fn execute_plan_locked(
         files,
         opaque,
     };
+    // The exact journaled shape must pass record validation before a pending
+    // entry exists or any client file can be committed.
+    let record_check = store.validate_record(context, &record).and_then(|()| {
+        if record
+            .files
+            .iter()
+            .any(|file| file.buddy_ownership.is_some())
+        {
+            super::store::preflight_applied_storage(&record)?;
+        }
+        Ok(())
+    });
+    if let Err(issue) = record_check {
+        discard_reserved_stages(&record);
+        return Err(issue);
+    }
     store.journal_begin(&record)?;
 
     let fill_result = (|| -> Result<(), Issue> {
@@ -1082,6 +1164,7 @@ fn execute_plan_locked(
             }
         }
         record.phase = "written".to_owned();
+        store.validate_record(context, &record)?;
         store.journal_begin(&record)?;
         Ok(())
     })();
@@ -1107,6 +1190,7 @@ fn execute_plan_locked(
             let mut applied = record;
             applied.status = "applied".to_owned();
             applied.phase = "applied".to_owned();
+            store.validate_record(context, &applied)?;
             store.save_record(&applied)?;
             // A saved record is not treated as success until the final files
             // and retained official auth are re-proved. Any failure here leaves
@@ -1873,6 +1957,32 @@ enum ConfigUndoOutcome {
     Conflict(Issue),
 }
 
+fn is_buddy_models(file: &FileRecord) -> bool {
+    Path::new(&file.path)
+        .file_name()
+        .is_some_and(|name| name == "models.json")
+        && matches!(
+            file.managed_format,
+            ManagedFormat::CodeBuddy | ManagedFormat::WorkBuddy
+        )
+}
+
+fn restore_buddy_models(
+    file: &FileRecord,
+    input: &[u8],
+    baseline: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, Issue> {
+    adapters::codebuddy::restore_models(
+        input,
+        baseline,
+        file.buddy_ownership
+            .as_ref()
+            .ok_or_else(adapters::codebuddy::missing_ownership)?,
+        file.managed_format == ManagedFormat::WorkBuddy,
+        |_| true,
+    )
+}
+
 /// Decide one non-credential file's field-level restore. A merge conflict is
 /// returned for the caller's row policy; any other error is fatal.
 fn plan_config_undo(
@@ -1881,16 +1991,68 @@ fn plan_config_undo(
     current_hash: fsops::ContentHash,
     baseline: Option<&[u8]>,
     policy: UndoPolicy,
+    buddy_models: &adapters::codebuddy::ModelUndo,
 ) -> Result<ConfigUndoOutcome, Issue> {
-    let restore = match decide_restore(
-        file.after(),
-        file.before(),
-        current_hash,
-        &captured.bytes,
-        baseline,
-        file.managed_format,
-        &file.managed,
-    ) {
+    let unchanged = file.after() == Some(current_hash);
+    let at_baseline = file.before() == Some(current_hash);
+    let to_baseline = || baseline.map_or(Restore::Absent, |bytes| Restore::Exact(bytes.to_vec()));
+    let decision = if is_buddy_models(file) {
+        if unchanged || at_baseline {
+            if unchanged && let Some(ownership) = &file.buddy_ownership {
+                adapters::codebuddy::validate_applied_models(
+                    &captured.bytes,
+                    ownership,
+                    file.managed_format == ManagedFormat::WorkBuddy,
+                )
+                .map_err(|issue| at_file(issue, file))?;
+            }
+            Ok(to_baseline())
+        } else {
+            restore_buddy_models(file, &captured.bytes, baseline)
+                .map(|out| out.map_or(Restore::Absent, Restore::Merged))
+        }
+    } else if file.managed_format == ManagedFormat::CodeBuddy {
+        if at_baseline {
+            Ok(to_baseline())
+        } else {
+            adapters::codebuddy::restore_settings(
+                &captured.bytes,
+                baseline,
+                &file.managed,
+                unchanged,
+                |selection, applied| buddy_models.affects(selection, applied),
+            )
+            .map(|out| {
+                if unchanged && out.as_deref() == baseline {
+                    to_baseline()
+                } else {
+                    out.map_or(Restore::Absent, Restore::Merged)
+                }
+            })
+        }
+    } else {
+        decide_restore(
+            file.after(),
+            file.before(),
+            current_hash,
+            &captured.bytes,
+            baseline,
+            file.managed_format,
+            &file.managed,
+        )
+    };
+    let restore = match decision {
+        Ok(Restore::Absent)
+            if is_buddy_models(file) && !unchanged && policy == UndoPolicy::ExactOnly =>
+        {
+            return Err(at_file(
+                Issue::new(
+                    ErrorCode::Conflict,
+                    "Buddy's models file changed after Alloto wrote it; an exact restore was not attempted.",
+                ),
+                file,
+            ));
+        }
         Ok(restore @ (Restore::Exact(_) | Restore::Absent)) => restore,
         Ok(restore @ Restore::Merged(_)) if policy == UndoPolicy::AllowMerge => restore,
         Ok(Restore::Merged(_)) => {
@@ -1978,6 +2140,8 @@ fn undo_record_inner(
     let dsh_credentials = dsh_client.then(|| super::adapters::dsh::credentials_path(context));
     let mut profile_endpoints = Vec::new();
     let mut deferred_credential = None;
+    let mut deferred_buddy_settings = None;
+    let mut buddy_models = adapters::codebuddy::ModelUndo::default();
     let mut plans: Vec<(usize, &FileRecord, UndoFilePlan)> = Vec::with_capacity(record.files.len());
     for (index, file) in record.files.iter().enumerate() {
         if credential.as_deref() == Some(Path::new(&file.path)) {
@@ -2028,11 +2192,33 @@ fn undo_record_inner(
         };
         let current_hash = fsops::hash_bytes(&captured.bytes);
         let baseline = recorded_baseline(file)?;
-        let plan =
-            match plan_config_undo(file, captured, current_hash, baseline.as_deref(), policy)? {
-                ConfigUndoOutcome::Conflict(issue) => return Ok(conflict_row(Some(issue))),
-                ConfigUndoOutcome::Plan(plan) => plan,
+        if file.managed_format == ManagedFormat::CodeBuddy && !is_buddy_models(file) {
+            deferred_buddy_settings = Some((index, file, captured, baseline));
+            continue;
+        }
+        let plan = match plan_config_undo(
+            file,
+            captured,
+            current_hash,
+            baseline.as_deref(),
+            policy,
+            &buddy_models,
+        )? {
+            ConfigUndoOutcome::Conflict(issue) => return Ok(conflict_row(Some(issue))),
+            ConfigUndoOutcome::Plan(plan) => plan,
+        };
+        if file.managed_format == ManagedFormat::CodeBuddy
+            && let UndoFilePlan::Config {
+                captured, restore, ..
+            } = &plan
+        {
+            let restored = match restore {
+                Restore::Exact(bytes) | Restore::Merged(bytes) => Some(bytes.as_slice()),
+                Restore::Absent => None,
+                Restore::Opaque => return Err(Issue::code(ErrorCode::RecoveryRequired)),
             };
+            buddy_models = adapters::codebuddy::ModelUndo::between(&captured.bytes, restored)?;
+        }
         if let Some(profile) = dsh_profile {
             let planned = match &plan {
                 UndoFilePlan::Config { restore, .. } => match restore {
@@ -2076,6 +2262,7 @@ fn undo_record_inner(
                 current_hash,
                 baseline.as_deref(),
                 policy,
+                &buddy_models,
             )? {
                 ConfigUndoOutcome::Conflict(issue) => {
                     return Ok(conflict_row(Some(issue)));
@@ -2083,6 +2270,20 @@ fn undo_record_inner(
                 ConfigUndoOutcome::Plan(plan) => plan,
             };
             plans.push((index, file, plan));
+        }
+    }
+    if let Some((index, file, captured, baseline)) = deferred_buddy_settings {
+        let current_hash = fsops::hash_bytes(&captured.bytes);
+        match plan_config_undo(
+            file,
+            captured,
+            current_hash,
+            baseline.as_deref(),
+            policy,
+            &buddy_models,
+        )? {
+            ConfigUndoOutcome::Conflict(issue) => return Ok(conflict_row(Some(issue))),
+            ConfigUndoOutcome::Plan(plan) => plans.push((index, file, plan)),
         }
     }
     plans.sort_by_key(|(index, _, _)| *index);
@@ -2144,6 +2345,7 @@ fn undo_record_inner(
                 },
                 managed_format: ManagedFormat::None,
                 managed: Vec::new(),
+                buddy_ownership: None,
             });
             restores.push(Restore::Opaque);
             staged.push(None);
@@ -2239,6 +2441,7 @@ fn undo_record_inner(
             },
             managed_format: ManagedFormat::None,
             managed: Vec::new(),
+            buddy_ownership: None,
         });
         restores.push(restored);
         staged.push(staged_file.take());
@@ -2260,6 +2463,10 @@ fn undo_record_inner(
         files,
         opaque: record.opaque.clone(),
     };
+    if let Err(issue) = store.validate_record(context, &undo_record) {
+        discard_reserved_stages(&undo_record);
+        return Ok(Row::new(&client, &scope, RowState::Error).with_error(issue));
+    }
     if let Err(issue) = store.journal_begin(&undo_record) {
         return Ok(Row::new(&client, &scope, RowState::Error).with_error(issue));
     }
@@ -2274,6 +2481,7 @@ fn undo_record_inner(
             fsops::fill_staged(staged_file, bytes)?;
         }
         undo_record.phase = "written".to_owned();
+        store.validate_record(context, &undo_record)?;
         store.journal_begin(&undo_record)?;
         Ok(())
     })();
@@ -2467,6 +2675,16 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+    }
+
+    /// The generated stage and restore-stage names for record fixtures.
+    fn test_stage_path(path: &Path) -> PathBuf {
+        let name = path.file_name().unwrap().to_string_lossy();
+        path.with_file_name(format!(".alloto-stage-{}-0-{name}", std::process::id()))
+    }
+
+    fn test_restore_path(store: &Store, path: &Path, mutation_id: &str, index: usize) -> PathBuf {
+        store.restore_stage_path(path, mutation_id, index)
     }
 
     fn catalog(key: &ApiKey) -> Catalog {
@@ -3284,7 +3502,7 @@ mod tests {
             target_key: context.key(),
             client_id: "claude-code".to_owned(),
             scope: "native".to_owned(),
-            mutation_id,
+            mutation_id: mutation_id.clone(),
             undo_of: Some(configured.mutation_id.clone()),
             operation: "undo".to_owned(),
             status: "pending".to_owned(),
@@ -3304,16 +3522,12 @@ mod tests {
                 rollback_hash: Some(fsops::hash_bytes(&current).hex()),
                 rollback_identity: None,
                 before_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
-                stage_path: Some(
-                    path.with_file_name(".alloto-stage-test")
-                        .display()
-                        .to_string(),
-                ),
+                stage_path: Some(test_stage_path(&path).display().to_string()),
                 stage_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
                 credential: false,
                 source_absent: false,
                 restore_stage_path: Some(
-                    path.with_file_name(".alloto-restore-test")
+                    test_restore_path(&store, &path, &mutation_id, 0)
                         .display()
                         .to_string(),
                 ),
@@ -3380,7 +3594,7 @@ mod tests {
             target_key: context.key(),
             client_id: "claude-code".to_owned(),
             scope: "native".to_owned(),
-            mutation_id,
+            mutation_id: mutation_id.clone(),
             undo_of: Some(configured.mutation_id.clone()),
             operation: "undo".to_owned(),
             status: "pending".to_owned(),
@@ -3400,16 +3614,12 @@ mod tests {
                 rollback_hash: Some(fsops::hash_bytes(&current).hex()),
                 rollback_identity: None,
                 before_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
-                stage_path: Some(
-                    path.with_file_name(".alloto-stage-test")
-                        .display()
-                        .to_string(),
-                ),
+                stage_path: Some(test_stage_path(&path).display().to_string()),
                 stage_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
                 credential: false,
                 source_absent: false,
                 restore_stage_path: Some(
-                    path.with_file_name(".alloto-restore-test")
+                    test_restore_path(&store, &path, &mutation_id, 0)
                         .display()
                         .to_string(),
                 ),
@@ -3766,7 +3976,7 @@ mod tests {
         let before_identity = before.map(|_| fsops::object_identity(path).unwrap().to_json());
         let source_absent = before.is_none();
         let (restore_stage_path, restore_stage_identity) = if before.is_some() {
-            let restore = path.with_file_name(format!(".alloto-restore-{mutation_id}"));
+            let restore = test_restore_path(&store, path, &mutation_id, 0);
             let identity = fsops::reserve_empty(&restore).unwrap();
             (
                 Some(restore.display().to_string()),
@@ -3802,11 +4012,7 @@ mod tests {
                 credential: false,
                 source_absent,
                 before_identity,
-                stage_path: Some(
-                    path.with_file_name(".alloto-stage-test")
-                        .display()
-                        .to_string(),
-                ),
+                stage_path: Some(test_stage_path(path).display().to_string()),
                 stage_identity: Some(fsops::object_identity(path).unwrap().to_json()),
                 restore_stage_path,
                 restore_stage_identity,
@@ -4241,6 +4447,740 @@ mod tests {
         }
     }
 
+    /// A file-only OpenClaw override outside the home folder is still the only
+    /// allowed root. Its generated stage and restore siblings must travel the
+    /// real configure and undo pipeline, and exact original bytes return.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn openclaw_outside_home_config_override_writes_and_undoes_exactly() {
+        let original = "{\n  // Synthetic OpenClaw comment to keep.\n  \"gateway\": { \"mode\": \"local\" },\n}\n";
+        for with_original in [false, true] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let outside = temp.path().join("elsewhere");
+            let config = outside.join("openclaw.json");
+            let mut context = test_context(
+                "openclaw",
+                &home,
+                &temp.path().join("state"),
+                Platform::MacOs,
+            );
+            context
+                .dirs
+                .insert(adapters::openclaw::CONFIG_PATH_KEY, config.clone());
+            assert!(!client_file_in(&context).unwrap().points_at_alloto);
+            if with_original {
+                write_private_fixture(&config, original.as_bytes());
+            }
+
+            write_client(&context, "sk-first");
+            write_client(&context, "sk-second");
+            let text = std::fs::read_to_string(&config).unwrap();
+            assert!(text.contains("sk-second"), "{text}");
+            assert!(!text.contains("sk-first"), "{text}");
+            let generated = std::fs::read_dir(&outside)
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name())
+                        .filter(|name| name.to_string_lossy().starts_with(".alloto-"))
+                        .count()
+                })
+                .unwrap_or(0);
+            assert_eq!(generated, 0, "no generated sibling stays after configure");
+
+            undo_client(&context);
+            if with_original {
+                assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            } else {
+                assert!(!config.exists(), "the created file is removed");
+            }
+            let leftovers: Vec<String> = std::fs::read_dir(&outside)
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .filter(|name| name.starts_with(".alloto-"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
+    }
+
+    /// A config file swapped for a symbolic link after configure is refused by
+    /// the strict record validation before undo reads, follows or writes it.
+    #[cfg(unix)]
+    #[test]
+    fn undo_does_not_follow_a_newly_swapped_symlink() {
+        use std::os::unix::fs::symlink;
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let config = home.join(".openclaw/openclaw.json");
+        write_private_fixture(&config, b"{\n  \"gateway\": { \"mode\": \"local\" }\n}\n");
+        let context = test_context("openclaw", &home, &state, Platform::MacOs);
+        write_client(&context, "sk-first");
+
+        let sentinel = temp.path().join("outside-sentinel.json");
+        std::fs::write(&sentinel, b"outside sentinel\n").unwrap();
+        std::fs::remove_file(&config).unwrap();
+        symlink(&sentinel, &config).unwrap();
+
+        let target = Target::new(context.client.clone(), context.scope.clone());
+        let report = undo_internal_at(Selection::Targets(vec![target]), state, &|_| {
+            Ok(context.clone())
+        });
+        let row = &report.results[0];
+        assert_eq!(row.state, RowState::Error, "{row:?}");
+        let code = row.error.as_ref().expect("structured refusal").code;
+        assert!(
+            matches!(code, ErrorCode::UnsafePath | ErrorCode::Conflict),
+            "{code:?}"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"outside sentinel\n",
+            "the linked target is never read or written"
+        );
+        assert!(
+            std::fs::symlink_metadata(&config)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the swapped link is left as the user made it"
+        );
+        assert!(
+            Store::for_context(&context)
+                .load_record(&context.key())
+                .unwrap()
+                .is_some(),
+            "the active record is untouched"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(config.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".alloto-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// The exact shared managed-field rule refuses an oversized or malformed
+    /// plan before any baseline, stage, journal or client byte is created.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn invalid_managed_fields_are_rejected_before_any_client_write() {
+        let original = b"{\n  \"theme\": \"dark\"\n}\n";
+        for invalid in ["too_many", "bad_path", "bad_hash"] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let state = temp.path().join("state");
+            let path = home.join(".claude/settings.json");
+            write_private_fixture(&path, original);
+            let context = test_context("claude-code", &home, &state, Platform::MacOs);
+            let key = ApiKey::parse("sk-test").unwrap();
+            let catalog = catalog(&key);
+            let mut plan = adapters::plan(&context, &wire(&key, &catalog)).unwrap();
+            match invalid {
+                "too_many" => {
+                    plan.writes[0].managed = (0..9)
+                        .map(|index| managed(&format!("extra{index}"), "x"))
+                        .collect();
+                }
+                "bad_path" => plan.writes[0].managed[0].path = "bad..path".into(),
+                _ => plan.writes[0].managed[0].value_hash = "zz".into(),
+            }
+            let error = execute_plan(&context, plan).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidConfig, "{invalid}");
+            assert_eq!(std::fs::read(&path).unwrap(), original, "{invalid}");
+            assert!(
+                Store::for_context(&context)
+                    .load_record(&context.key())
+                    .unwrap()
+                    .is_none(),
+                "{invalid}"
+            );
+            let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".alloto-"))
+                .collect();
+            assert!(leftovers.is_empty(), "{invalid}: {leftovers:?}");
+        }
+    }
+
+    /// A plan whose exact record would fail validation never commits its client
+    /// file, even when the target path passes the coarse root safety check.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_plan_that_would_journal_an_invalid_record_never_commits() {
+        let original = b"{\n  \"theme\": \"dark\"\n}\n";
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let path = home.join(".claude/settings.json");
+        write_private_fixture(&path, original);
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let mut plan = adapters::plan(&context, &wire(&key, &catalog)).unwrap();
+        let unexpected = home.join(".claude/other.json");
+        let write = &mut plan.writes[0];
+        write.path = unexpected.clone();
+        write.expected = None;
+        write.expected_identity = None;
+        write.source = None;
+        write.input = None;
+        let error = execute_plan(&context, plan).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert!(!unexpected.exists(), "the unexpected path is never written");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(
+            Store::for_context(&context)
+                .load_record(&context.key())
+                .unwrap()
+                .is_none()
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".alloto-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buddy_undo_preserves_baseline_and_edits_with_normal_and_large_catalogs() {
+        for count in [9, 181] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let context = test_context(
+                "codebuddy",
+                &home,
+                &temp.path().join("state"),
+                Platform::MacOs,
+            );
+            let models_path = home.join(".codebuddy/models.json");
+            let url = format!("{}/chat/completions", Endpoint::production().v1());
+            let original_entry = format!(
+                "{{ \"id\" : \"owned-0\",\n \"vendor\":\"Alloto\", \"url\":\"{url}\", \"name\":\"Original\" }}"
+            );
+            let original =
+                format!(r#"{{"models":[{original_entry}],"availableModels":["owned-0"]}}"#);
+            write_private_fixture(&models_path, original.as_bytes());
+            let key = ApiKey::parse("sk-synthetic-buddy").unwrap();
+            let models = (0..count)
+                .map(|n| Model {
+                    id: format!("owned-{n}"),
+                    name: None,
+                })
+                .collect();
+            let catalog = Catalog::new(models, Endpoint::production(), &key);
+            let row = configure_one_at(&key, &catalog, &context);
+            assert_eq!(row.state, RowState::Configured, "{row:?}");
+
+            let raw = std::fs::read_to_string(&models_path).unwrap();
+            let edited = raw.replace("\"name\": \"owned-1\"", "\"name\": \"My edited model\"")
+                .replace(r#""models":["#, &format!(r#""models":[{{"id":"later","vendor":"Alloto","url":"{url}","name":"User addition"}},"#))
+                .replace(r#""availableModels":["owned-0""#, r#""availableModels":["later","owned-0""#);
+            assert_ne!(raw, edited);
+            std::fs::write(&models_path, edited.replace('\n', "\r\n")).unwrap();
+            if count == 181 {
+                let row = configure_one_at(&key, &catalog, &context);
+                assert_eq!(row.state, RowState::Configured, "{row:?}");
+            }
+            assert_eq!(buddy_undo(&context).state, RowState::NotConfigured);
+            let raw = std::fs::read_to_string(&models_path).unwrap();
+            assert!(raw.contains(&original_entry), "{raw}");
+            let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let models = value["models"].as_array().unwrap();
+            assert_eq!(models.len(), 3, "{models:?}");
+            assert_eq!(models[0]["id"], "later");
+            assert_eq!(models[2]["name"], "My edited model");
+            assert_eq!(
+                value["availableModels"],
+                serde_json::json!(["later", "owned-0", "owned-1"])
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buddy_reconfigure_only_prunes_proven_stale_entries() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let context = test_context(
+            "codebuddy",
+            &home,
+            &temp.path().join("state"),
+            Platform::MacOs,
+        );
+        let path = home.join(".codebuddy/models.json");
+        write_private_fixture(&path, br#"{"models":[],"availableModels":["builtin"]}"#);
+        configure_temp(&context);
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut later = doc["models"][0].clone();
+        later["id"] = serde_json::json!("later");
+        doc["models"].as_array_mut().unwrap().push(later);
+        doc["availableModels"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("later"));
+        doc["models"][1]["apiKey"] = serde_json::json!("USER-TEST-VALUE");
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let key = ApiKey::parse("sk-synthetic-buddy").unwrap();
+        let catalog = Catalog::new(
+            vec![Model {
+                id: "new-model".to_owned(),
+                name: None,
+            }],
+            Endpoint::production(),
+            &key,
+        );
+        let row = configure_one_at(&key, &catalog, &context);
+        assert_eq!(row.state, RowState::Configured, "{row:?}");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc["models"][0]["apiKey"], "USER-TEST-VALUE");
+        assert_eq!(doc["models"][1]["id"], "later");
+        assert_eq!(doc["models"][2]["id"], "new-model");
+        assert_eq!(
+            doc["availableModels"],
+            serde_json::json!(["builtin", "claude-model-a", "later", "new-model"])
+        );
+        assert_eq!(buddy_undo(&context).state, RowState::NotConfigured);
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc["models"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["models"][0]["apiKey"], "USER-TEST-VALUE");
+        assert_eq!(doc["models"][1]["id"], "later");
+        assert_eq!(
+            doc["availableModels"],
+            serde_json::json!(["builtin", "claude-model-a", "later"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buddy_undo_selection_depends_on_which_models_are_undone() {
+        for (selected, edited, original_models, expected) in [
+            ("claude-model-a", false, None, "builtin/original"),
+            ("claude-model-a", true, None, "custom-local:claude-model-a"),
+            ("alloto-model-a", true, None, "custom-local:alloto-model-a"),
+            (
+                "claude-model-a",
+                false,
+                Some(r#"{"models":[{"id":"claude-model-a"}],"availableModels":["builtin"]}"#),
+                "builtin/original",
+            ),
+            (
+                "claude-model-a",
+                false,
+                Some(
+                    r#"{"models":[{"id":"claude-model-a"}],"availableModels":["claude-model-a"]}"#,
+                ),
+                "custom-local:claude-model-a",
+            ),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let context = test_context(
+                "codebuddy",
+                &home,
+                &temp.path().join("state"),
+                Platform::MacOs,
+            );
+            let models = home.join(".codebuddy/models.json");
+            let settings = home.join(".codebuddy/settings.json");
+            if let Some(original) = original_models {
+                write_private_fixture(&models, original.as_bytes());
+            }
+            write_private_fixture(
+                &settings,
+                br#"{"model":"builtin/original","theme":"original"}"#,
+            );
+            configure_temp(&context);
+            if edited {
+                let mut doc: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&models).unwrap()).unwrap();
+                let entry = doc["models"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|entry| entry["id"] == selected)
+                    .unwrap();
+                entry["name"] = serde_json::json!("User-edited model");
+                std::fs::write(&models, serde_json::to_vec(&doc).unwrap()).unwrap();
+            }
+            let theme = if selected == "alloto-model-a" {
+                "original"
+            } else {
+                "later"
+            };
+            let raw = std::fs::read_to_string(&settings)
+                .unwrap()
+                .replace(
+                    "custom-local:alloto-model-a",
+                    &format!("custom-local:{selected}"),
+                )
+                .replace("\"theme\":\"original\"", &format!("\"theme\":\"{theme}\""));
+            std::fs::write(&settings, raw).unwrap();
+            assert_eq!(buddy_undo(&context).state, RowState::NotConfigured);
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+            assert_eq!(doc["model"], expected);
+            assert_eq!(doc["theme"], theme);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buddy_legacy_evidence_only_allows_an_exact_models_restore() {
+        for edited in [false, true] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let context = test_context(
+                "codebuddy",
+                &home,
+                &temp.path().join("state"),
+                Platform::MacOs,
+            );
+            let path = home.join(".codebuddy/models.json");
+            let original = br#"{"models":[{"id":"baseline","vendor":"Alloto"}],"availableModels":["baseline"]}"#;
+            write_private_fixture(&path, original);
+            let mut record = configure_temp(&context);
+            record.files[0].buddy_ownership = None;
+            record.files[0].managed = vec![super::super::store::ManagedField {
+                path: "url".to_owned(),
+                value_hash: super::super::store::managed_value_hash(&format!(
+                    "{}/chat/completions",
+                    Endpoint::production().v1()
+                )),
+            }];
+            let store = Store::for_context(&context);
+            store.save_record(&record).unwrap();
+            if edited {
+                let raw = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .replace("baseline", "later");
+                std::fs::write(&path, raw.as_bytes()).unwrap();
+                let settings = std::fs::read(home.join(".codebuddy/settings.json")).unwrap();
+                let key = ApiKey::parse("sk-synthetic-buddy").unwrap();
+                let row = configure_one_at(&key, &catalog(&key), &context);
+                assert_eq!(row.error.unwrap().code, ErrorCode::Conflict);
+                assert_eq!(buddy_undo(&context).state, RowState::Conflict);
+                assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+                assert_eq!(
+                    std::fs::read(home.join(".codebuddy/settings.json")).unwrap(),
+                    settings
+                );
+            } else {
+                assert_eq!(buddy_undo(&context).state, RowState::NotConfigured);
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buddy_refuses_malformed_or_conflicting_ownership_without_writing() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let context = test_context(
+            "codebuddy",
+            &home,
+            &temp.path().join("state"),
+            Platform::MacOs,
+        );
+        let record = configure_temp(&context);
+        let store = Store::for_context(&context);
+        let path = record.files[0].path();
+        let saved = store.record_path(&context.key());
+        let active = std::fs::read(&saved).unwrap();
+        let active_text = std::str::from_utf8(&active).unwrap();
+        assert!(!active_text.contains("sk-test") && !active_text.contains("alloto-model-a"));
+        let applied = std::fs::read(&path).unwrap();
+        let mut malformed = record.clone();
+        malformed.files[0].buddy_ownership.as_mut().unwrap().version = 2;
+        let mut duplicate = record.clone();
+        let manifest = duplicate.files[0].buddy_ownership.as_mut().unwrap();
+        manifest.entries[1] = manifest.entries[0].clone();
+        let mut unrelated_digest = record.clone();
+        unrelated_digest.files[0]
+            .buddy_ownership
+            .as_mut()
+            .unwrap()
+            .entries[0]
+            .entry_hash = "0".repeat(64);
+        for mut damaged in [malformed, duplicate, unrelated_digest] {
+            let file = &mut damaged.files[0];
+            file.managed[0].value_hash = file
+                .buddy_ownership
+                .as_ref()
+                .unwrap()
+                .seal(file.after().unwrap());
+            std::fs::write(&saved, serde_json::to_vec(&damaged).unwrap()).unwrap();
+            let key = ApiKey::parse("sk-synthetic-buddy").unwrap();
+            assert_eq!(
+                configure_one_at(&key, &catalog(&key), &context)
+                    .error
+                    .unwrap()
+                    .code,
+                ErrorCode::RecoveryRequired
+            );
+            assert_eq!(
+                buddy_undo(&context).error.unwrap().code,
+                ErrorCode::RecoveryRequired
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), applied);
+        }
+        std::fs::write(&saved, active).unwrap();
+        let entry =
+            serde_json::from_slice::<serde_json::Value>(&applied).unwrap()["models"][0].clone();
+        let mut conflicting = serde_json::from_slice::<serde_json::Value>(&applied).unwrap();
+        conflicting["models"].as_array_mut().unwrap().push(entry);
+        let changed = serde_json::to_vec(&conflicting).unwrap();
+        std::fs::write(&path, &changed).unwrap();
+        assert_eq!(buddy_undo(&context).state, RowState::Conflict);
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+    }
+
+    #[cfg(unix)]
+    fn buddy_undo(context: &TargetContext) -> Row {
+        undo_internal_at(
+            Selection::Targets(vec![Target::new(
+                context.client.clone(),
+                context.scope.clone(),
+            )]),
+            context.state_root.clone(),
+            &|_| Ok(context.clone()),
+        )
+        .results
+        .remove(0)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kilo_override_checks_lower_global_provider_restrictions() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let mut context = test_context(
+            "kilo-code",
+            &home,
+            &temp.path().join("state"),
+            Platform::MacOs,
+        );
+        let xdg = temp.path().join("xdg/kilo");
+        let override_dir = temp.path().join("override");
+        context.dirs.insert("kilo-code", override_dir.clone());
+        context.dirs.insert("kilo-xdg", xdg.clone());
+        let restriction = br#"{"disabled_providers":["alloto"]}"#;
+        let global = xdg.join("kilo.json");
+        write_private_fixture(&global, restriction);
+        let key = ApiKey::parse("sk-synthetic-kilo").unwrap();
+        let row = configure_one_at(&key, &catalog(&key), &context);
+        assert_eq!(row.error.unwrap().code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read(&global).unwrap(), restriction);
+        assert!(!override_dir.join("kilo.jsonc").exists());
+
+        let compatible = br#"{"disabled_providers":["unrelated"],"model":"unrelated/model"}"#;
+        std::fs::write(&global, compatible).unwrap();
+        configure_temp(&context);
+        assert!(override_dir.join("kilo.jsonc").is_file());
+        assert_eq!(std::fs::read(&global).unwrap(), compatible);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_ignores_an_unsafe_unused_restore_stage_after_proven_publish() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let live = temp.path().join("outside/openclaw.json");
+        let mut context = test_context(
+            "openclaw",
+            &home,
+            &temp.path().join("state"),
+            Platform::MacOs,
+        );
+        context
+            .dirs
+            .insert(adapters::openclaw::CONFIG_PATH_KEY, live.clone());
+        write_private_fixture(&live, br#"{}"#);
+        let applied = configure_temp(&context);
+        let committed = std::fs::read(&live).unwrap();
+        let sibling = applied.files[0].restore_stage_path_path().unwrap();
+        let sentinel = temp.path().join("unrelated");
+        std::fs::write(&sentinel, b"unchanged").unwrap();
+        std::fs::hard_link(&sentinel, &sibling).unwrap();
+        let mut pending = applied.clone();
+        pending.status = "pending".to_owned();
+        pending.phase = "written".to_owned();
+        let store = Store::for_context(&context);
+        store.journal_begin(&pending).unwrap();
+        store.recover_target(&context).unwrap();
+        assert!(store.pending_target_keys().unwrap().is_empty());
+        assert_eq!(std::fs::read(&live).unwrap(), committed);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"unchanged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_refuses_an_unsafe_restore_stage_needed_for_rollback() {
+        use std::os::unix::fs::symlink;
+        for hardlink in [false, true] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let live = temp.path().join("outside/openclaw.json");
+            let mut context = test_context(
+                "openclaw",
+                &home,
+                &temp.path().join("state"),
+                Platform::MacOs,
+            );
+            context
+                .dirs
+                .insert(adapters::openclaw::CONFIG_PATH_KEY, live.clone());
+            write_private_fixture(&live, br#"{}"#);
+            let mut pending = configure_temp(&context);
+            pending.status = "pending".to_owned();
+            pending.phase = "staged".to_owned();
+            let file = &pending.files[0];
+            std::fs::remove_file(pending.displaced_path(file)).unwrap();
+            let committed = std::fs::read(&live).unwrap();
+            let sibling = file.restore_stage_path_path().unwrap();
+            let sentinel = temp.path().join("unrelated");
+            std::fs::write(&sentinel, b"unchanged").unwrap();
+            if hardlink {
+                std::fs::hard_link(&sentinel, &sibling).unwrap();
+            } else {
+                symlink(&sentinel, &sibling).unwrap();
+            }
+            // No active record: the staged journal must go down the rollback branch.
+            let store = Store::for_context(&context);
+            std::fs::remove_file(store.record_path(&context.key())).unwrap();
+            store.journal_begin(&pending).unwrap();
+            assert!(store.recover_target(&context).is_err());
+            assert!(
+                store
+                    .pending_target_keys()
+                    .unwrap()
+                    .contains(&context.key())
+            );
+            assert_eq!(std::fs::read(&live).unwrap(), committed);
+            assert!(
+                !pending
+                    .displaced_path(file)
+                    .with_file_name("reverse-0")
+                    .exists()
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged");
+            assert_eq!(
+                std::fs::symlink_metadata(&sibling).unwrap().is_symlink(),
+                !hardlink
+            );
+        }
+    }
+
+    /// Batch 1's adapters travel the real configure and undo pipeline, twice,
+    /// from an existing file and from nothing, and every file returns exactly.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn batch_one_clients_can_be_written_twice_and_undone() {
+        let user_models = "{\n  \"models\": [],\n  \"keep\": 1\n}\n";
+        let cases: [(&str, &[(&str, &str)]); 5] = [
+            (
+                "kilo-code",
+                &[(
+                    ".config/kilo/kilo.json",
+                    "{\n  \"model\": \"other/one\",\n  \"theme\": \"dark\"\n}\n",
+                )],
+            ),
+            (
+                "pi",
+                &[
+                    (
+                        ".pi/agent/models.json",
+                        "{\n  \"providers\": {\n    \"keep\": { \"name\": \"Keep\" }\n  }\n}\n",
+                    ),
+                    (
+                        ".pi/agent/settings.json",
+                        "{\n  \"defaultProvider\": \"other\",\n  \"theme\": \"dark\"\n}\n",
+                    ),
+                ],
+            ),
+            (
+                "openclaw",
+                &[(
+                    ".openclaw/openclaw.json",
+                    "{\n  \"models\": { \"mode\": \"merge\" },\n  \"agents\": { \"defaults\": { \"model\": \"other/one\" } }\n}\n",
+                )],
+            ),
+            (
+                "codebuddy",
+                &[
+                    (".codebuddy/models.json", user_models),
+                    (".codebuddy/settings.json", "{\n  \"theme\": \"dark\"\n}\n"),
+                ],
+            ),
+            ("workbuddy", &[(".workbuddy/models.json", user_models)]),
+        ];
+        for (client, files) in cases {
+            for with_original in [false, true] {
+                let temp = test_tempdir();
+                let home = temp.path().join("home");
+                let context =
+                    test_context(client, &home, &temp.path().join("state"), Platform::MacOs);
+                if with_original {
+                    for (relative, original) in files {
+                        write_private_fixture(&home.join(relative), original.as_bytes());
+                    }
+                } else if client == "workbuddy" {
+                    // An existing edition folder is the only signal that picks
+                    // WorkBuddy's target without an explicit override.
+                    write_private_fixture(&home.join(".workbuddy/.keep"), b"");
+                }
+
+                write_client(&context, "sk-first");
+                write_client(&context, "sk-second");
+                let primary = adapters::config_path(&context).unwrap();
+                let text = std::fs::read_to_string(&primary).unwrap();
+                assert!(
+                    text.contains("sk-second"),
+                    "{client}: {}",
+                    primary.display()
+                );
+                assert!(!text.contains("sk-first"), "{client}");
+                if client == "codebuddy" {
+                    // The command-line default model lives in the second file.
+                    let settings =
+                        std::fs::read_to_string(home.join(".codebuddy/settings.json")).unwrap();
+                    assert!(
+                        settings.contains("custom-local:alloto-model-a"),
+                        "{settings}"
+                    );
+                }
+
+                undo_client(&context);
+                for (relative, original) in files {
+                    let path = home.join(relative);
+                    if with_original {
+                        assert_eq!(
+                            std::fs::read_to_string(&path).unwrap(),
+                            *original,
+                            "{client}: {relative}"
+                        );
+                    } else {
+                        assert!(!path.exists(), "{client}: {relative} stays removed");
+                    }
+                }
+                if client == "kilo-code" && !with_original {
+                    assert!(!home.join(".config/kilo/kilo.jsonc").exists());
+                }
+            }
+        }
+    }
+
     /// Someone who clears out the folder with the script can still go back, or
     /// connect again.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4288,20 +5228,20 @@ mod tests {
         assert_eq!(status.state, RowState::Configured);
         assert!(status.can_undo);
 
-        let kilo = test_context(
-            "kilo-code",
+        let hermes = test_context(
+            "hermes-agent",
             &claude.home,
-            &temp.path().join("kilo-state"),
+            &temp.path().join("hermes-state"),
             Platform::MacOs,
         );
-        let kilo_row = configure_one_at(&key, &catalog, &kilo);
-        assert_eq!(kilo_row.state, RowState::Error);
+        let hermes_row = configure_one_at(&key, &catalog, &hermes);
+        assert_eq!(hermes_row.state, RowState::Error);
         assert_eq!(
-            kilo_row.error.as_ref().map(|issue| issue.code),
+            hermes_row.error.as_ref().map(|issue| issue.code),
             Some(ErrorCode::InvalidConfig)
         );
         assert!(
-            !kilo.state_root.exists(),
+            !hermes.state_root.exists(),
             "an unsupported client must not create setup state"
         );
         assert_eq!(

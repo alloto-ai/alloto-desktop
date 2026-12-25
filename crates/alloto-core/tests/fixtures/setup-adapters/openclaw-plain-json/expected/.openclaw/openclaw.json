@@ -1,0 +1,40 @@
+{
+  // Synthetic OpenClaw plain JSON sample only. Not a real client file.
+  "models": {
+    "providers": {
+      "keep": {
+        "baseUrl": "https://keep.example.invalid/v1"
+      },
+      "alloto": {
+        "baseUrl": "https://api.example.invalid/v1",
+        "api": "openai-completions",
+        "apiKey": "SYNTHETIC-NOT-A-KEY",
+        "models": [
+          {
+            "id": "deepseek-sample",
+            "name": "DeepSeek Sample",
+            "contextWindow": 200000,
+            "maxTokens": 32000
+          },
+          {
+            "id": "claude-sample",
+            "name": "Claude Sample",
+            "contextWindow": 200000,
+            "maxTokens": 32000
+          },
+          {
+            "id": "gpt-sample",
+            "name": "gpt-sample",
+            "contextWindow": 200000,
+            "maxTokens": 32000
+          }
+        ]
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": "alloto/deepseek-sample"
+    }
+  }
+}

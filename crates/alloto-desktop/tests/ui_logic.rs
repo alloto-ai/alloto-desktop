@@ -806,18 +806,24 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
     };
     assert_eq!(
         ids(session.writable_clients()),
-        ["claude-code", "claude-desktop", "codex", "opencode"]
+        [
+            "claude-code",
+            "claude-desktop",
+            "codex",
+            "opencode",
+            "kilo-code"
+        ]
     );
     assert_eq!(ids(session.manual_clients()), ["cursor", "cline"]);
-    assert_eq!(session.unsupported_clients().len(), 2);
-    assert_eq!(session.uninstalled_count(), 6);
+    assert_eq!(session.unsupported_clients().len(), 1);
+    assert_eq!(session.uninstalled_count(), 7);
     assert_eq!(session.others_count(), 8);
 
     let closed = session.text_snapshot();
     assert!(
         closed
             .iter()
-            .any(|line| line == "另外 2 个暂不支持，6 个没有检测到")
+            .any(|line| line == "另外 1 个暂不支持，7 个没有检测到")
     );
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
@@ -825,7 +831,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 
     session.toggle_others();
     let open = session.text_snapshot();
-    for name in ["Cherry Studio", "WorkBuddy", "DeepSeek Harness"] {
+    for name in ["Cherry Studio", "WorkBuddy", "DeepSeek Harness", "pi"] {
         assert!(open.iter().any(|line| line == name), "missing {name}");
     }
 
@@ -872,7 +878,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         .submit_key()
         .expect("empty machine still has models");
     assert!(session.installed_clients().is_empty());
-    assert_eq!(session.uninstalled_count(), 14);
+    assert_eq!(session.uninstalled_count(), 15);
     assert!(
         write_all(&mut session).is_none(),
         "no installed target selected"
@@ -895,6 +901,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         "CodeBuddy",
         "WorkBuddy",
         "DeepSeek Harness",
+        "pi",
     ] {
         assert!(
             expanded.iter().any(|line| line == client),
@@ -942,7 +949,7 @@ fn one_fetch_validates_and_the_same_catalog_is_reused() {
 
     write_all(&mut session).expect("configured");
     assert_eq!(stats.borrow().fetch_calls, 1, "configure must not refetch");
-    assert_eq!(stats.borrow().configure_calls, 4, "one for each client");
+    assert_eq!(stats.borrow().configure_calls, 5, "one for each client");
     let expected: Vec<String> = fake_catalog()
         .models
         .iter()
@@ -976,7 +983,7 @@ fn results_show_only_the_supported_preview_rows() {
     write_all(&mut session).expect("report");
 
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.failed_count(), 1);
+    assert_eq!(report.failed_count(), 2);
     assert_eq!(report.manual_count(), 0);
     assert_eq!(report.configured_count(), 3);
     assert_eq!(report.stats().awaiting, 0);
@@ -993,7 +1000,19 @@ fn results_show_only_the_supported_preview_rows() {
         Some(ErrorCode::PermissionDenied)
     );
 
-    for client in ["cursor", "cline", "cherry-studio", "kilo-code"] {
+    let kilo_code = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.target.client.as_str() == "kilo-code")
+        .expect("kilo-code outcome");
+    assert_eq!(kilo_code.status, OutcomeStatus::Failed);
+    assert!(!kilo_code.can_undo);
+    assert_eq!(
+        kilo_code.issue.as_ref().map(|issue| issue.code),
+        Some(ErrorCode::InvalidConfig)
+    );
+
+    for client in ["cursor", "cline", "cherry-studio"] {
         assert!(
             report
                 .outcomes
@@ -1006,7 +1025,7 @@ fn results_show_only_the_supported_preview_rows() {
     let snapshot = session.text_snapshot();
     assert!(snapshot.iter().any(|line| line.contains("没有权限")));
     assert!(
-        !snapshot
+        snapshot
             .iter()
             .any(|line| line.contains("配置文件格式错误"))
     );
@@ -2730,6 +2749,7 @@ fn unsupported_preview_targets_are_never_routed() {
             Target::native(ClientId::from_static("claude-desktop")),
             codex,
             Target::native(ClientId::from_static("opencode")),
+            Target::native(ClientId::from_static("kilo-code")),
         ],
         "only native supported clients have a button"
     );
@@ -3244,12 +3264,12 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (4, 4, 0, 0, 0)
+        (5, 5, 0, 0, 0)
     );
     assert_eq!(stats.needs_restart, 1);
 
     let unique: BTreeSet<Target> = report.outcomes.iter().map(|o| o.target.clone()).collect();
-    assert_eq!(unique.len(), 4, "each client + scope appears once");
+    assert_eq!(unique.len(), 5, "each client + scope appears once");
 
     let lines = session.text_snapshot();
     for line in [
@@ -3257,6 +3277,7 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
         "Claude 桌面端 — 已替换",
         "ChatGPT 客户端 / Codex — 已替换",
         "OpenCode — 已替换",
+        "Kilo Code — 已替换",
     ] {
         assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }
@@ -3285,7 +3306,7 @@ fn partial_failure_summary_adds_up_for_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (4, 3, 1, 0, 0)
+        (5, 3, 2, 0, 0)
     );
 }
 
@@ -3318,9 +3339,9 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
 
     let report = session.state.results.as_ref().expect("results");
     let stats = report.stats();
-    assert_eq!(stats.total(), 4);
+    assert_eq!(stats.total(), 5);
     assert_eq!(stats.failed, 0);
-    assert_eq!(stats.configured, 4);
+    assert_eq!(stats.configured, 5);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
@@ -5669,22 +5690,22 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_a_button() {
     assert_eq!(session.client_method(cline_status), ConfigureMethod::Steps);
     assert_eq!(
         session.client_method(kilo_code_status),
-        ConfigureMethod::Unsupported
+        ConfigureMethod::Automatic
     );
 
     assert_eq!(
         writable_targets(&session),
-        vec![Target::native(claude)],
-        "only the supported native target has a button"
+        vec![Target::native(claude), Target::native(kilo_code)],
+        "only the supported native targets have buttons"
     );
 
     let snapshot = session.text_snapshot();
     for line in [
         "Claude Code — 替换",
+        "Kilo Code — 替换",
         "Claude Code · WSL · Ubuntu-22.04 — 暂不支持",
         "Cursor — 需要手动填写",
         "Cline — 需要手动填写",
-        "另外 1 个暂不支持",
     ] {
         assert!(
             snapshot.iter().any(|value| value == line),
@@ -5729,7 +5750,7 @@ fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
         "the omitted client is not invented as an uninstalled row"
     );
     assert_eq!(session.installed_clients().len(), 2);
-    assert_eq!(session.uninstalled_count(), 11);
+    assert_eq!(session.uninstalled_count(), 12);
     assert!(
         session
             .state

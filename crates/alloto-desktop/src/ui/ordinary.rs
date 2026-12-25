@@ -1726,11 +1726,11 @@ mod tests {
     #[test]
     fn ordinary_setup_rejects_a_mixed_batch_as_a_whole() {
         let claude_code = Target::native(native_client("claude-code"));
-        let kilo_code = Target::native(native_client("kilo-code"));
-        let failures = setup_targets(&[claude_code.clone(), kilo_code.clone()])
+        let hermes_agent = Target::native(native_client("hermes-agent"));
+        let failures = setup_targets(&[claude_code.clone(), hermes_agent.clone()])
             .expect_err("one unsupported target rejects the batch");
         assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].target, kilo_code);
+        assert_eq!(failures[0].target, hermes_agent);
         assert_eq!(
             failures[0].issue.as_ref().expect("issue").code,
             ErrorCode::InvalidConfig
@@ -1743,7 +1743,14 @@ mod tests {
 
     #[test]
     fn ordinary_status_labels_unfinished_clients_and_keeps_manual_steps() {
-        let mut rows = native_rows(&["claude-code", "opencode", "kilo-code", "cursor", "cline"]);
+        let mut rows = native_rows(&[
+            "claude-code",
+            "opencode",
+            "kilo-code",
+            "hermes-agent",
+            "cursor",
+            "cline",
+        ]);
         rows.push(ClientInstall {
             client_id: "opencode".to_owned(),
             scope: install::wsl_scope("Debian"),
@@ -1779,9 +1786,10 @@ mod tests {
             }
         );
         assert_eq!(method("opencode"), method("claude-code"));
+        assert_eq!(method("kilo-code"), method("claude-code"));
         assert_eq!(method("cursor"), ConfigureMethod::Steps);
         assert_eq!(method("cline"), ConfigureMethod::Steps);
-        assert_eq!(method("kilo-code"), ConfigureMethod::Unsupported);
+        assert_eq!(method("hermes-agent"), ConfigureMethod::Unsupported);
     }
 
     #[test]
@@ -2236,7 +2244,16 @@ mod tests {
             "the visible option and the route share the Core platform authority"
         );
         let core = OrdinaryCore::new();
-        for client in ["claude-code", "codex", "opencode"] {
+        for client in [
+            "claude-code",
+            "codex",
+            "opencode",
+            "kilo-code",
+            "openclaw",
+            "codebuddy",
+            "workbuddy",
+            "pi",
+        ] {
             assert_eq!(
                 core.setup_supported(&Target::native(native_client(client))),
                 setup_api::mutations_supported(),
@@ -2245,7 +2262,7 @@ mod tests {
         }
         for target in [
             Target::native(native_client("cursor")),
-            Target::native(native_client("kilo-code")),
+            Target::native(native_client("hermes-agent")),
             Target::wsl(native_client("codex"), "Ubuntu"),
         ] {
             assert!(

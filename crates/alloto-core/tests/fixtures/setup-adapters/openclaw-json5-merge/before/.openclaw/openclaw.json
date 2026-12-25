@@ -1,0 +1,33 @@
+{
+  // Synthetic OpenClaw JSON5 sample only. Not a real client file.
+  $schema: 'https://openclaw.example.invalid/schema.json',
+  models: {
+    mode: "merge",
+    providers: {
+      keep: {
+        baseUrl: "https://keep.example.invalid/v1",
+        api: "openai-completions",
+        models: [
+          { id: "keep-model", name: "Keep Model" },
+        ],
+      },
+    },
+  },
+  agents: {
+    defaults: {
+      model: {
+        primary: 'keep/keep-model',
+        fallbacks: ['keep/keep-model'],
+      },
+      modelPolicy: {
+        allow: [
+          "keep/*",
+        ],
+      },
+    },
+    entries: {
+      worker: { model: "keep/keep-model" },
+    },
+  },
+  gateway: { mode: "local" },
+}
