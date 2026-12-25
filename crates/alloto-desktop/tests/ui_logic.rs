@@ -542,6 +542,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.reopen_client(),
         copy.write_again(),
         copy.client_changed_guidance(),
+        copy.opencode_conflict(),
         copy.restart_client(ClientId::from_static("claude-desktop"), true),
         copy.restart_client(ClientId::from_static("codex"), true),
         copy.restart_client(ClientId::from_static("codex"), false),
@@ -805,18 +806,18 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
     };
     assert_eq!(
         ids(session.writable_clients()),
-        ["claude-code", "claude-desktop", "codex"]
+        ["claude-code", "claude-desktop", "codex", "opencode"]
     );
     assert_eq!(ids(session.manual_clients()), ["cursor", "cline"]);
-    assert_eq!(session.unsupported_clients().len(), 3);
+    assert_eq!(session.unsupported_clients().len(), 2);
     assert_eq!(session.uninstalled_count(), 6);
-    assert_eq!(session.others_count(), 9);
+    assert_eq!(session.others_count(), 8);
 
     let closed = session.text_snapshot();
     assert!(
         closed
             .iter()
-            .any(|line| line == "另外 3 个暂不支持，6 个没有检测到")
+            .any(|line| line == "另外 2 个暂不支持，6 个没有检测到")
     );
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
@@ -824,7 +825,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 
     session.toggle_others();
     let open = session.text_snapshot();
-    for name in ["OpenCode", "Cherry Studio", "WorkBuddy", "DeepSeek Harness"] {
+    for name in ["Cherry Studio", "WorkBuddy", "DeepSeek Harness"] {
         assert!(open.iter().any(|line| line == name), "missing {name}");
     }
 
@@ -941,7 +942,7 @@ fn one_fetch_validates_and_the_same_catalog_is_reused() {
 
     write_all(&mut session).expect("configured");
     assert_eq!(stats.borrow().fetch_calls, 1, "configure must not refetch");
-    assert_eq!(stats.borrow().configure_calls, 3, "one for each client");
+    assert_eq!(stats.borrow().configure_calls, 4, "one for each client");
     let expected: Vec<String> = fake_catalog()
         .models
         .iter()
@@ -977,7 +978,7 @@ fn results_show_only_the_supported_preview_rows() {
     let report = session.state.results.as_ref().expect("results");
     assert_eq!(report.failed_count(), 1);
     assert_eq!(report.manual_count(), 0);
-    assert_eq!(report.configured_count(), 2);
+    assert_eq!(report.configured_count(), 3);
     assert_eq!(report.stats().awaiting, 0);
 
     let codex = report
@@ -992,7 +993,7 @@ fn results_show_only_the_supported_preview_rows() {
         Some(ErrorCode::PermissionDenied)
     );
 
-    for client in ["cursor", "cline", "cherry-studio", "opencode", "kilo-code"] {
+    for client in ["cursor", "cline", "cherry-studio", "kilo-code"] {
         assert!(
             report
                 .outcomes
@@ -2692,12 +2693,34 @@ fn preview_view_has_no_keyboard_or_clipboard_key_input() {
 }
 
 #[test]
+fn opencode_says_what_stands_in_the_way() {
+    let (mut session, _) = session_with_key(Scenario::Full);
+    write_all(&mut session).expect("report");
+    let reason = session.copy().opencode_conflict();
+    let shown = |session: &UiSession| {
+        let lines = session.text_snapshot();
+        lines.iter().filter(|line| line.contains(reason)).count()
+    };
+    let report = session.state.results.as_mut().expect("results");
+    for outcome in &mut report.outcomes {
+        outcome.status = OutcomeStatus::Failed;
+        outcome.issue = Some(Issue::new(ErrorCode::Conflict));
+    }
+    assert_eq!(shown(&session), 1, "only OpenCode has this reason");
+    let report = session.state.results.as_mut().expect("results");
+    for outcome in &mut report.outcomes {
+        outcome.issue = Some(Issue::new(ErrorCode::PermissionDenied));
+    }
+    assert_eq!(shown(&session), 0);
+}
+
+#[test]
 fn unsupported_preview_targets_are_never_routed() {
     let (mut session, stats) = session_with_key(Scenario::Full);
     let claude_code = ClientId::from_static("claude-code");
     let claude = Target::native(claude_code);
     let codex = Target::native(ClientId::from_static("codex"));
-    let opencode = ClientId::from_static("opencode");
+    let cherry_studio = ClientId::from_static("cherry-studio");
     let wsl = Target::wsl(claude_code, "Debian");
 
     assert_eq!(
@@ -2705,14 +2728,19 @@ fn unsupported_preview_targets_are_never_routed() {
         vec![
             claude.clone(),
             Target::native(ClientId::from_static("claude-desktop")),
-            codex
+            codex,
+            Target::native(ClientId::from_static("opencode")),
         ],
         "only native supported clients have a button"
     );
-    assert!(!session.is_setup_supported(&Target::native(opencode)));
+    assert!(!session.is_setup_supported(&Target::native(cherry_studio)));
     assert!(!session.is_setup_supported(&wsl));
 
-    assert!(session.write_target(&Target::native(opencode)).is_none());
+    assert!(
+        session
+            .write_target(&Target::native(cherry_studio))
+            .is_none()
+    );
     assert!(session.write_target(&wsl).is_none());
     assert_eq!(
         session.state.notice.as_deref(),
@@ -3216,18 +3244,19 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (3, 3, 0, 0, 0)
+        (4, 4, 0, 0, 0)
     );
     assert_eq!(stats.needs_restart, 1);
 
     let unique: BTreeSet<Target> = report.outcomes.iter().map(|o| o.target.clone()).collect();
-    assert_eq!(unique.len(), 3, "each client + scope appears once");
+    assert_eq!(unique.len(), 4, "each client + scope appears once");
 
     let lines = session.text_snapshot();
     for line in [
         "Claude Code — 已替换",
         "Claude 桌面端 — 已替换",
         "ChatGPT 客户端 / Codex — 已替换",
+        "OpenCode — 已替换",
     ] {
         assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }
@@ -3256,7 +3285,7 @@ fn partial_failure_summary_adds_up_for_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (3, 2, 1, 0, 0)
+        (4, 3, 1, 0, 0)
     );
 }
 
@@ -3289,9 +3318,9 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
 
     let report = session.state.results.as_ref().expect("results");
     let stats = report.stats();
-    assert_eq!(stats.total(), 3);
+    assert_eq!(stats.total(), 4);
     assert_eq!(stats.failed, 0);
-    assert_eq!(stats.configured, 3);
+    assert_eq!(stats.configured, 4);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
@@ -5593,7 +5622,7 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_a_button() {
     for (id, scope) in [
         ("claude-code", SCOPE_NATIVE),
         ("claude-code", "wsl:Ubuntu-22.04"),
-        ("opencode", SCOPE_NATIVE),
+        ("kilo-code", SCOPE_NATIVE),
         ("cursor", SCOPE_NATIVE),
         ("cursor", "wsl:Debian"),
         ("cline", SCOPE_NATIVE),
@@ -5618,11 +5647,11 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_a_button() {
     let claude = ClientId::from_static("claude-code");
     let cursor = ClientId::from_static("cursor");
     let cline = ClientId::from_static("cline");
-    let opencode = ClientId::from_static("opencode");
+    let kilo_code = ClientId::from_static("kilo-code");
     let claude_status = session.status_for(claude).expect("claude row");
     let cursor_status = session.status_for(cursor).expect("cursor row");
     let cline_status = session.status_for(cline).expect("cline row");
-    let opencode_status = session.status_for(opencode).expect("opencode row");
+    let kilo_code_status = session.status_for(kilo_code).expect("kilo-code row");
 
     assert_eq!(
         session.client_method(claude_status),
@@ -5639,7 +5668,7 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_a_button() {
     );
     assert_eq!(session.client_method(cline_status), ConfigureMethod::Steps);
     assert_eq!(
-        session.client_method(opencode_status),
+        session.client_method(kilo_code_status),
         ConfigureMethod::Unsupported
     );
 

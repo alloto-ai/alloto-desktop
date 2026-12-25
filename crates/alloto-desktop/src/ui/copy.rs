@@ -623,6 +623,14 @@ impl Copy {
         )
     }
 
+    /// Why OpenCode was left alone: what it has would hide Alloto.
+    pub fn opencode_conflict(self) -> &'static str {
+        self.text(
+            "OpenCode 的配置里另有一个叫 alloto 的服务，或者限制了能用的服务。删掉那一项再重试，这次没有改动任何内容。",
+            "OpenCode's settings already have a provider called alloto, or allow only certain providers. Remove that entry and retry; nothing was modified.",
+        )
+    }
+
     pub fn write_failure(self, issue: Option<&Issue>) -> String {
         match issue {
             Some(issue) if issue.code == ErrorCode::PermissionDenied => self
