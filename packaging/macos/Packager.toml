@@ -15,7 +15,7 @@
 # tag version; that tooling waits for the updater wire contract.
 
 productName = "Alloto"
-version = "0.1.1"
+version = "0.1.2"
 identifier = "ai.alloto.desktop"
 publisher = "Alloto"
 name = "alloto-desktop"
