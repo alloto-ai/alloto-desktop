@@ -430,28 +430,60 @@
     {
       "target": "windows-x64",
       "mode": "manual-overlay",
-      "status": "pending",
-      "reason": "Windows x64 手动覆盖：托管 50929679660（windows-2022 job 157218584443）记录旧 0.1.0 同路径安装、普通可见启动、新版 0.1.1 覆盖与再次启动，仅安装/重启通过；合成设置文件字节存活只是部分证据，不是应用 Settings；Key 未验证，整格 pending。",
+      "status": "passed",
+      "reason": "Windows x64 手动覆盖：托管 51223260749（job 158218259927 / artifact 17616428802）记录同源码 0.1.0→0.1.1 同路径安装与普通启动、应用实际 preferences SHA-256 不变及原生合成 Key 读回/替换/删除；用户目视确认 x64 截图为中文。仅此手动覆盖格通过。",
       "checks": {
         "settings": {
-          "status": "blocked",
-          "reason": "应用 Settings 未验证：50929679660 只见证合成设置文件字节存活（非应用 Settings），故不判通过。"
+          "status": "passed",
+          "reason": "Hosted job 158218259927 / artifact 17616428802：应用实际 preferences 文件跨覆盖 SHA-256 不变。用户人工目视确认 x64 截图为中文；不是 OCR 或 Settings UI 编辑。",
+          "artifact_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749/artifacts/17616428802",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749",
+            "source": {
+              "ref": "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408",
+              "old_version": "0.1.0",
+              "new_version": "0.1.1",
+              "harness_ref": "bf521dfd1e530234437d714a2bae1ee59e3a49f8baf51c5f9366c823f74de010"
+            }
+          }
         },
         "key": {
-          "status": "blocked",
-          "reason": "Key 未验证：50929679660 未测试 Key；Windows 没有普通跨版本 Key 证据，历史探针也不主张 Key 通过。"
+          "status": "passed",
+          "reason": "Hosted job 158218259927 / artifact 17616428802：原生合成 Key 覆盖后读回 A，替换为 B 并读回，随后删除并确认缺失；无提示、无生产输入，不是 UI Key 测试。",
+          "artifact_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749/artifacts/17616428802",
+          "old_item_present": true,
+          "prompt": "none",
+          "denial_preserves_old": false,
+          "silent": true,
+          "manual_prompt": false,
+          "production_inputs": false,
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749",
+            "source": {
+              "ref": "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408",
+              "old_version": "0.1.0",
+              "new_version": "0.1.1",
+              "harness_ref": "bf521dfd1e530234437d714a2bae1ee59e3a49f8baf51c5f9366c823f74de010"
+            }
+          }
         },
         "install-relaunch": {
           "status": "passed",
+          "reason": "Hosted job 158218259927 / artifact 17616428802：旧版 0.1.0 安装后普通启动；新版 0.1.1 覆盖同一安装路径后普通启动。仅手动覆盖，不主张自动更新、恢复、签名或发布。",
+          "startup_version": "0.1.1",
+          "artifact_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749/artifacts/17616428802",
           "evidence": {
             "kind": "hosted-actions",
-            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749",
             "source": {
-              "old_ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
-              "new_ref": "981822abc82a8499c6479e30e07be558e0b892a7c156a285b8c0e565f49fb113"
+              "ref": "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408",
+              "old_version": "0.1.0",
+              "new_version": "0.1.1",
+              "harness_ref": "bf521dfd1e530234437d714a2bae1ee59e3a49f8baf51c5f9366c823f74de010"
             }
-          },
-          "reason": "旧 0.1.0 安装到默认路径并零参数启动普通可见窗口；新版 0.1.1 覆盖同一路径后再次启动，由 overlay 契约裁决。"
+          }
         }
       }
     },
@@ -518,28 +550,60 @@
     {
       "target": "windows-arm64",
       "mode": "manual-overlay",
-      "status": "pending",
-      "reason": "Windows ARM64 手动覆盖：托管 50929679660（windows-11-arm job 157218584925）记录旧 0.1.0 同路径安装、普通可见启动、新版 0.1.1 覆盖与再次启动，仅安装/重启通过；合成设置文件字节存活只是部分证据，不是应用 Settings；Key 未验证，整格 pending。",
+      "status": "passed",
+      "reason": "Windows ARM64 手动覆盖：托管 51223260749（job 158218259094 / artifact 17616428858）记录同源码 0.1.0→0.1.1 同路径安装与普通启动、应用实际 preferences SHA-256 不变及原生合成 Key 读回/替换/删除。ARM64 截图被遮挡；用户接受「同源码，语言以 x64 截图为准」，未重跑，未直接目视确认 ARM64 窗口语言。仅此手动覆盖格通过。",
       "checks": {
         "settings": {
-          "status": "blocked",
-          "reason": "应用 Settings 未验证：50929679660 只见证合成设置文件字节存活（非应用 Settings），故不判通过。"
+          "status": "passed",
+          "reason": "Hosted job 158218259094 / artifact 17616428858：应用实际 preferences 文件跨覆盖 SHA-256 不变。ARM64 截图被遮挡，未直接确认窗口语言；用户接受注明「同源码，语言以 x64 截图为准」，未重跑。不是 OCR 或 Settings UI 编辑。",
+          "artifact_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749/artifacts/17616428858",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749",
+            "source": {
+              "ref": "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408",
+              "old_version": "0.1.0",
+              "new_version": "0.1.1",
+              "harness_ref": "bf521dfd1e530234437d714a2bae1ee59e3a49f8baf51c5f9366c823f74de010"
+            }
+          }
         },
         "key": {
-          "status": "blocked",
-          "reason": "Key 未验证：50929679660 未测试 Key；Windows 没有普通跨版本 Key 证据，历史探针也不主张 Key 通过。"
+          "status": "passed",
+          "reason": "Hosted job 158218259094 / artifact 17616428858：原生合成 Key 覆盖后读回 A，替换为 B 并读回，随后删除并确认缺失；无提示、无生产输入，不是 UI Key 测试。",
+          "artifact_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749/artifacts/17616428858",
+          "old_item_present": true,
+          "prompt": "none",
+          "denial_preserves_old": false,
+          "silent": true,
+          "manual_prompt": false,
+          "production_inputs": false,
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749",
+            "source": {
+              "ref": "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408",
+              "old_version": "0.1.0",
+              "new_version": "0.1.1",
+              "harness_ref": "bf521dfd1e530234437d714a2bae1ee59e3a49f8baf51c5f9366c823f74de010"
+            }
+          }
         },
         "install-relaunch": {
           "status": "passed",
+          "reason": "Hosted job 158218259094 / artifact 17616428858：旧版 0.1.0 安装后普通启动；新版 0.1.1 覆盖同一安装路径后普通启动。仅手动覆盖，不主张自动更新、恢复、签名或发布。",
+          "startup_version": "0.1.1",
+          "artifact_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749/artifacts/17616428858",
           "evidence": {
             "kind": "hosted-actions",
-            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749",
             "source": {
-              "old_ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
-              "new_ref": "981822abc82a8499c6479e30e07be558e0b892a7c156a285b8c0e565f49fb113"
+              "ref": "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408",
+              "old_version": "0.1.0",
+              "new_version": "0.1.1",
+              "harness_ref": "bf521dfd1e530234437d714a2bae1ee59e3a49f8baf51c5f9366c823f74de010"
             }
-          },
-          "reason": "旧 0.1.0 安装到默认路径并零参数启动普通可见窗口；新版 0.1.1 覆盖同一路径后再次启动，由 overlay 契约裁决。"
+          }
         }
       }
     },
@@ -640,9 +704,9 @@
       "Hosted 50967979897's Intel manual-overlay row is a macOS x64 Settings pass only because the user confirmed a human visual inspection of the six PID-bound window PNGs (all Chinese) with an unchanged seed digest; automated Vision OCR stays unproven and it is not a Settings UI edit or click. The separate Key subitem from 51054669860 uses old 0a8c74b -> new 7c39d64, so that cell is blocked by mismatched pairs and is not a whole pass.",
       "Hosted 51054669860's Intel x64 Key step is the only macOS Key pass: signed old/new isolated probes on ai.alloto.desktop.keychain-test wrote and silently consumed the same synthetic item and verified teardown absence at old 0a8c74b -> new 7c39d64. It is independent of installation mode; the run's overall conclusion failure came from a later archive/manual/external exit-23 step, and no whole signed run, product, auto-update, recovery, or release is claimed.",
       "Hosted 51054669860's Intel macOS x64 Developer ID signature, notarization/staple, and Gatekeeper notarized_developer_id assessment passed only as independent signing steps at old 0a8c74b -> new 7c39d64; ARM64, the whole run (whose conclusion failed later in the archive/manual/external exit-23 step), automatic update, install/recovery, release, and the product as a whole are not claimed.",
-      "Hosted 50809380157 is retained as non-qualifying historical evidence for the older 0a8c74b -> 8a5fc78 pair; Windows 50929679660 remains the current Windows manual-overlay evidence for its own 9beb297 -> 981822a pair. Neither is mixed into the 50949185554 rows.",
+      "Hosted 50809380157 is retained as non-qualifying historical evidence for the older 0a8c74b -> 8a5fc78 pair; Windows 50929679660 (old 9beb297 -> new 981822a) is likewise retained only as historical supplemental evidence for its older pair and is not mixed into the 51223260749 same-source rows.",
       "#87 synthetic pinned fixtures and #91 hosted smoke are not ordinary cross-version Key proof.",
-      "Windows 50929679660 witnessed a synthetic settings file's byte survival only, not application Settings or Key.",
+      "Windows 51223260749 is the current Windows manual-overlay pass (same source 0.1.0 -> 0.1.1 at 5a3f4639 with harness bf521dfd): application preferences SHA-256 unchanged, native synthetic Key readback/replace/delete (not UI Key), x64 screenshots visually confirmed Chinese, ARM64 screenshot occluded with user-accepted same-source language per x64 screenshot, not a direct ARM64 screenshot claim. Historical 50929679660 witnessed a synthetic settings file's byte survival only, not application Settings or Key.",
       "Windows 50926760246/job 157208700915 is a same-build synthetic lifecycle, not a cross-version upgrade, and is not pass evidence."
     ]
   }

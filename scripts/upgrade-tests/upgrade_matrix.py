@@ -19,7 +19,8 @@ credentials, or a real user path.
 Each of the 16 installed-upgrade cells records three independent checks:
 Settings, Key, and install/relaunch. A whole cell is `passed` only when every
 applicable check has sufficient evidence *and* all three checks cite one common
-exact old/new commit pair. Local and hosted checks may coexist in a cell, but
+exact old/new source pair (two distinct commits, or one commit with two
+explicit version stamps). Local and hosted checks may coexist in a cell, but
 differing pairs never make a whole pass. Until then a cell derives `pending`;
 the four post-upgrade-undo cells derive `blocked` only while a setup write gate
 is closed. The committed matrix records that gate open on main baseline #97, so
@@ -36,7 +37,7 @@ a non-pass (`blocked`/`pending` with a reason) on macOS. The old
 `passed-reauth` classification remains for non-macOS Key checks only. The OS
 authorization prompt is manual, and no production credential or real user data
 may be used. Evidence is either an exact GitHub-hosted Actions run URL or a
-local evidence path, always paired with the exact source commits; an empty
+local evidence path, always paired with exact source provenance; an empty
 evidence reference is rejected. A build, a synthetic fixture (#87), or a hosted
 smoke (#91) is not ordinary cross-version Key proof. The four
 post-upgrade-undo cells stay `pending` until #17 and their own evidence land;
@@ -107,6 +108,20 @@ KEY_PROMPT_VALUES = ("none", "authorization", "re-enter")
 KEYCHAIN_TEST_IDENTIFIER = "ai.alloto.desktop.keychain-test"
 KEY_PROBE_KIND = "signed-isolated-probes"
 KEY_PROBE_FIELDS = ("signed_old", "signed_new", "same_synthetic_item", "removal_absent")
+
+# Admitted hosted runs whose same-source evidence uses one installer commit plus
+# a separate harness commit. The run URL alone is not provenance: each bound run
+# must cite these exact fields, so omitting harness_ref or substituting the
+# harness commit for the installer source cannot pass.
+HOSTED_RUN_SOURCE_BINDINGS = {
+    "https://github.com/alloto-ai/alloto-desktop/actions/runs/51223260749": {
+        "run_id": "51223260749",
+        "ref": "5a3f4639fd841da91439c7899a88cc916418309f7dd3333cc04b96881436b408",
+        "old_version": "0.1.0",
+        "new_version": "0.1.1",
+        "harness_ref": "bf521dfd1e530234437d714a2bae1ee59e3a49f8baf51c5f9366c823f74de010",
+    },
+}
 
 # Signing/notarization is tracked outside the 16 cells. macOS x64 carries one
 # independent hosted Developer ID/notarization/Gatekeeper pass from run
@@ -310,34 +325,74 @@ def _is_relative_path(value: str) -> bool:
     return bool(value) and bool(RELATIVE_PATH.fullmatch(value))
 
 
-def _validate_source_refs(raw: Any, where: str, errors: list[str]) -> dict[str, Any]:
+def _hosted_run_source_binding(run_url: str | None) -> dict[str, str] | None:
+    if not isinstance(run_url, str) or not HOSTED_RUN_URL.fullmatch(run_url):
+        return None
+    owner, repo, _, _, run_id = run_url.split("/")[3:8]
+    base = f"https://github.com/{owner.lower()}/{repo.lower()}/actions/runs/{run_id}"
+    return HOSTED_RUN_SOURCE_BINDINGS.get(base)
+
+
+def _validate_source_refs(
+    raw: Any,
+    where: str,
+    errors: list[str],
+    versions: tuple[str, str] | None,
+    *,
+    run_url: str | None = None,
+) -> None:
     source = _require_mapping(raw, f"{where}.source", errors)
-    old_ref = _require_string(source.get("old_ref"), f"{where}.source.old_ref", errors)
-    new_ref = _require_string(source.get("new_ref"), f"{where}.source.new_ref", errors)
-    for label, ref in (("old_ref", old_ref), ("new_ref", new_ref)):
+    stamped = any(field in source for field in ("ref", "old_version", "new_version"))
+    ref_fields = ("ref",) if stamped else ("old_ref", "new_ref")
+    refs = []
+    for label in ref_fields:
+        ref = _require_string(source.get(label), f"{where}.source.{label}", errors)
         if ref and not FULL_SHA.fullmatch(ref):
             errors.append(f"{where}.source.{label} must be a 40- or 64-hex commit")
-    if old_ref and new_ref and old_ref == new_ref:
+        refs.append(ref)
+    if stamped:
+        if "old_ref" in source or "new_ref" in source:
+            errors.append(f"{where}.source must not mix stamped and distinct-commit pairing")
+        old_version = _require_string(source.get("old_version"), f"{where}.source.old_version", errors)
+        new_version = _require_string(source.get("new_version"), f"{where}.source.new_version", errors)
+        if versions is None:
+            errors.append(f"{where}.source version stamps are only supported for matrix cell checks")
+        elif old_version == new_version or (old_version, new_version) != versions:
+            errors.append(f"{where}.source needs distinct old_version and new_version matching the matrix pair")
+    elif refs[0] and refs[0] == refs[1]:
         errors.append(f"{where}.source.old_ref and new_ref must differ")
     harness_ref = source.get("harness_ref")
     if harness_ref is not None:
         if not isinstance(harness_ref, str) or not FULL_SHA.fullmatch(harness_ref):
             errors.append(f"{where}.source.harness_ref must be a 40- or 64-hex commit")
-    return source
+        elif harness_ref in refs:
+            errors.append(f"{where}.source.harness_ref must not be used as an installer source commit")
+    binding = _hosted_run_source_binding(run_url)
+    if binding is not None:
+        for field in ("ref", "old_version", "new_version", "harness_ref"):
+            expected = binding[field]
+            if source.get(field) != expected:
+                errors.append(
+                    f"{where}.source.{field} must be {expected!r} for bound hosted run {binding['run_id']}"
+                )
 
 
-def _validate_evidence_ref(raw: Any, where: str, errors: list[str]) -> None:
+def _validate_evidence_ref(
+    raw: Any, where: str, errors: list[str], *, versions: tuple[str, str] | None = None
+) -> None:
     """Accept exactly one of an HTTPS hosted Actions run or a local evidence path.
 
     An empty reference is not evidence: the kind, the one accepted location, and
-    both exact source commits are always required.
+    an exact source pair are always required.
     """
     ref = _require_mapping(raw, where, errors)
     kind = _require_string(ref.get("kind"), f"{where}.kind", errors)
     if kind and kind not in EVIDENCE_KINDS:
         errors.append(f"{where}.kind must be one of {EVIDENCE_KINDS}")
+    hosted_run_url: str | None = None
     if kind == "hosted-actions":
         run_url = _require_string(ref.get("run_url"), f"{where}.run_url", errors)
+        hosted_run_url = run_url
         if run_url and not HOSTED_RUN_URL.fullmatch(run_url):
             errors.append(f"{where}.run_url must be an exact HTTPS GitHub Actions run URL")
         if "path" in ref:
@@ -352,7 +407,7 @@ def _validate_evidence_ref(raw: Any, where: str, errors: list[str]) -> None:
                 errors.append(f"{where}.artifact must be a relative path without '..'")
         if "run_url" in ref:
             errors.append(f"{where} must not carry both a hosted run URL and a local path")
-    _validate_source_refs(ref.get("source"), where, errors)
+    _validate_source_refs(ref.get("source"), where, errors, versions, run_url=hosted_run_url)
 
 
 def _key_is_macos(target_id: str | None) -> bool:
@@ -425,7 +480,7 @@ def _validate_key_proof(
 
 
 def _validate_check(
-    raw: Any, where: str, *, check_id: str, target_id: str | None = None
+    raw: Any, where: str, *, check_id: str, target_id: str, versions: tuple[str, str]
 ) -> list[str]:
     errors: list[str] = []
     check = _require_mapping(raw, where, errors)
@@ -445,25 +500,25 @@ def _validate_check(
         if not isinstance(check.get("evidence"), dict):
             errors.append(f"{where} needs an evidence reference for status {status!r}")
         else:
-            _validate_evidence_ref(check["evidence"], f"{where}.evidence", errors)
+            _validate_evidence_ref(check["evidence"], f"{where}.evidence", errors, versions=versions)
     if check_id == "key":
         _validate_key_proof(check, where, errors, target_id)
     return errors
 
 
-def _evidence_source_pair(check: dict[str, Any]) -> tuple[str, str] | None:
+def _evidence_source_pair(check: dict[str, Any]) -> tuple[str, ...] | None:
     evidence = check.get("evidence") if isinstance(check, dict) else None
     source = evidence.get("source") if isinstance(evidence, dict) else None
     if not isinstance(source, dict):
         return None
-    old_ref = source.get("old_ref")
-    new_ref = source.get("new_ref")
-    if isinstance(old_ref, str) and isinstance(new_ref, str) and old_ref and new_ref:
-        return old_ref, new_ref
+    fields = ("ref", "old_version", "new_version") if "ref" in source else ("old_ref", "new_ref")
+    pair = tuple(source.get(field) for field in fields)
+    if all(isinstance(value, str) and value for value in pair):
+        return pair
     return None
 
 
-def common_source_pair(checks: dict[str, Any]) -> tuple[str, str] | None:
+def common_source_pair(checks: dict[str, Any]) -> tuple[str, ...] | None:
     """Return the one exact old/new pair shared by every applicable check."""
     pairs = {_evidence_source_pair(checks.get(check_id, {})) for check_id in CHECK_IDS}
     if None in pairs or len(pairs) != 1:
@@ -495,7 +550,8 @@ def _validate_checks(
     where: str,
     mode: str,
     cell_status: str | None,
-    target_id: str | None = None,
+    target_id: str,
+    versions: tuple[str, str],
 ) -> list[str]:
     errors: list[str] = []
     checks = _require_mapping(raw, where, errors)
@@ -507,7 +563,8 @@ def _validate_checks(
             continue
         errors.extend(
             _validate_check(
-                checks[check_id], f"{where}.{check_id}", check_id=check_id, target_id=target_id
+                checks[check_id], f"{where}.{check_id}", check_id=check_id, target_id=target_id,
+                versions=versions,
             )
         )
     for extra in sorted(set(checks) - set(CHECK_IDS)):
@@ -656,6 +713,7 @@ def validate_matrix(matrix: Any) -> list[str]:
                 errors.append("matrix.new.ref must be HEAD or a pinned 40- or 64-hex commit")
     old = root.get("old") if isinstance(root.get("old"), dict) else {}
     new = root.get("new") if isinstance(root.get("new"), dict) else {}
+    versions = (old.get("version", ""), new.get("version", ""))
     if old.get("version") and new.get("version") and old.get("version") == new.get("version"):
         errors.append("matrix.old.version and matrix.new.version must differ")
     if old.get("ref") and new.get("ref") and old.get("ref") == new.get("ref"):
@@ -746,7 +804,7 @@ def validate_matrix(matrix: Any) -> list[str]:
         if mode_id in EXPECTED_MODES:
             errors.extend(
                 _validate_checks(
-                    cell.get("checks"), f"{where}.checks", mode_id, status, target_id
+                    cell.get("checks"), f"{where}.checks", mode_id, status, target_id, versions
                 )
             )
     expected_cells = {(target, mode) for target in EXPECTED_TARGETS for mode in EXPECTED_MODES}
@@ -811,6 +869,7 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
     if root.get("kind") != EVIDENCE_KIND:
         errors.append(f"evidence.kind must be {EVIDENCE_KIND!r}")
     known_cells = matrix_cells_by_key(matrix)
+    versions = (matrix["old"]["version"], matrix["new"]["version"])
     cells = _require_mapping(root.get("cells", {}), "evidence.cells", errors)
     for key, raw in cells.items():
         if key not in known_cells:
@@ -834,6 +893,7 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
                     f"evidence.cells[{key}].checks.{check_id}",
                     check_id=check_id,
                     target_id=target_id,
+                    versions=versions,
                 )
             )
         merged = merge_cell_checks(matrix_cell, cell)
@@ -843,9 +903,15 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
         else:
             derived = derive_cell_status(merged, mode_id)
             if status and status != derived:
-                errors.append(
-                    f"evidence.cells[{key}].status must be {derived!r} from Settings/Key/install-relaunch, got {status!r}"
-                )
+                # Evidence recorded against an earlier matrix revision may carry
+                # a stale non-pass status when committed checks move between
+                # pending and blocked. Never relax a pass claim or let a stale
+                # non-pass status match passed/failed evidence.
+                stale_non_pass = status in {"pending", "blocked"} and derived in {"pending", "blocked"}
+                if not stale_non_pass:
+                    errors.append(
+                        f"evidence.cells[{key}].status must be {derived!r} from Settings/Key/install-relaunch, got {status!r}"
+                    )
         if status in {"blocked", "pending", "failed"}:
             if not isinstance(cell.get("reason"), str) or not cell["reason"].strip():
                 errors.append(f"evidence.cells[{key}] needs a reason for status {status!r}")
@@ -1023,10 +1089,14 @@ def _evidence_label(check: dict[str, Any]) -> str:
     evidence = check.get("evidence") if isinstance(check, dict) else None
     if not isinstance(evidence, dict):
         return ""
-    source = evidence.get("source") if isinstance(evidence.get("source"), dict) else {}
-    old_ref = str(source.get("old_ref", ""))[:7]
-    new_ref = str(source.get("new_ref", ""))[:7]
-    suffix = f" @ {old_ref}→{new_ref}" if old_ref and new_ref else ""
+    pair = _evidence_source_pair(check)
+    suffix = ""
+    if pair and len(pair) == 3:
+        ref, old_version, new_version = pair
+        suffix = f" @ {ref[:7]} ({old_version}→{new_version})"
+    elif pair:
+        old_ref, new_ref = pair
+        suffix = f" @ {old_ref[:7]}→{new_ref[:7]}"
     if evidence.get("kind") == "hosted-actions" and evidence.get("run_url"):
         return f"URL {evidence['run_url']}{suffix}"
     if evidence.get("kind") == "local-path" and evidence.get("path"):
@@ -1096,7 +1166,7 @@ def render_markdown(
             "",
             f"- old build: `{old['version']}` at `{old['ref']}`",
             f"- new build: `{new['version']}` at `{new['ref']}`",
-            "- each cell records Settings, Key, and install/relaunch separately; a whole cell passes only when every applicable check has sufficient evidence and all three cite one common exact old/new commit pair.",
+            "- each cell records Settings, Key, and install/relaunch separately; a whole cell passes only when every applicable check has sufficient evidence and all three cite one common exact old/new source pair.",
             "- Key passes on macOS only from signed old/new isolated probes on `ai.alloto.desktop.keychain-test` that silently read the same synthetic item and prove removal plus absence; re-authorization, re-entry, or refusal is a manual non-pass. `通过（需重新授权）` remains a distinct non-macOS Key classification, and denial must preserve the old Key.",
         ]
     )
@@ -1143,7 +1213,8 @@ def render_markdown(
             "- a cell stays `pending` until every check passes; if all three pass with different old/new pairs it derives `blocked`, never a whole pass (synthetic closed-gate fixtures still exercise the gate-blocked branch).",
             "",
             "Evidence forms: `URL <https://github.com/.../actions/runs/<id>> @ <old>→<new>` or "
-            "`local <relative path> @ <old>→<new>`; both carry exact source commits.",
+            "`local <relative path> @ <old>→<new>`; both carry exact source commits. "
+            "Same-source builds show `@ <source> (<old version>→<new version>)` instead.",
         ]
     )
 
@@ -1258,7 +1329,7 @@ def render_markdown(
             "- Windows NSIS execution is not attempted because it writes outside the isolated roots.",
             "- The four post-upgrade-undo cells remain `pending` (not passed): the setup write gate is verified open at main baseline #97, but #17 and per-check evidence are still outstanding.",
             "- A build, synthetic fixture (#87), or hosted smoke (#91) is not ordinary cross-version Key proof.",
-            "- The only macOS Key pass is the hosted signed old/new isolated probe pair from 51054669860 (old `0a8c74b` → new `7c39d64`); no historical probe, #87 fixture, or #91 smoke is a Key pass, Windows has no Key pass, and macOS re-authorization, re-entry, or refusal stays a manual non-pass.",
+            "- The only macOS Key pass is the hosted signed old/new isolated probe pair from 51054669860 (old `0a8c74b` → new `7c39d64`); no historical probe, #87 fixture, or #91 smoke is a Key pass, and macOS re-authorization, re-entry, or refusal stays a manual non-pass.",
             "- macOS signing/notarization is tracked outside the 16 cells; macOS x64 has an independent passed signing/notarization/Gatekeeper result from 51054669860, macOS ARM64 has none, and no whole run or product is claimed.",
             "",
         ]
@@ -1574,6 +1645,9 @@ def record(
     source_old_ref: str | None = None,
     source_new_ref: str | None = None,
     source_harness_ref: str | None = None,
+    source_ref: str | None = None,
+    source_old_version: str | None = None,
+    source_new_version: str | None = None,
     old_item_present: bool = False,
     prompt: str | None = None,
     denial_preserves_old: bool = False,
@@ -1612,14 +1686,6 @@ def record(
             raise HarnessError("--evidence-path must be a relative path without '..'")
         if artifact is not None and not _is_relative_path(artifact):
             raise HarnessError("--artifact must be a relative path without '..'")
-        if not (source_old_ref and source_new_ref):
-            raise HarnessError(f"status {status!r} requires --source-old-ref and --source-new-ref")
-        if not FULL_SHA.fullmatch(source_old_ref) or not FULL_SHA.fullmatch(source_new_ref):
-            raise HarnessError("--source-old-ref and --source-new-ref must be full 40- or 64-hex commits")
-        if source_old_ref == source_new_ref:
-            raise HarnessError("--source-old-ref and --source-new-ref must differ")
-        if source_harness_ref is not None and not FULL_SHA.fullmatch(source_harness_ref):
-            raise HarnessError("--source-harness-ref must be a full 40- or 64-hex commit")
         gate = MODE_GATES.get(mode)
         if gate and not gate["open"]:
             raise HarnessError(
@@ -1699,10 +1765,12 @@ def record(
             evidence_ref["path"] = local_path
             if artifact:
                 evidence_ref["artifact"] = artifact
-        source: dict[str, Any] = {"old_ref": source_old_ref, "new_ref": source_new_ref}
-        if source_harness_ref:
-            source["harness_ref"] = source_harness_ref
-        evidence_ref["source"] = source
+        evidence_ref["source"] = {
+            field: value for field, value in (
+                ("old_ref", source_old_ref), ("new_ref", source_new_ref), ("harness_ref", source_harness_ref),
+                ("ref", source_ref), ("old_version", source_old_version), ("new_version", source_new_version),
+            ) if value is not None
+        }
         check_record["evidence"] = evidence_ref
 
     evidence: dict[str, Any] = {"schema": SCHEMA, "kind": EVIDENCE_KIND, "cells": {}, "builds": {}}
@@ -1723,7 +1791,7 @@ def record(
     cell_record["reason"] = reason or _derived_reason(merged)
     if not cell_record["reason"] and derived == "blocked":
         cell_record["reason"] = (
-            "checks do not share one exact old/new commit pair, so no whole-cell pass is claimed"
+            "checks do not share one exact old/new source pair, so no whole-cell pass is claimed"
         )
     errors = validate_evidence(evidence, matrix)
     if errors:
@@ -1780,6 +1848,9 @@ def main(argv: list[str] | None = None) -> int:
     record_parser.add_argument("--source-old-ref")
     record_parser.add_argument("--source-new-ref")
     record_parser.add_argument("--source-harness-ref")
+    record_parser.add_argument("--source-ref", help="one exact source commit instead of --source-old-ref/--source-new-ref")
+    record_parser.add_argument("--source-old-version", help="required with --source-ref; must match matrix.old.version")
+    record_parser.add_argument("--source-new-version", help="required with --source-ref; must match matrix.new.version")
     record_parser.add_argument("--old-item-present", action="store_true")
     record_parser.add_argument("--prompt", choices=KEY_PROMPT_VALUES)
     record_parser.add_argument("--denial-preserves-old", action="store_true")
@@ -1858,6 +1929,9 @@ def main(argv: list[str] | None = None) -> int:
                 source_old_ref=args.source_old_ref,
                 source_new_ref=args.source_new_ref,
                 source_harness_ref=args.source_harness_ref,
+                source_ref=args.source_ref,
+                source_old_version=args.source_old_version,
+                source_new_version=args.source_new_version,
                 old_item_present=args.old_item_present,
                 prompt=args.prompt,
                 denial_preserves_old=args.denial_preserves_old,
