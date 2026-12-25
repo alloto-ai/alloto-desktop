@@ -1,8 +1,9 @@
 //! Client adapters for the setup core.
 //!
 //! Claude Code (JSONC settings), Codex (TOML config, shared by its command line
-//! and the ChatGPT app) and Claude Desktop (a connection profile, the list that
-//! selects it and the script that gives it the key). Adapters only produce
+//! and the ChatGPT app), Claude Desktop (a connection profile, the list that
+//! selects it and the script that gives it the key) and OpenCode (JSONC
+//! configuration). Adapters only produce
 //! desired file contents plus the managed-field record used by undo; the
 //! executor owns locking, baselines, backups, atomic replacement and recovery.
 //!
@@ -10,6 +11,7 @@
 //! `auth.json` is only asked which kind of sign-in it holds.
 
 mod claude_key;
+mod opencode;
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +25,7 @@ use super::text::TextStyle;
 use super::types::{ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, SetupMode};
 
 /// Clients with an adapter in this batch.
-pub const IMPLEMENTED: [&str; 3] = ["claude-code", "claude-desktop", "codex"];
+pub const IMPLEMENTED: [&str; 4] = ["claude-code", "claude-desktop", "codex", "opencode"];
 
 pub struct Wire<'a> {
     pub key: &'a ApiKey,
@@ -161,7 +163,7 @@ pub fn implemented(client: &ClientId) -> bool {
 
 pub fn mode(client: &ClientId) -> SetupMode {
     match client.as_str() {
-        "claude-code" | "codex" => SetupMode::Automatic,
+        "claude-code" | "codex" | "opencode" => SetupMode::Automatic,
         "claude-desktop" => SetupMode::RestartRequired,
         _ => SetupMode::ManualSteps,
     }
@@ -198,6 +200,7 @@ fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
     match context.client.as_str() {
         "claude-code" => dedup(vec![claude_code_dir(context), context.home.join(".claude")]),
         "codex" => dedup(vec![codex_home(context), context.home.join(".codex")]),
+        "opencode" => vec![opencode::folder(context)],
         // Only the app itself: its data folder outlives an uninstall.
         "claude-desktop" => match context.platform {
             Platform::MacOs => vec![
@@ -231,6 +234,7 @@ fn commands(client: &str) -> &'static [&'static str] {
     match client {
         "claude-code" => &["claude"],
         "codex" => &["codex"],
+        "opencode" => &["opencode"],
         _ => &[],
     }
 }
@@ -262,6 +266,7 @@ pub fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
         "claude-code" => claude_code(context, wire),
         "codex" => codex(context, wire),
         "claude-desktop" => claude_desktop(context, wire),
+        "opencode" => opencode::plan(context, wire),
         other => Err(Issue::new(
             ErrorCode::InvalidConfig,
             format!("No adapter is enabled for client {other}."),
@@ -279,6 +284,7 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
             claude_key::script_path(context),
             claude_key::seen_path(context),
         ],
+        "opencode" => opencode::paths(context).to_vec(),
         _ => Vec::new(),
     }
 }
@@ -325,6 +331,9 @@ pub fn detect_configured(context: &TargetContext) -> bool {
             }),
         "claude-desktop" => claude_desktop_address(context)
             .is_some_and(|url| url.trim_end_matches('/') == Endpoint::PRODUCTION),
+        "opencode" => {
+            opencode::address(context).is_some_and(|url| url == Endpoint::production().v1())
+        }
         _ => false,
     }
 }
@@ -335,6 +344,7 @@ pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
         "claude-code" => Some(claude_code_path(context)),
         "codex" => Some(codex_config_path(context)),
         "claude-desktop" => Some(claude_desktop_list_path(context)),
+        "opencode" => Some(opencode::path(context)),
         _ => None,
     }
 }
@@ -901,6 +911,7 @@ pub(crate) fn restore_managed(
         ManagedFormat::Toml => restore_toml(current, baseline, managed).map(Some),
         ManagedFormat::Own => Ok(None),
         ManagedFormat::ProfileList => restore_profile_list(current, baseline),
+        ManagedFormat::OpenCode => opencode::restore(current, baseline, managed),
         ManagedFormat::None => Err(whole_file_changed()),
     }
 }

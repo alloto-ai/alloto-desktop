@@ -175,6 +175,7 @@ pub fn fake_status(scenario: Scenario) -> Report {
             config_path: match client.as_str() {
                 "claude-code" => Some("~/.claude/settings.json".to_owned()),
                 "codex" => Some("~/.codex/config.toml".to_owned()),
+                "opencode" => Some("~/.config/opencode/opencode.jsonc".to_owned()),
                 _ => None,
             },
             command_line_only: false,

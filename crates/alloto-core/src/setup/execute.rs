@@ -2782,7 +2782,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn a_removed_client_folder_does_not_block_a_write_or_an_undo() {
-        for client in ["claude-code", "codex"] {
+        for client in ["claude-code", "codex", "opencode"] {
             let temp = isolated_mutation_test_tempdir();
             let home = temp.path().join("home");
             let context = test_context(client, &home, &temp.path().join("state"), Platform::MacOs);
@@ -3962,6 +3962,67 @@ mod tests {
         }
     }
 
+    /// The whole way there and back on disk, from every starting point.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn opencode_can_be_written_twice_and_undone() {
+        let user = "{\n  // mine\n  \"model\": \"other/one\",\n  \"theme\": \"dark\",\n}\n";
+        for (name, original) in [
+            ("opencode.jsonc", None),
+            ("opencode.jsonc", Some(user)),
+            ("opencode.json", Some(user)),
+        ] {
+            for edited in [false, true] {
+                let temp = test_tempdir();
+                let home = temp.path().join("home");
+                let context = test_context(
+                    "opencode",
+                    &home,
+                    &temp.path().join("state"),
+                    Platform::MacOs,
+                );
+                let file = home.join(".config/opencode").join(name);
+                if let Some(original) = original {
+                    write_private_fixture(&file, original.as_bytes());
+                }
+                assert!(!client_file_in(&context).unwrap().points_at_alloto);
+
+                write_client(&context, "sk-first");
+                write_client(&context, "sk-second");
+                let text = std::fs::read_to_string(&file).unwrap();
+                assert!(text.contains("sk-second") && !text.contains("sk-first"));
+                assert_eq!(
+                    std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+                    1,
+                    "no second configuration file appears"
+                );
+                let shown = client_file_in(&context).unwrap();
+                assert_eq!(shown.path, format!("~/.config/opencode/{name}"));
+                assert!(shown.points_at_alloto);
+                let row = status_row(&context, &Store::for_context(&context));
+                assert!(matches!(row.state, RowState::Configured), "{row:?}");
+                assert_eq!(row.next_action, None);
+
+                if edited {
+                    // OpenCode saves its own changes in the same file.
+                    edit(&file, "\"model\"", "\"share\": \"disabled\", \"model\"");
+                    let row = status_row(&context, &Store::for_context(&context));
+                    assert!(matches!(row.state, RowState::Configured), "{row:?}");
+                }
+                undo_client(&context);
+                let left = std::fs::read_to_string(&file).ok();
+                if edited {
+                    let left = left.unwrap();
+                    assert!(left.contains("\"share\": \"disabled\""), "{left}");
+                    assert!(!left.contains("alloto") && !left.contains("sk-"), "{left}");
+                    assert_eq!(left.contains("other/one"), original.is_some(), "{left}");
+                } else {
+                    assert_eq!(left.as_deref(), original);
+                }
+            }
+        }
+    }
+
     /// Someone who clears out the folder with the script can still go back, or
     /// connect again.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3986,7 +4047,7 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn mixed_fixture_writes_claude_code_and_leaves_opencode_untouched() {
+    fn mixed_fixture_writes_claude_code_and_leaves_an_unsupported_client_untouched() {
         let temp = test_tempdir();
         let claude = synthetic_context(temp.path(), "claude-code");
         let settings = claude.home.join(".claude/settings.json");
@@ -4009,20 +4070,20 @@ mod tests {
         assert_eq!(status.state, RowState::Configured);
         assert!(status.can_undo);
 
-        let opencode = test_context(
-            "opencode",
+        let kilo = test_context(
+            "kilo-code",
             &claude.home,
-            &temp.path().join("opencode-state"),
+            &temp.path().join("kilo-state"),
             Platform::MacOs,
         );
-        let opencode_row = configure_one_at(&key, &catalog, &opencode);
-        assert_eq!(opencode_row.state, RowState::Error);
+        let kilo_row = configure_one_at(&key, &catalog, &kilo);
+        assert_eq!(kilo_row.state, RowState::Error);
         assert_eq!(
-            opencode_row.error.as_ref().map(|issue| issue.code),
+            kilo_row.error.as_ref().map(|issue| issue.code),
             Some(ErrorCode::InvalidConfig)
         );
         assert!(
-            !opencode.state_root.exists(),
+            !kilo.state_root.exists(),
             "an unsupported client must not create setup state"
         );
         assert_eq!(

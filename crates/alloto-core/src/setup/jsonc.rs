@@ -312,6 +312,29 @@ impl Doc {
         Ok(true)
     }
 
+    /// Replace a member with what another document has there, word for word, or
+    /// remove it when that document has none.
+    pub fn put_back(&mut self, path: &[&str], from: Option<&Self>) -> Result<(), ParseError> {
+        let original = from.and_then(|from| Some((from, from.get(path)?)));
+        match (original, self.get(path)) {
+            (Some((from, original)), Some(current)) => {
+                let (start, end) = (current.start, current.end);
+                self.source
+                    .replace_range(start..end, &from.source[original.start..original.end]);
+                self.reparse()
+            }
+            _ => self.remove(path).map(|_| ()),
+        }
+    }
+
+    /// The names in the outermost object.
+    pub fn member_names(&self) -> Option<impl Iterator<Item = &str>> {
+        match &self.root.kind {
+            Kind::Object(members) => Some(members.iter().map(|member| member.key.as_str())),
+            _ => None,
+        }
+    }
+
     fn reparse(&mut self) -> Result<(), ParseError> {
         *self = Self::parse(&self.source)?;
         Ok(())

@@ -3336,9 +3336,18 @@ impl UiSession {
             return Some((Tone::Warn, copy.write_again().to_owned()));
         }
         match (state, self.outcome(target).map(|outcome| outcome.status)) {
-            (RowState::Failed, _) => self
-                .outcome(target)
-                .map(|outcome| (Tone::Bad, copy.write_failure(outcome.issue.as_ref()))),
+            (RowState::Failed, _) => self.outcome(target).map(|outcome| {
+                let issue = outcome.issue.as_ref();
+                let hidden = status.client.as_str() == "opencode"
+                    && issue
+                        .is_some_and(|issue| issue.code == super::contract::ErrorCode::Conflict);
+                let text = if hidden {
+                    copy.opencode_conflict().to_owned()
+                } else {
+                    copy.write_failure(issue)
+                };
+                (Tone::Bad, text)
+            }),
             (RowState::NeedsRestart, _) => {
                 let moved = *target == Self::codex()
                     && self.earlier_chats_on()

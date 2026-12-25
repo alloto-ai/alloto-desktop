@@ -39,6 +39,9 @@ pub enum ManagedFormat {
     /// Claude Desktop's list of connections. Alloto's part is its entry and
     /// the choice of that entry; the managed fields only name the entry.
     ProfileList,
+    /// OpenCode's configuration. Alloto's part is its provider, told by its
+    /// address, and a default model that belongs to that provider.
+    OpenCode,
 }
 
 /// One configuration field Alloto wrote. `path` is an adapter-defined locator
