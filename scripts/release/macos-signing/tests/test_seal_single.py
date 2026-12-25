@@ -13,6 +13,7 @@ import errno
 import importlib.util
 import io
 import json
+import os
 import pwd
 import shutil
 import subprocess
@@ -576,6 +577,10 @@ class SingleExecuteTests(unittest.TestCase):
                     self.staging_seen.append(staging)
                 shutil.copytree(argv[-2], argv[-1])
             elif tool == SEAL_MODULE.HDIUTIL:
+                stage = Path(argv[argv.index("-srcfolder") + 1])
+                self.assertEqual({entry.name for entry in stage.iterdir()},
+                                 {"Alloto.app", "Applications"})
+                self.assertEqual(os.readlink(stage / "Applications"), "/Applications")
                 Path(argv[-1]).write_bytes(b"inert dmg")
             elif tool == SEAL_MODULE.TAR:
                 Path(argv[2]).write_bytes(b"inert archive")
