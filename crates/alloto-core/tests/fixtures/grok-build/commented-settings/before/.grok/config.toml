@@ -1,0 +1,18 @@
+# Synthetic Grok Build config sample only. Not a real client file.
+[models]
+default = "grok" # user's default
+web_search = "grok"
+
+[features]
+campaigns = false
+
+[[campaigns]]
+id = "synthetic"
+
+[campaigns.models]
+default = "grok"
+
+[model.mine]
+model = "mine"
+base_url = "https://mine.example.invalid/v1"
+api_key = "SYNTHETIC-OTHER-NOT-A-KEY"

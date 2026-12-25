@@ -179,7 +179,7 @@ fn assert_rows_and_report_agree(session: &UiSession) -> Report {
         };
         assert_eq!(session.row_state(&outcome.target), expected);
         let words: Vec<&str> = copy
-            .row_state(expected)
+            .row_state_for(outcome.target.client, expected)
             .into_iter()
             .chain(
                 session

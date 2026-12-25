@@ -394,6 +394,88 @@ impl Doc {
     }
 }
 
+/// Whether two JSONC texts differ only in formatting whitespace outside
+/// strings and comments.
+///
+/// Whitespace between tokens is ignored, and the file-level conventions this
+/// module preserves (a leading BOM, CRLF line ends) match their plain forms.
+/// Everything inside a string or a comment is significant: changing
+/// `"Iosevka Term"` to `"IosevkaTerm"`, a comma inside a string, or the text of
+/// a comment makes the texts differ, as does a comma between tokens. Single-
+/// and double-quoted strings are followed with backslash escapes.
+pub(crate) fn same_layout_ignoring_whitespace(a: &str, b: &str) -> bool {
+    let a = normalize_layout(a);
+    let b = normalize_layout(b);
+    lexical_tokens(&a) == lexical_tokens(&b)
+}
+
+fn normalize_layout(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.replace("\r\n", "\n")
+}
+
+/// Split JSONC source into the pieces that carry meaning for layout
+/// comparison: strings and comments stay whole, whitespace between tokens is
+/// dropped, and every other character is its own token.
+fn lexical_tokens(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b' ' | b'\t' | b'\n' | b'\r' => index += 1,
+            b'/' if matches!(bytes.get(index + 1), Some(b'/' | b'*')) => {
+                let start = index;
+                if bytes[index + 1] == b'/' {
+                    index += 2;
+                    while index < bytes.len() && bytes[index] != b'\n' {
+                        index += 1;
+                    }
+                } else {
+                    index += 2;
+                    while index < bytes.len() {
+                        if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                            index += 2;
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+                tokens.push(&text[start..index]);
+            }
+            quote @ (b'"' | b'\'') => {
+                let start = index;
+                index += 1;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'\\' => {
+                            index += 1;
+                            if index < bytes.len() {
+                                let ch = text[index..].chars().next().expect("valid UTF-8");
+                                index += ch.len_utf8();
+                            }
+                        }
+                        byte => {
+                            index += 1;
+                            if byte == quote {
+                                break;
+                            }
+                        }
+                    }
+                }
+                tokens.push(&text[start..index]);
+            }
+            _ => {
+                let ch = text[index..].chars().next().expect("valid UTF-8");
+                let end = index + ch.len_utf8();
+                tokens.push(&text[index..end]);
+                index = end;
+            }
+        }
+    }
+    tokens
+}
+
 fn find_object(node: &Node, start: usize, end: usize) -> Option<Vec<Member>> {
     match &node.kind {
         Kind::Object(members) => {
@@ -869,5 +951,106 @@ mod tests {
         assert!(doc.source().contains("/* keep, intact */"));
         assert!(doc.source().contains("2, // keep tail\r\n"));
         assert_eq!(doc.array_items(&[]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn layout_comparison_ignores_only_whitespace_between_tokens() {
+        assert!(same_layout_ignoring_whitespace(
+            "{ \"a\": 1, \"b\": [2, 3] }",
+            "{\n  \"a\":1,\r\n  \"b\": [\r\n 2, 3 ]\n}",
+        ));
+        assert!(same_layout_ignoring_whitespace(
+            "\u{feff}{\r\n  // keep  me\r\n}\r\n",
+            "{ // keep  me\n}",
+        ));
+        assert!(same_layout_ignoring_whitespace("{}", " \r\n{ }\n"));
+        assert!(!same_layout_ignoring_whitespace("{}", "[]"));
+    }
+
+    #[test]
+    fn layout_comparison_keeps_strings_whole() {
+        assert!(same_layout_ignoring_whitespace(
+            "{\"font\": \"Iosevka Term\"}",
+            "{\"font\":\"Iosevka Term\"}",
+        ));
+        assert!(!same_layout_ignoring_whitespace(
+            "{\"font\": \"Iosevka Term\"}",
+            "{\"font\": \"IosevkaTerm\"}",
+        ));
+        assert!(!same_layout_ignoring_whitespace(
+            "{'font': 'Iosevka Term'}",
+            "{'font': 'IosevkaTerm'}",
+        ));
+        assert!(!same_layout_ignoring_whitespace(
+            "{\"list\": \"a,b\"}",
+            "{\"list\": \"ab\"}",
+        ));
+        assert!(same_layout_ignoring_whitespace(
+            "{'list': 'a,b'}",
+            "{'list': 'a,b'}",
+        ));
+        // Escaped quotes do not end a string early.
+        assert!(!same_layout_ignoring_whitespace(
+            "{\"text\": \"a\\\" b\"}",
+            "{\"text\": \"a\\\"b\"}",
+        ));
+        assert!(same_layout_ignoring_whitespace(
+            "{\"text\": \"a\\\" b\"}",
+            "{ \"text\" : \"a\\\" b\" }",
+        ));
+        assert!(same_layout_ignoring_whitespace(
+            "{\"text\": \"a\\\\\", \"x\": 1}",
+            "{\"text\":\"a\\\\\",\"x\":1}",
+        ));
+        // Comment markers inside strings are string content.
+        assert!(!same_layout_ignoring_whitespace(
+            "{\"url\": \"https://a b\"}",
+            "{\"url\": \"https://ab\"}",
+        ));
+        assert!(!same_layout_ignoring_whitespace(
+            "{\"note\": \"/* x */ y\"}",
+            "{\"note\": \"/* x */y\"}",
+        ));
+    }
+
+    #[test]
+    fn layout_comparison_keeps_comment_content_significant() {
+        assert!(!same_layout_ignoring_whitespace("// a b\n{}", "// ab\n{}"));
+        assert!(!same_layout_ignoring_whitespace("// one\n{}", "// two\n{}"));
+        assert!(!same_layout_ignoring_whitespace(
+            "/* a b */{}",
+            "/* ab */{}"
+        ));
+        assert!(!same_layout_ignoring_whitespace(
+            "/* one */{}",
+            "/* two */{}"
+        ));
+        assert!(same_layout_ignoring_whitespace(
+            "{\r\n  // same note\r\n  \"a\": 1\r\n}\r\n",
+            "{\n  // same note\n  \"a\": 1\n}\n",
+        ));
+        // Quote characters inside comments do not open strings.
+        assert!(same_layout_ignoring_whitespace(
+            "{ /* \" */ \"a\": 1 }",
+            "{\n  /* \" */\n  \"a\": 1\n}",
+        ));
+        assert!(!same_layout_ignoring_whitespace(
+            "{ // \"x\n  \"a\": 1 }",
+            "{ // \"y\n  \"a\": 1 }",
+        ));
+    }
+
+    #[test]
+    fn layout_comparison_keeps_commas_and_other_tokens_significant() {
+        assert!(!same_layout_ignoring_whitespace(
+            "{\"a\": 1}",
+            "{\"a\": 1,}",
+        ));
+        assert!(!same_layout_ignoring_whitespace(
+            "{\"a\": [1, 2]}",
+            "{\"a\": [1 2]}",
+        ));
+        assert!(!same_layout_ignoring_whitespace("{\"a\": 1}", "{\"a\": 2}",));
+        assert!(!same_layout_ignoring_whitespace("{a: 1}", "{a: 1, b: 2}",));
     }
 }

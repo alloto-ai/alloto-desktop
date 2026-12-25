@@ -117,7 +117,7 @@ fn string_array<'a>(case: &'a Value, case_dir: &Path, key: &str) -> Vec<&'a str>
 fn expected_setup_mode(client_id: &str) -> &'static str {
     match client_id {
         "claude-desktop" => "restart-required",
-        "cherry-studio" => "confirm-in-client",
+        "cherry-studio" | "zed" => "confirm-in-client",
         "cursor" | "cline" => "manual-steps",
         _ => "automatic",
     }
@@ -131,7 +131,7 @@ fn check_tree(tree: &Path, require_strict_models_json: bool) {
             .and_then(|value| value.to_str())
             .unwrap_or_default();
         assert!(
-            matches!(extension, "json" | "jsonc"),
+            matches!(extension, "json" | "jsonc" | "toml"),
             "unexpected fixture extension: {}",
             path.display()
         );
@@ -172,7 +172,11 @@ fn check_tree(tree: &Path, require_strict_models_json: bool) {
 #[test]
 fn synthetic_adapter_fixtures_are_consistent_and_cover_known_gaps() {
     let registered: BTreeSet<&str> = CLIENTS.iter().map(|client| client.id).collect();
-    assert_eq!(registered.len(), 15, "the registry has fifteen clients");
+    assert_eq!(
+        registered.len(),
+        CLIENTS.len(),
+        "the registry has unique ids"
+    );
 
     let dirs = case_dirs();
     assert!(

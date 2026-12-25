@@ -11,7 +11,7 @@ use super::store::{
 };
 use super::types::{
     ApiKey, BackupInventory, BackupRef, Catalog, ClientId, EligibleBackup, ErrorCode, Issue,
-    NextAction, Report, Row, RowState, Scope, Selection, SetupMode, Target,
+    IssueReason, NextAction, Report, Row, RowState, Scope, Selection, SetupMode, Target,
 };
 
 // Retention, recovery and isolation evidence for this build has landed, so the
@@ -274,11 +274,11 @@ fn status_row(context: &TargetContext, store: &Store) -> Row {
     if let Some(record) = record {
         match record_state(context, store, &record) {
             RecordState::Matches => {
-                return configured_row(context, restart_action(mode), true);
+                return configured_row(context, status_action(mode), true);
             }
             RecordState::Changed => {
                 if adapters::detect_configured(context) && !signed_in_since(context) {
-                    return configured_row(context, restart_action(mode), true);
+                    return configured_row(context, status_action(mode), true);
                 }
                 can_undo = true;
             }
@@ -307,8 +307,15 @@ fn status_row(context: &TargetContext, store: &Store) -> Row {
     Row::new(&context.client, &context.scope, RowState::NotConfigured).with_undo(can_undo)
 }
 
-fn restart_action(mode: SetupMode) -> Option<NextAction> {
-    (mode == SetupMode::RestartRequired).then_some(NextAction::Restart)
+fn status_action(mode: SetupMode) -> Option<NextAction> {
+    match mode {
+        SetupMode::RestartRequired => Some(NextAction::Restart),
+        // A configured settings file is not the end for a client whose key the
+        // user must still paste, such as Zed. The row stays `Configured`
+        // because the files match; the action carries the remaining step.
+        SetupMode::ConfirmInClient => Some(NextAction::ConfirmInClient),
+        SetupMode::Automatic | SetupMode::ManualSteps => None,
+    }
 }
 
 enum RecordState {
@@ -501,11 +508,12 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
     // A write replaces whatever the last one left, so no state of the client's
     // own files stops it. A record that no longer proves anything (the folder
     // was restored from a backup, say) is simply not carried forward.
-    if matches!(context.client.as_str(), "codebuddy" | "workbuddy")
-        && existing.as_ref().is_some_and(|record| {
-            !record.is_applied() || store.validate_record(context, record).is_err()
-        })
-    {
+    if matches!(
+        context.client.as_str(),
+        "codebuddy" | "workbuddy" | "qwen-code" | "grok-build" | "kimi-code" | "antigravity"
+    ) && existing.as_ref().is_some_and(|record| {
+        !record.is_applied() || store.validate_record(context, record).is_err()
+    }) {
         return Row::new(&context.client, &context.scope, RowState::Error)
             .with_error(Issue::code(ErrorCode::RecoveryRequired));
     }
@@ -525,7 +533,13 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
     let plan = match adapters::plan_with_record(context, &wire, existing.as_ref()) {
         Ok(plan) => plan,
         Err(issue) => {
-            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+            let can_undo = issue.reason == Some(IssueReason::AntigravityUndoLegacy)
+                && existing
+                    .as_ref()
+                    .is_some_and(|record| store.verify_eligible_baseline(record).unwrap_or(false));
+            return Row::new(&context.client, &context.scope, RowState::Error)
+                .with_error(issue)
+                .with_undo(can_undo);
         }
     };
     // Reconfigure is one journaled transaction: the previous baseline is
@@ -592,6 +606,18 @@ fn baseline_for(
             _ => Ok(Baseline::Fresh(input.to_vec())),
         };
     };
+    if is_receipt_format(file.managed_format) {
+        let original = recorded_baseline(file)?;
+        let unchanged = file.after() == Some(fsops::hash_bytes(input));
+        if unchanged {
+            receipt_validate_applied(file.managed_format, input, file)
+                .map_err(|issue| at_file(issue, file))?;
+            return Ok(Baseline::Carried);
+        }
+        let restored = receipt_restore_file(file.managed_format, input, original.as_deref(), file)
+            .map_err(|issue| at_file(issue, file))?;
+        return Ok(restored.map_or(Baseline::Absent, Baseline::Fresh));
+    }
     if matches!(
         file.managed_format,
         ManagedFormat::CodeBuddy | ManagedFormat::WorkBuddy
@@ -794,6 +820,14 @@ fn execute_plan_locked(
                 "The adapter produced inconsistent managed-field data.",
             )
             .at_path(write.path.display().to_string()));
+        }
+        if let Err(issue) = adapters::validate_receipt_write(write) {
+            let issue = if issue.path.is_none() {
+                issue.at_path(write.path.display().to_string())
+            } else {
+                issue
+            };
+            return Err(issue);
         }
     }
     for path in &plan.opaque_moves {
@@ -1899,7 +1933,15 @@ fn undo_record_locked(
             return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
         }
     };
-    match undo_record_inner(record, context, store, policy) {
+    let env = if context.client.as_str() == "antigravity" {
+        if let Err(issue) = adapters::antigravity::check_undo_admin(context) {
+            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+        }
+        adapters::antigravity::GatewayEnv::from_process()
+    } else {
+        adapters::antigravity::GatewayEnv::default()
+    };
+    match undo_record_inner(record, context, store, policy, &env) {
         Ok(row) => row,
         Err(issue) => Row::new(&context.client, &context.scope, RowState::Error).with_error(issue),
     }
@@ -1955,6 +1997,40 @@ fn decide_restore(
 enum ConfigUndoOutcome {
     Plan(UndoFilePlan),
     Conflict(Issue),
+}
+
+fn is_receipt_format(format: ManagedFormat) -> bool {
+    matches!(
+        format,
+        ManagedFormat::QwenCode | ManagedFormat::GrokBuild | ManagedFormat::KimiCode
+    )
+}
+
+fn receipt_validate_applied(
+    format: ManagedFormat,
+    bytes: &[u8],
+    file: &FileRecord,
+) -> Result<(), Issue> {
+    match format {
+        ManagedFormat::QwenCode => adapters::qwen::validate_file_applied(bytes, file),
+        ManagedFormat::GrokBuild => adapters::grok::validate_file_applied(bytes, file),
+        ManagedFormat::KimiCode => adapters::kimi::validate_file_applied(bytes, file),
+        _ => Err(Issue::code(ErrorCode::RecoveryRequired)),
+    }
+}
+
+fn receipt_restore_file(
+    format: ManagedFormat,
+    current: &[u8],
+    baseline: Option<&[u8]>,
+    file: &FileRecord,
+) -> Result<Option<Vec<u8>>, Issue> {
+    match format {
+        ManagedFormat::QwenCode => adapters::qwen::restore_file(current, baseline, file),
+        ManagedFormat::GrokBuild => adapters::grok::restore_file(current, baseline, file),
+        ManagedFormat::KimiCode => adapters::kimi::restore_file(current, baseline, file),
+        _ => Err(Issue::code(ErrorCode::RecoveryRequired)),
+    }
 }
 
 fn is_buddy_models(file: &FileRecord) -> bool {
@@ -2030,6 +2106,22 @@ fn plan_config_undo(
                 }
             })
         }
+    } else if is_receipt_format(file.managed_format) {
+        if unchanged || at_baseline {
+            if unchanged {
+                receipt_validate_applied(file.managed_format, &captured.bytes, file)
+                    .map_err(|issue| at_file(issue, file))?;
+            }
+            Ok(to_baseline())
+        } else {
+            receipt_restore_file(file.managed_format, &captured.bytes, baseline, file)
+                .map_err(|issue| at_file(issue, file))
+                .map(|restored| match restored {
+                    Some(bytes) if baseline == Some(bytes.as_slice()) => to_baseline(),
+                    Some(bytes) => Restore::Merged(bytes),
+                    None => Restore::Absent,
+                })
+        }
     } else {
         decide_restore(
             file.after(),
@@ -2085,6 +2177,7 @@ fn undo_record_inner(
     context: &TargetContext,
     store: &Store,
     policy: UndoPolicy,
+    antigravity_env: &adapters::antigravity::GatewayEnv,
 ) -> Result<Row, Issue> {
     let client = context.client.clone();
     let scope = context.scope.clone();
@@ -2177,6 +2270,16 @@ fn undo_record_inner(
             if policy == UndoPolicy::AllowMerge {
                 // The user already removed the file; there is nothing of
                 // Alloto's left in it to take out.
+                if file.managed_format == ManagedFormat::Antigravity
+                    && let Err(issue) = adapters::antigravity::check_undo_output(
+                        None,
+                        None,
+                        &file.managed,
+                        antigravity_env,
+                    )
+                {
+                    return Ok(conflict_row(Some(at_file(issue, file))));
+                }
                 if let Some(profile) = dsh_profile {
                     profile_endpoints.push(super::dsh_restore::ProfileEndpoint {
                         profile,
@@ -2207,6 +2310,25 @@ fn undo_record_inner(
             ConfigUndoOutcome::Conflict(issue) => return Ok(conflict_row(Some(issue))),
             ConfigUndoOutcome::Plan(plan) => plan,
         };
+        if file.managed_format == ManagedFormat::Antigravity
+            && let UndoFilePlan::Config {
+                captured, restore, ..
+            } = &plan
+        {
+            let output = match restore {
+                Restore::Exact(bytes) | Restore::Merged(bytes) => Some(bytes.as_slice()),
+                Restore::Absent => None,
+                Restore::Opaque => return Err(Issue::code(ErrorCode::RecoveryRequired)),
+            };
+            if let Err(issue) = adapters::antigravity::check_undo_output(
+                Some(&captured.bytes),
+                output,
+                &file.managed,
+                antigravity_env,
+            ) {
+                return Ok(conflict_row(Some(at_file(issue, file))));
+            }
+        }
         if file.managed_format == ManagedFormat::CodeBuddy
             && let UndoFilePlan::Config {
                 captured, restore, ..
@@ -5082,6 +5204,54 @@ mod tests {
         }
     }
 
+    /// Zed writes only settings. Configure and a matching read-only status both
+    /// report `Configured` plus the remaining paste-in-Zed action; undo takes
+    /// the settings back and leaves nothing waiting. No key is ever written.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn zed_configure_and_matching_status_keep_the_confirm_action_and_undo_clears_it() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let context = test_context("zed", &home, &temp.path().join("state"), Platform::MacOs);
+        let key = ApiKey::parse("sk-zed-synthetic").unwrap();
+        let catalog = catalog(&key);
+        let row = configure_one_at(&key, &catalog, &context);
+        assert_eq!(row.state, RowState::Configured, "{row:?}");
+        assert_eq!(row.next_action, Some(NextAction::ConfirmInClient));
+        assert!(row.can_undo, "the fresh record proves undo");
+
+        let settings = home.join(".config/zed/settings.json");
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("https://api.alloto.ai/v1"), "{text}");
+        assert!(!text.contains("sk-zed-synthetic"), "{text}");
+
+        let store = Store::for_context(&context);
+        let status = status_row(&context, &store);
+        assert_eq!(status.state, RowState::Configured, "{status:?}");
+        assert_eq!(status.next_action, Some(NextAction::ConfirmInClient));
+        assert!(status.can_undo, "matching status preserves proven undo");
+
+        undo_client(&context);
+        assert!(!settings.exists(), "a file Alloto created goes away");
+        let status = status_row(&context, &store);
+        assert_eq!(status.next_action, None);
+        assert!(!status.can_undo);
+
+        // A later user edit that moves the provider away is not Alloto's
+        // connection, even though the old record still proves undo.
+        let row = configure_one_at(&key, &catalog, &context);
+        assert_eq!(row.state, RowState::Configured, "{row:?}");
+        // Make the install evidence present so status reaches its config check.
+        std::fs::create_dir_all(home.join("Applications/Zed.app")).unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        let edited = text.replace("https://api.alloto.ai/v1", "https://elsewhere.example/v1");
+        write_private_fixture(&settings, edited.as_bytes());
+        let status = status_row(&context, &store);
+        assert_eq!(status.state, RowState::NotConfigured, "{status:?}");
+        assert_eq!(status.next_action, None);
+        assert!(status.can_undo, "the record still proves undo");
+    }
+
     /// Batch 1's adapters travel the real configure and undo pipeline, twice,
     /// from an existing file and from nothing, and every file returns exactly.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -5177,6 +5347,1454 @@ mod tests {
                 if client == "kilo-code" && !with_original {
                     assert!(!home.join(".config/kilo/kilo.jsonc").exists());
                 }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const QWEN_PREEXISTING: &str = r#"{
+  "theme": "dark",
+  "modelProviders": {
+    "openai": [
+      { "id": "deepseek-sample", "name": "My DeepSeek", "baseUrl": "https://mine.example.invalid/v1", "envKey": "MINE_KEY" },
+      { "id": "user-model", "name": "User Model", "baseUrl": "https://user.example.invalid/v1", "envKey": "USER_KEY" }
+    ]
+  },
+  "model": { "name": "user-model" }
+}
+"#;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const COPILOT_PROVIDERS_PREEXISTING: &str = r#"{
+  "providers": [
+    { "name": "other", "type": "openai", "baseUrl": "https://other.example.invalid/v1", "apiKey": "OTHER-SYNTHETIC-KEY" }
+  ],
+  "models": [
+    { "id": "other-model", "provider": "other", "name": "Other Model", "maxPromptTokens": 1000, "maxOutputTokens": 100 }
+  ]
+}
+"#;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const COPILOT_SETTINGS_PREEXISTING: &str = "{\n  // Synthetic Copilot CLI settings sample only.\n  \"model\": \"other/other-model\",\n  \"theme\": \"dark\"\n}\n";
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const GROK_PREEXISTING: &str = "# Synthetic Grok Build sample only.\n[models]\ndefault = \"mine\"\n\n[model.mine]\nmodel = \"mine\"\nname = \"Mine\"\nbase_url = \"https://mine.example.invalid/v1\"\napi_key = \"MINE-SYNTHETIC-KEY\"\n\n[model.\"alloto-deepseek-sample\"]\n# the user's own table with the same name\nmodel = \"deepseek-sample\"\nname = \"My DeepSeek\"\nbase_url = \"https://mine.example.invalid/v1\"\napi_key = \"MINE-SYNTHETIC-KEY\"\n\n[ui]\ntheme = \"dark\"\n";
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const KIMI_PREEXISTING: &str = "# Synthetic Kimi Code sample only.\n# Keep this comment, another provider and another model.\ndefault_model = \"other/one\" # keep this comment too\ntheme = \"dark\"\n\n[providers.other]\ntype = \"openai\"\nbase_url = \"https://other.example.invalid/v1\"\napi_key = \"OTHER-SYNTHETIC-KEY\"\n\n[models.\"other/one\"]\nprovider = \"other\"\nmodel = \"one\"\nmax_context_size = 64000\ndisplay_name = \"Other One\"\n";
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const ZED_PREEXISTING: &str = "{\n  // Synthetic Zed settings sample only.\n  \"theme\": \"One Dark\",\n  \"agent\": {\n    \"default_model\": { \"provider\": \"Keep\", \"model\": \"keep-model\" }\n  }\n}\n";
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const ANTIGRAVITY_PREEXISTING: &str = "{\"userSettings\":{\"theme\":\"dark\"},\"gateway\":{\"enabled\":false,\"url\":\"https://old.example.invalid\",\"apiKey\":\"OLD-SYNTHETIC-KEY\"},\"models\":{\"defaultModelId\":\"old\",\"list\":[]}}";
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn batch_two_catalog(key: &ApiKey) -> Catalog {
+        Catalog::new(
+            [
+                Model {
+                    id: "deepseek-sample".to_owned(),
+                    name: Some("DeepSeek Sample".to_owned()),
+                },
+                Model {
+                    id: "claude-sample".to_owned(),
+                    name: Some("Claude Sample".to_owned()),
+                },
+                Model {
+                    id: "gpt-sample".to_owned(),
+                    name: None,
+                },
+            ]
+            .to_vec(),
+            Endpoint::production(),
+            key,
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn write_batch_two_client(context: &TargetContext, key: &str) -> Record {
+        let key = ApiKey::parse(key).unwrap();
+        let row = configure_one_at(&key, &batch_two_catalog(&key), context);
+        assert!(
+            matches!(row.state, RowState::Configured),
+            "{}: {row:?}",
+            context.client.as_str()
+        );
+        assert!(
+            client_file_in(context).unwrap().points_at_alloto,
+            "{}",
+            context.client.as_str()
+        );
+        Store::for_context(context)
+            .load_record(&context.key())
+            .unwrap()
+            .expect("active record")
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn batch_two_undo(context: &TargetContext) -> Row {
+        undo_internal_at(
+            Selection::Targets(vec![Target::new(
+                context.client.clone(),
+                context.scope.clone(),
+            )]),
+            context.state_root.clone(),
+            &|_| Ok(context.clone()),
+        )
+        .results
+        .remove(0)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn batch_two_clients_can_be_written_twice_and_undone() {
+        let cases: [(&str, &[(&str, &str)]); 6] = [
+            ("qwen-code", &[(".qwen/settings.json", QWEN_PREEXISTING)]),
+            (
+                "copilot-cli",
+                &[
+                    (".copilot/providers.json", COPILOT_PROVIDERS_PREEXISTING),
+                    (".copilot/settings.json", COPILOT_SETTINGS_PREEXISTING),
+                ],
+            ),
+            ("grok-build", &[(".grok/config.toml", GROK_PREEXISTING)]),
+            ("kimi-code", &[(".kimi-code/config.toml", KIMI_PREEXISTING)]),
+            (
+                "antigravity",
+                &[(".gemini/config/config.json", ANTIGRAVITY_PREEXISTING)],
+            ),
+            ("zed", &[(".config/zed/settings.json", ZED_PREEXISTING)]),
+        ];
+        for (client, files) in cases {
+            for with_original in [false, true] {
+                let temp = test_tempdir();
+                let home = temp.path().join("home");
+                let context =
+                    test_context(client, &home, &temp.path().join("state"), Platform::MacOs);
+                if with_original {
+                    for (relative, original) in files {
+                        write_private_fixture(&home.join(relative), original.as_bytes());
+                    }
+                }
+
+                write_batch_two_client(&context, "sk-first");
+                let primary = adapters::config_path(&context).unwrap();
+                let first_text = std::fs::read_to_string(&primary).unwrap();
+                if client != "zed" {
+                    assert!(first_text.contains("sk-first"), "{client}");
+                }
+                let record = write_batch_two_client(&context, "sk-second");
+                let text = std::fs::read_to_string(&primary).unwrap();
+                if client == "zed" {
+                    // Zed keeps the key in its own keychain; Alloto never writes it.
+                    assert!(!text.contains("sk-first") && !text.contains("sk-second"));
+                    assert_eq!(
+                        text.matches("\"Alloto\"").count(),
+                        2,
+                        "one provider entry and one default model after two writes"
+                    );
+                } else {
+                    assert!(text.contains("sk-second"), "{client}");
+                    assert!(!text.contains("sk-first"), "{client}");
+                }
+                assert!(
+                    record.files.iter().all(|file| file.managed.len() <= 8),
+                    "{client}"
+                );
+                match client {
+                    "qwen-code" => {
+                        assert_eq!(record.files.len(), 1);
+                        assert_eq!(record.files[0].managed_format, ManagedFormat::QwenCode);
+                        let ownership = record.files[0].buddy_ownership.as_ref().unwrap();
+                        assert_eq!(ownership.entries.len(), 3);
+                        assert!(ownership.entries.iter().all(|entry| !entry.added_available));
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let openai = value["modelProviders"]["openai"].as_array().unwrap();
+                        let anthropic = value["modelProviders"]["anthropic"].as_array().unwrap();
+                        assert_eq!(
+                            openai
+                                .iter()
+                                .filter(|entry| entry["envKey"] == "ALLOTO_API_KEY")
+                                .count(),
+                            2
+                        );
+                        assert_eq!(
+                            anthropic
+                                .iter()
+                                .filter(|entry| entry["envKey"] == "ALLOTO_API_KEY")
+                                .count(),
+                            1
+                        );
+                        assert_eq!(anthropic[0]["baseUrl"], "https://api.alloto.ai");
+                        assert_eq!(value["model"]["name"], "deepseek-sample");
+                        assert_eq!(value["security"]["auth"]["selectedType"], "openai");
+                        assert_eq!(
+                            openai
+                                .iter()
+                                .filter(|entry| entry["id"] == "deepseek-sample")
+                                .count(),
+                            if with_original { 2 } else { 1 },
+                            "the user's same-id row at another address stays beside Alloto's"
+                        );
+                        if with_original {
+                            assert!(openai.iter().any(|entry| entry["name"] == "My DeepSeek"));
+                            assert!(openai.iter().any(|entry| entry["id"] == "user-model"));
+                        } else {
+                            assert_eq!(openai.len(), 2);
+                            assert_eq!(anthropic.len(), 1);
+                        }
+                    }
+                    "copilot-cli" => {
+                        assert_eq!(record.files.len(), 2);
+                        assert!(
+                            record
+                                .files
+                                .iter()
+                                .all(|file| file.buddy_ownership.is_none())
+                        );
+                        assert!(
+                            record
+                                .files
+                                .iter()
+                                .all(|file| file.managed_format == ManagedFormat::CopilotCli)
+                        );
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let providers = value["providers"].as_array().unwrap();
+                        let models = value["models"].as_array().unwrap();
+                        assert_eq!(providers.len(), if with_original { 4 } else { 3 });
+                        assert_eq!(models.len(), if with_original { 4 } else { 3 });
+                        let alloto_models: Vec<&serde_json::Value> = models
+                            .iter()
+                            .filter(|entry| {
+                                entry["provider"]
+                                    .as_str()
+                                    .is_some_and(|name| name.starts_with("alloto"))
+                            })
+                            .collect();
+                        assert_eq!(alloto_models.len(), 3);
+                        assert_eq!(alloto_models[0]["id"], "deepseek-sample");
+                        assert_eq!(alloto_models[0]["provider"], "alloto");
+                        assert_eq!(alloto_models[1]["provider"], "alloto-claude");
+                        assert_eq!(alloto_models[2]["provider"], "alloto-gpt");
+                        if with_original {
+                            assert!(providers.iter().any(|entry| entry["name"] == "other"
+                                && entry["apiKey"] == "OTHER-SYNTHETIC-KEY"));
+                            assert!(models.iter().any(|entry| entry["id"] == "other-model"));
+                        }
+                        let settings =
+                            std::fs::read_to_string(home.join(".copilot/settings.json")).unwrap();
+                        assert!(settings.contains("\"model\": \"alloto/deepseek-sample\""));
+                        if with_original {
+                            assert!(settings.contains("\"theme\": \"dark\""));
+                            assert!(!settings.contains("sk-second"));
+                        }
+                    }
+                    "grok-build" => {
+                        assert_eq!(record.files.len(), 1);
+                        assert_eq!(record.files[0].managed_format, ManagedFormat::GrokBuild);
+                        let ownership = record.files[0].buddy_ownership.as_ref().unwrap();
+                        assert_eq!(ownership.entries.len(), 3);
+                        assert!(ownership.entries.iter().all(|entry| !entry.added_available));
+                        let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+                        let tables = document["model"].as_table().unwrap();
+                        assert_eq!(tables.len(), if with_original { 4 } else { 3 });
+                        assert_eq!(
+                            document["models"]["default"].as_str(),
+                            Some("alloto-deepseek-sample")
+                        );
+                        let deepseek = tables["alloto-deepseek-sample"].as_table().unwrap();
+                        assert_eq!(
+                            deepseek.get("api_key").and_then(toml_edit::Item::as_str),
+                            Some("sk-second")
+                        );
+                        assert_eq!(
+                            deepseek.get("base_url").and_then(toml_edit::Item::as_str),
+                            Some("https://api.alloto.ai/v1")
+                        );
+                        assert_eq!(
+                            deepseek
+                                .get("api_backend")
+                                .and_then(toml_edit::Item::as_str),
+                            Some("chat_completions")
+                        );
+                        assert_eq!(
+                            tables["alloto-claude-sample"]
+                                .as_table()
+                                .unwrap()
+                                .get("api_backend")
+                                .and_then(toml_edit::Item::as_str),
+                            Some("messages")
+                        );
+                        assert_eq!(
+                            tables["alloto-gpt-sample"]
+                                .as_table()
+                                .unwrap()
+                                .get("api_backend")
+                                .and_then(toml_edit::Item::as_str),
+                            Some("responses")
+                        );
+                        if with_original {
+                            assert!(tables["mine"].as_table().is_some());
+                        }
+                    }
+                    "kimi-code" => {
+                        assert_eq!(record.files.len(), 1);
+                        assert_eq!(record.files[0].managed_format, ManagedFormat::KimiCode);
+                        let ownership = record.files[0].buddy_ownership.as_ref().unwrap();
+                        assert_eq!(ownership.entries.len(), 3);
+                        assert!(ownership.entries.iter().all(|entry| !entry.added_available));
+                        let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+                        assert_eq!(
+                            document["default_model"].as_str(),
+                            Some("alloto/deepseek-sample")
+                        );
+                        let providers = document["providers"].as_table().unwrap();
+                        assert_eq!(providers.len(), if with_original { 4 } else { 3 });
+                        assert_eq!(providers["alloto"]["type"].as_str(), Some("openai"));
+                        assert_eq!(
+                            providers["alloto"]["base_url"].as_str(),
+                            Some("https://api.alloto.ai/v1")
+                        );
+                        assert_eq!(providers["alloto"]["api_key"].as_str(), Some("sk-second"));
+                        assert_eq!(
+                            providers["alloto-gpt"]["type"].as_str(),
+                            Some("openai_responses")
+                        );
+                        assert_eq!(
+                            providers["alloto-claude"]["type"].as_str(),
+                            Some("anthropic")
+                        );
+                        assert_eq!(
+                            providers["alloto-claude"]["base_url"].as_str(),
+                            Some("https://api.alloto.ai")
+                        );
+                        let models = document["models"].as_table().unwrap();
+                        assert_eq!(models.len(), if with_original { 4 } else { 3 });
+                        assert_eq!(
+                            models["alloto/claude-sample"]["provider"].as_str(),
+                            Some("alloto-claude")
+                        );
+                        assert!(
+                            models["alloto/claude-sample"]
+                                .as_table()
+                                .unwrap()
+                                .get("max_output_size")
+                                .is_some()
+                        );
+                        assert!(models["alloto/deepseek-sample"].is_table());
+                        assert!(models["alloto/gpt-sample"].is_table());
+                        if with_original {
+                            assert!(providers["other"].is_table());
+                            assert!(models["other/one"].is_table());
+                        }
+                    }
+                    "antigravity" => {
+                        assert_eq!(record.files.len(), 1);
+                        assert_eq!(record.files[0].managed_format, ManagedFormat::Antigravity);
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(value["gateway"]["enabled"], true);
+                        assert_eq!(value["gateway"]["url"], "https://api.alloto.ai");
+                        assert_eq!(value["gateway"]["apiKey"], "sk-second");
+                        assert_eq!(value["gateway"]["wireProtocol"], "openai");
+                        assert_eq!(value["models"]["defaultModelId"], "deepseek-sample");
+                        let list = value["models"]["list"].as_array().unwrap();
+                        assert_eq!(list.len(), 3);
+                        assert_eq!(list[0]["modelId"], "deepseek-sample");
+                        assert_eq!(list[0]["maxTokens"], 200_000);
+                        assert_eq!(list[0]["maxOutputTokens"], 32_000);
+                        if with_original {
+                            assert_eq!(value["userSettings"]["theme"], "dark");
+                        }
+                    }
+                    "zed" => {
+                        assert_eq!(record.files.len(), 1);
+                        assert_eq!(record.files[0].managed_format, ManagedFormat::Zed);
+                        let document = crate::setup::jsonc::Doc::parse(&text).unwrap();
+                        let provider = ["language_models", "openai_compatible", "Alloto"];
+                        assert_eq!(
+                            document.get_str(&[provider[0], provider[1], provider[2], "api_url"]),
+                            Some("https://api.alloto.ai/v1")
+                        );
+                        assert_eq!(
+                            document.get_str(&["agent", "default_model", "provider"]),
+                            Some("Alloto")
+                        );
+                        assert_eq!(
+                            document.get_str(&["agent", "default_model", "model"]),
+                            Some("deepseek-sample")
+                        );
+                        let models = document
+                            .get(&[
+                                "language_models",
+                                "openai_compatible",
+                                "Alloto",
+                                "available_models",
+                            ])
+                            .unwrap();
+                        assert!(matches!(models.kind, crate::setup::jsonc::Kind::Array(_)));
+                        assert_eq!(
+                            document.get_str(&[
+                                "language_models",
+                                "openai_compatible",
+                                "Alloto",
+                                "api_url"
+                            ]),
+                            Some("https://api.alloto.ai/v1")
+                        );
+                        if with_original {
+                            assert_eq!(document.get_str(&["theme"]), Some("One Dark"));
+                        }
+                    }
+                    other => panic!("unexpected client {other}"),
+                }
+                let status = status_row(&context, &Store::for_context(&context));
+                assert_eq!(status.state, RowState::Configured, "{client}: {status:?}");
+                assert!(status.can_undo, "{client}");
+                if client == "zed" {
+                    assert_eq!(
+                        status.next_action,
+                        Some(NextAction::ConfirmInClient),
+                        "{client}"
+                    );
+                } else {
+                    assert_eq!(status.next_action, None, "{client}");
+                }
+
+                undo_client(&context);
+                for (relative, original) in files {
+                    let path = home.join(relative);
+                    if with_original {
+                        assert_eq!(
+                            std::fs::read_to_string(&path).unwrap(),
+                            *original,
+                            "{client}: {relative}"
+                        );
+                    } else {
+                        assert!(!path.exists(), "{client}: {relative} stays removed");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn edit_qwen_later(context: &TargetContext) {
+        let path = context.home.join(".qwen/settings.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = text
+            .replace(
+                "\"theme\": \"dark\"",
+                "\"theme\": \"light\",\n  \"language\": \"zh\"",
+            )
+            .replace(
+                "\"name\": \"My DeepSeek\"",
+                "\"name\": \"My Edited DeepSeek\"",
+            );
+        assert_ne!(edited, text);
+        write_private_fixture(&path, edited.as_bytes());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn edit_copilot_later(context: &TargetContext) {
+        let providers_path = context.home.join(".copilot/providers.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&providers_path).unwrap()).unwrap();
+        value["providers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "mine",
+                "type": "openai",
+                "baseUrl": "https://mine.example.invalid/v1",
+                "apiKey": "MINE-SYNTHETIC-KEY"
+            }));
+        value["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "mine-model",
+                "provider": "mine",
+                "name": "Mine Model",
+                "maxPromptTokens": 1000,
+                "maxOutputTokens": 100
+            }));
+        write_private_fixture(&providers_path, &serde_json::to_vec(&value).unwrap());
+        let settings_path = context.home.join(".copilot/settings.json");
+        let text = std::fs::read_to_string(&settings_path).unwrap();
+        let edited = text
+            .replace(
+                "\"model\": \"alloto/deepseek-sample\"",
+                "\"model\": \"mine/mine-model\"",
+            )
+            .replace("\"theme\": \"dark\"", "\"theme\": \"light\"");
+        assert_ne!(edited, text);
+        write_private_fixture(&settings_path, edited.as_bytes());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn edit_grok_later(context: &TargetContext) {
+        let path = context.home.join(".grok/config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = format!(
+            "{}\n[model.user-new]\nmodel = \"user-new\"\nbase_url = \"https://user-new.example.invalid/v1\"\n",
+            text.replace("default = \"alloto-deepseek-sample\"", "default = \"mine\"")
+                .replace("theme = \"dark\"", "theme = \"light\"")
+        );
+        assert_ne!(edited, text);
+        write_private_fixture(&path, edited.as_bytes());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn edit_kimi_later(context: &TargetContext) {
+        let path = context.home.join(".kimi-code/config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = format!(
+            "{}\n[providers.mine]\ntype = \"openai\"\nbase_url = \"https://mine.example.invalid/v1\"\napi_key = \"MINE-SYNTHETIC-KEY\"\n\n[models.\"mine/new\"]\nprovider = \"mine\"\nmodel = \"new\"\nmax_context_size = 32000\ndisplay_name = \"Mine New\"\n",
+            text.replace(
+                "default_model = \"alloto/deepseek-sample\"",
+                "default_model = \"other/one\""
+            )
+            .replace("theme = \"dark\"", "theme = \"light\"")
+        );
+        assert_ne!(edited, text);
+        write_private_fixture(&path, edited.as_bytes());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn edit_zed_later(context: &TargetContext) {
+        let path = context.home.join(".config/zed/settings.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = text
+            .replace("\"provider\": \"Alloto\"", "\"provider\": \"Keep\"")
+            .replace(
+                "\"model\": \"deepseek-sample\"",
+                "\"model\": \"keep-model\"",
+            )
+            .replace(
+                "\"theme\": \"One Dark\",",
+                "\"theme\": \"One Dark\",\n  \"vim_mode\": true,",
+            );
+        assert_ne!(edited, text);
+        write_private_fixture(&path, edited.as_bytes());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn edit_antigravity_later(context: &TargetContext) {
+        let path = context.home.join(".gemini/config/config.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["userSettings"]["theme"] = serde_json::json!("light");
+        value["plugins"] = serde_json::json!(["mine-plugin"]);
+        write_private_fixture(&path, &serde_json::to_vec(&value).unwrap());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn antigravity_exact_undo_checks_the_restored_pair_before_any_mutation() {
+        const BEFORE: &[u8] =
+            br#"{"gateway":{"enabled":true,"url":"https://old.example","apiKey":"synthetic-old"}}"#;
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let context = test_context(
+            "antigravity",
+            &home,
+            &temp.path().join("state"),
+            Platform::MacOs,
+        );
+        let path = home.join(".gemini/config/config.json");
+        write_private_fixture(&path, BEFORE);
+        let record = write_batch_two_client(&context, "sk-first");
+        let applied = std::fs::read(&path).unwrap();
+        let store = Store::for_context(&context);
+        for (url, api_key) in [
+            (Some("https://third.example"), None),
+            (Some("https://third.example"), Some("sk-first")),
+            (Some("https://third.example"), Some("synthetic-old")),
+            (None, Some("synthetic-unrelated")),
+        ] {
+            let env = adapters::antigravity::GatewayEnv {
+                url: url.map(str::to_owned),
+                api_key: api_key.map(str::to_owned),
+            };
+            for (policy, expected_state) in [
+                (UndoPolicy::AllowMerge, RowState::Conflict),
+                (UndoPolicy::ExactOnly, RowState::Error),
+            ] {
+                let row = undo_record_inner(&record, &context, &store, policy, &env).unwrap();
+                assert_eq!(row.state, expected_state, "{row:?}");
+                assert!(!row.undo_completed);
+                assert_eq!(row.error.unwrap().code, ErrorCode::Conflict);
+                assert_eq!(std::fs::read(&path).unwrap(), applied);
+                assert_eq!(
+                    store
+                        .load_record(&context.key())
+                        .unwrap()
+                        .unwrap()
+                        .mutation_id,
+                    record.mutation_id
+                );
+                assert!(store.pending_target_keys().unwrap().is_empty());
+            }
+        }
+        let independent_pair = adapters::antigravity::GatewayEnv {
+            url: Some("https://third.example".to_owned()),
+            api_key: Some("synthetic-independent".to_owned()),
+        };
+        let row = undo_record_inner(
+            &record,
+            &context,
+            &store,
+            UndoPolicy::ExactOnly,
+            &independent_pair,
+        )
+        .unwrap();
+        assert!(row.undo_completed, "{row:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), BEFORE);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn antigravity_upgrade_replace_is_refused_and_explicit_undo_restores_both_files() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("antigravity", &home, &state, Platform::MacOs);
+        let plist = |version: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>CFBundleIdentifier</key>\n<string>com.google.antigravity</string>\n<key>CFBundleShortVersionString</key>\n<string>{version}</string>\n</dict></plist>\n"
+            )
+        };
+        let app_plist = home.join("Applications/Antigravity.app/Contents/Info.plist");
+        write_private_fixture(&app_plist, plist("2.29.1").as_bytes());
+        let new_before = "{\n  \"userSettings\": {\"theme\": \"dark\"}\n}\n";
+        let legacy_before = "{\n  \"caCertPath\": \"/etc/synthetic-ca.pem\"\n}\n";
+        write_private_fixture(
+            &home.join(".gemini/config/config.json"),
+            new_before.as_bytes(),
+        );
+        write_private_fixture(
+            &home.join(".antigravity/settings.json"),
+            legacy_before.as_bytes(),
+        );
+
+        let old_record = write_batch_two_client(&context, "sk-first");
+        assert_eq!(old_record.files.len(), 2);
+        assert!(
+            old_record
+                .files
+                .iter()
+                .any(|file| file.path().ends_with(".antigravity/settings.json"))
+        );
+        for relative in [".gemini/config/config.json", ".antigravity/settings.json"] {
+            let text = std::fs::read_to_string(home.join(relative)).unwrap();
+            assert!(text.contains("sk-first"), "{relative}: {text}");
+        }
+        let store = Store::for_context(&context);
+        assert!(store.verify_eligible_baseline(&old_record).unwrap());
+        assert!(store.pending_target_keys().unwrap().is_empty());
+        let record_path = store.record_path(&context.key());
+        let saved_before = std::fs::read(&record_path).unwrap();
+        let config_before = std::fs::read(home.join(".gemini/config/config.json")).unwrap();
+        let legacy_before_bytes = std::fs::read(home.join(".antigravity/settings.json")).unwrap();
+
+        // The desktop upgrades and reads only the new file. Replace cannot
+        // carry the recorded legacy ownership, so it refuses before writing.
+        write_private_fixture(&app_plist, plist("2.30.0").as_bytes());
+        let key = ApiKey::parse("sk-second").unwrap();
+        let row = configure_one_at(&key, &batch_two_catalog(&key), &context);
+        assert_eq!(row.state, RowState::Error, "{row:?}");
+        assert!(
+            row.can_undo,
+            "the validated record still has both baselines"
+        );
+        let issue = row.error.expect("conflict");
+        assert_eq!(issue.code, ErrorCode::Conflict);
+        assert_eq!(issue.reason, Some(IssueReason::AntigravityUndoLegacy));
+        assert!(issue.message.contains("Undo"));
+        assert_eq!(
+            std::fs::read(home.join(".gemini/config/config.json")).unwrap(),
+            config_before,
+            "the new file is untouched by the refused Replace"
+        );
+        assert_eq!(
+            std::fs::read(home.join(".antigravity/settings.json")).unwrap(),
+            legacy_before_bytes,
+            "the legacy file is untouched by the refused Replace"
+        );
+        let kept = store.load_record(&context.key()).unwrap().expect("record");
+        assert_eq!(kept.mutation_id, old_record.mutation_id);
+        assert!(kept.is_applied());
+        assert_eq!(kept.files.len(), 2);
+        assert_eq!(std::fs::read(&record_path).unwrap(), saved_before);
+        assert!(store.verify_eligible_baseline(&kept).unwrap());
+
+        // Explicit Undo restores both files from the previous proven baselines.
+        let row = batch_two_undo(&context);
+        assert_eq!(row.state, RowState::NotConfigured, "{row:?}");
+        assert!(row.undo_completed);
+        assert!(row.error.is_none(), "{row:?}");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".gemini/config/config.json")).unwrap(),
+            new_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".antigravity/settings.json")).unwrap(),
+            legacy_before
+        );
+        for relative in [".gemini/config/config.json", ".antigravity/settings.json"] {
+            let text = std::fs::read_to_string(home.join(relative)).unwrap();
+            assert!(!text.contains("sk-first"), "{relative}: {text}");
+            assert!(!text.contains("sk-second"), "{relative}: {text}");
+        }
+        assert!(store.load_record(&context.key()).unwrap().is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn batch_two_later_user_edits_survive_undo_and_reconfigure() {
+        for client in [
+            "qwen-code",
+            "copilot-cli",
+            "grok-build",
+            "kimi-code",
+            "antigravity",
+            "zed",
+        ] {
+            for reconfigure in [false, true] {
+                let temp = test_tempdir();
+                let home = temp.path().join("home");
+                let context =
+                    test_context(client, &home, &temp.path().join("state"), Platform::MacOs);
+                match client {
+                    "qwen-code" => {
+                        write_private_fixture(
+                            &home.join(".qwen/settings.json"),
+                            QWEN_PREEXISTING.as_bytes(),
+                        );
+                    }
+                    "copilot-cli" => {
+                        write_private_fixture(
+                            &home.join(".copilot/providers.json"),
+                            COPILOT_PROVIDERS_PREEXISTING.as_bytes(),
+                        );
+                        write_private_fixture(
+                            &home.join(".copilot/settings.json"),
+                            COPILOT_SETTINGS_PREEXISTING.as_bytes(),
+                        );
+                    }
+                    "grok-build" => {
+                        write_private_fixture(
+                            &home.join(".grok/config.toml"),
+                            GROK_PREEXISTING.as_bytes(),
+                        );
+                    }
+                    "kimi-code" => {
+                        write_private_fixture(
+                            &home.join(".kimi-code/config.toml"),
+                            KIMI_PREEXISTING.as_bytes(),
+                        );
+                    }
+                    "antigravity" => {
+                        write_private_fixture(
+                            &home.join(".gemini/config/config.json"),
+                            ANTIGRAVITY_PREEXISTING.as_bytes(),
+                        );
+                    }
+                    "zed" => {
+                        write_private_fixture(
+                            &home.join(".config/zed/settings.json"),
+                            ZED_PREEXISTING.as_bytes(),
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                write_batch_two_client(&context, "sk-first");
+                match client {
+                    "qwen-code" => edit_qwen_later(&context),
+                    "copilot-cli" => edit_copilot_later(&context),
+                    "grok-build" => edit_grok_later(&context),
+                    "kimi-code" => edit_kimi_later(&context),
+                    "antigravity" => edit_antigravity_later(&context),
+                    "zed" => edit_zed_later(&context),
+                    _ => unreachable!(),
+                }
+                if reconfigure {
+                    write_batch_two_client(&context, "sk-second");
+                    let primary = adapters::config_path(&context).unwrap();
+                    let text = std::fs::read_to_string(&primary).unwrap();
+                    if client == "zed" {
+                        assert!(text.contains("Alloto") && !text.contains("sk-second"));
+                    } else {
+                        assert!(
+                            text.contains("sk-second") && !text.contains("sk-first"),
+                            "{client}"
+                        );
+                    }
+                }
+                let row = batch_two_undo(&context);
+                assert_eq!(row.state, RowState::NotConfigured, "{client}: {row:?}");
+                assert!(row.error.is_none(), "{client}: {row:?}");
+
+                match client {
+                    "qwen-code" => {
+                        let text =
+                            std::fs::read_to_string(home.join(".qwen/settings.json")).unwrap();
+                        assert!(text.contains("\"theme\": \"light\""), "{text}");
+                        assert!(text.contains("\"language\": \"zh\""), "{text}");
+                        assert!(text.contains("My Edited DeepSeek"), "{text}");
+                        assert!(text.contains("user-model"), "{text}");
+                        assert!(text.contains("\"name\": \"user-model\""), "{text}");
+                        assert!(!text.contains("ALLOTO_API_KEY"), "{text}");
+                        assert!(!text.contains("api.alloto.ai"), "{text}");
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let openai = value["modelProviders"]["openai"].as_array().unwrap();
+                        let ids: Vec<&str> = openai
+                            .iter()
+                            .map(|entry| entry["id"].as_str().unwrap())
+                            .collect();
+                        assert_eq!(ids, ["deepseek-sample", "user-model"]);
+                        assert!(
+                            value
+                                .get("modelProviders")
+                                .unwrap()
+                                .get("anthropic")
+                                .is_none()
+                        );
+                        assert!(value.get("env").is_none());
+                    }
+                    "copilot-cli" => {
+                        let providers_original = serde_json::from_slice::<serde_json::Value>(
+                            &std::fs::read(home.join(".copilot/providers.json")).unwrap(),
+                        )
+                        .unwrap();
+                        let names: Vec<&str> = providers_original["providers"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|entry| entry["name"].as_str().unwrap())
+                            .collect();
+                        assert_eq!(names.len(), 2, "{names:?}");
+                        assert!(
+                            names.contains(&"other") && names.contains(&"mine"),
+                            "{names:?}"
+                        );
+                        let model_ids: Vec<&str> = providers_original["models"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|entry| entry["id"].as_str().unwrap())
+                            .collect();
+                        assert!(model_ids.contains(&"other-model"));
+                        assert!(model_ids.contains(&"mine-model"));
+                        let providers_text =
+                            std::fs::read_to_string(home.join(".copilot/providers.json")).unwrap();
+                        assert!(!providers_text.contains("sk-second"));
+                        assert!(!providers_text.contains("sk-first"));
+                        let settings =
+                            std::fs::read_to_string(home.join(".copilot/settings.json")).unwrap();
+                        assert!(settings.contains("\"theme\": \"light\""), "{settings}");
+                        assert!(
+                            settings.contains("\"model\": \"mine/mine-model\""),
+                            "{settings}"
+                        );
+                        assert!(!settings.contains("alloto"), "{settings}");
+                        assert!(!settings.contains("sk-second"), "{settings}");
+                    }
+                    "grok-build" => {
+                        let text = std::fs::read_to_string(home.join(".grok/config.toml")).unwrap();
+                        assert!(!text.contains("sk-second"), "{text}");
+                        assert!(!text.contains("sk-first"), "{text}");
+                        assert!(!text.contains("api.alloto.ai"), "{text}");
+                        let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+                        assert_eq!(document["models"]["default"].as_str(), Some("mine"));
+                        assert_eq!(document["ui"]["theme"].as_str(), Some("light"));
+                        let tables = document["model"].as_table().unwrap();
+                        assert!(tables["mine"].as_table().is_some());
+                        assert!(tables["user-new"].as_table().is_some());
+                        assert!(tables.get("alloto-claude-sample").is_none());
+                        assert!(tables.get("alloto-gpt-sample").is_none());
+                        let restored = tables
+                            .get("alloto-deepseek-sample")
+                            .unwrap()
+                            .as_table()
+                            .unwrap();
+                        assert_eq!(
+                            restored.get("base_url").and_then(toml_edit::Item::as_str),
+                            Some("https://mine.example.invalid/v1")
+                        );
+                        assert_eq!(
+                            restored.get("api_key").and_then(toml_edit::Item::as_str),
+                            Some("MINE-SYNTHETIC-KEY")
+                        );
+                    }
+                    "kimi-code" => {
+                        let text =
+                            std::fs::read_to_string(home.join(".kimi-code/config.toml")).unwrap();
+                        assert!(!text.contains("sk-second"), "{text}");
+                        assert!(!text.contains("sk-first"), "{text}");
+                        assert!(!text.contains("api.alloto.ai"), "{text}");
+                        let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+                        assert_eq!(document["default_model"].as_str(), Some("other/one"));
+                        assert_eq!(document["theme"].as_str(), Some("light"));
+                        let providers = document["providers"].as_table().unwrap();
+                        assert!(providers["other"].is_table());
+                        assert!(providers["mine"].is_table());
+                        assert!(providers.get("alloto").is_none());
+                        assert!(providers.get("alloto-gpt").is_none());
+                        assert!(providers.get("alloto-claude").is_none());
+                        let models = document["models"].as_table().unwrap();
+                        assert!(models["other/one"].is_table());
+                        assert!(models["mine/new"].is_table());
+                        assert!(models.get("alloto/deepseek-sample").is_none());
+                        assert!(models.get("alloto/claude-sample").is_none());
+                        assert!(models.get("alloto/gpt-sample").is_none());
+                    }
+                    "antigravity" => {
+                        let value: serde_json::Value = serde_json::from_slice(
+                            &std::fs::read(home.join(".gemini/config/config.json")).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(value["userSettings"]["theme"], "light");
+                        assert_eq!(value["plugins"], serde_json::json!(["mine-plugin"]));
+                        assert_eq!(value["gateway"]["enabled"], false);
+                        assert_eq!(value["gateway"]["url"], "https://old.example.invalid");
+                        assert_eq!(value["gateway"]["apiKey"], "OLD-SYNTHETIC-KEY");
+                        assert_eq!(value["models"]["defaultModelId"], "old");
+                        assert_eq!(value["models"]["list"], serde_json::json!([]));
+                        let text = std::fs::read_to_string(home.join(".gemini/config/config.json"))
+                            .unwrap();
+                        assert!(!text.contains("sk-first") && !text.contains("sk-second"));
+                    }
+                    "zed" => {
+                        let text = std::fs::read_to_string(home.join(".config/zed/settings.json"))
+                            .unwrap();
+                        assert!(!text.contains("sk-second") && !text.contains("sk-first"));
+                        assert!(!text.contains("api.alloto.ai"), "{text}");
+                        let document = crate::setup::jsonc::Doc::parse(&text).unwrap();
+                        assert_eq!(document.get_str(&["theme"]), Some("One Dark"));
+                        assert!(matches!(
+                            document.get(&["vim_mode"]).map(|node| &node.kind),
+                            Some(crate::setup::jsonc::Kind::Bool(true))
+                        ));
+                        assert_eq!(
+                            document.get_str(&["agent", "default_model", "provider"]),
+                            Some("Keep")
+                        );
+                        assert_eq!(
+                            document.get_str(&["agent", "default_model", "model"]),
+                            Some("keep-model")
+                        );
+                        assert!(
+                            document
+                                .get(&["language_models", "openai_compatible", "Alloto"])
+                                .is_none()
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn kimi_undo_refuses_when_a_later_user_entry_references_alloto() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let context = test_context(
+            "kimi-code",
+            &home,
+            &temp.path().join("state"),
+            Platform::MacOs,
+        );
+        write_batch_two_client(&context, "sk-first");
+        let path = home.join(".kimi-code/config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = format!(
+            "{text}\n[models.\"later/two\"]\nprovider = \"alloto\"\nmodel = \"two\"\nmax_context_size = 64000\n"
+        );
+        write_private_fixture(&path, edited.as_bytes());
+
+        let row = batch_two_undo(&context);
+        assert_eq!(row.state, RowState::Conflict, "{row:?}");
+        assert_eq!(
+            row.error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::Conflict)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            edited,
+            "a refused undo leaves the referencing entry and the file untouched"
+        );
+        let record = Store::for_context(&context)
+            .load_record(&context.key())
+            .unwrap()
+            .expect("active record");
+        assert!(record.is_applied());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn reseal_receipt(record: &mut Record, seal_field: &str, domain: &str) {
+        let file = &mut record.files[0];
+        let ownership = file.buddy_ownership.clone().expect("receipt");
+        let manifest = serde_json::to_string(&ownership).unwrap();
+        let after = file.after().expect("after hash");
+        let seal = super::super::store::managed_value_hash(&format!(
+            "{domain}\0{}\0{manifest}",
+            after.hex()
+        ));
+        let field = file
+            .managed
+            .iter_mut()
+            .find(|field| field.path == seal_field)
+            .expect("seal field");
+        field.value_hash = seal;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn receipt_clients_fail_closed_on_missing_or_malformed_ownership() {
+        for (client, relative, other_relative, seal_field, domain) in [
+            (
+                "qwen-code",
+                ".qwen/settings.json",
+                ".qwen/other.json",
+                "modelProviders",
+                "qwen-ownership",
+            ),
+            (
+                "grok-build",
+                ".grok/config.toml",
+                ".grok/other.toml",
+                "model.ownership",
+                "grok-ownership",
+            ),
+            (
+                "kimi-code",
+                ".kimi-code/config.toml",
+                ".kimi-code/other.toml",
+                "models",
+                "kimi-ownership",
+            ),
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let context = test_context(client, &home, &temp.path().join("state"), Platform::MacOs);
+            let record = write_batch_two_client(&context, "sk-first");
+            let store = Store::for_context(&context);
+            let saved = store.record_path(&context.key());
+            let active = std::fs::read(&saved).unwrap();
+            let applied = std::fs::read(home.join(relative)).unwrap();
+
+            let mut variants: Vec<(&str, Record)> = Vec::new();
+            let mut missing = record.clone();
+            missing.files[0].buddy_ownership = None;
+            variants.push(("missing receipt", missing));
+
+            let mut version = record.clone();
+            version.files[0].buddy_ownership.as_mut().unwrap().version = 2;
+            reseal_receipt(&mut version, seal_field, domain);
+            variants.push(("wrong version", version));
+
+            let mut added = record.clone();
+            added.files[0].buddy_ownership.as_mut().unwrap().entries[0].added_available = true;
+            reseal_receipt(&mut added, seal_field, domain);
+            variants.push(("added available flag", added));
+
+            let mut duplicate = record.clone();
+            let manifest = duplicate.files[0].buddy_ownership.as_mut().unwrap();
+            manifest.entries[1] = manifest.entries[0].clone();
+            reseal_receipt(&mut duplicate, seal_field, domain);
+            variants.push(("duplicate digest", duplicate));
+
+            let mut short = record.clone();
+            short.files[0].buddy_ownership.as_mut().unwrap().entries[0].entry_hash = "ab".repeat(4);
+            reseal_receipt(&mut short, seal_field, domain);
+            variants.push(("short digest", short));
+
+            let mut uppercase = record.clone();
+            uppercase.files[0].buddy_ownership.as_mut().unwrap().entries[0].entry_hash =
+                "AB".repeat(32);
+            reseal_receipt(&mut uppercase, seal_field, domain);
+            variants.push(("uppercase digest", uppercase));
+
+            let mut seal = record.clone();
+            seal.files[0]
+                .managed
+                .iter_mut()
+                .find(|field| field.path == seal_field)
+                .unwrap()
+                .value_hash = super::super::store::managed_value_hash("wrong-seal");
+            variants.push(("wrong seal", seal));
+
+            let mut after = record.clone();
+            after.files[0].after_hash = Some("00".repeat(32));
+            variants.push(("after hash changed", after));
+
+            let mut format_changed = record.clone();
+            format_changed.files[0].managed_format = ManagedFormat::Jsonc;
+            variants.push(("wrong format", format_changed));
+
+            let mut path_changed = record.clone();
+            path_changed.files[0].path = home.join(other_relative).display().to_string();
+            variants.push(("wrong path", path_changed));
+
+            let mut outside_changed = record.clone();
+            let outside = if client == "qwen-code" {
+                home.join("settings.json")
+            } else {
+                home.join("config.toml")
+            };
+            outside_changed.files[0].path = outside.display().to_string();
+            variants.push(("path outside the client folder", outside_changed));
+
+            let mut client_changed = record.clone();
+            client_changed.client_id = if client == "kimi-code" {
+                "grok-build".to_owned()
+            } else {
+                "kimi-code".to_owned()
+            };
+            variants.push(("wrong client", client_changed));
+
+            for (name, damaged) in variants {
+                std::fs::write(&saved, serde_json::to_vec(&damaged).unwrap()).unwrap();
+                let key = ApiKey::parse("sk-second").unwrap();
+                let row = configure_one_at(&key, &batch_two_catalog(&key), &context);
+                assert_eq!(row.state, RowState::Error, "{client} {name}: {row:?}");
+                assert_eq!(
+                    row.error.as_ref().map(|issue| issue.code),
+                    Some(ErrorCode::RecoveryRequired),
+                    "{client} {name}: {row:?}"
+                );
+                let undo = batch_two_undo(&context);
+                assert_eq!(undo.state, RowState::Error, "{client} {name}: {undo:?}");
+                assert_eq!(
+                    undo.error.as_ref().map(|issue| issue.code),
+                    Some(ErrorCode::RecoveryRequired),
+                    "{client} {name}: {undo:?}"
+                );
+                assert_eq!(
+                    std::fs::read(home.join(relative)).unwrap(),
+                    applied,
+                    "{client} {name}: the client file stays untouched"
+                );
+            }
+
+            std::fs::write(&saved, active).unwrap();
+            undo_client(&context);
+            assert!(!home.join(relative).exists(), "{client}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn receipt_plan_is_checked_against_exact_output_before_any_mutation() {
+        for client in ["qwen-code", "grok-build", "kimi-code"] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let context = test_context(client, &home, &temp.path().join("state"), Platform::MacOs);
+            let key = ApiKey::parse("sk-first").unwrap();
+            let catalog = batch_two_catalog(&key);
+            let wire = Wire {
+                key: &key,
+                endpoint: catalog.endpoint(),
+                models: catalog.models(),
+            };
+
+            let mut bytes_tampered = adapters::plan_with_record(&context, &wire, None).unwrap();
+            bytes_tampered.writes[0].bytes.push(b' ');
+            let error = execute_plan(&context, bytes_tampered).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RecoveryRequired, "{client}");
+            assert!(
+                !adapters::config_path(&context).unwrap().exists(),
+                "{client}"
+            );
+            assert!(
+                Store::for_context(&context)
+                    .load_record(&context.key())
+                    .unwrap()
+                    .is_none(),
+                "{client}"
+            );
+
+            let mut receipt_tampered = adapters::plan_with_record(&context, &wire, None).unwrap();
+            receipt_tampered.writes[0]
+                .buddy_ownership
+                .as_mut()
+                .unwrap()
+                .entries[0]
+                .id_hash = "00".repeat(32);
+            let error = execute_plan(&context, receipt_tampered).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RecoveryRequired, "{client}");
+            assert!(
+                !adapters::config_path(&context).unwrap().exists(),
+                "{client}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn grok_requirements_preflight_refuses_before_any_state_or_lock() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let context = test_context(
+            "grok-build",
+            &home,
+            &temp.path().join("state"),
+            Platform::MacOs,
+        );
+        write_private_fixture(
+            &home.join(".grok/requirements.toml"),
+            b"[models]\nallowed_models = [\"grok-*\"]\n",
+        );
+        let key = ApiKey::parse("sk-synthetic-grok").unwrap();
+        let row = configure_one_at(&key, &batch_two_catalog(&key), &context);
+        assert_eq!(row.state, RowState::Error, "{row:?}");
+        assert_eq!(
+            row.error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::Conflict)
+        );
+        assert!(
+            !context.state_root.exists(),
+            "no lock or state entry is created"
+        );
+        assert!(!home.join(".grok/config.toml").exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn copilot_exact_file_override_writes_the_registry_and_undoes() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let providers = elsewhere.join("custom-providers.json");
+        let mut context = test_context("copilot-cli", &home, &state, Platform::MacOs);
+        context
+            .dirs
+            .insert("copilot-cli", home.join("copilot-home"));
+        context
+            .dirs
+            .insert(paths::COPILOT_PROVIDERS_CONFIG_KEY, providers.clone());
+        let settings = home.join("copilot-home").join("settings.json");
+
+        write_batch_two_client(&context, "sk-first");
+        assert!(providers.is_file());
+        assert!(settings.is_file());
+        assert!(
+            !home.join(".copilot").exists(),
+            "the default folder stays untouched"
+        );
+        write_batch_two_client(&context, "sk-second");
+        let text = std::fs::read_to_string(&providers).unwrap();
+        assert!(text.contains("sk-second") && !text.contains("sk-first"));
+        let shown = client_file_in(&context).unwrap();
+        assert_eq!(shown.path, providers.display().to_string());
+        assert!(shown.points_at_alloto);
+
+        undo_client(&context);
+        assert!(!providers.exists());
+        assert!(!settings.exists());
+        assert!(!home.join(".copilot").exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn batch_two_hosted_contexts_stay_inside_the_synthetic_home() {
+        for client in [
+            "qwen-code",
+            "copilot-cli",
+            "grok-build",
+            "kimi-code",
+            "antigravity",
+            "zed",
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("runner-home");
+            let target = Target::native(client).expect("registry id");
+            let state = paths::hosted_state_root(&home, Platform::MacOs);
+            let context =
+                TargetContext::resolve_hosted(&target, &home, state, Platform::MacOs).unwrap();
+            write_batch_two_client(&context, "sk-first");
+            write_batch_two_client(&context, "sk-second");
+            let primary = adapters::config_path(&context).unwrap();
+            assert!(
+                primary.starts_with(&home),
+                "{client}: {}",
+                primary.display()
+            );
+            let text = std::fs::read_to_string(&primary).unwrap();
+            if client == "zed" {
+                assert!(text.contains("Alloto") && !text.contains("sk-second"));
+            } else {
+                assert!(text.contains("sk-second"), "{client}");
+            }
+            undo_client(&context);
+            for path in adapters::potential_paths(&context) {
+                assert!(path.starts_with(&home), "{client}: {}", path.display());
+                assert!(!path.exists(), "{client}: {}", path.display());
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn batch_two_full_catalogs_fit_the_record_and_undo() {
+        let models: Vec<Model> = (0..181)
+            .map(|index| Model {
+                id: if index % 3 == 0 {
+                    format!("claude-model-{index}")
+                } else if index % 3 == 1 {
+                    format!("gpt-model-{index}")
+                } else {
+                    format!("other-model-{index}")
+                },
+                name: Some(format!("Model {index}")),
+            })
+            .collect();
+        for client in [
+            "qwen-code",
+            "copilot-cli",
+            "grok-build",
+            "kimi-code",
+            "antigravity",
+            "zed",
+        ] {
+            let temp = test_tempdir();
+            let home = temp.path().join("home");
+            let context = test_context(client, &home, &temp.path().join("state"), Platform::MacOs);
+            let key = ApiKey::parse("sk-first").unwrap();
+            let catalog = Catalog::new(models.clone(), Endpoint::production(), &key);
+            let row = configure_one_at(&key, &catalog, &context);
+            assert_eq!(row.state, RowState::Configured, "{client}: {row:?}");
+            let record = Store::for_context(&context)
+                .load_record(&context.key())
+                .unwrap()
+                .unwrap();
+            assert!(
+                record.files.iter().all(|file| file.managed.len() <= 8),
+                "{client}"
+            );
+            if matches!(client, "qwen-code" | "grok-build" | "kimi-code") {
+                assert_eq!(
+                    record.files[0]
+                        .buddy_ownership
+                        .as_ref()
+                        .unwrap()
+                        .entries
+                        .len(),
+                    181,
+                    "{client}"
+                );
+            }
+
+            let key = ApiKey::parse("sk-second").unwrap();
+            let catalog = Catalog::new(models.clone(), Endpoint::production(), &key);
+            let row = configure_one_at(&key, &catalog, &context);
+            assert_eq!(row.state, RowState::Configured, "{client}: {row:?}");
+            let primary = adapters::config_path(&context).unwrap();
+            let text = std::fs::read_to_string(&primary).unwrap();
+            if client == "zed" {
+                assert!(text.contains("Alloto") && !text.contains("sk-second"));
+            } else {
+                assert!(
+                    text.contains("sk-second") && !text.contains("sk-first"),
+                    "{client}"
+                );
+            }
+            match client {
+                "qwen-code" => {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let openai = value["modelProviders"]["openai"].as_array().unwrap();
+                    let anthropic = value["modelProviders"]["anthropic"].as_array().unwrap();
+                    assert_eq!(openai.len(), 120);
+                    assert_eq!(anthropic.len(), 61);
+                    assert_eq!(value["model"]["name"], "claude-model-0");
+                    assert_eq!(value["security"]["auth"]["selectedType"], "anthropic");
+                    for entry in openai.iter().chain(anthropic) {
+                        assert_eq!(entry["envKey"], "ALLOTO_API_KEY");
+                    }
+                }
+                "copilot-cli" => {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(value["providers"].as_array().unwrap().len(), 3);
+                    let models = value["models"].as_array().unwrap();
+                    assert_eq!(models.len(), 181);
+                    assert_eq!(models[0]["id"], "claude-model-0");
+                    assert_eq!(models[0]["provider"], "alloto-claude");
+                    let settings =
+                        std::fs::read_to_string(home.join(".copilot/settings.json")).unwrap();
+                    assert!(settings.contains("\"model\": \"alloto-claude/claude-model-0\""));
+                }
+                "grok-build" => {
+                    let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+                    let tables = document["model"].as_table().unwrap();
+                    assert_eq!(tables.len(), 181);
+                    assert_eq!(
+                        document["models"]["default"].as_str(),
+                        Some("alloto-claude-model-0")
+                    );
+                    for (key, item) in tables.iter() {
+                        let table = item.as_table().unwrap();
+                        assert_eq!(
+                            table.get("api_key").and_then(toml_edit::Item::as_str),
+                            Some("sk-second"),
+                            "{key}"
+                        );
+                    }
+                }
+                "kimi-code" => {
+                    let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+                    assert_eq!(
+                        document["default_model"].as_str(),
+                        Some("alloto/claude-model-0")
+                    );
+                    assert_eq!(document["providers"].as_table().unwrap().len(), 3);
+                    let models = document["models"].as_table().unwrap();
+                    assert_eq!(models.len(), 181);
+                    assert_eq!(
+                        models["alloto/claude-model-0"]["provider"].as_str(),
+                        Some("alloto-claude")
+                    );
+                    assert_eq!(
+                        models["alloto/gpt-model-1"]["provider"].as_str(),
+                        Some("alloto-gpt")
+                    );
+                    assert_eq!(
+                        models["alloto/other-model-2"]["provider"].as_str(),
+                        Some("alloto")
+                    );
+                }
+                "antigravity" => {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(value["models"]["defaultModelId"], "claude-model-0");
+                    let list = value["models"]["list"].as_array().unwrap();
+                    assert_eq!(list.len(), 181);
+                    assert_eq!(list[0]["modelId"], "claude-model-0");
+                    assert_eq!(list[180]["modelId"], "claude-model-180");
+                    assert_eq!(value["gateway"]["url"], "https://api.alloto.ai");
+                    assert_eq!(value["gateway"]["wireProtocol"], "openai");
+                }
+                "zed" => {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let provider = &value["language_models"]["openai_compatible"]["Alloto"];
+                    assert_eq!(provider["api_url"], "https://api.alloto.ai/v1");
+                    let available = provider["available_models"].as_array().unwrap();
+                    assert_eq!(available.len(), 181);
+                    assert_eq!(available[0]["name"], "claude-model-0");
+                    assert_eq!(available[180]["name"], "claude-model-180");
+                    assert_eq!(value["agent"]["default_model"]["provider"], "Alloto");
+                    assert_eq!(value["agent"]["default_model"]["model"], "claude-model-0");
+                }
+                _ => unreachable!(),
+            }
+            undo_client(&context);
+            for path in adapters::potential_paths(&context) {
+                assert!(!path.exists(), "{client}: {}", path.display());
             }
         }
     }
@@ -5577,6 +7195,29 @@ mod tests {
             "an error row is not a completed undo: {:?}",
             refused.results[0]
         );
+    }
+
+    #[test]
+    fn confirm_in_client_rows_stay_configured_and_carry_the_remaining_action() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("zed", &home, &state, Platform::MacOs);
+        let awaiting = configured_row(&context, status_action(SetupMode::ConfirmInClient), true);
+        assert_eq!(awaiting.state, RowState::Configured);
+        assert_eq!(awaiting.next_action, Some(NextAction::ConfirmInClient));
+        assert!(awaiting.can_undo, "a proven record keeps can_undo");
+        assert!(!awaiting.undo_completed);
+        assert_eq!(
+            status_action(SetupMode::RestartRequired),
+            Some(NextAction::Restart)
+        );
+        assert_eq!(status_action(SetupMode::Automatic), None);
+        assert_eq!(status_action(SetupMode::ManualSteps), None);
+        // A row without a proven record does not gain undo from the action.
+        let external = Row::new(&context.client, &context.scope, RowState::Configured);
+        assert!(!external.can_undo);
+        assert_eq!(external.next_action, None);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -56,6 +56,23 @@ pub enum ManagedFormat {
     /// pi's `models.json` provider and `settings.json` default provider and
     /// model, told apart by which managed field a file carries.
     Pi,
+    /// Qwen Code's `settings.json` provider groups, environment key, default
+    /// model and auth selection.
+    QwenCode,
+    /// Copilot CLI's `providers.json` providers and models plus its
+    /// `settings.json` default model.
+    CopilotCli,
+    /// Antigravity's gateway and model list, in either its shared desktop/CLI
+    /// file or the older desktop-only settings file.
+    Antigravity,
+    /// Zed's `settings.json` provider and agent default model. Its API key is
+    /// never part of the file and is never touched.
+    Zed,
+    /// Kimi Code's `config.toml` provider tables, model tables and default
+    /// model.
+    KimiCode,
+    /// Grok Build's `config.toml` model tables and default model.
+    GrokBuild,
 }
 
 /// One configuration field Alloto wrote. `path` is an adapter-defined locator
@@ -146,7 +163,86 @@ impl BuddyOwnership {
     }
 }
 
+/// Version, full lowercase digests, and strict ordering (which also makes the
+/// entry keys unique) shared by every entry receipt container.
+fn receipt_entries_wellformed(ownership: &BuddyOwnership) -> bool {
+    ownership.version == 1
+        && ownership.entries.iter().all(|entry| {
+            ContentHash::parse(&entry.id_hash).is_some()
+                && ContentHash::parse(&entry.entry_hash).is_some()
+                && !entry.id_hash.bytes().any(|b| b.is_ascii_uppercase())
+                && !entry.entry_hash.bytes().any(|b| b.is_ascii_uppercase())
+        })
+        && ownership
+            .entries
+            .windows(2)
+            .all(|pair| pair[0].id_hash < pair[1].id_hash)
+}
+
+/// A receipt-bearing configure record is bound to that client's one
+/// configuration file and must carry a well-formed receipt with no added
+/// available-model flag. The adapter's own validator then checks its seal and
+/// required managed fields.
+fn receipt_ownership_valid(record: &Record, file: &FileRecord, path: &Path) -> Option<bool> {
+    let file_name = path.file_name();
+    match (record.client_id.as_str(), file.managed_format) {
+        ("qwen-code", ManagedFormat::QwenCode) => Some(
+            file_name.is_some_and(|name| name == "settings.json")
+                && receipt_well_formed(record, file)
+                && super::adapters::qwen::ownership_record_valid(
+                    file.buddy_ownership.as_ref().expect("checked"),
+                    &file.managed,
+                    file.after(),
+                ),
+        ),
+        ("grok-build", ManagedFormat::GrokBuild) => Some(
+            file_name.is_some_and(|name| name == "config.toml")
+                && receipt_well_formed(record, file)
+                && super::adapters::grok::ownership_record_valid(
+                    file.buddy_ownership.as_ref().expect("checked"),
+                    &file.managed,
+                    file.after(),
+                ),
+        ),
+        ("kimi-code", ManagedFormat::KimiCode) => Some(
+            file_name.is_some_and(|name| name == "config.toml")
+                && receipt_well_formed(record, file)
+                && super::adapters::kimi::ownership_record_valid(
+                    file.buddy_ownership.as_ref().expect("checked"),
+                    &file.managed,
+                    file.after(),
+                ),
+        ),
+        _ => None,
+    }
+}
+
+fn receipt_well_formed(record: &Record, file: &FileRecord) -> bool {
+    record.operation == "configure"
+        && file.buddy_ownership.as_ref().is_some_and(|ownership| {
+            receipt_entries_wellformed(ownership)
+                && ownership.entries.iter().all(|entry| !entry.added_available)
+        })
+}
+
 fn buddy_ownership_valid(record: &Record, file: &FileRecord, path: &Path) -> bool {
+    // Qwen Code, Grok Build and Kimi Code never write without their per-entry
+    // receipt: a configure record for the client's file must prove every entry
+    // through the adapter's seal, and an undo record carries no receipt or
+    // managed fields.
+    if matches!(
+        record.client_id.as_str(),
+        "qwen-code" | "grok-build" | "kimi-code"
+    ) {
+        return match record.operation.as_str() {
+            "configure" => receipt_ownership_valid(record, file, path).unwrap_or(false),
+            _ => {
+                file.buddy_ownership.is_none()
+                    && file.managed_format == ManagedFormat::None
+                    && file.managed.is_empty()
+            }
+        };
+    }
     let is_buddy_format = matches!(
         (record.client_id.as_str(), file.managed_format),
         ("codebuddy", ManagedFormat::CodeBuddy) | ("workbuddy", ManagedFormat::WorkBuddy)
@@ -158,17 +254,7 @@ fn buddy_ownership_valid(record: &Record, file: &FileRecord, path: &Path) -> boo
         Some(ownership) => {
             is_buddy_models
                 && is_buddy_format
-                && ownership.version == 1
-                && ownership.entries.iter().all(|entry| {
-                    ContentHash::parse(&entry.id_hash).is_some()
-                        && ContentHash::parse(&entry.entry_hash).is_some()
-                        && !entry.id_hash.bytes().any(|b| b.is_ascii_uppercase())
-                        && !entry.entry_hash.bytes().any(|b| b.is_ascii_uppercase())
-                })
-                && ownership
-                    .entries
-                    .windows(2)
-                    .all(|pair| pair[0].id_hash < pair[1].id_hash)
+                && receipt_entries_wellformed(ownership)
                 && matches!(file.managed.as_slice(), [field] if field.path == "models"
                 && file.after().is_some_and(|hash| ownership.seal(hash) == field.value_hash))
         }
@@ -179,6 +265,25 @@ fn buddy_ownership_valid(record: &Record, file: &FileRecord, path: &Path) -> boo
                 || (is_buddy_format && !file.managed.iter().any(|field| field.path == "models"))
         }
     }
+}
+
+/// Re-prove an applied Qwen Code record's manifest against the exact bytes on
+/// disk before recovery or success trusts it.
+fn verify_applied_receipt(file: &FileRecord) -> Result<(), Issue> {
+    match file.managed_format {
+        ManagedFormat::QwenCode | ManagedFormat::GrokBuild | ManagedFormat::KimiCode => {}
+        _ => return Ok(()),
+    }
+    let Some(bytes) = fsops::read_optional(&file.path())? else {
+        return Err(recovery());
+    };
+    let checked = match file.managed_format {
+        ManagedFormat::QwenCode => super::adapters::qwen::validate_file_applied(&bytes, file),
+        ManagedFormat::GrokBuild => super::adapters::grok::validate_file_applied(&bytes, file),
+        ManagedFormat::KimiCode => super::adapters::kimi::validate_file_applied(&bytes, file),
+        _ => unreachable!("checked above"),
+    };
+    checked.map_err(|_| Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1797,6 +1902,7 @@ fn verify_configure_terminal(record: &Record, credential: Option<&Path>) -> Resu
             )
             .at_path(file.path.clone()));
         }
+        verify_applied_receipt(file)?;
     }
     for opaque in &record.opaque {
         let identity = opaque.identity().ok_or_else(recovery)?;
@@ -4339,6 +4445,30 @@ mod validation_tests {
 
         std::fs::write(&config, b"later user edit").unwrap();
         assert!(!client_files_terminal(&record, Some(auth.as_path())).unwrap());
+    }
+
+    #[test]
+    fn batch_two_managed_formats_round_trip_and_accept_well_formed_fields() {
+        for (format, name) in [
+            (ManagedFormat::QwenCode, "qwen_code"),
+            (ManagedFormat::CopilotCli, "copilot_cli"),
+            (ManagedFormat::Antigravity, "antigravity"),
+            (ManagedFormat::Zed, "zed"),
+            (ManagedFormat::KimiCode, "kimi_code"),
+            (ManagedFormat::GrokBuild, "grok_build"),
+        ] {
+            let serialized = serde_json::to_string(&format).unwrap();
+            assert_eq!(serialized, format!("\"{name}\""));
+            let parsed: ManagedFormat = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(parsed, format);
+            let fields = [ManagedField {
+                path: "model".to_owned(),
+                value_hash: managed_value_hash("value"),
+            }];
+            assert!(managed_fields_valid(format, &fields), "{name}");
+            assert!(!managed_fields_valid(format, &[]), "{name}");
+            assert!(format != ManagedFormat::None, "{name}");
+        }
     }
 
     #[cfg(windows)]

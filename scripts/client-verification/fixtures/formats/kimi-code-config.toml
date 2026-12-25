@@ -1,0 +1,13 @@
+# Synthetic Kimi Code config sample only.
+default_model = "alloto/alloto-sample-model"
+
+[providers.alloto]
+type = "openai"
+base_url = "https://api.example.invalid/v1"
+api_key = "SYNTHETIC-NOT-A-KEY"
+
+[models."alloto/alloto-sample-model"]
+provider = "alloto"
+model = "alloto-sample-model"
+max_context_size = 200000
+display_name = "Alloto sample model"

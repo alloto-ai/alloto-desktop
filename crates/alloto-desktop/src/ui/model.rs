@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloto_core::models as model_api;
+use alloto_core::setup::IssueReason;
 
 use super::contract::{
     ApiKey, AvailableUpdate, Backup, Capabilities, Catalog, ClientId, ClientStatus,
@@ -632,6 +633,12 @@ fn startup_key_load_allowed(
     ) == AutomaticKeyPolicy::Allowed
 }
 
+/// Whether this target is Zed on this computer. Zed keeps its key in its own
+/// keychain, so its row stays unfinished until the user pastes the key there.
+fn is_native_zed(target: &Target) -> bool {
+    target.client.as_str() == "zed" && target.scope.is_native()
+}
+
 impl UiSession {
     pub fn new(core: Box<dyn CoreApi>, system_language: Language) -> Self {
         let status = core.status();
@@ -1046,6 +1053,37 @@ impl UiSession {
     /// real value and the manual steps screen only copies non-secret values.
     pub fn key_for_copy(&self) -> Option<&str> {
         None
+    }
+
+    /// Whether this row is a native Zed row still waiting for its key inside
+    /// Zed. Copying the key or reopening the app does not end this state.
+    pub fn zed_key_pending(&self, target: &Target) -> bool {
+        target.client.as_str() == "zed"
+            && target.scope.is_native()
+            && self.row_state(target) == RowState::NeedsConfirmation
+    }
+
+    /// Whether an explicit Copy key click could hand the current verified key
+    /// to Zed right now. Only a real, non-demo validated key with matching
+    /// evidence qualifies.
+    pub fn can_copy_zed_key(&self, target: &Target) -> bool {
+        !self.state.simulated && self.zed_key_pending(target) && self.verified_handoff().is_some()
+    }
+
+    /// Hand the current key to the caller's clipboard sink for a pending native
+    /// Zed row. This is only reachable from an explicit Copy key click for a
+    /// real validated key; it never logs, persists, or returns the secret, and
+    /// it leaves the row waiting because copying does not prove the key was
+    /// pasted in Zed.
+    pub fn copy_zed_key(&self, target: &Target, write: impl FnOnce(&str)) -> bool {
+        if !self.can_copy_zed_key(target) {
+            return false;
+        }
+        let Some((key, _catalog)) = self.verified_handoff() else {
+            return false;
+        };
+        write(key.expose());
+        true
     }
 
     pub fn key_entry_enabled(&self) -> bool {
@@ -1979,7 +2017,13 @@ impl UiSession {
                         .status_for(target.client)
                         .is_some_and(|status| status.configured)
                 {
-                    RowState::Written
+                    // Zed's settings file is written, but the connection is
+                    // still unfinished until the user pastes the key in Zed.
+                    if is_native_zed(target) {
+                        RowState::NeedsConfirmation
+                    } else {
+                        RowState::Written
+                    }
                 } else {
                     RowState::NotWritten
                 }
@@ -1987,25 +2031,38 @@ impl UiSession {
         }
     }
 
-    /// Whether a row may offer to put the original file back.
+    /// Whether a row may offer to put the original file back. A pending Zed
+    /// row can be undone after reopening only when the core's own `can_undo`
+    /// or the real backup inventory proves this exact target has one.
     pub fn can_undo(&self, target: &Target) -> bool {
         self.capabilities().undo
-            && matches!(
-                self.row_state(target),
-                RowState::Written | RowState::NeedsRestart
-            )
-            && (self.outcome(target).is_some_and(|outcome| outcome.can_undo)
-                || self
-                    .state
-                    .status
-                    .backups
-                    .iter()
-                    .any(|backup| backup.reference.target == *target))
+            && if self.antigravity_undo_first(target) {
+                self.outcome(target).is_some_and(|outcome| outcome.can_undo)
+            } else {
+                matches!(
+                    self.row_state(target),
+                    RowState::Written | RowState::NeedsRestart | RowState::NeedsConfirmation
+                ) && (self.outcome(target).is_some_and(|outcome| outcome.can_undo)
+                    || self
+                        .state
+                        .status
+                        .backups
+                        .iter()
+                        .any(|backup| backup.reference.target == *target))
+            }
+    }
+
+    fn antigravity_undo_first(&self, target: &Target) -> bool {
+        self.outcome(target).is_some_and(|outcome| {
+            outcome.status == OutcomeStatus::Failed
+                && outcome.issue.as_ref().and_then(|issue| issue.reason)
+                    == Some(IssueReason::AntigravityUndoLegacy)
+        })
     }
 
     /// Whether a write to this client may start now.
     pub fn can_write(&self, target: &Target) -> bool {
-        self.connected() && self.is_setup_supported(target)
+        self.connected() && self.is_setup_supported(target) && !self.antigravity_undo_first(target)
     }
 
     /// Whether this run gave the client an earlier key or model list.
@@ -2023,6 +2080,7 @@ impl UiSession {
     pub fn write_label(&self, target: &Target) -> Option<ButtonLabel> {
         match self.row_state(target) {
             RowState::NotWritten => Some(ButtonLabel::Replace),
+            RowState::Failed if self.antigravity_undo_first(target) => None,
             RowState::Failed => Some(ButtonLabel::Retry),
             RowState::Written | RowState::NeedsRestart | RowState::NeedsConfirmation => {
                 (self.connected() && self.written_with.get(target) != Some(&self.evidence_request))
@@ -2081,6 +2139,9 @@ impl UiSession {
     }
 
     fn write_target_requested(&mut self, target: &Target) -> bool {
+        if self.antigravity_undo_first(target) {
+            return false;
+        }
         if !self.capabilities().configure {
             self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
             return false;
@@ -2280,6 +2341,9 @@ impl UiSession {
 
     /// What is left to do after an undo, in the row it was for.
     fn undone_text(&self, target: &Target) -> String {
+        if is_native_zed(target) {
+            return self.copy().zed_undo_next_step().to_owned();
+        }
         match self.earlier_chats_restored {
             restored if restored > 0 && *target == Self::codex() => {
                 self.copy().undo_next_step_with_chats(restored)
@@ -2353,7 +2417,16 @@ impl UiSession {
         let report = self.core.undo(Selection::new([target.clone()]));
         self.observe_network(report.network);
         self.forget_undone(&report);
-        let issue = report.issue.clone();
+        let issue = report.issue.clone().or_else(|| {
+            let issue = report.outcome_for(&target)?.issue.as_ref()?;
+            match issue.reason {
+                Some(
+                    IssueReason::AntigravityAdminSettings
+                    | IssueReason::AntigravityGatewayCredentials,
+                ) => Some(issue.clone()),
+                _ => None,
+            }
+        });
         let undone = report
             .outcome_for(&target)
             .filter(|outcome| outcome.status == super::contract::OutcomeStatus::Undone)
@@ -2495,7 +2568,9 @@ impl UiSession {
         results.outcomes.retain(|outcome| {
             !matches!(
                 outcome.status,
-                OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
+                OutcomeStatus::Configured
+                    | OutcomeStatus::NeedsRestart
+                    | OutcomeStatus::AwaitingConfirmation
             ) || !outcome.target.scope.is_native()
                 || !clients.iter().any(|status| {
                     status.client == outcome.target.client
@@ -3328,7 +3403,9 @@ impl UiSession {
                 };
                 let name = self.target_label(&target);
                 if self.is_setup_supported(&target) {
-                    let state = copy.row_state(self.row_state(&target)).into_iter();
+                    let state = copy
+                        .row_state_for(target.client, self.row_state(&target))
+                        .into_iter();
                     let button = self.write_label(&target);
                     let words = state.chain(button.map(|button| button.text(copy.language)));
                     lines.push(format!(
@@ -3410,11 +3487,21 @@ impl UiSession {
         match (state, self.outcome(target).map(|outcome| outcome.status)) {
             (RowState::Failed, _) => self.outcome(target).map(|outcome| {
                 let issue = outcome.issue.as_ref();
-                let hidden = status.client.as_str() == "opencode"
-                    && issue
-                        .is_some_and(|issue| issue.code == super::contract::ErrorCode::Conflict);
-                let text = if hidden {
+                let conflict =
+                    issue.is_some_and(|issue| issue.code == super::contract::ErrorCode::Conflict);
+                let text = if status.client.as_str() == "opencode" && conflict {
                     copy.opencode_conflict().to_owned()
+                } else if self.antigravity_undo_first(target) {
+                    copy.antigravity_undo_legacy(self.can_undo(target))
+                        .to_owned()
+                } else if issue.and_then(|issue| issue.reason)
+                    == Some(IssueReason::AntigravityAdminSettings)
+                {
+                    copy.antigravity_admin_conflict().to_owned()
+                } else if status.client.as_str() == "kimi-code" && conflict {
+                    copy.kimi_code_conflict().to_owned()
+                } else if status.client.as_str() == "grok-build" && conflict {
+                    copy.grok_build_conflict().to_owned()
                 } else {
                     copy.write_failure(issue)
                 };
@@ -3432,7 +3519,12 @@ impl UiSession {
                 Some((Tone::Warn, text.to_owned()))
             }
             (RowState::NeedsConfirmation, _) => {
-                Some((Tone::Warn, copy.confirm_in_client().to_owned()))
+                let text = if is_native_zed(target) {
+                    copy.zed_paste_guidance()
+                } else {
+                    copy.confirm_in_client()
+                };
+                Some((Tone::Warn, text.to_owned()))
             }
             (RowState::Written, Some(OutcomeStatus::Configured)) => {
                 Some((Tone::Warn, copy.replaced_hint(status.client).to_owned()))
@@ -3441,6 +3533,13 @@ impl UiSession {
                 Some((Tone::Warn, self.undone_text(target)))
             }
             (RowState::Written | RowState::NotWritten, _) => {
+                // The account-switch warning must be visible before Replace.
+                if target.client.as_str() == "antigravity"
+                    && target.scope.is_native()
+                    && state == RowState::NotWritten
+                {
+                    return Some((Tone::Warn, copy.antigravity_before_replace().to_owned()));
+                }
                 if target.client.as_str() == DSH_CLIENT_ID && target.scope.is_native() {
                     return Some((
                         Tone::Quiet,
@@ -3486,12 +3585,11 @@ impl UiSession {
         if !self.writable_clients().is_empty() {
             notes.push(copy.backup_note().to_owned());
         }
-        if self.writable_clients().iter().any(|status| {
-            matches!(
-                status.client.as_str(),
-                "kilo-code" | "pi" | "openclaw" | "codebuddy" | "workbuddy"
-            )
-        }) {
+        if self
+            .writable_clients()
+            .iter()
+            .any(|status| super::copy::is_experimental_client(status.client))
+        {
             notes.push(copy.experimental_setup_note().to_owned());
         }
         notes.extend(self.client_notes());

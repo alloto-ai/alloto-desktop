@@ -5,9 +5,10 @@
 //! explicit directory through the same environment variable the client itself
 //! honours (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DSH_HOME`, `OPENCODE_CONFIG_DIR`,
 //! `KILO_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `OPENCLAW_STATE_DIR`,
-//! `CODEBUDDY_CONFIG_DIR`, `WORKBUDDY_CONFIG_DIR`), or at one configuration
-//! file (`OPENCLAW_CONFIG_PATH`); such an override must be an absolute path and
-//! becomes part of the target's allowed roots.
+//! `CODEBUDDY_CONFIG_DIR`, `WORKBUDDY_CONFIG_DIR`, `QWEN_HOME`,
+//! `COPILOT_HOME`, `KIMI_CODE_HOME`, `GROK_HOME`), or at one configuration
+//! file (`OPENCLAW_CONFIG_PATH`, `COPILOT_PROVIDERS_CONFIG`); such an override
+//! must be an absolute path and becomes part of the target's allowed roots.
 //!
 //! WSL scopes are accepted as arguments but not resolved yet: setup returns a
 //! structured `unsupported_replace` error and never falls back to native.
@@ -25,7 +26,7 @@ use super::types::{ClientId, ErrorCode, Issue, Scope, Target};
 /// unset, expands a leading `~`, and refuses a non-blank relative value
 /// because the harness resolves it against a startup directory Alloto cannot
 /// know.
-const CLIENT_DIR_VARS: [(&str, &str); 9] = [
+const CLIENT_DIR_VARS: [(&str, &str); 13] = [
     ("claude-code", "CLAUDE_CONFIG_DIR"),
     ("codex", "CODEX_HOME"),
     (CLIENT_ID, "DSH_HOME"),
@@ -35,17 +36,33 @@ const CLIENT_DIR_VARS: [(&str, &str); 9] = [
     ("openclaw", "OPENCLAW_STATE_DIR"),
     ("codebuddy", "CODEBUDDY_CONFIG_DIR"),
     ("workbuddy", "WORKBUDDY_CONFIG_DIR"),
+    ("qwen-code", "QWEN_HOME"),
+    ("copilot-cli", "COPILOT_HOME"),
+    ("kimi-code", "KIMI_CODE_HOME"),
+    ("grok-build", "GROK_HOME"),
 ];
+
+/// The key in [`TargetContext::dirs`] that holds the exact file named by
+/// `COPILOT_PROVIDERS_CONFIG`. Copilot CLI's other settings still follow
+/// `COPILOT_HOME` or the default folder.
+pub(crate) const COPILOT_PROVIDERS_CONFIG_KEY: &str = "copilot-providers-config";
 
 /// The client-owned variable that names one configuration file instead of a
 /// directory, as the `dirs` key the adapter reads, the client, and the
 /// variable. OpenClaw's config path is a file, so its exact value is kept in
 /// `TargetContext::dirs` and joins the allowed roots like any other override.
-const CLIENT_FILE_VARS: [(&str, &str, &str); 1] = [(
-    super::adapters::openclaw::CONFIG_PATH_KEY,
-    "openclaw",
-    "OPENCLAW_CONFIG_PATH",
-)];
+const CLIENT_FILE_VARS: [(&str, &str, &str); 2] = [
+    (
+        super::adapters::openclaw::CONFIG_PATH_KEY,
+        "openclaw",
+        "OPENCLAW_CONFIG_PATH",
+    ),
+    (
+        COPILOT_PROVIDERS_CONFIG_KEY,
+        "copilot-cli",
+        "COPILOT_PROVIDERS_CONFIG",
+    ),
+];
 pub(crate) const KILO_XDG: &str = "kilo-xdg";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +121,7 @@ impl TargetContext {
         platform: Platform,
     ) -> Result<Self, Issue> {
         let home = scope_home(&target.scope, native_home)?;
-        let dirs = client_dirs(native_home, |name| std::env::var_os(name))?;
+        let dirs = client_dirs(native_home, platform, |name| std::env::var_os(name))?;
         Ok(Self {
             client: target.client.clone(),
             scope: target.scope.clone(),
@@ -158,10 +175,33 @@ impl TargetContext {
             .unwrap_or_else(default)
     }
 
+    /// An exact file named by a client's file override, if one was supplied.
+    #[allow(dead_code)] // wired when the batch 2 adapters are enabled
+    pub(crate) fn file_override(&self, key: &str) -> Option<&Path> {
+        self.dirs.get(key).map(PathBuf::as_path)
+    }
+
+    /// Zed's configuration folder. macOS reads `~/.config/zed`; Windows reads
+    /// `%APPDATA%\Zed` (the synthetic profile when hosted); Linux follows
+    /// `XDG_CONFIG_HOME` when it is absolute and falls back to `~/.config/zed`.
+    #[allow(dead_code)] // wired when the batch 2 adapters are enabled
+    pub(crate) fn zed_config_dir(&self) -> PathBuf {
+        match self.platform {
+            Platform::MacOs => self.home.join(".config").join("zed"),
+            Platform::Windows => self.app_support().join("Zed"),
+            Platform::Linux => self.client_dir(|| self.home.join(".config").join("zed")),
+        }
+    }
+
+    #[allow(dead_code)] // wired when the batch 2 adapters are enabled
+    pub(crate) fn zed_settings_path(&self) -> PathBuf {
+        self.zed_config_dir().join("settings.json")
+    }
+
     pub(crate) fn app_support(&self) -> PathBuf {
         match self.platform {
             Platform::MacOs => self.home.join("Library/Application Support"),
-            Platform::Windows => windows_roaming_app_data(&self.home),
+            Platform::Windows => windows_roaming_app_data(&self.home, !self.hosted && !cfg!(test)),
             Platform::Linux => self.home.join(".config"),
         }
     }
@@ -169,7 +209,7 @@ impl TargetContext {
     pub(crate) fn local_app_data(&self) -> PathBuf {
         match self.platform {
             Platform::MacOs => self.home.join("Library/Application Support"),
-            Platform::Windows => windows_local_app_data(&self.home),
+            Platform::Windows => windows_local_app_data(&self.home, !self.hosted && !cfg!(test)),
             Platform::Linux => self.home.join(".local/share"),
         }
     }
@@ -238,24 +278,34 @@ fn windows_known_folder(guid: &windows_sys::core::GUID) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn windows_local_app_data(home: &Path) -> PathBuf {
-    windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
-        .unwrap_or_else(|| home.join("AppData").join("Local"))
+fn windows_local_app_data(home: &Path, native: bool) -> PathBuf {
+    if native
+        && let Some(path) =
+            windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+    {
+        return path;
+    }
+    home.join("AppData").join("Local")
 }
 
 #[cfg(not(windows))]
-fn windows_local_app_data(home: &Path) -> PathBuf {
+fn windows_local_app_data(home: &Path, _native: bool) -> PathBuf {
     home.join("AppData").join("Local")
 }
 
 #[cfg(windows)]
-fn windows_roaming_app_data(home: &Path) -> PathBuf {
-    windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData)
-        .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+fn windows_roaming_app_data(home: &Path, native: bool) -> PathBuf {
+    if native
+        && let Some(path) =
+            windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData)
+    {
+        return path;
+    }
+    home.join("AppData").join("Roaming")
 }
 
 #[cfg(not(windows))]
-fn windows_roaming_app_data(home: &Path) -> PathBuf {
+fn windows_roaming_app_data(home: &Path, _native: bool) -> PathBuf {
     home.join("AppData").join("Roaming")
 }
 
@@ -328,6 +378,7 @@ pub(crate) fn unsupported_wsl() -> Issue {
 /// rejected by name; the value itself is never echoed.
 fn client_dirs(
     native_home: &Path,
+    platform: Platform,
     variable_value: impl Fn(&str) -> Option<OsString>,
 ) -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
     let mut dirs = BTreeMap::new();
@@ -364,7 +415,8 @@ fn client_dirs(
         dirs.insert(client, path);
     }
     // OpenCode and Kilo Code keep their folder in the XDG one on every system.
-    // A relative value counts as none there.
+    // A relative value counts as none there. Zed only follows the XDG folder
+    // on Linux; macOS and Windows use their own fixed locations.
     if let Some(base) = variable_value("XDG_CONFIG_HOME").map(PathBuf::from)
         && base.is_absolute()
     {
@@ -373,6 +425,9 @@ fn client_dirs(
         let kilo = base.join("kilo");
         dirs.entry("kilo-code").or_insert_with(|| kilo.clone());
         dirs.insert(KILO_XDG, kilo);
+        if platform == Platform::Linux {
+            dirs.entry("zed").or_insert_with(|| base.join("zed"));
+        }
     }
     for (key, _client, variable) in CLIENT_FILE_VARS {
         let Some(raw) = variable_value(variable) else {
@@ -607,7 +662,7 @@ mod tests {
     fn opencode_follows_its_own_variable_and_then_the_shared_one() {
         let root = if cfg!(windows) { "C:\\" } else { "/" };
         let folder = |own: &str, shared: &str| {
-            client_dirs(Path::new("/home"), |name| match name {
+            client_dirs(Path::new("/home"), Platform::MacOs, |name| match name {
                 "OPENCODE_CONFIG_DIR" => Some(own.into()),
                 "XDG_CONFIG_HOME" => Some(shared.into()),
                 _ => None,
@@ -631,7 +686,7 @@ mod tests {
         let root = if cfg!(windows) { "C:\\" } else { "/" };
         let path = |name: &str| PathBuf::from(format!("{root}{name}"));
         let dirs = |vars: &[(&str, OsString)]| {
-            client_dirs(Path::new("/home"), |name| {
+            client_dirs(Path::new("/home"), Platform::MacOs, |name| {
                 vars.iter()
                     .find(|(key, _)| *key == name)
                     .map(|(_, value)| value.clone())
@@ -669,7 +724,7 @@ mod tests {
         assert_eq!(xdg.get("opencode"), Some(&path("xdg").join("opencode")));
         // An absent or blank file override leaves the state-directory fallback.
         for blank in [None, Some(OsString::new())] {
-            let files = client_dirs(Path::new("/home"), |name| {
+            let files = client_dirs(Path::new("/home"), Platform::MacOs, |name| {
                 (name == "OPENCLAW_CONFIG_PATH")
                     .then(|| blank.clone())
                     .flatten()
@@ -687,7 +742,7 @@ mod tests {
             ("CODEBUDDY_CONFIG_DIR", "relative-codebuddy"),
             ("WORKBUDDY_CONFIG_DIR", "relative-workbuddy"),
         ] {
-            let error = client_dirs(Path::new("/home"), |name| {
+            let error = client_dirs(Path::new("/home"), Platform::MacOs, |name| {
                 (name == variable).then(|| OsString::from(value))
             })
             .unwrap_err();
@@ -704,13 +759,272 @@ mod tests {
             "WORKBUDDY_CONFIG_DIR",
         ] {
             assert!(
-                client_dirs(Path::new("/home"), |name| {
+                client_dirs(Path::new("/home"), Platform::MacOs, |name| {
                     (name == variable).then(|| OsString::from(traversal.as_str()))
                 })
                 .is_err(),
                 "{variable}"
             );
         }
+    }
+
+    #[test]
+    fn batch_two_client_directories_and_the_copilot_file_override_resolve() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let path = |name: &str| PathBuf::from(format!("{root}{name}"));
+        let dirs = |platform: Platform, vars: &[(&str, OsString)]| {
+            client_dirs(Path::new("/home"), platform, |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.clone())
+            })
+        };
+        let all = dirs(
+            Platform::Linux,
+            &[
+                ("QWEN_HOME", path("qwen-home").into()),
+                ("COPILOT_HOME", path("copilot-home").into()),
+                (
+                    "COPILOT_PROVIDERS_CONFIG",
+                    path("elsewhere/providers.json").into(),
+                ),
+                ("KIMI_CODE_HOME", path("kimi-home").into()),
+                ("GROK_HOME", path("grok-home").into()),
+                ("XDG_CONFIG_HOME", path("xdg").into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(all.get("qwen-code"), Some(&path("qwen-home")));
+        assert_eq!(all.get("copilot-cli"), Some(&path("copilot-home")));
+        assert_eq!(
+            all.get(COPILOT_PROVIDERS_CONFIG_KEY),
+            Some(&path("elsewhere/providers.json"))
+        );
+        assert_eq!(all.get("kimi-code"), Some(&path("kimi-home")));
+        assert_eq!(all.get("grok-build"), Some(&path("grok-home")));
+        assert_eq!(all.get("zed"), Some(&path("xdg").join("zed")));
+
+        // An absent, blank or relative XDG base never creates a Zed override.
+        let no_xdg = dirs(Platform::Linux, &[]).unwrap();
+        assert!(!no_xdg.contains_key("zed"));
+        let relative_xdg = dirs(
+            Platform::Linux,
+            &[("XDG_CONFIG_HOME", OsString::from("relative-xdg"))],
+        )
+        .unwrap();
+        assert!(!relative_xdg.contains_key("zed"));
+        assert!(!relative_xdg.contains_key("kilo-code"));
+
+        // Blank overrides leave the default location in use.
+        for variable in [
+            "QWEN_HOME",
+            "COPILOT_HOME",
+            "COPILOT_PROVIDERS_CONFIG",
+            "KIMI_CODE_HOME",
+            "GROK_HOME",
+        ] {
+            let blank = client_dirs(Path::new("/home"), Platform::MacOs, |name| {
+                (name == variable).then(OsString::new)
+            })
+            .unwrap();
+            assert!(blank.is_empty(), "{variable} blank value was accepted");
+        }
+
+        // Relative overrides are refused without echoing the value.
+        for (variable, value) in [
+            ("QWEN_HOME", "relative-qwen"),
+            ("COPILOT_HOME", "relative-copilot"),
+            ("COPILOT_PROVIDERS_CONFIG", "relative-copilot.json"),
+            ("KIMI_CODE_HOME", "relative-kimi"),
+            ("GROK_HOME", "relative-grok"),
+        ] {
+            let error = client_dirs(Path::new("/home"), Platform::MacOs, |name| {
+                (name == variable).then(|| OsString::from(value))
+            })
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsafePath, "{variable}");
+            assert!(!error.message.contains(value), "echoed {variable}");
+        }
+
+        // A traversal spelling keeps its literal `..` component on every host.
+        let mut raw = root.to_owned();
+        raw.push_str("..");
+        raw.push(std::path::MAIN_SEPARATOR);
+        raw.push_str("elsewhere");
+        let traversal = OsString::from(raw);
+        assert!(
+            PathBuf::from(&traversal)
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        );
+        for variable in [
+            "QWEN_HOME",
+            "COPILOT_HOME",
+            "COPILOT_PROVIDERS_CONFIG",
+            "KIMI_CODE_HOME",
+            "GROK_HOME",
+        ] {
+            let error = client_dirs(Path::new("/home"), Platform::MacOs, |name| {
+                (name == variable).then(|| traversal.clone())
+            })
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsafePath, "{variable}");
+            assert!(!error.message.contains("elsewhere"), "echoed {variable}");
+        }
+    }
+
+    #[test]
+    fn zed_paths_follow_platform_rules_and_keep_the_copilot_file_root_exact() {
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\zed-fixture")
+        } else {
+            PathBuf::from("/home/zed-fixture")
+        };
+        let state = home.join("state");
+        let target = Target::native("zed").unwrap();
+        let context = |platform: Platform, dirs: BTreeMap<&'static str, PathBuf>| TargetContext {
+            client: target.client.clone(),
+            scope: Scope::Native,
+            home: home.clone(),
+            state_root: state.clone(),
+            platform,
+            dirs,
+            hosted: false,
+        };
+
+        let xdg = if cfg!(windows) {
+            PathBuf::from("C:\\xdg")
+        } else {
+            PathBuf::from("/xdg")
+        };
+        // macOS ignores XDG_CONFIG_HOME for Zed.
+        let mut mac = client_dirs(&home, Platform::MacOs, |name| {
+            (name == "XDG_CONFIG_HOME").then(|| OsString::from(xdg.as_os_str()))
+        })
+        .unwrap();
+        mac.remove("opencode");
+        mac.remove("kilo-code");
+        mac.remove(KILO_XDG);
+        assert!(!mac.contains_key("zed"));
+        let mac = context(Platform::MacOs, mac);
+        assert_eq!(
+            mac.zed_settings_path(),
+            home.join(".config").join("zed").join("settings.json")
+        );
+
+        // Linux uses an absolute XDG_CONFIG_HOME and otherwise ~/.config/zed.
+        let linux = client_dirs(&home, Platform::Linux, |name| {
+            (name == "XDG_CONFIG_HOME").then(|| OsString::from(xdg.as_os_str()))
+        })
+        .unwrap();
+        let linux = context(Platform::Linux, linux);
+        assert_eq!(linux.zed_config_dir(), xdg.join("zed"));
+        assert_eq!(
+            linux.zed_settings_path(),
+            xdg.join("zed").join("settings.json")
+        );
+        let plain = client_dirs(&home, Platform::Linux, |_| None).unwrap();
+        let plain = context(Platform::Linux, plain);
+        assert_eq!(
+            plain.zed_settings_path(),
+            home.join(".config").join("zed").join("settings.json")
+        );
+
+        // Windows reads %APPDATA%\Zed, including under a hosted synthetic home.
+        let windows = client_dirs(&home, Platform::Windows, |name| {
+            (name == "XDG_CONFIG_HOME").then(|| OsString::from(xdg.as_os_str()))
+        })
+        .unwrap();
+        assert!(!windows.contains_key("zed"));
+        let windows = context(Platform::Windows, windows);
+        assert_eq!(
+            windows.zed_settings_path(),
+            home.join("AppData")
+                .join("Roaming")
+                .join("Zed")
+                .join("settings.json")
+        );
+        let hosted =
+            TargetContext::resolve_hosted(&target, &home, state.clone(), Platform::Windows)
+                .expect("hosted zed context");
+        assert_eq!(hosted.zed_settings_path(), windows.zed_settings_path());
+        assert_eq!(
+            hosted.allowed_roots(),
+            vec![home.clone(), hosted.state_root.clone()]
+        );
+
+        // The Copilot file override is its own allowed root, not its parent.
+        let temp = crate::setup::execute::test_tempdir();
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let providers = elsewhere.join("providers.json");
+        let sibling = elsewhere.join("other.json");
+        let mut context = context(Platform::MacOs, BTreeMap::new());
+        context
+            .dirs
+            .insert(COPILOT_PROVIDERS_CONFIG_KEY, providers.clone());
+        let roots = context.allowed_roots();
+        ensure_safe_path(&roots, &providers).unwrap();
+        assert_eq!(
+            ensure_safe_path(&roots, &sibling).unwrap_err().code,
+            ErrorCode::UnsafePath,
+            "the file override never admits its parent folder"
+        );
+        ensure_safe_generated_sibling(&roots, &providers, &elsewhere.join(".alloto-stage-x"))
+            .unwrap();
+        let traversing = traversing_sibling_path(&elsewhere, "providers.json");
+        assert!(
+            traversing
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        );
+        assert!(ensure_safe_path(&roots, &traversing).is_err());
+    }
+
+    #[test]
+    fn hosted_batch_two_clients_stay_inside_the_synthetic_home() {
+        let home = PathBuf::from("/runner/alloto-installed-smoke-Ab12cd/home");
+        let state = hosted_state_root(&home, Platform::Windows);
+        for id in [
+            "qwen-code",
+            "copilot-cli",
+            "antigravity",
+            "zed",
+            "kimi-code",
+            "grok-build",
+        ] {
+            let target = Target::native(id).expect("registered client");
+            let context =
+                TargetContext::resolve_hosted(&target, &home, state.clone(), Platform::Windows)
+                    .expect("a hosted native context");
+            assert!(context.dirs.is_empty(), "{id}");
+            assert_eq!(
+                context.allowed_roots(),
+                vec![home.clone(), state.clone()],
+                "{id} must not add a native app-data root"
+            );
+            assert!(
+                context
+                    .file_override(COPILOT_PROVIDERS_CONFIG_KEY)
+                    .is_none()
+            );
+        }
+        let zed = TargetContext::resolve_hosted(
+            &Target::native("zed").unwrap(),
+            &home,
+            state.clone(),
+            Platform::Windows,
+        )
+        .unwrap();
+        let zed_path = zed.zed_settings_path();
+        assert_eq!(
+            zed_path,
+            home.join("AppData")
+                .join("Roaming")
+                .join("Zed")
+                .join("settings.json")
+        );
+        assert!(zed_path.starts_with(&home));
     }
 
     #[test]

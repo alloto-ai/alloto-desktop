@@ -1,0 +1,19 @@
+{
+  "gateway": {
+    "enabled": true,
+    "url": "https://api.example.invalid",
+    "apiKey": "SYNTHETIC-NOT-A-KEY",
+    "wireProtocol": "openai"
+  },
+  "models": {
+    "defaultModelId": "alloto-sample-model",
+    "list": [
+      {
+        "modelId": "alloto-sample-model",
+        "displayName": "Alloto sample model",
+        "maxTokens": 200000,
+        "maxOutputTokens": 32000
+      }
+    ]
+  }
+}

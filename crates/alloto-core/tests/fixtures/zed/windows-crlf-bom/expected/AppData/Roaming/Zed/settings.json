@@ -1,0 +1,50 @@
+﻿{
+  // Synthetic Zed settings sample only. Not a real client file.
+  "theme": "One Dark",
+  "language_models": {
+    "openai_compatible": {
+      "Keep": {
+        "api_url": "https://keep.example.invalid/v1",
+        "available_models": [],
+      },
+      "Alloto": {
+        "api_url": "https://api.example.invalid/v1",
+        "available_models": [
+          {
+            "display_name": "DeepSeek Sample",
+            "max_output_tokens": 32000,
+            "max_tokens": 200000,
+            "name": "deepseek-sample"
+          },
+          {
+            "display_name": "Claude Sample",
+            "max_output_tokens": 32000,
+            "max_tokens": 200000,
+            "name": "claude-sample"
+          },
+          {
+            "capabilities": {
+              "chat_completions": false,
+              "images": false,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+              "parallel_tool_calls": false,
+              "prompt_cache_key": false,
+              "tools": true
+            },
+            "display_name": "gpt-sample",
+            "max_output_tokens": 32000,
+            "max_tokens": 200000,
+            "name": "gpt-sample"
+          }
+        ]
+      },
+    },
+  },
+  "agent": {
+    "default_model": {
+      "model": "deepseek-sample",
+      "provider": "Alloto"
+    },
+  },
+}

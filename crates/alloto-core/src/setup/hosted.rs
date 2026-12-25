@@ -69,7 +69,7 @@ const TMP: &str = "TMP";
 
 /// Client directory overrides would move a target's allowed roots outside the
 /// validated home, so any supplied value is refused, including an empty one.
-const CLIENT_OVERRIDES: [&str; 10] = [
+const CLIENT_OVERRIDES: [&str; 15] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "DSH_HOME",
@@ -80,6 +80,11 @@ const CLIENT_OVERRIDES: [&str; 10] = [
     "OPENCLAW_CONFIG_PATH",
     "CODEBUDDY_CONFIG_DIR",
     "WORKBUDDY_CONFIG_DIR",
+    "QWEN_HOME",
+    "COPILOT_HOME",
+    "COPILOT_PROVIDERS_CONFIG",
+    "KIMI_CODE_HOME",
+    "GROK_HOME",
 ];
 
 const XDG: [(&str, &str); 4] = [
@@ -573,6 +578,15 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn refuses_any_client_directory_override() {
+        for name in [
+            "QWEN_HOME",
+            "COPILOT_HOME",
+            "COPILOT_PROVIDERS_CONFIG",
+            "KIMI_CODE_HOME",
+            "GROK_HOME",
+        ] {
+            assert!(CLIENT_OVERRIDES.contains(&name), "{name}");
+        }
         for name in CLIENT_OVERRIDES {
             assert_eq!(
                 layout(&with(&valid(), name, &format!("{RUNNER}/elsewhere")))

@@ -1,0 +1,15 @@
+﻿{
+  // Synthetic Zed settings sample only. Not a real client file.
+  "theme": "One Dark",
+  "language_models": {
+    "openai_compatible": {
+      "Keep": {
+        "api_url": "https://keep.example.invalid/v1",
+        "available_models": [],
+      },
+    },
+  },
+  "agent": {
+    "default_model": { "provider": "Keep", "model": "keep-model" },
+  },
+}

@@ -3,8 +3,8 @@
 English | [简体中文](README.md)
 
 Puts your Alloto API key into Claude Code, Claude Desktop, the ChatGPT app / Codex, DeepSeek Harness,
-OpenCode, Kilo Code, pi, OpenClaw, CodeBuddy and WorkBuddy, so you don't edit their settings by hand. For macOS
-and Windows.
+OpenCode, Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code and
+Grok Build, so you don't edit their settings by hand. For macOS and Windows.
 
 ## Download
 
@@ -46,6 +46,7 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 | --- | --- |
 | Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness, OpenCode | Written for you, with Undo |
 | Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy (experimental) | Written for you, with Undo |
+| Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build (experimental) | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
 | Cursor, Cline | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
@@ -69,6 +70,12 @@ Clients inside WSL are not supported yet.
 | OpenClaw | `~/.openclaw/openclaw.json`; follows `OPENCLAW_CONFIG_PATH` and `OPENCLAW_STATE_DIR` when set | Adds a model provider named alloto and makes it the default. A running Gateway reloads it automatically |
 | CodeBuddy | `~/.codebuddy/models.json`, or the folder in `CODEBUDDY_CONFIG_DIR`; the default model goes in `settings.json` | Adds Alloto's models to the list and makes one the default for the command line; in the desktop app, pick an Alloto model in its model menu |
 | WorkBuddy | `~/.workbuddy/models.json` for the China edition or `~/.workbuddy-ai/models.json` for the global edition; the folder in `WORKBUDDY_CONFIG_DIR` when set | Adds Alloto's models to the list. The default model is not changed: pick an Alloto model in WorkBuddy's model menu |
+| Qwen Code | `~/.qwen/settings.json`; the folder in `QWEN_HOME` when set | Stores your key in `env.ALLOTO_API_KEY`, adds Alloto's models under `modelProviders` by protocol and makes one the default. If `ALLOTO_API_KEY` is set in your environment, it takes precedence |
+| Copilot CLI | `~/.copilot/providers.json` and `~/.copilot/settings.json`; the folder in `COPILOT_HOME` when set, and `COPILOT_PROVIDERS_CONFIG` when set names the providers file | Adds providers named `alloto`, `alloto-gpt` and `alloto-claude`, adds the models in your plan and makes one the default. Restart to apply it. If you use `COPILOT_PROVIDER_*` environment variables for another provider, they stop taking effect once this file is set up |
+| Antigravity | `~/.gemini/config/config.json`, and `~/.antigravity/settings.json` as well when desktop 2.29 or earlier is installed | Turns on Alloto's gateway and sets the default model; the desktop app and agy switch together. You cannot use Google sign-in at the same time. An administrator's `admin_settings.json` takes precedence, and the app leaves everything alone when it is present; `AGY_LLM_GATEWAY_*` environment variables take precedence when set |
+| Zed | `~/.config/zed/settings.json` (follows `XDG_CONFIG_HOME` on Linux); `%APPDATA%\Zed\settings.json` on Windows | Adds a model provider named Alloto and makes it the default. The key is not written to the file: Zed keeps it in the system keychain, and after setup you paste it once in Zed's Settings → AI → LLM Providers → Alloto. Undo restores `settings.json` only; delete the stored key in Zed yourself |
+| Kimi Code | `~/.kimi-code/config.toml`; the folder in `KIMI_CODE_HOME` when set | Adds providers named `alloto`, `alloto-gpt` and `alloto-claude` by protocol, adds the models in your plan and makes one the default. Undo reports a conflict and changes nothing if your own entries still refer to Alloto's providers |
+| Grok Build | `~/.grok/config.toml`; the folder in `GROK_HOME` when set | Adds an entry for every model in your plan, each with your key, and makes one the default. After you sign in to xAI, its own campaigns may change the default model; `GROK_DEFAULT_MODEL` takes precedence when set. An organization's `requirements.toml` that restricts the available models and leaves Alloto out causes a conflict and nothing is changed |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
@@ -107,6 +114,22 @@ Clients inside WSL are not supported yet.
   its model menu.
 - WorkBuddy reloads its model list after the change. Pick an Alloto model in WorkBuddy's model menu; the China or global
   edition it finds is the one it writes.
+- Reopen Qwen Code to apply it. If `ALLOTO_API_KEY` is set in your environment, it takes precedence. The model list and
+  default model are written during setup, so set it up again when the models in your plan change; a file with a
+  top-level `providers` entry is left alone.
+- Restart Copilot CLI to apply it. If you use `COPILOT_PROVIDER_*` environment variables for another provider, they stop
+  taking effect once this file is set up. Copilot in VS Code does not read this file and is left alone.
+- Antigravity turns on Alloto's gateway, so you cannot use Google sign-in at the same time, and the desktop app and agy
+  switch to Alloto together. An administrator's `admin_settings.json` takes precedence, and the app leaves everything
+  alone when it is present; if `AGY_LLM_GATEWAY_*` environment variables are set, they take precedence.
+- Zed keeps its key in the system keychain, not in its settings file: after setup, click "Copy key" and paste it once in
+  Zed's Settings → AI → LLM Providers → Alloto. Undo restores `settings.json` only; delete the key stored in Zed
+  yourself.
+- Kimi Code writes its configuration in one go. Undo reports a conflict and changes nothing if your own entries still
+  refer to Alloto's providers.
+- Grok Build writes your key into every model entry. After you sign in to xAI, its own campaigns may change the default
+  model; if `GROK_DEFAULT_MODEL` is set in your environment, it takes precedence. An organization's `requirements.toml`
+  that restricts the available models and leaves Alloto out causes a conflict and nothing is changed.
 
 The Alloto folder holds the backups and the `claude-desktop` folder above. There are keys in both, so don't share them:
 

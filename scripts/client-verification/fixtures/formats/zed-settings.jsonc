@@ -1,0 +1,24 @@
+// Synthetic Zed settings sample only.
+{
+  "language_models": {
+    "openai_compatible": {
+      "Alloto": {
+        "api_url": "https://api.example.invalid/v1",
+        "available_models": [
+          {
+            "name": "alloto-sample-model",
+            "display_name": "Alloto sample model",
+            "max_tokens": 200000,
+            "max_output_tokens": 32000
+          }
+        ]
+      }
+    }
+  },
+  "agent": {
+    "default_model": {
+      "provider": "Alloto",
+      "model": "alloto-sample-model"
+    }
+  },
+}

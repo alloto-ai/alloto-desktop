@@ -42,8 +42,9 @@ pub use execute::{
 pub use execute::{configure_hosted, undo_hosted};
 pub use paths::Platform;
 pub use types::{
-    ApiKey, BackupInventory, BackupRef, Catalog, ClientId, EligibleBackup, ErrorCode, Issue, Model,
-    NextAction, Report, Row, RowState, SCHEMA_VERSION, Scope, Selection, SetupMode, Target,
+    ApiKey, BackupInventory, BackupRef, Catalog, ClientId, EligibleBackup, ErrorCode, Issue,
+    IssueReason, Model, NextAction, Report, Row, RowState, SCHEMA_VERSION, Scope, Selection,
+    SetupMode, Target,
 };
 
 impl crate::ClientSpec {

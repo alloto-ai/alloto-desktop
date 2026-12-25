@@ -1,0 +1,14 @@
+# Synthetic Kimi Code sample only.
+# A pre-existing hand-written alloto provider and alias come back on undo.
+default_model = "alloto/old"
+
+[providers.alloto]
+type = "openai"
+base_url = "https://mine.example.invalid/v1"
+api_key = "SYNTHETIC-OLD-KEY"
+
+[models."alloto/old"]
+provider = "alloto"
+model = "old"
+max_context_size = 8000
+display_name = "Old"

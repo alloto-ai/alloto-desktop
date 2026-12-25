@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "slice": 2,
-  "purpose": "Read-only, fixture-first metadata for the fifteen Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
+  "purpose": "Read-only, fixture-first metadata for the twenty-one Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
   "safety": {
     "executes_client_binaries": false,
     "installs_packages": false,
@@ -777,6 +777,294 @@
         "manager": "npm",
         "package": "@earendil-works/pi-coding-agent",
         "source": "https://github.com/earendil-works/pi (official npm package)"
+      }
+    },
+    {
+      "id": "qwen-code",
+      "display_name": "Qwen Code",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "qwen"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.qwen/settings.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "qwen"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.qwen\\settings.json"
+        ],
+        "wsl_config_candidates": [
+          "~/.qwen/settings.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/qwen-settings.json",
+        "note": "Synthetic Qwen Code settings sample; no real provider keys are copied."
+      },
+      "reload_expectation": {
+        "text": "Qwen Code is expected to read settings.json at launch; already-running sessions are expected to need a restart.",
+        "source": "Public Qwen Code documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "A real model request requires an Alloto key and is not exercised here.",
+        "Whether a running session rereads settings.json is not observed by this slice.",
+        "A file already using the 1.x top-level providers layout is a conflict and is not observed here."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "Installed by the vendor's own installer; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "copilot-cli",
+      "display_name": "Copilot CLI",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "copilot"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.copilot/providers.json",
+          "~/.copilot/settings.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "copilot"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.copilot\\providers.json",
+          "%USERPROFILE%\\.copilot\\settings.json"
+        ],
+        "wsl_config_candidates": [
+          "~/.copilot/providers.json",
+          "~/.copilot/settings.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/copilot-providers.json",
+        "note": "Synthetic Copilot CLI providers.json sample; strict JSON only, no real provider keys."
+      },
+      "reload_expectation": {
+        "text": "Copilot CLI is expected to need a restart after providers.json or settings.json changes.",
+        "source": "Public GitHub Copilot CLI documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "A real model request requires a GitHub Copilot sign-in or an Alloto key and is not exercised here.",
+        "Whether COPILOT_PROVIDER_* variables become inactive after this file is written is not observed by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "Installed by the vendor's own installer; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "antigravity",
+      "display_name": "Antigravity",
+      "kind": "desktop",
+      "macos": {
+        "commands": [
+          "agy"
+        ],
+        "app_bundles": [
+          "/Applications/Antigravity.app",
+          "~/Applications/Antigravity.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.gemini/config/config.json",
+          "~/.antigravity/settings.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "agy"
+        ],
+        "app_globs": [],
+        "registry_names": [
+          "Antigravity"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.gemini\\config\\config.json",
+          "%USERPROFILE%\\.antigravity\\settings.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/antigravity-config.json",
+        "note": "Synthetic Antigravity gateway config sample; no real provider keys are copied. The older settings.json path is not represented."
+      },
+      "reload_expectation": {
+        "text": "The desktop app and agy are expected to read the gateway config at launch; login-free use is not verified by this slice.",
+        "source": "Public Antigravity documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Whether the gateway works without a Google login requires the real desktop app and agy; not exercised here.",
+        "Administrator admin_settings.json and AGY_LLM_GATEWAY_* precedence are not observed by this slice.",
+        "Switching both the desktop app and agy at once is not observed by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop app and CLI; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "zed",
+      "display_name": "Zed",
+      "kind": "desktop",
+      "macos": {
+        "commands": [
+          "zed"
+        ],
+        "app_bundles": [
+          "/Applications/Zed.app",
+          "~/Applications/Zed.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.config/zed/settings.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "zed"
+        ],
+        "app_globs": [],
+        "registry_names": [
+          "Zed"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "%APPDATA%\\Zed\\settings.json"
+        ]
+      },
+      "format": {
+        "parser": "jsonc",
+        "sample": "fixtures/formats/zed-settings.jsonc",
+        "note": "Synthetic JSONC Zed settings sample; the key is kept in the system keychain and is never in this file."
+      },
+      "reload_expectation": {
+        "text": "Zed is expected to read settings.json at launch; the key must be pasted once in Zed after setup.",
+        "source": "Public Zed documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Pasting the key in Zed's LLM Providers settings and a real model request require the GUI and are not exercised here.",
+        "Removing the key stored in Zed's keychain after Undo is a manual step and is not observed by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop app; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "kimi-code",
+      "display_name": "Kimi Code",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "kimi"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.kimi-code/config.toml"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "kimi"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.kimi-code\\config.toml"
+        ],
+        "wsl_config_candidates": [
+          "~/.kimi-code/config.toml"
+        ]
+      },
+      "format": {
+        "parser": "toml",
+        "sample": "fixtures/formats/kimi-code-config.toml",
+        "note": "Synthetic Kimi Code config.toml sample; no real provider keys are copied."
+      },
+      "reload_expectation": {
+        "text": "Kimi Code is expected to read config.toml at launch; a running session is expected to need a restart.",
+        "source": "Public Kimi Code documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "A real model request requires an Alloto key and is not exercised here.",
+        "Undo refusing to break user entries that still reference Alloto's provider is not observed by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "Installed by the vendor's own installer; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "grok-build",
+      "display_name": "Grok Build",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "grok"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.grok/config.toml"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "grok"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.grok\\config.toml"
+        ],
+        "wsl_config_candidates": [
+          "~/.grok/config.toml"
+        ]
+      },
+      "format": {
+        "parser": "toml",
+        "sample": "fixtures/formats/grok-config.toml",
+        "note": "Synthetic Grok Build config.toml sample; every model entry carries a synthetic key."
+      },
+      "reload_expectation": {
+        "text": "Grok Build is expected to read config.toml at launch; a running session is expected to need a restart.",
+        "source": "Public Grok Build documentation; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "A real model request requires an Alloto key and is not exercised here.",
+        "Whether xAI remote campaigns change the default model while signed in is not observed by this slice.",
+        "Enterprise requirements.toml conflicts are not observed by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "Installed by the vendor's own installer; this slice does not install or launch it."
       }
     }
   ]

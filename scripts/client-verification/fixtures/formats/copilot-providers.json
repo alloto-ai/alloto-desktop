@@ -1,0 +1,20 @@
+{
+  "providers": [
+    {
+      "name": "alloto-gpt",
+      "type": "openai",
+      "baseUrl": "https://api.example.invalid/v1",
+      "apiKey": "SYNTHETIC-NOT-A-KEY",
+      "wireApi": "responses"
+    }
+  ],
+  "models": [
+    {
+      "id": "alloto-sample-model",
+      "provider": "alloto-gpt",
+      "name": "Alloto sample model",
+      "maxPromptTokens": 200000,
+      "maxOutputTokens": 32000
+    }
+  ]
+}

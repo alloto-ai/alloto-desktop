@@ -1,0 +1,6 @@
+{
+  // Synthetic Qwen Code 1.x preview sample only. Not a real client file.
+  "providers": {
+    "alloto": { "models": [] }
+  }
+}

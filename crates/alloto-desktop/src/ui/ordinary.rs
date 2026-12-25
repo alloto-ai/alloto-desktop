@@ -243,6 +243,7 @@ fn map_setup_code(code: setup_api::ErrorCode) -> ErrorCode {
 fn map_setup_issue(issue: setup_api::Issue) -> Issue {
     let line = issue.line.and_then(|line| u32::try_from(line).ok());
     let mut mapped = Issue::new(map_setup_code(issue.code));
+    mapped.reason = issue.reason;
     match issue.path {
         Some(path) => mapped = mapped.with_file(path, line),
         None => mapped.line = line,

@@ -703,7 +703,7 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
 }
 
 #[gpui::test]
-async fn an_empty_machine_still_names_all_fifteen_clients(cx: &mut TestAppContext) {
+async fn an_empty_machine_still_names_all_twenty_one_clients(cx: &mut TestAppContext) {
     let session = preview_session(
         Scenario::EmptyMachine,
         Screen::Clients,
@@ -713,7 +713,7 @@ async fn an_empty_machine_still_names_all_fifteen_clients(cx: &mut TestAppContex
     draw(&window, cx);
     window
         .update(cx, |app, _window, cx| {
-            assert_eq!(app.session().others_count(), 15);
+            assert_eq!(app.session().others_count(), 21);
             app.session_mut().toggle_others();
             cx.notify();
         })
@@ -4294,4 +4294,263 @@ async fn a_press_on_a_control_never_moves_the_window(cx: &mut TestAppContext) {
             assert_eq!(app.session().state.screen, Screen::Settings);
         })
         .expect("window read");
+}
+
+// ---------------------------------------------------------------------------
+// Batch 2: Zed's pending row and its explicit Copy key button.
+// ---------------------------------------------------------------------------
+
+const HARNESS_ZED_KEY: &str = "sk-zed-sample-key";
+
+struct ZedHarnessValidator {
+    port: u16,
+}
+
+impl KeyValidator for ZedHarnessValidator {
+    fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        let parsed = alloto_core::models::ApiKey::parse(key.expose())
+            .map_err(|_| Issue::new(ErrorCode::InvalidKey))?;
+        let endpoint = alloto_core::models::Endpoint::test_loopback(self.port)
+            .map_err(|_| Issue::new(ErrorCode::InvalidKey))?;
+        let shared = alloto_core::models::fetch_models_at(&parsed, &endpoint)
+            .map_err(|_| Issue::new(ErrorCode::Network))?;
+        let models = shared
+            .models()
+            .iter()
+            .map(|model| Model {
+                id: model.id.clone(),
+                display_name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+            })
+            .collect();
+        Ok(KeyValidation {
+            catalog: Catalog { models },
+            shared_catalog: Some(shared),
+            endpoint: Some(ValidatedEndpoint {
+                base_url: endpoint.v1(),
+                network: NetworkState::Online,
+            }),
+        })
+    }
+}
+
+/// A reopened Zed row that already points at Alloto and still waits for the
+/// user to paste the key inside Zed.
+struct ZedHarnessCore {
+    inner: FakeCore,
+    port: u16,
+    configured: Rc<std::cell::Cell<bool>>,
+}
+
+impl CoreApi for ZedHarnessCore {
+    fn status(&self) -> Report {
+        let mut report = self.inner.status();
+        for status in &mut report.clients {
+            if status.client.as_str() == "zed" {
+                status.installed = true;
+                status.method = ui::contract::configure_method(status.client);
+                status.scopes = vec![ui::contract::Scope::Native];
+                status.configured = self.configured.get();
+                status.config_path = Some("~/.config/zed/settings.json".to_owned());
+            }
+        }
+        if self.configured.get() {
+            report.backups.push(ui::contract::Backup {
+                reference: ui::contract::BackupRef {
+                    mutation_id: "backup-zed-native".to_owned(),
+                    target: Target::native(ui::ClientId::from_static("zed")),
+                },
+                path: "~/.alloto/backups/zed/native/2026-12-26T01-00-00.bak".to_owned(),
+                created_at: "2026-12-26 01:00".to_owned(),
+            });
+        }
+        report
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        let report = self.inner.undo(selection);
+        if report.outcomes.iter().any(|outcome| {
+            outcome.status == OutcomeStatus::Undone && outcome.target.client.as_str() == "zed"
+        }) {
+            self.configured.set(false);
+        }
+        report
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        (target.scope.is_native() && target.client.as_str() == "zed")
+            || self.inner.setup_supported(target)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            demo_token: false,
+            configure: true,
+            undo: true,
+            sync_models: false,
+            automatic_sync_models: false,
+            check_updates: false,
+        }
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        Some(Arc::new(ZedHarnessValidator { port: self.port }))
+    }
+}
+
+#[gpui::test]
+async fn zed_row_waits_for_key_and_only_copy_key_click_writes_the_clipboard(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5"}]}"#,
+    )]);
+    let api = Arc::new(SyntheticCredentials::session_only());
+    let mut session = UiSession::new(
+        Box::new(ZedHarnessCore {
+            inner: FakeCore::new(Scenario::EmptyMachine),
+            port,
+            configured: Rc::new(std::cell::Cell::new(true)),
+        }),
+        Language::Chinese,
+    )
+    .with_key_entry(api);
+    session
+        .paste_key_text(HARNESS_ZED_KEY)
+        .expect("single-line test key");
+    let job = session.begin_key_test().expect("one explicit Test starts");
+    assert!(session.apply_key_test(job.execute()));
+    session.set_screen(Screen::Clients);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    let zed = Target::native(ui::ClientId::from_static("zed"));
+    let sentinel = "clipboard sentinel before copying the Zed key";
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            assert_eq!(
+                session.row_state(&zed),
+                ui::model::RowState::NeedsConfirmation
+            );
+            assert!(session.can_copy_zed_key(&zed));
+            assert!(app.is_focus_mounted("btn-copy-zed-key-zed"));
+            assert!(app.is_focus_mounted("btn-undo-zed"));
+            let snapshot = session.text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.starts_with("Zed — 等待在 Zed 里填密钥")),
+                "{snapshot:?}"
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line == session.copy().zed_paste_guidance()),
+                "{snapshot:?}"
+            );
+            assert!(!snapshot.iter().any(|line| line == "Zed — 已替换"));
+        })
+        .expect("window read");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(sentinel),
+        "drawing the waiting row must not copy the key"
+    );
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(sentinel)
+    );
+
+    // The explicit Copy key click copies the verified key once.
+    let activate = |cx: &mut TestAppContext, id: &str| {
+        draw(&window, cx);
+        window
+            .update(cx, |app, window, cx| {
+                let handle = app
+                    .focus_handle_for(id)
+                    .expect("control has a focus handle");
+                window.focus(&handle, cx);
+            })
+            .expect("test window is open");
+        press(cx, &window, "enter");
+    };
+    activate(cx, "btn-copy-zed-key-zed");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(HARNESS_ZED_KEY)
+    );
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            assert_eq!(
+                session.row_state(&zed),
+                ui::model::RowState::NeedsConfirmation,
+                "copying does not prove the key was pasted"
+            );
+            assert!(session.can_copy_zed_key(&zed));
+            assert!(session.key_for_copy().is_none());
+            let snapshot = session.text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line == session.copy().zed_paste_guidance())
+            );
+            assert!(!snapshot.iter().any(|line| line.contains(HARNESS_ZED_KEY)));
+        })
+        .expect("window read");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(sentinel),
+        "redrawing the pending row must not copy the key again"
+    );
+
+    // Undo restores the row and does not touch the clipboard; the reminder
+    // names the key stored in Zed.
+    activate(cx, "btn-undo-zed");
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            assert_eq!(session.row_state(&zed), ui::model::RowState::NotWritten);
+            assert!(!session.can_copy_zed_key(&zed));
+            assert!(!app.is_focus_mounted("btn-copy-zed-key-zed"));
+            let snapshot = session.text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line == session.copy().zed_undo_next_step())
+            );
+        })
+        .expect("window read");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(sentinel),
+        "Undo must not copy or clear the clipboard"
+    );
+
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(requests[0].starts_with("GET /v1/models HTTP/1.1"));
 }
