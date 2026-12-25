@@ -23,6 +23,7 @@ CHECKER = REPO_ROOT / "scripts" / "release" / "check-packaging-config.py"
 MAC_CONFIG = REPO_ROOT / "packaging" / "macos" / "Packager.toml"
 WIN_CONFIG = REPO_ROOT / "packaging" / "windows" / "Packager.toml"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "desktop-packaging-prototype.yml"
+VERSION = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
 
 
 def load_checker():
@@ -43,7 +44,7 @@ def load(path: Path) -> dict:
 def errors_for(module, check, cfg: dict) -> list[str]:
     result = module.Result()
     if check == "common":
-        module.check_common("macos", copy.deepcopy(cfg), "0.1.0", result)
+        module.check_common("macos", copy.deepcopy(cfg), VERSION, result)
     elif check == "macos":
         module.check_macos(copy.deepcopy(cfg), result)
     else:
@@ -231,16 +232,16 @@ class MutationTests(unittest.TestCase):
 class PayloadEvidenceTests(unittest.TestCase):
     def test_updater_payload_names_cover_all_four_matrix_targets(self):
         expected = {
-            "macos-arm64": ("macos", "Alloto_0.1.0_aarch64.app.tar.gz"),
-            "macos-x64": ("macos", "Alloto_0.1.0_x64.app.tar.gz"),
-            "windows-x64": ("windows", "alloto-desktop_0.1.0_x64-setup.exe"),
-            "windows-arm64": ("windows", "alloto-desktop_0.1.0_arm64-setup.exe"),
+            "macos-arm64": ("macos", f"Alloto_{VERSION}_aarch64.app.tar.gz"),
+            "macos-x64": ("macos", f"Alloto_{VERSION}_x64.app.tar.gz"),
+            "windows-x64": ("windows", f"alloto-desktop_{VERSION}_x64-setup.exe"),
+            "windows-arm64": ("windows", f"alloto-desktop_{VERSION}_arm64-setup.exe"),
         }
         self.assertEqual(set(CHECKER_MODULE.MATRIX_TARGETS), set(expected))
         for target, (label, name) in expected.items():
             self.assertEqual(CHECKER_MODULE.MATRIX_TARGETS[target][0], label)
             arch = CHECKER_MODULE.MATRIX_TARGETS[target][1]
-            self.assertEqual(CHECKER_MODULE.updater_payload_name(label, "0.1.0", arch), name)
+            self.assertEqual(CHECKER_MODULE.updater_payload_name(label, VERSION, arch), name)
 
     def test_observed_payload_must_be_nonempty_and_within_the_configured_ceiling(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -258,7 +259,7 @@ class PayloadEvidenceTests(unittest.TestCase):
     def test_markdown_keeps_configured_contract_and_observed_bytes_separate(self):
         cfg = {"macos": {"minimumSystemVersion": "12.0"}}
         text = CHECKER_MODULE.payload_evidence_markdown(
-            "macos-arm64", "macos", cfg, Path("Alloto_0.1.0_aarch64.app.tar.gz"), 1234, "a" * 64
+            "macos-arm64", "macos", cfg, Path(f"Alloto_{VERSION}_aarch64.app.tar.gz"), 1234, "a" * 64
         )
         configured = text.index("#### Configured contract")
         observed = text.index("#### Observed in this run")
@@ -272,7 +273,7 @@ class PayloadEvidenceTests(unittest.TestCase):
     def test_markdown_reports_verified_host_and_never_claims_native_for_cross(self):
         cfg = {"macos": {"minimumSystemVersion": "12.0"}}
         cross = CHECKER_MODULE.payload_evidence_markdown(
-            "macos-arm64", "macos", cfg, Path("Alloto_0.1.0_aarch64.app.tar.gz"),
+            "macos-arm64", "macos", cfg, Path(f"Alloto_{VERSION}_aarch64.app.tar.gz"),
             1234, "a" * 64, host_arch="x86_64",
         )
         self.assertIn("- target: macos-arm64 (aarch64 package)", cross)
@@ -280,7 +281,7 @@ class PayloadEvidenceTests(unittest.TestCase):
         self.assertIn("- native: false", cross)
         self.assertNotIn("native aarch64", cross)
         native = CHECKER_MODULE.payload_evidence_markdown(
-            "macos-x64", "macos", cfg, Path("Alloto_0.1.0_x64.app.tar.gz"),
+            "macos-x64", "macos", cfg, Path(f"Alloto_{VERSION}_x64.app.tar.gz"),
             1234, "a" * 64, host_arch="x86_64",
         )
         self.assertIn("- native: true", native)
@@ -305,7 +306,7 @@ class PayloadEvidenceTests(unittest.TestCase):
             stage = Path(tmp).resolve() / "target" / "packager"
             out = stage / "macos-demo" / "out"
             out.mkdir(parents=True)
-            (out / "Alloto_0.1.0_aarch64.app.tar.gz").write_bytes(b"payload")
+            (out / f"Alloto_{VERSION}_aarch64.app.tar.gz").write_bytes(b"payload")
             summary = Path(tmp).resolve() / "summary.md"
             with patch.object(CHECKER_MODULE, "STAGE_ROOT", stage), \
                     patch.object(CHECKER_MODULE.sys, "platform", "darwin"), \
@@ -337,7 +338,7 @@ class PayloadEvidenceTests(unittest.TestCase):
             stage = Path(tmp).resolve() / "target" / "packager"
             out = stage / "macos-demo" / "out"
             out.mkdir(parents=True)
-            payload = out / "Alloto_0.1.0_aarch64.app.tar.gz"
+            payload = out / f"Alloto_{VERSION}_aarch64.app.tar.gz"
             payload.write_bytes(b"payload")
             summary = Path(tmp).resolve() / "summary.md"
             with patch.object(CHECKER_MODULE, "STAGE_ROOT", stage):
@@ -427,7 +428,7 @@ class RunnerTests(unittest.TestCase):
                     app = out / "Alloto.app/Contents/MacOS"
                     app.mkdir(parents=True)
                     (app / "alloto-desktop").write_bytes(b"fresh build")
-                    (out / "Alloto_0.1.0_aarch64.dmg").write_bytes(b"dmg")
+                    (out / f"Alloto_{VERSION}_aarch64.dmg").write_bytes(b"dmg")
                 elif argv[0] == "/usr/bin/tar":
                     kwargs["stdout"].write(b"archive")
                 else:
@@ -441,7 +442,7 @@ class RunnerTests(unittest.TestCase):
                   patch.object(runner, "verify_macos_binary")):
                 runner.package("macos")
             archives = list(stage.glob("macos-*/out/*.app.tar.gz"))
-            self.assertEqual([path.name for path in archives], ["Alloto_0.1.0_aarch64.app.tar.gz"])
+            self.assertEqual([path.name for path in archives], [f"Alloto_{VERSION}_aarch64.app.tar.gz"])
             self.assertEqual(archives[0].read_bytes(), b"archive")
             self.assertFalse((archives[0].parent / "Alloto.app.tar.gz").exists())
 
@@ -473,7 +474,7 @@ class RunnerTests(unittest.TestCase):
                     app = out / "Alloto.app/Contents/MacOS"
                     app.mkdir(parents=True)
                     (app / "alloto-desktop").write_bytes(b"fresh arm cross build")
-                    (out / "Alloto_0.1.0_aarch64.dmg").write_bytes(b"dmg")
+                    (out / f"Alloto_{VERSION}_aarch64.dmg").write_bytes(b"dmg")
                 elif argv[0] == "/usr/bin/tar":
                     kwargs["stdout"].write(b"archive")
                 else:
@@ -493,8 +494,8 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual((exe.read_bytes(), machine), (b"fresh arm cross build", "arm64"))
             archives = list(stage.glob("macos-*/out/*.app.tar.gz"))
             self.assertEqual([path.name for path in archives],
-                             ["Alloto_0.1.0_aarch64.app.tar.gz"])
-            self.assertTrue(list(stage.glob("macos-*/out/Alloto_0.1.0_aarch64.dmg")))
+                             [f"Alloto_{VERSION}_aarch64.app.tar.gz"])
+            self.assertTrue(list(stage.glob(f"macos-*/out/Alloto_{VERSION}_aarch64.dmg")))
             self.assertEqual(
                 [argv[0] for argv in commands if argv[0] in (cargo, packager)],
                 [cargo, packager],
@@ -547,7 +548,7 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(list(stage.glob("macos-*/out/*.dmg")))
             archives = list(stage.glob("macos-*/out/*.app.tar.gz"))
             self.assertEqual([path.name for path in archives],
-                             ["Alloto_0.1.0_x64.app.tar.gz"])
+                             [f"Alloto_{VERSION}_x64.app.tar.gz"])
             self.assertEqual(archives[0].read_bytes(), b"archive")
             self.assertEqual(
                 [argv[0] for argv in commands if argv[0] in (cargo, packager)],
@@ -602,7 +603,7 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(list(stage.glob("macos-*/out/*.dmg")))
             archives = list(stage.glob("macos-*/out/*.app.tar.gz"))
             self.assertEqual([path.name for path in archives],
-                             ["Alloto_0.1.0_aarch64.app.tar.gz"])
+                             [f"Alloto_{VERSION}_aarch64.app.tar.gz"])
             self.assertEqual(archives[0].read_bytes(), b"archive")
             self.assertEqual(
                 [argv[0] for argv in commands if argv[0] in (cargo, packager)],
@@ -681,7 +682,7 @@ class RunnerTests(unittest.TestCase):
                     app = out / "Alloto.app/Contents/MacOS"
                     app.mkdir(parents=True)
                     (app / "alloto-desktop").write_bytes(b"fresh build")
-                    (out / "Alloto_0.1.0_aarch64.dmg").write_bytes(b"dmg")
+                    (out / f"Alloto_{VERSION}_aarch64.dmg").write_bytes(b"dmg")
                 else:
                     self.fail(f"unexpected command: {argv}")
 
@@ -692,9 +693,9 @@ class RunnerTests(unittest.TestCase):
                   patch.object(runner.subprocess, "run", side_effect=run),
                   patch.object(runner, "verify_macos_binary")):
                 runner.package("macos", test_endpoint=True)
-            dmg = list(stage.glob("macos-*/out/Alloto_0.1.0_aarch64-test-endpoint.dmg"))
+            dmg = list(stage.glob(f"macos-*/out/Alloto_{VERSION}_aarch64-test-endpoint.dmg"))
             self.assertEqual(len(dmg), 1)
-            self.assertFalse(list(stage.glob("macos-*/out/Alloto_0.1.0_aarch64.dmg")))
+            self.assertFalse(list(stage.glob(f"macos-*/out/Alloto_{VERSION}_aarch64.dmg")))
             self.assertFalse(list(stage.glob("macos-*/out/*.app.tar.gz")))
             self.assertEqual(
                 [argv[0] for argv in commands if argv[0] in (cargo, packager)],

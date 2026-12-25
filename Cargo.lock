@@ -159,7 +159,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "alloto-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "alloto-credentials"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "alloto-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alloto-core",
  "alloto-credentials",
