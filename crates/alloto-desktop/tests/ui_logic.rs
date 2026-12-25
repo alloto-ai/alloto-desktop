@@ -7324,6 +7324,7 @@ fn dsh_session(catalog_ids: &[&str]) -> (UiSession, Target) {
 #[test]
 fn dsh_row_shows_its_profiles_path_before_setup_in_both_languages() {
     let (mut session, dsh) = dsh_session(&[DSH_PREFERRED_MODEL]);
+    let short = Copy::for_platform(Language::Chinese, CopyPlatform::current()).dsh_profiles_path();
     assert_eq!(dsh.client.display_name(), "DeepSeek Harness");
     assert!(
         session
@@ -7333,10 +7334,10 @@ fn dsh_row_shows_its_profiles_path_before_setup_in_both_languages() {
     );
     assert_eq!(session.row_state(&dsh), RowState::NotWritten);
     assert_eq!(session.write_label(&dsh), Some(ButtonLabel::Replace));
-    assert_eq!(row_text(&session, &dsh).as_deref(), Some("~/.dsh/profiles"));
+    assert_eq!(row_text(&session, &dsh).as_deref(), Some(short));
 
     let chinese = session.text_snapshot();
-    for line in ["DeepSeek Harness — 替换", "~/.dsh/profiles"] {
+    for line in ["DeepSeek Harness — 替换", short] {
         assert!(
             chinese.iter().any(|value| value == line),
             "{line}: {chinese:?}"
@@ -7344,7 +7345,7 @@ fn dsh_row_shows_its_profiles_path_before_setup_in_both_languages() {
     }
 
     session.set_language_setting(LanguageSetting::English);
-    assert_eq!(row_text(&session, &dsh).as_deref(), Some("~/.dsh/profiles"));
+    assert_eq!(row_text(&session, &dsh).as_deref(), Some(short));
     let english = session.text_snapshot();
     assert!(
         english
@@ -7438,11 +7439,9 @@ fn dsh_undo_takes_back_the_row_and_its_default_model() {
 #[test]
 fn dsh_row_uses_the_resolved_profiles_path_when_the_core_reports_one() {
     let dsh = Target::native(ClientId::from_static(DSH_CLIENT_ID));
+    let short = Copy::for_platform(Language::Chinese, CopyPlatform::current()).dsh_profiles_path();
     for (config_path, expected) in [
-        (
-            Some("~/.dsh/profiles/desktop/cordis.patch.yml"),
-            "~/.dsh/profiles",
-        ),
+        (Some("~/.dsh/profiles/desktop/cordis.patch.yml"), short),
         (
             Some("~/custom-dsh/profiles/web/cordis.patch.yml"),
             "~/custom-dsh/profiles",
@@ -7451,8 +7450,8 @@ fn dsh_row_uses_the_resolved_profiles_path_when_the_core_reports_one() {
             Some("/Volumes/Work/dsh-home/profiles/desktop/cordis.patch.yml"),
             "/Volumes/Work/dsh-home/profiles",
         ),
-        (Some("~/.dsh"), "~/.dsh/profiles"),
-        (None, "~/.dsh/profiles"),
+        (Some("~/.dsh"), short),
+        (None, short),
     ] {
         let mut session = UiSession::new(
             Box::new(DshCore::with_config_path(config_path)),

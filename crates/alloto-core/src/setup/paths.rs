@@ -505,7 +505,11 @@ mod tests {
 
     #[test]
     fn dsh_home_blank_tilde_and_relative_values_follow_the_settled_rules() {
-        let home = PathBuf::from("/tmp/home");
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\tester")
+        } else {
+            PathBuf::from("/tmp/home")
+        };
         assert_eq!(dsh_home_override(None, &home).unwrap(), None);
         assert_eq!(dsh_home_override(Some(""), &home).unwrap(), None);
         assert_eq!(dsh_home_override(Some("   "), &home).unwrap(), None);
@@ -522,10 +526,6 @@ mod tests {
             dsh_home_override(Some("~\\custom\\dsh"), &home).unwrap(),
             Some(home.join("custom").join("dsh"))
         );
-        assert_eq!(
-            dsh_home_override(Some("/opt/dsh-home"), &home).unwrap(),
-            Some(PathBuf::from("/opt/dsh-home"))
-        );
         for relative in [
             "my-relative",
             "./local-dir",
@@ -537,16 +537,31 @@ mod tests {
             assert!(!error.message.contains(relative), "echoed the value");
         }
         #[cfg(windows)]
-        assert_eq!(
-            dsh_home_override(Some("C:\\dsh"), &home).unwrap(),
-            Some(PathBuf::from("C:\\dsh"))
-        );
+        {
+            assert_eq!(
+                dsh_home_override(Some("C:\\dsh"), &home).unwrap(),
+                Some(PathBuf::from("C:\\dsh"))
+            );
+            assert_eq!(
+                dsh_home_override(Some("/opt/dsh-home"), &home)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::UnsafePath,
+                "a drive-less rooted path is not absolute here"
+            );
+        }
         #[cfg(not(windows))]
-        assert_eq!(
-            dsh_home_override(Some("C:\\dsh"), &home).unwrap_err().code,
-            ErrorCode::UnsafePath,
-            "a Windows absolute path is not absolute here"
-        );
+        {
+            assert_eq!(
+                dsh_home_override(Some("/opt/dsh-home"), &home).unwrap(),
+                Some(PathBuf::from("/opt/dsh-home"))
+            );
+            assert_eq!(
+                dsh_home_override(Some("C:\\dsh"), &home).unwrap_err().code,
+                ErrorCode::UnsafePath,
+                "a Windows absolute path is not absolute here"
+            );
+        }
     }
 
     #[test]
