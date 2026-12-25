@@ -36,7 +36,7 @@ scripts/release/tests/                    以上工具的静态/离线测试
   脚本从 PATH 查找独立的 `cargo-packager` 可执行文件，要求其版本**恰好**是 `0.11.8`，
   并直接使用同一路径打包（不通过 Cargo 别名）。配置按 0.11.8 的 camelCase schema 写。
 - 两个配置都显式写 `name = "alloto-desktop"`，静态检查会核对。
-- 应用版本：当前配置固定为 `0.1.0`，必须与根 `Cargo.toml` 的
+- 应用版本：当前配置固定为 `0.1.1`，必须与根 `Cargo.toml` 的
   `[workspace.package].version` 一致。未来发布工具会在不提交的临时副本里注入 tag
   版本；本切片不实现该注入。
 - macOS（Apple 芯片或 Intel 原生构建，**未签名**），在 `target/packager/macos-<随机>/out/`：
