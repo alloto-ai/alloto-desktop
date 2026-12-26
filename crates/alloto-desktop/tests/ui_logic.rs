@@ -8790,7 +8790,10 @@ fn a_smaller_choice_is_stored_and_reaches_every_client_that_uses_alloto() {
     assert!(!session.models_changed());
     assert_eq!(
         session.menus_result(),
-        Some((Tone::Good, "已更新 4 个客户端。".to_owned()))
+        Some((
+            Tone::Good,
+            "已更新 4 个客户端。Claude 桌面端的旧会话如果用的是没选中的模型，请重选一次，不然会用菜单里的第一个。".to_owned()
+        ))
     );
     assert_eq!(
         menu_texts(&session),
@@ -9049,6 +9052,44 @@ fn an_undone_client_leaves_the_list_of_menus() {
     assert_eq!(
         session.menus_result(),
         Some((Tone::Good, "已更新 3 个客户端。".to_owned()))
+    );
+}
+
+/// Claude Desktop puts its first model in place of one that left its menu and
+/// can go on showing another name, so a save that can cause it says so.
+#[test]
+fn a_save_mentions_earlier_claude_desktop_sessions_only_when_they_can_change() {
+    let MenuFixture {
+        mut session,
+        failures,
+        ..
+    } = menus(&MENU_MODELS, ModelChoice::All);
+    let told = |session: &UiSession| {
+        let (_, text) = session.menus_result().expect("a save is over");
+        text.contains("Claude 桌面端的旧会话")
+    };
+    session.set_models_only(true);
+    untick(&mut session, &["kimi-k3"]);
+    save(&mut session);
+    assert!(!told(&session), "every Claude model is still in its menu");
+
+    untick(&mut session, &["claude-opus-5-6"]);
+    failures
+        .borrow_mut()
+        .insert("claude-desktop", ErrorCode::FileBusy);
+    save(&mut session);
+    assert!(!told(&session), "its menu is still the old one");
+
+    failures.borrow_mut().clear();
+    session.write_target(&native("claude-desktop"));
+    assert!(told(&session));
+    assert!(snapshot_contains(&session, "请重选一次"));
+
+    untick(&mut session, &["claude-sonnet-5-6"]);
+    save(&mut session);
+    assert!(
+        !told(&session),
+        "without a Claude model it lists all of them"
     );
 }
 

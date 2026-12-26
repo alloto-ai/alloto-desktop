@@ -625,6 +625,19 @@ impl Copy {
         }
     }
 
+    /// Claude Desktop replaces a model that is not in its menu by the first one
+    /// there, and may go on showing another name.
+    pub fn with_earlier_sessions(self, updated: &str) -> String {
+        match self.language {
+            Language::Chinese => format!(
+                "{updated}Claude 桌面端的旧会话如果用的是没选中的模型，请重选一次，不然会用菜单里的第一个。"
+            ),
+            Language::English => format!(
+                "{updated} If an earlier Claude Desktop session used a model you left out, pick one again there. Until then it uses the first one in its menu."
+            ),
+        }
+    }
+
     pub fn menus_heading(self) -> &'static str {
         self.text("各客户端的菜单", "Client menus")
     }
