@@ -5583,3 +5583,94 @@ async fn the_menus_move_under_the_model_list_in_a_narrow_window(cx: &mut TestApp
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &mut TestAppContext) {
+    use alloto_core::models::{QuotaWindow, SubscriptionQuota};
+    for language in [LanguageSetting::Chinese, LanguageSetting::English] {
+        let session = preview_session(Scenario::Full, Screen::Clients, language);
+        let window = cx.add_window(|_, _| AllotoApp::new(session).with_demo_badge(false));
+        resize(cx, &window, 760., 480.);
+        settle(cx, &window);
+        let console = debug_bounds(cx, &window, "btn-console");
+        let status = debug_bounds(cx, &window, "connection-status");
+        assert!(!has_debug_bounds(cx, &window, "quota-summary"));
+        let at = jiff::Timestamp::now().as_second();
+        let quota = SubscriptionQuota {
+            plan: "A long display name for the current plan".into(),
+            as_of: at,
+            window_5h: Some(QuotaWindow {
+                used_percent: 100,
+                resets_at: Some(at + 1800),
+            }),
+            window_7d: Some(QuotaWindow {
+                used_percent: 50,
+                resets_at: Some(at + 250000),
+            }),
+            month: QuotaWindow {
+                used_percent: 58,
+                resets_at: Some(at + 900000),
+            },
+        };
+        window
+            .update(cx, |app, _, cx| {
+                app.set_test_quota(Some(quota.clone()), true, false);
+                app.session_mut().state.settings.update = UpdateState::Staged("1.2.3".into());
+                cx.notify();
+            })
+            .unwrap();
+        settle(cx, &window);
+        let shared = debug_bounds(cx, &window, "quota-summary");
+        let current = debug_bounds(cx, &window, "btn-console");
+        assert_eq!(current.origin.y, console.origin.y);
+        assert_eq!(status, debug_bounds(cx, &window, "connection-status"));
+        assert!(current.right() <= shared.left(), "{current:?} {shared:?}");
+        assert!(shared.right() <= gpui::px(200.));
+        assert!(
+            debug_bounds(cx, &window, "nav-settings").bottom()
+                <= debug_bounds(cx, &window, "update-ready").top()
+        );
+        assert!(debug_bounds(cx, &window, "btn-update-ready").bottom() <= current.top());
+        click(cx, &window, "quota-summary");
+        settle(cx, &window);
+        let panel = debug_bounds(cx, &window, "quota-details");
+        assert!(
+            panel.left() >= gpui::px(200.)
+                && panel.top() > gpui::px(0.)
+                && panel.bottom() <= gpui::px(480.),
+            "{panel:?}"
+        );
+        assert!(has_debug_bounds(cx, &window, "quota-retry"));
+        assert_eq!(debug_bounds(cx, &window, "btn-console"), current);
+        press(cx, &window, "escape");
+        draw(&window, cx);
+        assert!(!has_debug_bounds(cx, &window, "quota-details"));
+        window
+            .update(cx, |app, _, cx| {
+                app.set_test_quota(Some(quota), false, false);
+                app.session_mut().state.settings.update = UpdateState::Idle;
+                cx.notify();
+            })
+            .unwrap();
+        settle(cx, &window);
+        assert!(debug_bounds(cx, &window, "quota-summary").bottom() <= console.top());
+        click(cx, &window, "quota-summary");
+        settle(cx, &window);
+        click(cx, &window, "nav-settings");
+        settle(cx, &window);
+        assert!(!has_debug_bounds(cx, &window, "quota-details"));
+        resize(cx, &window, 1080., 700.);
+        settle(cx, &window);
+        assert!(debug_bounds(cx, &window, "quota-details").right() <= gpui::px(200.));
+        click(cx, &window, "quota-fold");
+        resize(cx, &window, 760., 480.);
+        resize(cx, &window, 1080., 700.);
+        settle(cx, &window);
+        assert!(has_debug_bounds(cx, &window, "quota-summary"));
+        assert!(!has_debug_bounds(cx, &window, "quota-details"));
+        click(cx, &window, "quota-summary");
+        settle(cx, &window);
+        assert!(has_debug_bounds(cx, &window, "quota-details"));
+    }
+}

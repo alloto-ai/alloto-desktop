@@ -36,6 +36,10 @@ You don't need to turn off SmartScreen or Defender.
 2. The app lists the clients on your computer. Press **Set up** next to each one you want to use with Alloto.
 3. Reopen the client to start using Alloto.
 
+After connecting, the sidebar shows your account’s subscription usage and local reset times.
+In short windows, select the summary or **Quota** next to **Console** for details. Exhausted
+windows stay visible. The section disappears when there is no visible subscription quota.
+
 To go back to your original settings, press **Undo**.
 
 The app is in English and Chinese. It follows your system, or you can pick a language in **Settings**.

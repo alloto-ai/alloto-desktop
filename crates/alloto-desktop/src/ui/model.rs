@@ -2227,6 +2227,33 @@ impl UiSession {
             > 1
     }
 
+    /// No secret or account data in the refresh identity. Either counter
+    /// changing invalidates an outstanding result, even on return to a key.
+    pub(super) fn quota_identity(&self) -> Option<(u64, u64)> {
+        let evidence = self.manual.as_ref()?;
+        (self.connected()
+            && !self.state.simulated
+            && self.validator.as_ref()?.subscription_reads()
+            && evidence.request != 0
+            && evidence.request == self.evidence_request
+            && self.key_entry.as_ref()?.revision() == evidence.revision
+            && evidence.shared_catalog.is_some())
+        .then_some((evidence.request, evidence.revision))
+    }
+
+    /// Only the worker owns a transient zeroizing key. Reuse the endpoint
+    /// and exact catalog binding from the successful validation.
+    pub(super) fn quota_job(
+        &self,
+    ) -> Option<
+        impl FnOnce() -> Result<Option<model_api::SubscriptionQuota>, model_api::Issue> + Send + 'static,
+    > {
+        self.quota_identity()?;
+        let (key, catalog) = self.verified_pair()?;
+        let endpoint = catalog.endpoint().clone();
+        Some(move || model_api::fetch_quota(&model_api::ApiKey::parse(key.expose())?, &endpoint))
+    }
+
     /// The exact key/catalog pair an accepted explicit Test left for
     /// configuration and retry.
     ///
@@ -2236,6 +2263,11 @@ impl UiSession {
     /// (the private unsaved draft is preferred over the saved/active key). The
     /// returned key is a transient copy; nothing stores it.
     fn verified_handoff(&self) -> Option<(ApiKey, model_api::Catalog)> {
+        self.verified_pair()
+            .map(|(key, catalog)| (key, catalog.clone()))
+    }
+
+    fn verified_pair(&self) -> Option<(ApiKey, &model_api::Catalog)> {
         let evidence = self.manual.as_ref()?;
         if evidence.request == 0 || evidence.request != self.evidence_request {
             return None;
@@ -2250,7 +2282,7 @@ impl UiSession {
         if !catalog.belongs_to(&parsed) {
             return None;
         }
-        Some((key, catalog.clone()))
+        Some((key, catalog))
     }
 
     /// Write one client, also after a failure or with a newer key.

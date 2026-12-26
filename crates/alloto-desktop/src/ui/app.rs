@@ -12,6 +12,7 @@ mod clients;
 mod connection;
 mod gate;
 mod models;
+mod quota;
 mod settings;
 mod steps;
 mod widgets;
@@ -135,6 +136,7 @@ impl FocusTracking {
 
 pub struct AllotoApp {
     session: UiSession,
+    quota: quota::SidebarQuota,
     demo_badge: bool,
     focus_handles: RefCell<HashMap<String, FocusHandle>>,
     focus_tracking: FocusTracking,
@@ -180,6 +182,7 @@ impl AllotoApp {
         let demo_badge = session.state.simulated;
         Self {
             session,
+            quota: quota::SidebarQuota::default(),
             demo_badge,
             focus_handles: RefCell::new(HashMap::new()),
             focus_tracking: FocusTracking::default(),
@@ -900,6 +903,7 @@ impl AllotoApp {
             .text_size(px(14.))
             .line_height(px(21.))
             .track_focus(&root_focus)
+            .on_key_down(cx.listener(Self::dismiss_quota))
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_previous))
             .on_action(cx.listener(Self::on_paste))
@@ -909,7 +913,7 @@ impl AllotoApp {
         if page == Page::Gate {
             return root.child(content).into_any_element();
         }
-        root.child(self.sidebar(page, look, cx))
+        root.child(self.sidebar(page, look, window, cx))
             .child(
                 div()
                     .flex_1()
@@ -937,10 +941,17 @@ impl AllotoApp {
                             ),
                     ),
             )
+            .children(self.quota_popup(look, window, cx))
             .into_any_element()
     }
 
-    fn sidebar(&self, page: Page, look: Look, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar(
+        &self,
+        page: Page,
+        look: Look,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Look { copy, theme } = look;
         let connected = self.session.connected();
         let items = [
@@ -1051,8 +1062,8 @@ impl AllotoApp {
                 .child(brand_mark(20., theme))
                 .child("Alloto"),
         )
-        .child(nav)
-        .child(div().flex_1())
+        .child(nav.flex_none())
+        .child(div().flex_1().min_h(px(0.)))
         .when_some(
             self.demo_badge.then(|| copy.demo_data_badge()),
             |this, badge| this.child(hint(badge, theme).px(px(10.))),
@@ -1062,8 +1073,9 @@ impl AllotoApp {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
+                .flex_none()
                 .children(self.update_card(look, cx))
-                .child(self.console_row(look, cx))
+                .child(self.quota_and_console(look, window, cx))
                 .child(
                     div()
                         .debug_selector(|| "connection-status".to_owned())
@@ -1123,6 +1135,7 @@ impl AllotoApp {
         Some(
             card(look.theme)
                 .debug_selector(|| "update-ready".to_owned())
+                .child(self.measure_update(cx))
                 .rounded(px(10.))
                 .p(px(12.))
                 .gap(px(10.))
@@ -1243,6 +1256,7 @@ impl Render for AllotoApp {
                 };
             window.focus(&first, cx);
         }
+        self.sync_quota(window, cx);
         let root = self.shell(look, window, cx);
         self.restore_focus_if_unmounted(window, cx);
         // A control that left the page never reports that the pointer left it.
