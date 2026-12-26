@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "slice": 2,
-  "purpose": "Read-only, fixture-first metadata for the twenty-six Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
+  "purpose": "Read-only, fixture-first metadata for the twenty-seven Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
   "safety": {
     "executes_client_binaries": false,
     "installs_packages": false,
@@ -1314,6 +1314,56 @@
       "install_reference": {
         "manager": "none",
         "reason": "Installed by the vendor's own installer; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "zcode",
+      "display_name": "ZCode",
+      "kind": "desktop",
+      "macos": {
+        "commands": [
+          "zcode"
+        ],
+        "app_bundles": [
+          "/Applications/ZCode.app",
+          "~/Applications/ZCode.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.zcode/v2/provider_config.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "zcode"
+        ],
+        "app_globs": [],
+        "registry_names": [
+          "ZCode"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.zcode\\v2\\provider_config.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/zcode-provider-config.json",
+        "note": "Synthetic ZCode provider_config.json sample for the strict v2 schema; it is not a real user file."
+      },
+      "reload_expectation": {
+        "text": "ZCode is expected to read provider_config.json while running; pick an Alloto model in its model picker. No restart is claimed here.",
+        "source": "ZCode v4.0.0 provider_config.json format from the D1 plan; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Exact-candidate verification with the real ZCode v4.0.0 command line is still pending.",
+        "The signed-in ZCode window check is manual and not exercised here.",
+        "A moved dataBaseDir, a foreign <file>.lock timeout, a missing data folder and Undo conflict guidance are not exercised here.",
+        "A real model request requires an Alloto key and is not exercised here."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop app and command line; this slice does not install or launch it."
       }
     }
   ]

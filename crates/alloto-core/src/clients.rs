@@ -14,7 +14,7 @@ pub struct ClientSpec {
 }
 
 /// The clients listed in the README.
-pub const CLIENTS: [ClientSpec; 26] = [
+pub const CLIENTS: [ClientSpec; 27] = [
     ClientSpec {
         id: "claude-code",
         display_name: "Claude Code",
@@ -119,6 +119,10 @@ pub const CLIENTS: [ClientSpec; 26] = [
         id: "strix",
         display_name: "Strix",
     },
+    ClientSpec {
+        id: "zcode",
+        display_name: "ZCode",
+    },
 ];
 
 #[cfg(test)]
@@ -156,10 +160,14 @@ mod tests {
     #[test]
     fn batch_three_clients_keep_hermes_order_and_append_omp_and_goose() {
         let ids: Vec<&str> = CLIENTS.iter().map(|client| client.id).collect();
+        let omp_position = ids
+            .iter()
+            .position(|id| *id == "omp")
+            .expect("omp is registered");
         assert_eq!(
-            &ids[ids.len() - 6..ids.len() - 4],
+            &ids[omp_position..omp_position + 2],
             ["omp", "goose"],
-            "batch 3 sits before the appended batch 4 manual clients"
+            "batch 3 sits before the appended batch 4 clients and later follow-ups"
         );
         let hermes = ids
             .iter()
@@ -186,19 +194,38 @@ mod tests {
             !ids.contains(&"roo-code"),
             "Roo Code is archived and removed"
         );
-        assert_eq!(ids.len(), 26);
+        assert_eq!(ids.len(), 27);
         assert_eq!(
-            &ids[ids.len() - 4..],
-            ["openhands", "zoo-code", "qoder", "strix"]
+            &ids[ids.len() - 5..],
+            ["openhands", "zoo-code", "qoder", "strix", "zcode"]
         );
-        let names: Vec<&str> = CLIENTS[CLIENTS.len() - 4..]
+        let names: Vec<&str> = CLIENTS[CLIENTS.len() - 5..]
             .iter()
             .map(|client| client.display_name)
             .collect();
-        assert_eq!(names, ["OpenHands", "Zoo Code", "Qoder", "Strix"]);
+        assert_eq!(names, ["OpenHands", "Zoo Code", "Qoder", "Strix", "ZCode"]);
         let mut unique = ids.clone();
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), ids.len(), "registered client ids stay unique");
+    }
+
+    #[test]
+    fn zcode_is_the_only_native_client_appended_after_strix() {
+        let last = CLIENTS[CLIENTS.len() - 1];
+        assert_eq!(last.id, "zcode");
+        assert_eq!(last.display_name, "ZCode");
+        let zcode_positions: Vec<usize> = CLIENTS
+            .iter()
+            .enumerate()
+            .filter(|(_, client)| client.id == "zcode" || client.display_name == "ZCode")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(zcode_positions, [26]);
+        assert_eq!(CLIENTS[0].id, "claude-code", "existing order is kept");
+        assert_eq!(
+            CLIENTS[25].id, "strix",
+            "Strix stays right before the appended follow-up client"
+        );
     }
 }

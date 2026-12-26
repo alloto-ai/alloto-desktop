@@ -691,6 +691,75 @@ impl Copy {
         )
     }
 
+    /// ZCode's directory lock is held by another writer until the wait times
+    /// out. Alloto never removes a lock it did not create.
+    pub fn zcode_lock_timeout(self) -> &'static str {
+        self.text(
+            "ZCode 正在使用这个文件，请退出 ZCode 后再试；这次没有改动。",
+            "ZCode is using this file. Quit ZCode and try again; nothing was modified.",
+        )
+    }
+
+    /// ZCode has not created its configuration folder yet. Alloto never
+    /// creates ZCode's folders and changes no files in this case.
+    pub fn zcode_folder_missing(self) -> &'static str {
+        self.text(
+            "ZCode 还没有创建配置目录。请先打开 ZCode 一次，再回来重试；Alloto 没有创建任何目录，也没有改动文件。",
+            "ZCode has not created its configuration folder yet. Open ZCode once, then try again; Alloto did not create any folders or change any files.",
+        )
+    }
+
+    /// The Alloto entry was edited in ZCode or ZCode's data folder moved after
+    /// setup. Alloto leaves the files untouched and never undoes across
+    /// folders.
+    pub fn zcode_undo_entry_conflict(self) -> &'static str {
+        self.text(
+            "替换时写进 ZCode 的那一条后来被改过，或者 ZCode 的数据目录换了位置，所以这次没有改动任何文件。请到 ZCode 里删除 Alloto，再回来重新替换。",
+            "The entry written during setup was changed in ZCode, or ZCode's data folder moved, so nothing was modified. Delete Alloto in ZCode, then choose Set up here again.",
+        )
+    }
+
+    /// ZCode already has an Alloto provider entry that Alloto did not write.
+    pub fn zcode_existing_provider_conflict(self) -> &'static str {
+        self.text(
+            "ZCode 里已经有一个不是 Alloto 写入的 Alloto 条目。请先在 ZCode 里删除或重命名这一条，再回来重试；这次没有改动。",
+            "ZCode already has an Alloto entry that Alloto did not write. Delete or rename it in ZCode, then try again; nothing was modified.",
+        )
+    }
+
+    /// True only for the FileBusy that names ZCode's own provider-config lock
+    /// folder beside its config file. Another busy file keeps the ordinary
+    /// guidance. Only the file name is inspected; no path is put in the copy.
+    fn is_zcode_lock(issue: &Issue) -> bool {
+        issue.code == ErrorCode::FileBusy
+            && issue.file.as_deref().is_some_and(|path| {
+                path.rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|name| name == "provider_config.json.lock")
+            })
+    }
+
+    /// The exact ZCode next step for its own lock or conflict reasons, chosen
+    /// from the issue's existing code and reason. `None` means any other
+    /// conflict, malformed config or busy file, which keeps the ordinary
+    /// scope-specific report.
+    pub fn zcode_issue(self, issue: &Issue) -> Option<&'static str> {
+        use alloto_core::setup::IssueReason;
+        match (issue.code, issue.reason) {
+            (ErrorCode::Conflict, Some(IssueReason::ZcodeDataDirectoryMissing)) => {
+                Some(self.zcode_folder_missing())
+            }
+            (ErrorCode::Conflict, Some(IssueReason::ZcodeUndoEntryConflict)) => {
+                Some(self.zcode_undo_entry_conflict())
+            }
+            (ErrorCode::Conflict, Some(IssueReason::ZcodeExistingProviderConflict)) => {
+                Some(self.zcode_existing_provider_conflict())
+            }
+            _ if Self::is_zcode_lock(issue) => Some(self.zcode_lock_timeout()),
+            _ => None,
+        }
+    }
+
     pub fn writing(self) -> &'static str {
         self.text("替换中", "Writing")
     }
@@ -729,6 +798,12 @@ impl Copy {
             "strix" => self.text(
                 "下次运行 Strix 时生效。终端里设了 STRIX_LLM、LLM_API_KEY、OPENAI_API_KEY 这类环境变量时，Strix 会改用它们。",
                 "Applies the next time you run Strix. If your terminal sets variables such as STRIX_LLM, LLM_API_KEY or OPENAI_API_KEY, Strix uses those instead.",
+            ),
+            // ZCode reads the provider rule as it runs and Alloto never edits
+            // the default model. Only the official chooser step is promised.
+            "zcode" => self.text(
+                "在 ZCode 的模型选择器里选 Alloto 的模型。",
+                "Pick an Alloto model in ZCode's model picker.",
             ),
             _ => self.reopen_client(),
         }
@@ -1871,6 +1946,32 @@ mod tests {
             for name in ["STRIX_LLM", "LLM_API_KEY", "OPENAI_API_KEY"] {
                 assert!(strix.contains(name), "{name}: {strix}");
             }
+            // ZCode applies without a restart; the user picks Alloto's model
+            // in ZCode's own chooser and does not get a default model change.
+            let zcode = copy.replaced_hint(client("zcode"));
+            assert_ne!(zcode, reopen);
+            assert!(zcode.contains("ZCode"));
+            assert!(zcode.contains("模型选择器") || zcode.contains("model picker"));
+            assert!(
+                !zcode.contains("重新打开") && !zcode.contains("Reopen"),
+                "ZCode must not claim a restart: {zcode}"
+            );
+            let lock = copy.zcode_lock_timeout();
+            assert_ne!(lock, reopen);
+            assert!(lock.contains("ZCode"));
+            assert!(lock.contains("退出 ZCode") || lock.contains("Quit ZCode"));
+            assert!(lock.contains("没有改动") || lock.contains("nothing was modified"));
+            for conflict in [
+                copy.zcode_folder_missing(),
+                copy.zcode_undo_entry_conflict(),
+                copy.zcode_existing_provider_conflict(),
+            ] {
+                assert_ne!(conflict, reopen);
+                assert!(
+                    !conflict.contains("重新打开") && !conflict.contains("Reopen"),
+                    "ZCode conflict copy must not claim a restart: {conflict}"
+                );
+            }
             let note = copy.experimental_setup_note();
             assert_ne!(note, reopen);
             for name in ["WorkBuddy", "Zed", "Antigravity"] {
@@ -1902,6 +2003,136 @@ mod tests {
         assert!(english.replaced_hint(client("goose")).contains(
             "If GOOSE_PROVIDER or GOOSE_MODEL is set in your environment, it takes precedence"
         ));
+    }
+
+    #[test]
+    fn zcode_copy_names_each_reason_and_only_its_own_lock() {
+        use alloto_core::setup::IssueReason;
+        for language in [Language::Chinese, Language::English] {
+            let copy = Copy::for_platform(language, CopyPlatform::MacOs);
+            let reopen = copy.reopen_client();
+            let folder = copy.zcode_folder_missing();
+            let undo = copy.zcode_undo_entry_conflict();
+            let existing = copy.zcode_existing_provider_conflict();
+            let lock = copy.zcode_lock_timeout();
+            for text in [folder, undo, existing, lock] {
+                assert_ne!(text, reopen);
+                assert!(text.contains("ZCode"), "{text}");
+                assert!(
+                    !text.contains("重新打开") && !text.contains("Reopen"),
+                    "ZCode issue copy must not claim a restart: {text}"
+                );
+            }
+            assert_ne!(folder, undo);
+            assert_ne!(folder, existing);
+            assert_ne!(undo, existing);
+            assert_ne!(undo, lock);
+            assert_ne!(existing, lock);
+
+            // A folder ZCode has not created: open it once, and Alloto created
+            // no folders and changed no files.
+            assert!(
+                folder.contains("打开 ZCode 一次")
+                    || folder.to_ascii_lowercase().contains("open zcode once"),
+                "{folder}"
+            );
+            assert!(
+                folder.contains("没有创建") || folder.contains("did not create"),
+                "{folder}"
+            );
+            assert!(
+                folder.contains("没有改动") || folder.contains("change any files"),
+                "{folder}"
+            );
+
+            // An edited entry or moved data folder: untouched files, and
+            // delete Alloto inside ZCode.
+            assert!(
+                undo.contains("删除 Alloto") || undo.contains("Delete Alloto"),
+                "{undo}"
+            );
+            assert!(
+                undo.contains("换了位置") || undo.contains("folder moved"),
+                "{undo}"
+            );
+            assert!(
+                undo.contains("没有改动任何文件") || undo.contains("nothing was modified"),
+                "{undo}"
+            );
+
+            // An unmanaged Alloto entry: delete or rename it in ZCode, retry.
+            assert!(
+                existing.contains("删除或重命名") || existing.contains("Delete or rename"),
+                "{existing}"
+            );
+            assert!(
+                existing.contains("不是 Alloto 写入") || existing.contains("Alloto did not write"),
+                "{existing}"
+            );
+            assert!(
+                existing.contains("重试") || existing.contains("try again"),
+                "{existing}"
+            );
+
+            assert!(
+                lock.contains("退出 ZCode") || lock.contains("Quit ZCode"),
+                "{lock}"
+            );
+            assert!(
+                lock.contains("没有改动") || lock.contains("nothing was modified"),
+                "{lock}"
+            );
+
+            let conflict = |reason| Issue {
+                reason: Some(reason),
+                ..Issue::new(ErrorCode::Conflict)
+            };
+            assert_eq!(
+                copy.zcode_issue(&conflict(IssueReason::ZcodeDataDirectoryMissing)),
+                Some(folder)
+            );
+            assert_eq!(
+                copy.zcode_issue(&conflict(IssueReason::ZcodeUndoEntryConflict)),
+                Some(undo)
+            );
+            assert_eq!(
+                copy.zcode_issue(&conflict(IssueReason::ZcodeExistingProviderConflict)),
+                Some(existing)
+            );
+
+            // Only the FileBusy naming ZCode's own provider lock implies ZCode
+            // is holding it, and the personal path is never echoed.
+            let lock_issue = Issue::new(ErrorCode::FileBusy).with_file(
+                "/home/someone/private/.zcode/v2/provider_config.json.lock",
+                None,
+            );
+            assert_eq!(copy.zcode_issue(&lock_issue), Some(lock));
+            assert!(!lock.contains("someone"), "personal path echoed: {lock}");
+            for path in [
+                "/home/someone/private/.zcode/v2/provider_config.json",
+                "/home/someone/.alloto/state/locks/setup.lock",
+                "/home/someone/.alloto/state/locks/path-0123.lock",
+            ] {
+                let other = Issue::new(ErrorCode::FileBusy).with_file(path, None);
+                assert_eq!(copy.zcode_issue(&other), None, "{path}");
+            }
+            assert_eq!(copy.zcode_issue(&Issue::new(ErrorCode::FileBusy)), None);
+
+            // Other conflicts and malformed configuration keep the ordinary
+            // scope-specific report and never claim the folder moved.
+            let malformed = Issue::new(ErrorCode::Conflict)
+                .with_file("/home/someone/private/.zcode/v2/provider_config.json", None);
+            assert_eq!(copy.zcode_issue(&malformed), None);
+            let ordinary = copy.error(&malformed).combined();
+            assert!(
+                !ordinary.contains("数据目录") && !ordinary.contains("data folder"),
+                "{ordinary}"
+            );
+            assert!(
+                !ordinary.contains("删除 Alloto") && !ordinary.contains("delete Alloto"),
+                "{ordinary}"
+            );
+        }
     }
 
     #[test]
@@ -1971,6 +2202,7 @@ mod tests {
             "zoo-code",
             "qoder",
             "strix",
+            "zcode",
             "kilo-code",
             "pi",
             "openclaw",

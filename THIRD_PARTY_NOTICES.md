@@ -110,6 +110,10 @@ Copyright (c) 2026 Stencil Labs, Inc.
 The MIT terms reproduced under cc-switch above apply to this mark and its
 attribution.
 
+`zcode.svg` is a single-color vector tracing of the official ZCode app icon
+(`packages/desktop/build/icon.png` in <https://github.com/zai-org/ZCode>). It
+is used here only to identify that client.
+
 `zoocode.svg` is a single-color vector tracing of the official Zoo Code mark
 from <https://docs.zoocode.dev/img/zoo-code-logo-dark.png>, also present in the
 Zoo-Code-Org/Zoo-Code repository. It is used here only to identify that client.
