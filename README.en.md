@@ -4,7 +4,7 @@ English | [简体中文](README.md)
 
 Puts your Alloto API key into Claude Code, Claude Desktop, the ChatGPT app / Codex, DeepSeek Harness,
 OpenCode, Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build,
-Hermes Agent, oh-my-pi, Goose, OpenHands, Zoo Code, Qoder and Strix, so you don't edit their settings by hand. For macOS and Windows.
+Hermes Agent, oh-my-pi, Goose, OpenHands, Zoo Code, Qoder, Strix and ZCode, so you don't edit their settings by hand. For macOS and Windows.
 
 ## Download
 
@@ -47,7 +47,7 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 | Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness, OpenCode, Strix | Written for you, with Undo |
 | Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy (experimental) | Written for you, with Undo |
 | Qwen Code, Copilot CLI, Antigravity (experimental), Zed (experimental), Kimi Code, Grok Build | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
-| Hermes Agent, oh-my-pi, Goose | Written for you, with Undo |
+| Hermes Agent, oh-my-pi, Goose, ZCode | Written for you, with Undo; after ZCode is set up, pick an Alloto model in its model picker |
 | Cursor, Cline, OpenHands, Zoo Code, Qoder | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
@@ -101,6 +101,7 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 | oh-my-pi | `~/.omp/agent/models.yml` and `~/.omp/agent/config.yml` (`models.yaml` when it already exists); the base folder `<base>` is `PI_CONFIG_DIR` joined under your home (relative spellings too; `~/.omp` when unset); a named profile is set by `OMP_PROFILE` (which wins over `PI_PROFILE`) and writes to `<base>/profiles/<name>/agent/`, ignoring `PI_CODING_AGENT_DIR`; the default profile can use an independent absolute `PI_CODING_AGENT_DIR` | Adds a model provider named alloto in `models.yml` with the service address, your key and the models in your plan; sets `modelRoles.default` in `config.yml` to Alloto's default model and leaves other roles alone |
 | Goose | `~/.config/goose/custom_providers/alloto.json` and `~/.config/goose/config.yaml`; `<XDG_CONFIG_HOME>/goose` on macOS and Linux when `XDG_CONFIG_HOME` is set to an absolute path; `%APPDATA%\Block\goose\config\` on Windows; `<GOOSE_PATH_ROOT>/config` when `GOOSE_PATH_ROOT` is set, taking priority over `XDG_CONFIG_HOME` | Writes a model provider named Alloto in `alloto.json`, and enables it and makes one model the default in `config.yaml` (uses the new layout when `providers` or `active_provider` is already present, otherwise the older `GOOSE_PROVIDER` and `GOOSE_MODEL` keys). If `GOOSE_PROVIDER` or `GOOSE_MODEL` is set in your environment, it takes precedence. The command line and desktop app share this configuration |
 | Strix | `~/.strix/cli-config.json` | Writes the service address, your key and a model (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `STRIX_LLM`) under `env`, and takes out the address and key of the previous provider |
+| ZCode | `~/.zcode/v2/provider_config.json`; when the data folder was moved in ZCode's settings (`dataBaseDir`), the moved location is used | Adds a provider named Alloto (`providerId` is `alloto`) with the service address, your key and the models in your plan. The default model is not changed: after setup, pick an Alloto model in ZCode's model picker. The file is strict JSON, and other settings and rules stay as they are |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
@@ -184,6 +185,18 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 - Qoder is manual steps only: sign in to Qoder first, and BYOK is only available on the Individual plan. Its official
   documentation asks for the `/model` wizard instead of editing `settings.json` by hand; the options shown depend on
   your account.
+- ZCode's default model is left alone: after setup, pick an Alloto model in ZCode's model picker. Its configuration
+  file is strict JSON; when `schemaVersion` is not 1, a field has the wrong shape or a required rules array is
+  missing, nothing is changed and a conflict is reported.
+- If ZCode is using the file during setup or Undo (another program holds `<file>.lock`), Alloto waits until it times
+  out, never removes someone else's lock, and changes nothing; quit ZCode and try again.
+- When ZCode is installed but its data folder does not exist yet (it was never opened), Alloto does not create the
+  folder; open ZCode once, then choose Set up again.
+- Undo in ZCode removes only the exact entry setup wrote. If the address, key or headers were changed inside ZCode,
+  or the data folder was moved afterwards, Undo reports a conflict and leaves the entry alone: delete Alloto inside
+  ZCode. Nothing is undone across folders.
+- ZCode setup and Undo have been checked with the real v4.0.0 command line on macOS. The signed-in ZCode window is still
+  to be checked by hand.
 
 The Alloto folder holds the backups and the `claude-desktop` folder above. There are keys in both, so don't share them:
 

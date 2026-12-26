@@ -2515,6 +2515,16 @@ impl UiSession {
                     IssueReason::AntigravityAdminSettings
                     | IssueReason::AntigravityGatewayCredentials,
                 ) => Some(issue.clone()),
+                // ZCode's own conflict and busy-file outcomes carry the
+                // exact next step; other clients keep the existing gate.
+                _ if target.client.as_str() == "zcode"
+                    && matches!(
+                        issue.code,
+                        super::contract::ErrorCode::Conflict | super::contract::ErrorCode::FileBusy
+                    ) =>
+                {
+                    Some(issue.clone())
+                }
                 _ => None,
             }
         });
@@ -2545,7 +2555,15 @@ impl UiSession {
             self.change_earlier_chats(None);
         }
         self.state.notice = match issue {
-            Some(issue) => Some(self.copy().error(&issue).combined()),
+            Some(issue) => Some(
+                match (target.client.as_str() == "zcode")
+                    .then(|| self.copy().zcode_issue(&issue))
+                    .flatten()
+                {
+                    Some(text) => text.to_owned(),
+                    None => self.copy().error(&issue).combined(),
+                },
+            ),
             // The row says it.
             None if changed => None,
             None => Some(self.copy().undo_nothing_changed().to_owned()),
@@ -3614,6 +3632,10 @@ impl UiSession {
                     copy.kimi_code_conflict().to_owned()
                 } else if status.client.as_str() == "grok-build" && conflict {
                     copy.grok_build_conflict().to_owned()
+                } else if status.client.as_str() == "zcode"
+                    && let Some(text) = issue.and_then(|issue| copy.zcode_issue(issue))
+                {
+                    text.to_owned()
                 } else {
                     copy.write_failure(issue)
                 };

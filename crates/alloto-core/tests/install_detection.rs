@@ -317,6 +317,52 @@ fn linux_evidence_collects_batch_four_commands_and_zoo_extension() {
     assert!(!commands.iter().any(|name| name == "roo"));
 }
 
+#[test]
+fn zcode_command_is_found_from_a_finder_opened_app() {
+    let tree = TempTree::new("zcode-command");
+    tree.command("home/.local/bin", "zcode");
+    let report = status_with(Platform::current(), &opened_from_finder(&tree));
+    assert!(report.error.is_none());
+    assert_eq!(installed(&report, "zcode", SCOPE_NATIVE), Some(true));
+    assert_eq!(installed(&report, "qoder", SCOPE_NATIVE), Some(false));
+    assert_eq!(installed(&report, "strix", SCOPE_NATIVE), Some(false));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn zcode_app_bundle_is_evidence_on_macos_only() {
+    let tree = TempTree::new("zcode-bundle");
+    tree.dir("Applications/ZCode.app");
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    assert_eq!(installed(&report, "zcode", SCOPE_NATIVE), Some(true));
+    assert_eq!(installed(&report, "goose", SCOPE_NATIVE), Some(false));
+    let windows = status_with(Platform::Windows, &host(&tree, Platform::Windows));
+    assert_eq!(installed(&windows, "zcode", SCOPE_NATIVE), Some(false));
+}
+
+#[test]
+fn zcode_native_config_and_runtime_files_are_never_install_evidence() {
+    // Detection does not open or count ZCode's own data, auth or runtime
+    // files. Without an app bundle, command or uninstall entry, the client is
+    // not reported as installed.
+    let tree = TempTree::new("zcode-config-only");
+    for file in [
+        "home/.zcode/v2/provider_config.json",
+        "home/.zcode/v2/setting.json",
+        "home/.zcode/v2/config.json",
+        "home/.zcode/auth.json",
+        "home/.zcode/.lock",
+    ] {
+        tree.file(file);
+    }
+    tree.dir("home/.zcode/v2/provider_config.json.lock");
+    let report = status_with(Platform::current(), &opened_from_finder(&tree));
+    assert!(report.error.is_none());
+    assert_eq!(installed(&report, "zcode", SCOPE_NATIVE), Some(false));
+    let json = report.to_json().unwrap();
+    assert!(!json.contains(".zcode"));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn goose_app_bundle_is_install_evidence_on_macos_only() {

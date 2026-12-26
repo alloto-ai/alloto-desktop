@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "config": {
+    "providerConfigRules": {
+      "providerRules": [
+        {
+          "providerId": "alloto-sample",
+          "providerName": "Alloto Sample",
+          "enabled": true,
+          "config": {
+            "group": "standard-personal",
+            "access": {
+              "type": "api-key",
+              "apiKey": "SYNTHETIC-NOT-A-KEY"
+            },
+            "api": {
+              "type": "openai-chat-completions",
+              "baseUrl": "https://api.example.invalid/v1"
+            },
+            "personalModelIds": [
+              "alloto-sample-model"
+            ],
+            "modelOrder": [
+              "alloto-sample-model"
+            ]
+          }
+        }
+      ]
+    },
+    "modelConfigRules": {
+      "providerModelRules": [],
+      "manualProviderModelRules": []
+    }
+  }
+}

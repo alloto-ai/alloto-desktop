@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "config": {
+    "providerOrder": [
+      "keep"
+    ],
+    "providerConfigRules": {
+      "providerRules": [
+        {
+          "providerId": "keep",
+          "providerName": "Keep",
+          "enabled": true,
+          "config": {
+            "group": "standard-personal",
+            "access": {
+              "type": "api-key",
+              "apiKey": "SYNTHETIC-KEEP-KEY"
+            },
+            "api": {
+              "type": "openai-chat-completions",
+              "baseUrl": "https://keep.example.invalid/v1"
+            },
+            "personalModelIds": [
+              "keep-model"
+            ],
+            "modelOrder": [
+              "keep-model"
+            ]
+          }
+        }
+      ]
+    },
+    "modelConfigRules": {
+      "providerModelRules": [],
+      "manualProviderModelRules": []
+    },
+    "defaultModelSelection": {
+      "providerId": "keep",
+      "modelId": "keep-model"
+    }
+  },
+  "extra": true
+}

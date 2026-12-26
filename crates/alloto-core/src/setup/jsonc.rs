@@ -115,6 +115,20 @@ impl Doc {
 
     #[allow(dead_code)] // Used by adapters added in later batches.
     pub fn push(&mut self, path: &[&str], value: &Value) -> Result<(), ParseError> {
+        self.push_rendered(path, |indent| render_value(value, indent, true))
+    }
+
+    /// Append an array item rendered by the caller.
+    ///
+    /// A client with its own encoder key order cannot use [`Self::push`]:
+    /// `serde_json::Map` is a `BTreeMap` in some builds and an insertion-ordered
+    /// `IndexMap` in others, while the official encoder has one fixed order.
+    /// The caller receives the item indentation to render against.
+    pub fn push_rendered(
+        &mut self,
+        path: &[&str],
+        render: impl FnOnce(String) -> String,
+    ) -> Result<(), ParseError> {
         let node = self.get(path).ok_or_else(|| ParseError {
             line: 1,
             message: "array is missing".to_owned(),
@@ -136,7 +150,7 @@ impl Doc {
         } else {
             format!("{base_indent}  ")
         };
-        let rendered = render_value(value, indent.clone(), true);
+        let rendered = render(indent.clone());
         let close_indent = self.line_indent(array_end.saturating_sub(1));
         let last = items
             .last()
@@ -150,6 +164,17 @@ impl Doc {
         path: &[&str],
         index: usize,
         value: &Value,
+    ) -> Result<(), ParseError> {
+        self.set_index_rendered(path, index, |indent| render_value(value, indent, true))
+    }
+
+    /// Replace an array item rendered by the caller, for the same reason as
+    /// [`Self::push_rendered`].
+    pub fn set_index_rendered(
+        &mut self,
+        path: &[&str],
+        index: usize,
+        render: impl FnOnce(String) -> String,
     ) -> Result<(), ParseError> {
         let node = self.get(path).ok_or_else(|| ParseError {
             line: 1,
@@ -166,7 +191,7 @@ impl Doc {
             message: "array index is missing".to_owned(),
         })?;
         let indent = self.line_indent(item.start);
-        let rendered = self.with_newline(render_value(value, indent, true));
+        let rendered = self.with_newline(render(indent));
         self.source.replace_range(item.start..item.end, &rendered);
         self.reparse()
     }

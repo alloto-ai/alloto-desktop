@@ -56,6 +56,12 @@ pub enum IssueReason {
     AntigravityAdminSettings,
     AntigravityUndoLegacy,
     AntigravityGatewayCredentials,
+    /// ZCode has not created its data folder yet; open it once and retry.
+    ZcodeDataDirectoryMissing,
+    /// ZCode's undo target moved or its Alloto entry was edited.
+    ZcodeUndoEntryConflict,
+    /// A provider rule for Alloto exists but Alloto did not write it.
+    ZcodeExistingProviderConflict,
 }
 
 /// A safe, serializable error. It never carries the key or file contents.

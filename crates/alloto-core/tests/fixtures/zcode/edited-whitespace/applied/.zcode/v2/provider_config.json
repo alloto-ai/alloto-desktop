@@ -1,0 +1,46 @@
+{
+    "schemaVersion": 1,
+    "config": {
+      "providerConfigRules": {
+        "providerRules": [
+          {
+            "providerId": "alloto",
+            "providerName": "Alloto",
+            "enabled": true,
+            "config": {
+              "group": "standard-personal",
+              "access": {
+                "type": "api-key",
+                "apiKey": "SYNTHETIC-NOT-A-KEY"
+              },
+              "api": {
+                "type": "openai-chat-completions",
+                "baseUrl": "https://api.alloto.ai/v1"
+              },
+              "personalModelIds": [
+                "deepseek-sample",
+                "claude-sample",
+                "gpt-sample"
+              ],
+              "modelOrder": [
+                "deepseek-sample",
+                "claude-sample",
+                "gpt-sample"
+              ]
+            }
+          }
+        ]
+      },
+      "modelConfigRules": {
+        "providerModelRules": [],
+        "manualProviderModelRules": []
+      },
+      "defaultModelSelection": {
+        "providerId": "alloto",
+        "modelId": "claude-sample",
+        "options": {
+          "reasoningLevel": "disabled"
+        }
+      }
+    }
+}

@@ -80,6 +80,9 @@ pub enum ManagedFormat {
     Omp,
     /// Goose's `config.yaml` provider selection and model.
     Goose,
+    /// ZCode's one provider rule in `provider_config.json`, proven as a whole
+    /// entry by a receipt. It is never edited field by field.
+    ZCode,
 }
 
 /// One configuration field Alloto wrote. `path` is an adapter-defined locator
@@ -220,6 +223,15 @@ fn receipt_ownership_valid(record: &Record, file: &FileRecord, path: &Path) -> O
                     file.after(),
                 ),
         ),
+        ("zcode", ManagedFormat::ZCode) => Some(
+            file_name.is_some_and(|name| name == "provider_config.json")
+                && receipt_well_formed(record, file)
+                && super::adapters::zcode::ownership_record_valid(
+                    file.buddy_ownership.as_ref().expect("checked"),
+                    &file.managed,
+                    file.after(),
+                ),
+        ),
         _ => None,
     }
 }
@@ -233,13 +245,13 @@ fn receipt_well_formed(record: &Record, file: &FileRecord) -> bool {
 }
 
 fn buddy_ownership_valid(record: &Record, file: &FileRecord, path: &Path) -> bool {
-    // Qwen Code, Grok Build and Kimi Code never write without their per-entry
-    // receipt: a configure record for the client's file must prove every entry
-    // through the adapter's seal, and an undo record carries no receipt or
-    // managed fields.
+    // Qwen Code, Grok Build, Kimi Code and ZCode never write without their
+    // per-entry receipt: a configure record for the client's file must prove
+    // every entry through the adapter's seal, and an undo record carries no
+    // receipt or managed fields.
     if matches!(
         record.client_id.as_str(),
-        "qwen-code" | "grok-build" | "kimi-code"
+        "qwen-code" | "grok-build" | "kimi-code" | "zcode"
     ) {
         return match record.operation.as_str() {
             "configure" => receipt_ownership_valid(record, file, path).unwrap_or(false),
@@ -300,7 +312,8 @@ fn verify_applied_receipt(file: &FileRecord) -> Result<(), Issue> {
         ManagedFormat::QwenCode
         | ManagedFormat::GrokBuild
         | ManagedFormat::KimiCode
-        | ManagedFormat::Goose => {}
+        | ManagedFormat::Goose
+        | ManagedFormat::ZCode => {}
         _ => return Ok(()),
     }
     let Some(bytes) = fsops::read_optional(&file.path())? else {
@@ -311,6 +324,7 @@ fn verify_applied_receipt(file: &FileRecord) -> Result<(), Issue> {
         ManagedFormat::GrokBuild => super::adapters::grok::validate_file_applied(&bytes, file),
         ManagedFormat::KimiCode => super::adapters::kimi::validate_file_applied(&bytes, file),
         ManagedFormat::Goose => super::adapters::goose::validate_file_applied(&bytes, file),
+        ManagedFormat::ZCode => super::adapters::zcode::validate_file_applied(&bytes, file),
         _ => unreachable!("checked above"),
     };
     checked.map_err(|_| Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()))
@@ -4719,6 +4733,7 @@ mod validation_tests {
             (ManagedFormat::Zed, "zed"),
             (ManagedFormat::KimiCode, "kimi_code"),
             (ManagedFormat::GrokBuild, "grok_build"),
+            (ManagedFormat::ZCode, "z_code"),
         ] {
             let serialized = serde_json::to_string(&format).unwrap();
             assert_eq!(serialized, format!("\"{name}\""));

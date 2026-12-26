@@ -25,10 +25,10 @@ def manifest() -> dict:
 
 
 class ManifestTests(unittest.TestCase):
-    def test_the_twenty_six_names_match_the_code_registry_in_order(self) -> None:
+    def test_the_twenty_seven_names_match_the_code_registry_in_order(self) -> None:
         names = [client["display_name"] for client in manifest()["clients"]]
         self.assertEqual(names, verify.registry_names())
-        self.assertEqual(len(names), 26)
+        self.assertEqual(len(names), 27)
 
     def test_dsh_declares_managed_files_detection_and_yaml_sample(self) -> None:
         clients = {client["id"]: client for client in manifest()["clients"]}
@@ -179,7 +179,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(ids[omp_index : omp_index + 2], ["omp", "goose"])
         self.assertEqual(
             ids[omp_index + 2 :],
-            ["openhands", "zoo-code", "qoder", "strix"],
+            ["openhands", "zoo-code", "qoder", "strix", "zcode"],
         )
 
         hermes = clients["hermes-agent"]
@@ -280,8 +280,8 @@ class ManifestTests(unittest.TestCase):
         names = [client["display_name"] for client in data]
         self.assertNotIn("roo-code", ids)
         self.assertNotIn("Roo Code", names)
-        self.assertEqual(ids[-4:-1], ["openhands", "zoo-code", "qoder"])
-        self.assertEqual(names[-4:-1], ["OpenHands", "Zoo Code", "Qoder"])
+        self.assertEqual(ids[-5:-1], ["openhands", "zoo-code", "qoder", "strix"])
+        self.assertEqual(names[-5:-1], ["OpenHands", "Zoo Code", "Qoder", "Strix"])
 
         openhands = clients["openhands"]
         self.assertEqual(openhands["display_name"], "OpenHands")
@@ -335,7 +335,7 @@ class ManifestTests(unittest.TestCase):
         )
 
     def test_strix_declares_its_settings_file_and_sample(self) -> None:
-        strix = manifest()["clients"][-1]
+        strix = manifest()["clients"][-2]
         self.assertEqual((strix["id"], strix["kind"]), ("strix", "cli"))
         self.assertEqual(strix["macos"]["commands"], ["strix"])
         self.assertEqual(strix["macos"]["config_candidates"], ["~/.strix/cli-config.json"])
@@ -348,6 +348,58 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("api.example.invalid", text)
         self.assertNotIn("api.alloto.ai", text)
         self.assertEqual(verify.parse_format_sample(sample, "json")["status"], "ok")
+
+    def test_zcode_declares_native_evidence_and_a_synthetic_sample(self) -> None:
+        data = manifest()["clients"]
+        clients = {client["id"]: client for client in data}
+        ids = [client["id"] for client in data]
+        self.assertEqual(ids[-1], "zcode")
+        self.assertEqual(ids[-3:], ["qoder", "strix", "zcode"])
+        zcode = clients["zcode"]
+        self.assertEqual(zcode["display_name"], "ZCode")
+        self.assertEqual(zcode["kind"], "desktop")
+        self.assertEqual(zcode["macos"]["commands"], ["zcode"])
+        self.assertEqual(
+            zcode["macos"]["app_bundles"],
+            ["/Applications/ZCode.app", "~/Applications/ZCode.app"],
+        )
+        self.assertEqual(
+            zcode["macos"]["config_candidates"], ["~/.zcode/v2/provider_config.json"]
+        )
+        self.assertEqual(zcode["windows"]["commands"], ["zcode"])
+        self.assertEqual(zcode["windows"]["registry_names"], ["ZCode"])
+        self.assertEqual(
+            zcode["windows"]["config_candidates"],
+            ["%USERPROFILE%\\.zcode\\v2\\provider_config.json"],
+        )
+        self.assertNotIn("wsl_config_candidates", zcode["windows"])
+        self.assertEqual(zcode["format"]["parser"], "json")
+        self.assertEqual(
+            zcode["format"]["sample"], "fixtures/formats/zcode-provider-config.json"
+        )
+        sample = VERIFY_DIR / zcode["format"]["sample"]
+        self.assertTrue(sample.is_file())
+        text = sample.read_text(encoding="utf-8")
+        self.assertIn("api.example.invalid", text)
+        self.assertNotIn("api.alloto.ai", text)
+        self.assertIn("SYNTHETIC-NOT-A-KEY", text)
+        doc = json.loads(text)
+        self.assertEqual(doc["schemaVersion"], 1)
+        self.assertIn("providerModelRules", doc["config"]["modelConfigRules"])
+        self.assertIn("manualProviderModelRules", doc["config"]["modelConfigRules"])
+        self.assertEqual(
+            verify.parse_format_sample(sample, "json")["status"], "ok"
+        )
+        reload_text = zcode["reload_expectation"]["text"]
+        self.assertIn("model picker", reload_text)
+        self.assertNotIn("reopen to apply", reload_text.lower())
+        gaps = " ".join(zcode["interactive_gaps"])
+        self.assertIn("real ZCode v4.0.0 command line", gaps)
+        self.assertIn("signed-in ZCode window", gaps)
+        self.assertIn("dataBaseDir", gaps)
+        self.assertIn(".lock", gaps)
+        self.assertIn("not exercised", gaps)
+        self.assertEqual(zcode["install_reference"]["manager"], "none")
 
     def test_ids_are_unique_and_expected_fields_exist(self) -> None:
         data = manifest()
@@ -1917,14 +1969,14 @@ class EmittedOutputValidationTests(FixtureHarness):
             out = self._emit(Path(tmp_name), "macos")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("valid: clients=26", completed.stdout)
+        self.assertIn("valid: clients=27", completed.stdout)
 
     def test_validator_accepts_the_real_emitted_windows_structure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
             out = self._emit(Path(tmp_name), "windows")
             completed = self._run_validator(out)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("manual_rows=41", completed.stdout)
+        self.assertIn("manual_rows=42", completed.stdout)
 
     def test_validator_rejects_rows_at_the_top_level(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
