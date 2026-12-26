@@ -10,7 +10,7 @@ use alloto_core::setup::{ModelChoice, client_menu, listed_models};
 
 use super::super::contract::{ErrorCode, Issue, OutcomeStatus, Target};
 use super::super::copy::Copy;
-use super::{RowState, Screen, Tone, UiSession};
+use super::{DSH_CLIENT_ID, RowState, Screen, Tone, UiSession};
 
 /// The headings on the page, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,5 +540,8 @@ impl UiSession {
 
 /// Clients that look at their settings again while they run.
 fn reads_menu_again(target: &Target) -> bool {
-    matches!(target.client.as_str(), "claude-code" | "openclaw")
+    matches!(
+        target.client.as_str(),
+        "claude-code" | "openclaw" | "codebuddy" | "workbuddy" | "zcode" | DSH_CLIENT_ID
+    )
 }
