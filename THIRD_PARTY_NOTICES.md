@@ -64,8 +64,9 @@ From the local `3rd-cc-switch` checkout
 (<https://github.com/farion1231/cc-switch>), supplied by the project owner:
 
 - `claude.svg` (Anthropic Claude; used for Claude Code and Claude Desktop)
-- `opencode.svg` (OpenCode; recolored for the Alloto light/dark themes)
-- `openclaw.svg` (OpenClaw)
+- `opencode.svg` (OpenCode; redrawn after the official transparent mark, on a
+  square canvas, so it reads in one color)
+- `openclaw.svg` (OpenClaw; the eyes are cut out so they show in one color)
 
 From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 `@lobehub/icons-static-svg` 1.107.0:
