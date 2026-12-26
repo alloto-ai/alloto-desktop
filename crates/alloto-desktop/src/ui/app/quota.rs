@@ -55,8 +55,11 @@ fn now() -> i64 {
 fn local(seconds: i64, date: bool) -> String {
     Timestamp::from_second(seconds)
         .map(|t| {
-            t.to_zoned(TimeZone::system())
-                .strftime(if date { "%m/%d %H:%M" } else { "%H:%M" })
+            let zone = TimeZone::system();
+            let local = t.to_zoned(zone.clone());
+            let show_date = date && local.date() != Timestamp::now().to_zoned(zone).date();
+            local
+                .strftime(if show_date { "%m/%d %H:%M" } else { "%H:%M" })
                 .to_string()
         })
         .unwrap_or_default()
@@ -65,9 +68,13 @@ fn local(seconds: i64, date: bool) -> String {
 fn windows(
     data: &SubscriptionQuota,
     copy: Copy,
+    compact: bool,
 ) -> impl Iterator<Item = (&'static str, QuotaWindow)> {
     [
-        (copy.text("5 小时", "5 hours"), data.window_5h),
+        (
+            copy.text("5 小时", if compact { "5h" } else { "5 hours" }),
+            data.window_5h,
+        ),
         (copy.text("本周", "Weekly"), data.window_7d),
         (copy.text("本月", "Monthly"), Some(data.month)),
     ]
@@ -329,21 +336,24 @@ impl AllotoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Look { copy, theme } = look;
-        let exhausted = windows(data, copy).find(|(_, w)| w.used_percent >= 100);
+        let exhausted = windows(data, copy, true).find(|(_, w)| w.used_percent >= 100);
         let (summary, ink) = if self.quota.failed {
             (
                 copy.text("刷新失败", "Refresh failed").to_owned(),
                 theme.warn,
             )
         } else if let Some((label, limit)) = exhausted {
-            let time = limit.resets_at.map(|t| local(t, true)).unwrap_or_default();
+            let time = limit
+                .resets_at
+                .map(|t| format!(" · {}", local(t, true)))
+                .unwrap_or_default();
             (
                 if shared {
                     copy.text("已用完", "At limit").to_owned()
                 } else {
                     match copy.language {
-                        Language::Chinese => format!("{label}已用完 {time}"),
-                        Language::English => format!("{label} limit {time}"),
+                        Language::Chinese => format!("{label}已用完{time}"),
+                        Language::English => format!("{label} limit{time}"),
                     }
                 },
                 theme.danger,
@@ -452,7 +462,7 @@ impl AllotoApp {
                     .ml_auto()
                     .child(if popup { "×" } else { "⌄" }),
             );
-        let rows = windows(data, copy).map(|(label, w)| {
+        let rows = windows(data, copy, false).map(|(label, w)| {
             let fill = if w.used_percent >= 100 {
                 theme.danger
             } else {
@@ -463,7 +473,7 @@ impl AllotoApp {
                     .text("首次使用后开始计时", "Starts on first use")
                     .to_owned(),
                 Some(t) => {
-                    let at = local(t, t - now() > 86400);
+                    let at = local(t, true);
                     match copy.language {
                         Language::Chinese => format!("{at} 重置"),
                         Language::English => format!("Resets {at}"),

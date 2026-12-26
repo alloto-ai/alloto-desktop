@@ -221,6 +221,7 @@ struct MixedSetupCore {
     inner: ui::ordinary::OrdinaryCore,
     detection: Detection,
     configured: Rc<RefCell<Vec<Target>>>,
+    subscription: bool,
 }
 
 impl MixedSetupCore {
@@ -230,7 +231,20 @@ impl MixedSetupCore {
                 .expect("literal loopback endpoint"),
             detection,
             configured,
+            subscription: false,
         }
+    }
+}
+
+struct SubscriptionValidator(Arc<dyn KeyValidator>);
+
+impl KeyValidator for SubscriptionValidator {
+    fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.0.validate(key)
+    }
+
+    fn subscription_reads(&self) -> bool {
+        true
     }
 }
 
@@ -296,7 +310,12 @@ impl CoreApi for MixedSetupCore {
     }
 
     fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
-        self.inner.key_validator()
+        let validator = self.inner.key_validator()?;
+        if self.subscription {
+            Some(Arc::new(SubscriptionValidator(validator)))
+        } else {
+            Some(validator)
+        }
     }
 }
 
@@ -5796,4 +5815,58 @@ async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &m
         settle(cx, &window);
         assert!(has_debug_bounds(cx, &window, "quota-details"));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn subscription_quota_tracks_verified_startup_refresh_and_removal(cx: &mut TestAppContext) {
+    let now = jiff::Timestamp::now().as_second();
+    let quota = format!(
+        r#"{{"plan":"Go","as_of":{now},"month":{{"used_percent":58,"resets_at":{}}}}}"#,
+        now + 86400
+    );
+    let (port, count, handle) = harness_loopback(vec![
+        harness_response("200 OK", r#"{"data":[{"id":"alpha"}]}"#),
+        harness_response("200 OK", &quota),
+        harness_response("503 Service Unavailable", "{}"),
+        harness_response("204 No Content", ""),
+    ]);
+    let mut core = MixedSetupCore::new(
+        port,
+        harness_detection(&[]),
+        Rc::new(RefCell::new(Vec::new())),
+    );
+    core.subscription = true;
+    let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api)
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    resize(cx, &window, 1080., 700.);
+    drain_background(cx, &window);
+    settle(cx, &window);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert!(has_debug_bounds(cx, &window, "quota-details"));
+    assert!(!has_debug_bounds(cx, &window, "quota-retry"));
+
+    cx.background_executor
+        .advance_clock(StdDuration::from_secs(61));
+    drain_background(cx, &window);
+    settle(cx, &window);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert!(has_debug_bounds(cx, &window, "quota-details"));
+    assert!(has_debug_bounds(cx, &window, "quota-retry"));
+    click(cx, &window, "quota-retry");
+    drain_background(cx, &window);
+    settle(cx, &window);
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+    assert!(!has_debug_bounds(cx, &window, "quota-details"));
+    assert!(!has_debug_bounds(cx, &window, "quota-summary"));
+    let requests = handle.join().expect("local model and quota responses");
+    assert!(requests[0].starts_with("GET /v1/models "));
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|request| request.starts_with("GET /v1/desktop/quota "))
+    );
 }
