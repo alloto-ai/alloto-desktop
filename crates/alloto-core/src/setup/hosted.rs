@@ -177,6 +177,13 @@ impl HostedRoot {
         &self.temp
     }
 
+    /// The canonical runner temporary directory that contains this root. It is
+    /// already proven canonical, absolute and symlink-free by [`Self::validate`]
+    /// and [`Self::verify`]; the hosted WSL fixture scope is derived from it.
+    pub(crate) fn runner_temp(&self) -> &Path {
+        &self.runner_temp
+    }
+
     pub fn app_state(&self) -> &Path {
         &self.app_state
     }
@@ -360,6 +367,30 @@ impl HostedRoot {
         paths::ensure_safe_path(std::slice::from_ref(&self.home), &self.core_state)?;
         Ok(())
     }
+}
+
+/// Validate the disposable hosted WSL fixture scope declared by the raw `Lxss`
+/// registry entries, against the already proven hosted root this process runs
+/// in. Returns `None` when no distribution is registered (the zero-registration
+/// acceptance state), the one authorized fixture scope for the unique named V2
+/// test registration whose local `BasePath` is the fixture workspace install
+/// directory, or a fixed refusal. It reads no distribution and runs no
+/// `wsl.exe`; `crate::install` uses it so passive discovery can only ever see
+/// the one authorized fixture registration.
+#[cfg(feature = "test-endpoint")]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn wsl_fixture_from_registry(
+    entries: &[crate::install::WslRegistryEntry],
+) -> Result<Option<super::wsl::FixtureScope>, Issue> {
+    super::wsl::hosted_fixture_scope(entries)
+}
+
+/// Hosted `test-endpoint` preflight for one explicit named WSL target before
+/// any standard input, model request, `wsl.exe` or share access. Only the
+/// unique registered fixture distribution in its proven workspace is accepted.
+#[cfg(feature = "test-endpoint")]
+pub(crate) fn preflight_wsl_fixture(distro: &str) -> Result<(), Issue> {
+    super::wsl::hosted_fixture_preflight(distro)
 }
 
 /// Require the explicit root argument to be absolute, free of `.`/`..`, and
@@ -972,5 +1003,45 @@ mod tests {
             hosted.prove().is_err(),
             "a linked AppData child must fail the hosted proof"
         );
+    }
+
+    #[test]
+    fn hosted_valid_windows_root_proves_its_complete_layout() {
+        // A complete Windows hosted root proves; a missing or shadowed child
+        // fails closed elsewhere.
+        let (_scratch, hosted) = windows_proof_fixture();
+        hosted
+            .prove()
+            .expect("a complete Windows hosted root proves");
+        assert_eq!(hosted.platform(), Platform::Windows);
+        assert_eq!(hosted.home(), hosted.root().join("home"));
+        assert_eq!(hosted.temp(), hosted.root().join("tmp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_hosted_proof_refuses_a_shadow_path_outside_the_root() {
+        use std::os::unix::fs::symlink;
+
+        let (scratch, hosted) = windows_proof_fixture();
+        // A path spelled under the hosted root that resolves to an outside
+        // directory through a link (shadow path) must fail the proof.
+        let runner = scratch
+            .path()
+            .canonicalize()
+            .expect("canonical scratch directory");
+        let outside = runner.join("outside-tmp");
+        super::super::fsops::ensure_private_dirs(&outside)
+            .expect("create the outside shadow directory");
+        let temp = hosted.temp.clone();
+        std::fs::remove_dir(&temp).expect("remove the hosted temp directory");
+        symlink(&outside, &temp).expect("shadow the hosted temp directory");
+        assert!(
+            hosted.prove().is_err(),
+            "a shadowed hosted path outside the root must fail the proof"
+        );
+        std::fs::remove_file(&temp).expect("remove the shadow link");
+        super::super::fsops::ensure_private_dirs(&temp).expect("restore the hosted temp directory");
+        hosted.prove().expect("the restored hosted root is proven");
     }
 }

@@ -43,8 +43,8 @@ use super::super::text::Newline;
 use super::super::types::Model;
 use super::super::yaml::{self, Edit, Entry, Mapping, Node, Scalar};
 use super::{
-    ErrorCode, Issue, ManagedField, ManagedFormat, Plan, Snapshot, TargetContext, Wire, managed,
-    managed_value_hash,
+    ErrorCode, Issue, ManagedField, ManagedFormat, Plan, ReadContext, Snapshot, TargetContext,
+    Wire, managed, managed_value_hash,
 };
 
 const PROVIDER: &str = "alloto";
@@ -108,9 +108,97 @@ pub(super) fn paths(context: &TargetContext) -> [PathBuf; 2] {
     [models_path(context), config_path(context)]
 }
 
+/// Every spelling Alloto may change, with no filesystem probe: both models
+/// files and both roles/config files. A WSL target lists all four as its
+/// potential paths; the actual pair is chosen later through the operation's
+/// read view, and the chosen spellings keep their provenance in the record.
+pub(super) fn candidate_paths(context: &TargetContext) -> [PathBuf; 4] {
+    let dir = folder(context);
+    [
+        dir.join("models.yml"),
+        dir.join("models.yaml"),
+        dir.join("config.yml"),
+        dir.join("config.yaml"),
+    ]
+}
+
+/// The exact basenames a WSL omp record may name for the models and roles
+/// halves of the projected pair.
+const WSL_MODELS_BASENAMES: [&str; 2] = ["models.yml", "models.yaml"];
+const WSL_CONFIG_BASENAMES: [&str; 2] = ["config.yml", "config.yaml"];
+
+/// Pick omp's projected `[models, roles]` pair from the path spellings a WSL
+/// record names, keyed by the exact allowlisted basenames (never a broad
+/// `models.*`/`config.*` prefix). Returns `None` unless the record names
+/// exactly one models file and one roles file. Used by the transaction owner
+/// to bind recovery/undo validation to the two files the plan actually wrote.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn projected_pair_from_wsl_record<'a, I>(logical: I) -> Option<[&'a str; 2]>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut models = None;
+    let mut roles = None;
+    for entry in logical {
+        let Some(name) = Path::new(entry).file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if WSL_MODELS_BASENAMES.contains(&name) {
+            if models.replace(entry).is_some() {
+                return None;
+            }
+        } else if WSL_CONFIG_BASENAMES.contains(&name) && roles.replace(entry).is_some() {
+            return None;
+        }
+    }
+    Some([models?, roles?])
+}
+
 /// The file to show for this client.
 pub(super) fn path(context: &TargetContext) -> PathBuf {
     models_path(context)
+}
+
+/// Whether something exists at `path` through the operation's read view. An
+/// unprovable probe is an error, never an absent file.
+fn exists_in(context: &ReadContext<'_>, path: &Path) -> Result<bool, Issue> {
+    Ok(context.probe(path)?.is_some())
+}
+
+/// `models.yml` wins when present; otherwise an existing `models.yaml` is
+/// edited in place, chosen through the read view.
+fn models_path_in(context: &ReadContext<'_>) -> Result<PathBuf, Issue> {
+    let dir = folder(context);
+    let yml = dir.join("models.yml");
+    if exists_in(context, &yml)? {
+        return Ok(yml);
+    }
+    let yaml = dir.join("models.yaml");
+    if exists_in(context, &yaml)? {
+        return Ok(yaml);
+    }
+    Ok(yml)
+}
+
+/// `config.yml` wins when present; otherwise an existing `config.yaml` is
+/// edited in place, chosen through the read view.
+fn config_path_in(context: &ReadContext<'_>) -> Result<PathBuf, Issue> {
+    let dir = folder(context);
+    let yml = dir.join("config.yml");
+    if exists_in(context, &yml)? {
+        return Ok(yml);
+    }
+    let yaml = dir.join("config.yaml");
+    if exists_in(context, &yaml)? {
+        return Ok(yaml);
+    }
+    Ok(yml)
+}
+
+/// Both files an omp plan may change, chosen through the read view; the
+/// provider file comes first.
+pub(super) fn plan_paths(context: &ReadContext<'_>) -> Result<[PathBuf; 2], Issue> {
+    Ok([models_path_in(context)?, config_path_in(context)?])
 }
 
 /// The provider's address in omp's models file, if it is there.
@@ -1037,13 +1125,13 @@ fn check_model_preset(
     }
 }
 
-fn check_legacy_migration(context: &TargetContext) -> Result<(), Issue> {
+fn check_legacy_migration(context: &ReadContext<'_>) -> Result<(), Issue> {
     let dir = folder(context);
     let models_yml = dir.join("models.yml");
     let models_yaml = dir.join("models.yaml");
-    if !exists(&models_yml) && !exists(&models_yaml) {
+    if !exists_in(context, &models_yml)? && !exists_in(context, &models_yaml)? {
         let legacy = dir.join("models.json");
-        if exists(&legacy) {
+        if exists_in(context, &legacy)? {
             return Err(conflict_at(
                 &legacy,
                 "omp has a legacy models.json that omp would migrate to models.yml; run omp once before setting up Alloto, or move the file aside; nothing was changed.",
@@ -1052,12 +1140,14 @@ fn check_legacy_migration(context: &TargetContext) -> Result<(), Issue> {
     }
     let config_yml = dir.join("config.yml");
     let config_yaml = dir.join("config.yaml");
-    if !exists(&config_yml) && !exists(&config_yaml) {
+    if !exists_in(context, &config_yml)? && !exists_in(context, &config_yaml)? {
         let legacy = dir.join("settings.json");
-        if let Ok(metadata) = std::fs::metadata(&legacy)
-            && metadata.is_file()
-            && metadata.len() > 0
-        {
+        // The legacy file only blocks migration when it is a non-empty file;
+        // read it through the same view so an unproven read fails closed.
+        let non_empty = context
+            .read_optional(&legacy)?
+            .is_some_and(|bytes| !bytes.is_empty());
+        if non_empty {
             return Err(conflict_at(
                 &legacy,
                 "omp has a legacy settings.json that omp would migrate to config.yml; run omp once before setting up Alloto, or move the file aside; nothing was changed.",
@@ -1533,14 +1623,13 @@ pub(crate) fn validate_final_files(
 
 /// Build the plan for omp. Both files are parsed and all conflicts are checked
 /// before a single write is returned.
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
-    let models_file = models_path(context);
-    let config_file = config_path(context);
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
+    let [models_file, config_file] = plan_paths(context)?;
     let primary = validate_wire(wire, &models_file)?;
     check_legacy_migration(context)?;
 
-    let models_snapshot = super::load_snapshot(&models_file, "")?;
-    let config_snapshot = super::load_snapshot(&config_file, "")?;
+    let models_snapshot = context.snapshot(&models_file, "")?;
+    let config_snapshot = context.snapshot(&config_file, "")?;
     // Validate both layouts and all config-level refusals before producing any
     // bytes, so a failure in either file leaves both untouched.
     let models_document = parse_mapping_document(Some(&models_file), &models_snapshot.text)?;
@@ -1859,7 +1948,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,
@@ -2072,7 +2161,7 @@ mod tests {
         let endpoint = Endpoint::test_loopback(43871).unwrap();
         let models = sample_models();
         let plan = plan(
-            &context,
+            &ReadContext::native(&context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,

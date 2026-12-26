@@ -3,11 +3,20 @@
 //! A parsed request maps onto the established setup-core types:
 //!
 //! * `configure --client ID [--wsl DISTRO] --key-stdin` checks the shared pure
-//!   support policy, reads the key from standard input (never from an
-//!   argument), fetches the model catalog, and configures the one requested
-//!   target.
+//!   support policy and host rule for the requested scope, then reads the key
+//!   from standard input (never from an argument), fetches the model catalog,
+//!   and configures the one requested target.
 //! * `undo --client ID [--wsl DISTRO]` selects that one target; `undo --all`
 //!   selects every target Alloto recorded.
+//!
+//! A WSL target is only ever the named distribution: nothing here rebuilds it
+//! as a native target, and `undo --all` stays one whole selection rather than
+//! expanding into per-distribution targets. Target and scope preflight run
+//! before standard input is read, so an unknown client, an unsupported client,
+//! a host that cannot write WSL, or a distribution the core does not know
+//! never receives a key. Earlier native Codex chats are synced only for a
+//! native target (or an `--all` undo whose report is not WSL-only); a WSL-only
+//! configure or undo never touches unrelated native Codex state.
 //!
 //! Two independent gates open setup writes together: the compile-time
 //! constant below, and the matching gate inside `alloto_core::setup`. The
@@ -166,6 +175,16 @@ enum ModelRoute {
 /// backend so routing can be proven without a client file, credential, or
 /// network write.
 trait SetupBackend {
+    /// Validate a named target before standard input is read or any request
+    /// is made. The default is the shared pure support policy; the live route
+    /// sends a WSL target through the core's public scoped preflight helper
+    /// (host rule, registration identity, and hosted fixture proof where the
+    /// build requires it). No implementation starts a distribution or reads a
+    /// key here.
+    fn preflight(&self, target: &Target) -> Result<(), Issue> {
+        setup::supported(target)
+    }
+
     fn fetch_models(&self, key: &setup::ApiKey) -> Result<setup::Catalog, Issue>;
 
     fn configure(
@@ -176,6 +195,12 @@ trait SetupBackend {
     ) -> setup::Report;
 
     fn undo(&self, selection: setup::Selection) -> setup::Report;
+
+    /// Sync earlier native Codex chats after a configure/undo that includes a
+    /// native target. The default is a no-op so synthetic recording backends
+    /// can prove the invocation route never performs an unrelated native
+    /// Codex mutation for a WSL-only target.
+    fn sync_native_codex_chats(&self) {}
 }
 
 struct LiveSetup {
@@ -232,6 +257,13 @@ fn test_route(port: Option<u16>) -> Result<ModelRoute, Issue> {
 }
 
 impl SetupBackend for LiveSetup {
+    fn preflight(&self, target: &Target) -> Result<(), Issue> {
+        match &target.scope {
+            setup::Scope::Wsl { .. } => alloto_core::install::preflight_wsl_target(target),
+            setup::Scope::Native => setup::supported(target),
+        }
+    }
+
     fn fetch_models(&self, key: &setup::ApiKey) -> Result<setup::Catalog, Issue> {
         match &self.route {
             #[cfg(not(feature = "test-endpoint"))]
@@ -255,7 +287,6 @@ impl SetupBackend for LiveSetup {
         let report = setup::configure_hosted(&self.root, key, catalog, targets);
         #[cfg(not(feature = "test-endpoint"))]
         let report = setup::configure(key, catalog, targets);
-        sync_codex_chats();
         report
     }
 
@@ -264,8 +295,11 @@ impl SetupBackend for LiveSetup {
         let report = setup::undo_hosted(&self.root, selection);
         #[cfg(not(feature = "test-endpoint"))]
         let report = setup::undo(selection);
-        sync_codex_chats();
         report
+    }
+
+    fn sync_native_codex_chats(&self) {
+        sync_codex_chats();
     }
 }
 
@@ -280,7 +314,7 @@ fn configure_with(
     input: &mut impl Read,
     backend: &dyn SetupBackend,
 ) -> Report {
-    let (target, key) = match prepare_configure(request, input) {
+    let (target, key) = match prepare_configure(request, input, backend) {
         Ok(prepared) => prepared,
         Err(issue) => return Report::failed("configure", issue),
     };
@@ -288,7 +322,14 @@ fn configure_with(
         Ok(catalog) => catalog,
         Err(issue) => return Report::failed("configure", issue),
     };
-    backend.configure(&key, &catalog, std::slice::from_ref(&target))
+    let native = matches!(target.scope, setup::Scope::Native);
+    let report = backend.configure(&key, &catalog, std::slice::from_ref(&target));
+    // Earlier Codex chats follow the choice made in the window. A WSL-only
+    // target must not touch unrelated native Codex state.
+    if native {
+        backend.sync_native_codex_chats();
+    }
+    report
 }
 
 /// A stateless reader so constructing it before target preflight does no I/O.
@@ -386,16 +427,19 @@ fn direct_stdin() -> impl Read {
     })
 }
 
-/// Validate the request against the shared pure support policy, then read the
-/// key from the bounded reader. An unsupported or WSL target is rejected
-/// before any standard input is consumed, so a secret is never read for a
-/// request the core cannot apply.
+/// Validate the request against the shared preflight, then read the key from
+/// the bounded reader. An unsupported client, a host that cannot write the
+/// named WSL distribution, an unknown distribution, or an invalid target is
+/// rejected before any standard input is consumed, so a secret is never read
+/// for a request the core cannot apply. The target is never widened or
+/// rewritten as native.
 fn prepare_configure(
     request: &ConfigureRequest,
     input: &mut impl Read,
+    backend: &dyn SetupBackend,
 ) -> Result<(Target, ApiKey), Issue> {
     let target = target(&request.client, request.wsl.as_deref())?;
-    setup::supported(&target)?;
+    backend.preflight(&target)?;
     let key = read_key_from(input)?;
     Ok((target, key))
 }
@@ -405,19 +449,52 @@ fn undo_with(request: &UndoRequest, backend: &dyn SetupBackend) -> Report {
         Ok(selection) => selection,
         Err(issue) => return Report::failed("undo", issue),
     };
-    if let Err(issue) = check_selection(&selection) {
+    if let Err(issue) = check_selection(&selection, backend) {
         return Report::failed("undo", issue);
     }
-    backend.undo(selection)
+    let all = matches!(selection, setup::Selection::All);
+    let native_targets = match &selection {
+        setup::Selection::All => false,
+        setup::Selection::Targets(targets) => targets
+            .iter()
+            .any(|target| matches!(target.scope, setup::Scope::Native)),
+    };
+    let report = backend.undo(selection);
+    // Preserve the existing native Codex chat sync for a native target and for
+    // an `--all` undo that may include native records, but a WSL-only target or
+    // an `--all` report that names only WSL rows never touches native Codex
+    // state.
+    let sync_native = if all {
+        !report_has_only_wsl_rows(&report)
+    } else {
+        native_targets
+    };
+    if sync_native {
+        backend.sync_native_codex_chats();
+    }
+    report
 }
 
-/// Apply the shared support policy to a selection of user-named targets before
-/// the core resolves a home directory. `--all` discovers its own recorded
-/// targets, so it has nothing to check here.
-fn check_selection(selection: &Selection) -> Result<(), Issue> {
+/// Whether an undo report names at least one row and every row is a WSL
+/// scope. An empty report (nothing named) keeps the existing sync behavior.
+fn report_has_only_wsl_rows(report: &setup::Report) -> bool {
+    !report.results.is_empty()
+        && report
+            .results
+            .iter()
+            .all(|row| row.scope.starts_with("wsl:"))
+}
+
+/// Apply the shared preflight to a selection of user-named targets before the
+/// core resolves a home directory. `--all` discovers its own recorded targets,
+/// so it has nothing to check here and stays one whole selection; it never
+/// expands into per-distribution targets that could start a stopped one.
+fn check_selection(selection: &Selection, backend: &dyn SetupBackend) -> Result<(), Issue> {
     match selection {
         Selection::All => Ok(()),
-        Selection::Targets(targets) => targets.iter().try_for_each(setup::supported),
+        Selection::Targets(targets) => targets
+            .iter()
+            .try_for_each(|target| backend.preflight(target)),
     }
 }
 
@@ -552,6 +629,148 @@ mod tests {
         assert!(!issue.message.contains("sk-"));
     }
 
+    /// A backend that records every preflight and route step. It accepts the
+    /// pure policy only when no preflight issue is set, so the CLI's own
+    /// ordering and exact-target routing can be proven without a real client
+    /// file, credential, or network request.
+    struct WslRouteBackend {
+        preflight_issue: Option<setup::Issue>,
+        undo_all_wsl_rows: bool,
+        calls: Mutex<Vec<String>>,
+        selections: Mutex<Vec<setup::Selection>>,
+    }
+
+    impl WslRouteBackend {
+        fn accepting() -> Self {
+            Self {
+                preflight_issue: None,
+                undo_all_wsl_rows: false,
+                calls: Mutex::new(Vec::new()),
+                selections: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn accepting_all_wsl() -> Self {
+            Self {
+                undo_all_wsl_rows: true,
+                ..Self::accepting()
+            }
+        }
+
+        fn rejecting(issue: setup::Issue) -> Self {
+            Self {
+                preflight_issue: Some(issue),
+                undo_all_wsl_rows: false,
+                calls: Mutex::new(Vec::new()),
+                selections: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("route log").clone()
+        }
+    }
+
+    fn target_name(target: &setup::Target) -> String {
+        format!("{}@{}", target.client.as_str(), target.scope.as_string())
+    }
+
+    impl SetupBackend for WslRouteBackend {
+        fn preflight(&self, target: &setup::Target) -> Result<(), setup::Issue> {
+            self.calls
+                .lock()
+                .expect("route log")
+                .push(format!("preflight:{}", target_name(target)));
+            if let Some(issue) = &self.preflight_issue {
+                return Err(issue.clone());
+            }
+            // Stand in for the core's scoped support policy: a WSL target is
+            // allowed only for a client that has a command-line adapter. The
+            // desktop, extension and manual-step clients stay unsupported.
+            if matches!(&target.scope, setup::Scope::Wsl { .. }) {
+                let native = setup::Target::new(target.client.clone(), setup::Scope::Native);
+                setup::supported(&native)?;
+            }
+            Ok(())
+        }
+
+        fn fetch_models(&self, key: &setup::ApiKey) -> Result<setup::Catalog, setup::Issue> {
+            self.calls
+                .lock()
+                .expect("route log")
+                .push("fetch".to_owned());
+            // A catalog can only be built by the shared read-only model client;
+            // this test uses the fixed literal loopback server, never production.
+            let (port, server) = serve_models(r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#);
+            let endpoint =
+                alloto_core::models::Endpoint::test_loopback(port).map_err(super::setup_issue)?;
+            let catalog =
+                alloto_core::models::fetch_models_at(key, &endpoint).map_err(super::setup_issue)?;
+            server.join().expect("loopback server");
+            Ok(catalog)
+        }
+
+        fn configure(
+            &self,
+            _key: &setup::ApiKey,
+            _catalog: &setup::Catalog,
+            targets: &[setup::Target],
+        ) -> setup::Report {
+            let names: Vec<String> = targets.iter().map(target_name).collect();
+            self.calls
+                .lock()
+                .expect("route log")
+                .push(format!("configure:{}", names.join(",")));
+            setup::Report::with_results(
+                "configure",
+                targets
+                    .iter()
+                    .map(|target| {
+                        setup::Row::new(&target.client, &target.scope, setup::RowState::Configured)
+                            .with_undo(true)
+                    })
+                    .collect(),
+            )
+        }
+
+        fn undo(&self, selection: setup::Selection) -> setup::Report {
+            let all = matches!(selection, setup::Selection::All);
+            let call = match &selection {
+                setup::Selection::All => "undo:all".to_owned(),
+                setup::Selection::Targets(targets) => {
+                    let names: Vec<String> = targets.iter().map(target_name).collect();
+                    format!("undo:targets:{}", names.join(","))
+                }
+            };
+            self.calls.lock().expect("route log").push(call);
+            let wsl_only = all && self.undo_all_wsl_rows;
+            self.selections
+                .lock()
+                .expect("selection log")
+                .push(selection);
+            if wsl_only {
+                let codex = setup::ClientId::parse("codex").expect("registered");
+                let scope = setup::Scope::wsl("Ubuntu-22.04").expect("valid scope");
+                return setup::Report::with_results(
+                    "undo",
+                    vec![setup::Row::new(
+                        &codex,
+                        &scope,
+                        setup::RowState::NotConfigured,
+                    )],
+                );
+            }
+            setup::Report::new("undo")
+        }
+
+        fn sync_native_codex_chats(&self) {
+            self.calls
+                .lock()
+                .expect("route log")
+                .push("sync-native-codex-chats".to_owned());
+        }
+    }
+
     /// Records the route arguments and never touches a client file, credential,
     /// or network.
     struct RecordingBackend {
@@ -645,7 +864,10 @@ mod tests {
             }
         }
 
-        let backend = RecordingBackend::rejecting_fetch();
+        let backend = WslRouteBackend::rejecting(setup::Issue::new(
+            ErrorCode::UnsupportedReplace,
+            "WSL setup is not available in this build; the native target was not changed.",
+        ));
         let report = configure_with(
             &ConfigureRequest {
                 client: "codex".to_owned(),
@@ -655,10 +877,14 @@ mod tests {
             &backend,
         );
         assert_eq!(
-            report.error.expect("unsupported WSL").code,
+            report.error.as_ref().expect("unsupported WSL").code,
             ErrorCode::UnsupportedReplace
         );
-        assert!(backend.calls().is_empty(), "no fetch or configure ran");
+        assert_eq!(
+            backend.calls(),
+            vec!["preflight:codex@wsl:Ubuntu"],
+            "no fetch or configure ran"
+        );
     }
 
     #[test]
@@ -689,7 +915,10 @@ mod tests {
 
     #[test]
     fn undo_rejects_an_unsupported_target_before_reaching_the_route() {
-        let backend = RecordingBackend::rejecting_fetch();
+        let backend = WslRouteBackend::rejecting(setup::Issue::new(
+            ErrorCode::UnsupportedReplace,
+            "WSL setup is not available in this build; the native target was not changed.",
+        ));
         let report = undo_with(
             &UndoRequest::Client {
                 client: "codex".to_owned(),
@@ -698,10 +927,14 @@ mod tests {
             &backend,
         );
         assert_eq!(
-            report.error.expect("unsupported WSL").code,
+            report.error.as_ref().expect("unsupported WSL").code,
             ErrorCode::UnsupportedReplace
         );
-        assert!(backend.calls().is_empty(), "the route must not be reached");
+        assert_eq!(
+            backend.calls(),
+            vec!["preflight:codex@wsl:Ubuntu"],
+            "the route must not be reached"
+        );
     }
 
     #[test]
@@ -972,28 +1205,51 @@ mod tests {
 
     #[test]
     fn wsl_is_rejected_before_standard_input_is_read() {
-        let error = prepare_configure(&configure_request("codex", Some("Ubuntu")), &mut NoRead)
-            .expect_err("WSL has no native fallback");
+        // A route that cannot write WSL refuses the named target before a key
+        // is consumed, and never falls back to the native client.
+        let backend = WslRouteBackend::rejecting(setup::Issue::new(
+            ErrorCode::UnsupportedReplace,
+            "WSL setup is not available in this build; the native target was not changed.",
+        ));
+        let error = prepare_configure(
+            &configure_request("codex", Some("Ubuntu")),
+            &mut NoRead,
+            &backend,
+        )
+        .expect_err("WSL has no native fallback");
         assert_eq!(error.code, ErrorCode::UnsupportedReplace);
+        assert!(
+            error.message.contains("native target was not changed"),
+            "{:?}",
+            error.message
+        );
         assert_eq!(
-            error.message,
-            "WSL setup is not supported yet; the native target was not changed."
+            backend.calls(),
+            vec!["preflight:codex@wsl:Ubuntu"],
+            "only preflight ran; no key, fetch, or write was reached"
         );
     }
 
     #[test]
     fn a_registered_but_unimplemented_client_is_rejected_before_standard_input_is_read() {
-        let error = prepare_configure(&configure_request("cursor", None), &mut NoRead)
+        let backend = RecordingBackend::rejecting_fetch();
+        let error = prepare_configure(&configure_request("cursor", None), &mut NoRead, &backend)
             .expect_err("no adapter");
         assert_eq!(error.code, ErrorCode::InvalidConfig);
         assert_eq!(error.message, "This client is not supported yet.");
+        assert!(backend.calls().is_empty());
     }
 
     #[test]
     fn a_supported_native_request_reads_the_bounded_key() {
+        let backend = RecordingBackend::rejecting_fetch();
         let mut input = io::Cursor::new(b"sk-test\n".to_vec());
-        let (target, _key) = prepare_configure(&configure_request("claude-code", None), &mut input)
-            .expect("supported native request");
+        let (target, _key) = prepare_configure(
+            &configure_request("claude-code", None),
+            &mut input,
+            &backend,
+        )
+        .expect("supported native request");
         assert_eq!(
             target,
             Target::native("claude-code").expect("registered client")
@@ -1001,8 +1257,274 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_wsl_distribution_is_rejected_before_the_key_or_fetch() {
+        let backend = WslRouteBackend::rejecting(setup::Issue::new(
+            ErrorCode::UnsupportedReplace,
+            "The WSL distribution is not registered.",
+        ));
+        let report = configure_with(
+            &configure_request("claude-code", Some("Missing-Distro")),
+            &mut NoRead,
+            &backend,
+        );
+        assert_eq!(
+            report
+                .error
+                .as_ref()
+                .expect("preflight issue is reported")
+                .code,
+            ErrorCode::UnsupportedReplace
+        );
+        assert_eq!(
+            backend.calls(),
+            vec!["preflight:claude-code@wsl:Missing-Distro"],
+            "the rejection precedes the key read, fetch, and configure"
+        );
+        let json = serde_json::to_string(&report).expect("report serializes");
+        assert!(!json.contains("Missing-Distro"));
+    }
+
+    #[test]
+    fn an_unsupported_wsl_client_is_rejected_before_the_key_or_fetch() {
+        let backend = WslRouteBackend::accepting();
+        let report = configure_with(
+            &configure_request("cursor", Some("Ubuntu-22.04")),
+            &mut NoRead,
+            &backend,
+        );
+        let issue = report
+            .error
+            .as_ref()
+            .expect("unsupported client is reported");
+        assert_eq!(issue.code, ErrorCode::InvalidConfig);
+        assert_eq!(issue.message, "This client is not supported yet.");
+        assert_eq!(
+            backend.calls(),
+            vec!["preflight:cursor@wsl:Ubuntu-22.04"],
+            "the scoped support policy rejects before key read, fetch, or write"
+        );
+        for forbidden in ["cursor", "Ubuntu-22.04"] {
+            let json = serde_json::to_string(&report).expect("report serializes");
+            assert!(!json.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn configure_wsl_routes_only_the_named_distribution_target() {
+        let backend = WslRouteBackend::accepting();
+        let mut input = io::Cursor::new(b"sk-test\n".to_vec());
+        let report = configure_with(
+            &configure_request("claude-code", Some("Ubuntu-22.04")),
+            &mut input,
+            &backend,
+        );
+        assert_eq!(report.command, "configure");
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(
+            backend.calls(),
+            vec![
+                "preflight:claude-code@wsl:Ubuntu-22.04",
+                "fetch",
+                "configure:claude-code@wsl:Ubuntu-22.04",
+            ],
+            "one named WSL target is configured; native is never substituted"
+        );
+        assert_eq!(
+            report.results[0].scope, "wsl:Ubuntu-22.04",
+            "the result keeps the distribution scope"
+        );
+        assert!(!backend.calls().iter().any(|call| call.contains("native")));
+    }
+
+    #[test]
+    fn undo_wsl_routes_only_the_named_target_and_never_native() {
+        let backend = WslRouteBackend::accepting();
+        let report = undo_with(
+            &UndoRequest::Client {
+                client: "codex".to_owned(),
+                wsl: Some("Ubuntu-22.04".to_owned()),
+            },
+            &backend,
+        );
+        assert_eq!(report.command, "undo");
+        assert_eq!(
+            backend.calls(),
+            vec![
+                "preflight:codex@wsl:Ubuntu-22.04",
+                "undo:targets:codex@wsl:Ubuntu-22.04",
+            ],
+            "only the named WSL target is selected"
+        );
+        let selections = backend.selections.lock().expect("selection log").clone();
+        assert_eq!(
+            selections,
+            vec![Selection::Targets(vec![
+                Target::wsl("codex", "Ubuntu-22.04").expect("valid target")
+            ])]
+        );
+    }
+
+    #[test]
+    fn undo_all_stays_one_whole_selection_without_expanding_wsl_targets() {
+        let backend = WslRouteBackend::accepting();
+        let report = undo_with(&UndoRequest::All, &backend);
+        assert_eq!(report.command, "undo");
+        assert_eq!(
+            backend.calls(),
+            vec!["undo:all", "sync-native-codex-chats"],
+            "bulk undo keeps its existing native chat sync and names no WSL target"
+        );
+        let selections = backend.selections.lock().expect("selection log").clone();
+        assert_eq!(
+            selections,
+            vec![Selection::All],
+            "bulk undo names no per-distribution target, so it cannot start a stopped one"
+        );
+    }
+
+    #[test]
+    fn undo_all_with_only_wsl_rows_never_syncs_native_codex_chats() {
+        let backend = WslRouteBackend::accepting_all_wsl();
+        let report = undo_with(&UndoRequest::All, &backend);
+        assert_eq!(report.command, "undo");
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].scope, "wsl:Ubuntu-22.04");
+        assert_eq!(
+            backend.calls(),
+            vec!["undo:all"],
+            "a bulk undo whose report names only WSL rows keeps its hands off native Codex"
+        );
+    }
+
+    #[test]
+    fn wsl_only_configure_and_undo_never_sync_native_codex_chats() {
+        let backend = WslRouteBackend::accepting();
+        let mut input = io::Cursor::new(b"sk-test\n".to_vec());
+        let report = configure_with(
+            &configure_request("codex", Some("Ubuntu-22.04")),
+            &mut input,
+            &backend,
+        );
+        assert_eq!(report.exit_code(), 0);
+        assert!(
+            !backend
+                .calls()
+                .iter()
+                .any(|call| call == "sync-native-codex-chats"),
+            "a WSL-only configure must not touch native Codex chats"
+        );
+
+        let backend = WslRouteBackend::accepting();
+        let report = undo_with(
+            &UndoRequest::Client {
+                client: "codex".to_owned(),
+                wsl: Some("Ubuntu-22.04".to_owned()),
+            },
+            &backend,
+        );
+        assert_eq!(report.exit_code(), 0);
+        assert!(
+            !backend
+                .calls()
+                .iter()
+                .any(|call| call == "sync-native-codex-chats"),
+            "a specific WSL undo must not touch native Codex chats"
+        );
+    }
+
+    #[test]
+    fn native_configure_and_undo_preserve_the_native_codex_chat_sync() {
+        let backend = WslRouteBackend::accepting();
+        let mut input = io::Cursor::new(b"sk-test\n".to_vec());
+        let report = configure_with(
+            &configure_request("claude-code", None),
+            &mut input,
+            &backend,
+        );
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(
+            backend.calls(),
+            vec![
+                "preflight:claude-code@native",
+                "fetch",
+                "configure:claude-code@native",
+                "sync-native-codex-chats",
+            ]
+        );
+
+        let backend = WslRouteBackend::accepting();
+        let report = undo_with(
+            &UndoRequest::Client {
+                client: "codex".to_owned(),
+                wsl: None,
+            },
+            &backend,
+        );
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(
+            backend.calls(),
+            vec![
+                "preflight:codex@native",
+                "undo:targets:codex@native",
+                "sync-native-codex-chats",
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "test-endpoint"))]
+    fn live_wsl_preflight_uses_the_core_registration_helper_before_key_or_fetch() {
+        let setup = super::LiveSetup {
+            route: super::ModelRoute::Production,
+        };
+        // No hosted fixture/registration exists in this test process, so the
+        // core's scoped preflight refuses the WSL target before NoRead is
+        // touched (and before fetch/configure could run). The fixed core
+        // message never echoes the distribution name.
+        let error = prepare_configure(
+            &configure_request("codex", Some("Ubuntu-22.04")),
+            &mut NoRead,
+            &setup,
+        )
+        .expect_err("an unproven WSL target is refused before standard input");
+        assert!(!error.message.contains("Ubuntu-22.04"));
+
+        // The core helper is WSL-scope only; a native target is never accepted
+        // as a WSL preflight or redirected.
+        let native = setup::Target::native("codex").expect("registered");
+        let issue = alloto_core::install::preflight_wsl_target(&native)
+            .expect_err("a native target is not a WSL preflight");
+        assert_eq!(issue.code, ErrorCode::InvalidConfig);
+        assert!(issue.message.contains("WSL scope"));
+    }
+
+    #[test]
+    #[cfg(not(feature = "test-endpoint"))]
+    fn undo_wsl_preflight_uses_the_core_registration_helper_before_routing() {
+        let setup = super::LiveSetup {
+            route: super::ModelRoute::Production,
+        };
+        let report = undo_with(
+            &UndoRequest::Client {
+                client: "codex".to_owned(),
+                wsl: Some("Ubuntu-22.04".to_owned()),
+            },
+            &setup,
+        );
+        let issue = report
+            .error
+            .as_ref()
+            .expect("an unproven WSL target is refused before the route");
+        assert!(!issue.message.contains("Ubuntu-22.04"));
+        assert!(report.results.is_empty());
+    }
+
+    #[test]
     fn undo_checks_the_pure_policy_before_the_route() {
-        let backend = RecordingBackend::rejecting_fetch();
+        let backend = WslRouteBackend::rejecting(setup::Issue::new(
+            ErrorCode::UnsupportedReplace,
+            "WSL setup is not available in this build; the native target was not changed.",
+        ));
         let report = undo_with(
             &UndoRequest::Client {
                 client: "codex".to_owned(),
@@ -1020,15 +1542,21 @@ mod tests {
                 .code,
             ErrorCode::UnsupportedReplace
         );
-        assert!(backend.calls().is_empty());
+        assert_eq!(
+            backend.calls(),
+            vec!["preflight:codex@wsl:Ubuntu"],
+            "the refusal precedes the undo route"
+        );
     }
 
     #[test]
     fn undo_all_has_no_user_named_target_to_check() {
-        assert!(check_selection(&Selection::All).is_ok());
-        let unimplemented = check_selection(&Selection::Targets(vec![
-            Target::native("cursor").expect("registered client"),
-        ]))
+        let backend = RecordingBackend::rejecting_fetch();
+        assert!(check_selection(&Selection::All, &backend).is_ok());
+        let unimplemented = check_selection(
+            &Selection::Targets(vec![Target::native("cursor").expect("registered client")]),
+            &backend,
+        )
         .expect_err("no adapter");
         assert_eq!(unimplemented.code, ErrorCode::InvalidConfig);
     }
@@ -1137,7 +1665,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "test-endpoint")]
     fn serve_models(body: &'static str) -> (u16, std::thread::JoinHandle<()>) {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;

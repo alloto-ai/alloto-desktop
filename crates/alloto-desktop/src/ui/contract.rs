@@ -548,11 +548,37 @@ pub struct ClientStatus {
     /// Only the command-line tool of a client that is also in an app is here.
     /// This is Codex without the ChatGPT app.
     pub command_line_only: bool,
+    /// WSL scopes shown from retained last-known evidence instead of a fresh
+    /// running probe in this scan. A WSL scope in [`Self::scopes`] that is not
+    /// here is a current row read from a running distribution in this scan
+    /// (first discovery needs no prior cache). Detection and Rescan never start
+    /// a stopped distribution or read its files; only an explicit Replace or
+    /// Undo on the row may act on the named target. A never-seen distribution
+    /// has no row here or in [`Self::scopes`], and a WSL row never uses the
+    /// host's native config file as evidence.
+    pub last_known_scopes: Vec<Scope>,
+    /// The subset of [`Self::last_known_scopes`] whose distribution the safe
+    /// non-starting list reports as not running. Only these rows say the
+    /// distribution is not running; other cached rows only say this is what was
+    /// last seen, and current rows do not carry either marker.
+    pub wsl_not_running_scopes: Vec<Scope>,
 }
 
 impl ClientStatus {
     pub fn native_scopes(&self) -> impl Iterator<Item = &Scope> {
         self.scopes.iter()
+    }
+
+    /// Whether this exact scope is shown from last-known evidence instead of
+    /// an open read in this scan.
+    pub fn is_last_known(&self, scope: &Scope) -> bool {
+        matches!(scope, Scope::Wsl { .. }) && self.last_known_scopes.contains(scope)
+    }
+
+    /// Whether this exact cached scope's distribution is known not to be
+    /// running.
+    pub fn is_wsl_not_running(&self, scope: &Scope) -> bool {
+        matches!(scope, Scope::Wsl { .. }) && self.wsl_not_running_scopes.contains(scope)
     }
 }
 

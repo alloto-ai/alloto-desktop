@@ -182,6 +182,8 @@ pub fn fake_status(scenario: Scenario) -> Report {
                 _ => None,
             },
             command_line_only: false,
+            last_known_scopes: Vec::new(),
+            wsl_not_running_scopes: Vec::new(),
         });
     }
 
@@ -448,8 +450,13 @@ impl CoreApi for FakeCore {
 
     fn setup_supported(&self, target: &Target) -> bool {
         // The preview answers with the same pure support policy as the setup
-        // core. Its synthetic WSL scopes and unimplemented clients stay inert:
-        // the fake may simulate a write, but never invents a supported target.
+        // core for native clients. Its synthetic WSL scopes and unimplemented
+        // clients stay inert in the preview: the fake may simulate a native
+        // write, but never invents a supported WSL target off Windows (or a
+        // supported unimplemented client).
+        if matches!(target.scope, Scope::Wsl { .. }) {
+            return false;
+        }
         super::ordinary::setup_target_supported(target)
     }
 

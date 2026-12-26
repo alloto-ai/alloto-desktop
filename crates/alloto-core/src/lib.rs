@@ -14,6 +14,8 @@ pub mod install;
 pub mod models;
 mod probe;
 pub mod setup;
+#[cfg_attr(not(windows), allow(dead_code))] // only Windows reaches WSL2
+pub mod wsl;
 
 pub use clients::{CLIENTS, ClientSpec};
 pub use probe::{PROBE_MARKER_COLORS, WINDOW_BACKGROUND_RGB};

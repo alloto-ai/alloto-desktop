@@ -52,6 +52,7 @@ use std::sync::Arc;
 use alloto_core::install::{self, Detection, Platform, SCOPE_NATIVE};
 use alloto_core::models as model_api;
 use alloto_core::setup as setup_api;
+use alloto_core::wsl;
 
 use super::contract::{
     ApiKey, Backup, BackupRef, Capabilities, Catalog, ClientStatus, ConfigureMethod, CoreApi,
@@ -358,9 +359,18 @@ fn map_setup_report_kind(base: Report, report: setup_api::Report, exact: bool) -
     }
 }
 
-/// Map one UI target onto a setup target, applying the shared pure support
-/// policy. Native Claude Code and Codex pass; a WSL or unimplemented client is
-/// rejected before any setup route can be reached. No file, environment
+/// WSL setup needs the Windows host that owns the distribution. The CLI
+/// applies the same rule in its scoped preflight; the window applies it here so
+/// a macOS/Linux build (including a test-endpoint fixture with synthetic WSL
+/// rows) never offers a WSL write or a shortcut around the Windows route.
+fn wsl_host_supported() -> bool {
+    setup_api::Platform::current() == setup_api::Platform::Windows
+}
+
+/// Map one UI target onto a setup target, applying the host rule and the shared
+/// pure support policy. A WSL scope stays its own named target and is never
+/// rewritten as native; the setup core decides from the build's transport
+/// whether it is writable once the host is Windows. No file, environment
 /// variable, standard input, or network is read.
 fn setup_target(target: &Target) -> Result<setup_api::Target, Issue> {
     let client = setup_api::ClientId::parse(target.client.as_str()).map_err(map_setup_issue)?;
@@ -370,6 +380,12 @@ fn setup_target(target: &Target) -> Result<setup_api::Target, Issue> {
     };
     let target = setup_api::Target::new(client, scope);
     setup_api::supported(&target).map_err(map_setup_issue)?;
+    if matches!(target.scope, setup_api::Scope::Wsl { .. }) && !wsl_host_supported() {
+        return Err(map_setup_issue(setup_api::Issue::new(
+            setup_api::ErrorCode::UnsupportedReplace,
+            "WSL setup is only available on Windows; no configuration was read or changed.",
+        )));
+    }
     Ok(target)
 }
 
@@ -719,6 +735,11 @@ impl Default for OrdinaryCore {
     }
 }
 
+/// The window's install inventory. `install::detect` is the non-blocking WSL2
+/// flavor: it returns the cached discovery snapshot and starts at most one
+/// background discovery cycle, so opening or refreshing the window never waits
+/// on `wsl.exe`. The CLI `status` command instead calls `install::status`,
+/// which completes one bounded discovery cycle for a cold invocation.
 fn current_detection() -> Detection {
     let platform = Platform::current();
     install::detect(platform, &install::NativeHost::new(platform))
@@ -747,19 +768,26 @@ pub fn status_report() -> Report {
 ///
 /// Detection covers application bundles on macOS, `PATH` command shims and VS
 /// Code family extension directories everywhere, and the Windows uninstall
-/// registry plus WSL2 registrations on Windows. WSL2 distribution interiors are
-/// deliberately not read (opening a share can start a stopped distribution), so
-/// a registered WSL2 distribution leaves its scope undetermined instead of
-/// claiming absence. `Partial` means at least one source could not be read:
-/// affected clients or WSL2 scopes are omitted from the rows.
+/// registry plus WSL2 rows on Windows. WSL2 rows come from the core's discovery
+/// snapshot: a running distribution the fresh running list named and probed
+/// contributes current command evidence (first discovery needs no prior
+/// cache), while a stopped or unprobed distribution contributes only its
+/// retained last-known client ids (no paths). Discovery probes only a
+/// distribution a fresh running list named; it never writes based on that
+/// snapshot, opens no share, and never knowingly starts a stopped distribution.
+/// A never-seen or unreadable distribution contributes no rows, and `Partial`
+/// means at least one source could not be read: affected clients or WSL2
+/// scopes are omitted from the rows.
 ///
 /// A client whose native row was omitted because a source could not be read is
 /// omitted here too rather than shown as uninstalled; [`Report::install_detection`]
 /// is [`InstallDetection::Partial`] instead. If a detection result includes WSL
 /// rows, they keep the distribution scope, so a client with only that evidence
-/// is shown with the WSL scope and no fabricated native scope. The current
-/// detector defers distribution interiors, so on Windows a registered WSL2
-/// distribution contributes a partial result rather than rows.
+/// is shown with the WSL scope and no fabricated native scope. A registered
+/// WSL2 distribution with no snapshot or retained evidence contributes a
+/// partial result rather than rows. Pure mapping invents no run state: the
+/// window's `status()` adds the last-known / not-running markers from the same
+/// non-blocking snapshot.
 pub fn status_report_from(detection: Detection) -> Report {
     let mut clients = Vec::with_capacity(alloto_core::CLIENTS.len());
     for spec in alloto_core::CLIENTS {
@@ -803,6 +831,12 @@ pub fn status_report_from(detection: Detection) -> Report {
             configured: false,
             config_path: None,
             command_line_only: spec.id == "codex" && detection.chatgpt_app == Some(false),
+            // Running-probe rows are current as soon as core detection returns
+            // them; retained last-known and not-running markers are added in
+            // `status()` from the same non-blocking snapshot for the real
+            // launch.
+            last_known_scopes: Vec::new(),
+            wsl_not_running_scopes: Vec::new(),
         });
     }
     Report {
@@ -820,10 +854,24 @@ pub fn status_report_from(detection: Detection) -> Report {
     }
 }
 
-/// Say which file each installed client uses and whether it already points at
-/// Alloto, so a reopened app does not call a written client "not set up".
+/// Whether the native configuration file is evidence for this client row.
+/// A WSL-only row reads no host configuration and never falls back to the
+/// native file: its file lives inside the distribution and is only known to
+/// the scoped WSL transaction.
+fn reads_native_config(status: &ClientStatus) -> bool {
+    status.installed && status.scopes.contains(&Scope::Native)
+}
+
+/// Say which host file each installed native client uses and whether it
+/// already points at Alloto, so a reopened app does not call a written client
+/// "not set up". A client installed only inside a WSL2 distribution is skipped:
+/// the Linux path and its contents are never read from the Windows host here.
 fn read_client_files(report: &mut Report) {
-    for status in report.clients.iter_mut().filter(|status| status.installed) {
+    for status in report
+        .clients
+        .iter_mut()
+        .filter(|status| reads_native_config(status))
+    {
         let Ok(target) = setup_target(&Target::native(status.client)) else {
             continue;
         };
@@ -842,6 +890,34 @@ fn install_scope(scope: &str) -> Option<Scope> {
         .strip_prefix("wsl:")
         .filter(|distribution| !distribution.is_empty())
         .map(Scope::wsl)
+}
+
+/// Mark scopes whose rows come from retained last-known client ids rather than
+/// a fresh running probe. The snapshot is the core's non-blocking cached view:
+/// reading it never waits for `wsl.exe`, never reads inside a distribution and
+/// never starts one. A distribution with a fresh probe from the current
+/// discovery cycle keeps its current rows unmarked. A stopped distribution
+/// with retained ids is marked last-known and "not running"; a cached row whose
+/// state is not confirmed stopped (unknown list, failed probe, or before the
+/// first cycle) is marked last-known only, so the UI never claims it is stopped.
+/// A distribution that was never seen contributes no rows.
+fn annotate_wsl_last_known(mut report: Report, snapshot: &wsl::WslSnapshot) -> Report {
+    for distro in &snapshot.distributions {
+        if distro.is_live() || distro.retained_clients().is_empty() {
+            continue;
+        }
+        let scope = Scope::wsl(distro.id.clone());
+        let not_running = distro.state == wsl::WslRunState::Stopped;
+        for status in report.clients.iter_mut() {
+            if status.scopes.contains(&scope) && !status.last_known_scopes.contains(&scope) {
+                status.last_known_scopes.push(scope.clone());
+                if not_running {
+                    status.wsl_not_running_scopes.push(scope.clone());
+                }
+            }
+        }
+    }
+    report
 }
 
 fn not_wired() -> Issue {
@@ -874,6 +950,17 @@ impl CoreApi for OrdinaryCore {
         // A supplied detection must stay free of host reads here too.
         if self.detection.is_none() && self.setup_active() {
             read_client_files(&mut base);
+        }
+        // The non-blocking WSL snapshot is read only for the real launch: a
+        // supplied detection fixture must stay free of host registry reads.
+        // The GUI never waits for `wsl.exe`; a cold start shows what the cache
+        // has (nothing before first discovery completes) and one background
+        // discovery cycle refreshes it for the next status / Rescan. It never
+        // starts a stopped distribution and never reads a file inside one.
+        if self.detection.is_none()
+            && let Ok(snapshot) = wsl::status()
+        {
+            base = annotate_wsl_last_known(base, &snapshot);
         }
         base
     }
@@ -1365,8 +1452,8 @@ mod tests {
 
     #[test]
     fn ordinary_status_maps_native_and_wsl_rows_once_per_client() {
-        // The current detector defers WSL2 interiors, but a detection result may
-        // later carry per-distribution rows; map them without duplicating the
+        // A detection result may carry per-distribution rows (running probe
+        // rows or stopped last-known rows); map them without duplicating the
         // client or inventing a native scope.
         let mut rows = native_rows(&["claude-code", "codex"]);
         rows.push(ClientInstall {
@@ -1423,6 +1510,183 @@ mod tests {
             codex.scopes,
             vec![Scope::Native],
             "a distribution without evidence is not a configure scope"
+        );
+    }
+
+    fn synthetic_probe() -> alloto_core::wsl::WslProbe {
+        alloto_core::wsl::WslProbe {
+            home: "/home/test".to_owned(),
+            home_resolved: "/home/test".to_owned(),
+            paths: std::collections::BTreeMap::new(),
+            mounts: Vec::new(),
+            commands: std::collections::BTreeMap::new(),
+            path_errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stopped_wsl_snapshot_marks_only_its_own_last_known_scopes() {
+        let mut rows = native_rows(&["claude-code"]);
+        for (client, distro) in [
+            ("claude-code", "Ubuntu-22.04"),
+            ("claude-code", "Debian"),
+            ("codex", "Unknown-Distro"),
+            ("claude-code", "Ubuntu-Running"),
+            ("claude-code", "Ubuntu-ProbeFailed"),
+        ] {
+            rows.push(ClientInstall {
+                client_id: client.to_owned(),
+                scope: install::wsl_scope(distro),
+                installed: true,
+            });
+        }
+        let base = status_report_from(Detection {
+            rows,
+            issues: Vec::new(),
+            chatgpt_app: None,
+        });
+        assert!(
+            base.clients
+                .iter()
+                .all(|status| status.last_known_scopes.is_empty()),
+            "the pure detection mapping invents no run state"
+        );
+
+        let snapshot = alloto_core::wsl::WslSnapshot {
+            distributions: vec![
+                alloto_core::wsl::WslDistroStatus {
+                    registration: "11111111-1111-1111-1111-111111111111".to_owned(),
+                    id: "Ubuntu-22.04".to_owned(),
+                    state: alloto_core::wsl::WslRunState::Stopped,
+                    reason: Some(alloto_core::wsl::WslReason::NotRunning),
+                    live: None,
+                    last_known: Some(vec!["claude-code".to_owned()]),
+                },
+                alloto_core::wsl::WslDistroStatus {
+                    registration: "22222222-2222-2222-2222-222222222222".to_owned(),
+                    id: "Debian".to_owned(),
+                    state: alloto_core::wsl::WslRunState::Stopped,
+                    reason: Some(alloto_core::wsl::WslReason::NotRunning),
+                    live: None,
+                    last_known: None,
+                },
+                alloto_core::wsl::WslDistroStatus {
+                    registration: "33333333-3333-3333-3333-333333333333".to_owned(),
+                    id: "Unknown-Distro".to_owned(),
+                    state: alloto_core::wsl::WslRunState::Unknown,
+                    reason: Some(alloto_core::wsl::WslReason::ProbePending),
+                    live: None,
+                    last_known: Some(vec!["claude-code".to_owned()]),
+                },
+                alloto_core::wsl::WslDistroStatus {
+                    registration: "44444444-4444-4444-4444-444444444444".to_owned(),
+                    id: "Ubuntu-Running".to_owned(),
+                    state: alloto_core::wsl::WslRunState::Running,
+                    reason: None,
+                    live: Some(synthetic_probe()),
+                    last_known: Some(vec!["claude-code".to_owned()]),
+                },
+                alloto_core::wsl::WslDistroStatus {
+                    registration: "55555555-5555-5555-5555-555555555555".to_owned(),
+                    id: "Ubuntu-ProbeFailed".to_owned(),
+                    state: alloto_core::wsl::WslRunState::Running,
+                    reason: Some(alloto_core::wsl::WslReason::ProbeFailed),
+                    live: None,
+                    last_known: Some(vec!["claude-code".to_owned()]),
+                },
+            ],
+        };
+        let report = annotate_wsl_last_known(base.clone(), &snapshot);
+        assert_eq!(report.clients.len(), base.clients.len());
+        let claude = report
+            .clients
+            .iter()
+            .find(|status| status.client.as_str() == "claude-code")
+            .expect("claude row");
+        assert!(
+            claude
+                .last_known_scopes
+                .contains(&Scope::wsl("Ubuntu-22.04"))
+        );
+        assert!(
+            claude
+                .last_known_scopes
+                .contains(&Scope::wsl("Ubuntu-ProbeFailed")),
+            "a running distribution whose probe failed falls back to last-known display"
+        );
+        assert_eq!(
+            claude.wsl_not_running_scopes,
+            vec![Scope::wsl("Ubuntu-22.04")],
+            "only the stopped distribution carries the not-running marker"
+        );
+        assert!(
+            !claude
+                .last_known_scopes
+                .contains(&Scope::wsl("Ubuntu-Running")),
+            "a fresh running probe is current, not last-known, even with a retained cache"
+        );
+        assert!(
+            !claude.last_known_scopes.contains(&Scope::wsl("Debian")),
+            "a distribution without retained ids contributes no row or marker"
+        );
+        assert_eq!(
+            claude.scopes,
+            base.clients
+                .iter()
+                .find(|status| status.client.as_str() == "claude-code")
+                .expect("base claude row")
+                .scopes,
+            "annotation adds no row and changes no scope"
+        );
+        let codex = report
+            .clients
+            .iter()
+            .find(|status| status.client.as_str() == "codex")
+            .expect("codex row");
+        assert_eq!(
+            codex.last_known_scopes,
+            vec![Scope::wsl("Unknown-Distro")],
+            "a cached row whose state is not confirmed stopped is still last-known"
+        );
+        assert!(
+            codex.wsl_not_running_scopes.is_empty(),
+            "an unconfirmed state is never marked as a stopped last view"
+        );
+    }
+
+    #[test]
+    fn wsl_only_rows_never_use_the_native_config_as_evidence() {
+        let claude = native_client("claude-code");
+        let mut rows = native_rows(&["claude-code"]);
+        rows.push(ClientInstall {
+            client_id: "codex".to_owned(),
+            scope: install::wsl_scope("Ubuntu-22.04"),
+            installed: true,
+        });
+        let report = status_report_from(Detection {
+            rows,
+            issues: Vec::new(),
+            chatgpt_app: None,
+        });
+        let native = report
+            .clients
+            .iter()
+            .find(|status| status.client == claude)
+            .expect("native claude row");
+        let wsl_only = report
+            .clients
+            .iter()
+            .find(|status| status.client.as_str() == "codex")
+            .expect("wsl codex row");
+        assert!(native.scopes.contains(&Scope::Native));
+        assert_eq!(wsl_only.scopes, vec![Scope::wsl("Ubuntu-22.04")]);
+        assert!(
+            reads_native_config(native),
+            "a row with a native scope may read its host config file"
+        );
+        assert!(
+            !reads_native_config(wsl_only),
+            "a WSL-only row must not read or fall back to the host's native config"
         );
     }
 
@@ -1702,17 +1966,55 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_setup_rejects_wsl_before_the_route() {
-        let target = Target::wsl(native_client("codex"), "Ubuntu");
-        let failures = setup_targets(std::slice::from_ref(&target)).expect_err("WSL is rejected");
+    fn ordinary_setup_rejects_unsupported_wsl_clients_and_gates_other_hosts() {
+        // A client without an adapter (or a desktop/manual client) is rejected
+        // inside WSL on every host, before any route.
+        let unsupported_client = Target::wsl(native_client("cursor"), "Ubuntu");
+        let failures = setup_targets(std::slice::from_ref(&unsupported_client))
+            .expect_err("no WSL adapter for this client");
         assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].target, target);
+        assert_eq!(failures[0].target, unsupported_client);
         assert_eq!(failures[0].status, OutcomeStatus::Failed);
         assert_eq!(
             failures[0].issue.as_ref().expect("issue").code,
-            ErrorCode::UnsupportedReplace
+            ErrorCode::InvalidConfig
         );
         assert!(!failures[0].can_undo);
+
+        // A supported WSL CLI client + valid distribution follows the host and
+        // core route: accepted only on Windows when the core carries the WSL
+        // route, otherwise rejected as unsupported without a native fallback.
+        let target = Target::wsl(native_client("codex"), "Ubuntu-22.04");
+        let core_allows = setup_api::supported(
+            &setup_api::Target::wsl("codex", "Ubuntu-22.04").expect("valid target"),
+        )
+        .is_ok();
+        match setup_targets(std::slice::from_ref(&target)) {
+            Ok(accepted) => {
+                assert!(
+                    cfg!(windows) && core_allows,
+                    "WSL is only accepted on Windows with the core route available"
+                );
+                assert_eq!(
+                    accepted,
+                    vec![setup_api::Target::wsl("codex", "Ubuntu-22.04").expect("valid")]
+                );
+            }
+            Err(failures) => {
+                assert!(
+                    !cfg!(windows) || !core_allows,
+                    "a non-Windows host or a closed core route rejects WSL"
+                );
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failures[0].target, target);
+                assert_eq!(failures[0].status, OutcomeStatus::Failed);
+                assert_eq!(
+                    failures[0].issue.as_ref().expect("issue").code,
+                    ErrorCode::UnsupportedReplace
+                );
+                assert!(!failures[0].can_undo);
+            }
+        }
     }
 
     #[test]
@@ -1841,7 +2143,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_undo_rejects_an_unsupported_target_without_routing() {
+    fn ordinary_undo_rejects_an_unsupported_wsl_target_without_routing() {
         let routes = Arc::new(RecordingRoutes::new(
             setup::Report::new("configure"),
             setup::Report::new("undo"),
@@ -1849,7 +2151,7 @@ mod tests {
         let mut core = core_with_routes(Arc::clone(&routes));
 
         let report = core.undo(Selection::new([Target::wsl(
-            native_client("codex"),
+            native_client("cursor"),
             "Ubuntu",
         )]));
 
@@ -1858,7 +2160,40 @@ mod tests {
         assert_eq!(report.outcomes[0].status, OutcomeStatus::Failed);
         assert_eq!(
             report.outcomes[0].issue.as_ref().expect("issue").code,
-            ErrorCode::UnsupportedReplace
+            ErrorCode::InvalidConfig
+        );
+        assert!(
+            report
+                .outcome_for(&Target::native(native_client("cursor")))
+                .is_none(),
+            "the rejected WSL target is never redirected to native"
+        );
+    }
+
+    #[test]
+    fn ordinary_wsl_undo_routes_the_exact_named_target_when_the_route_is_wired() {
+        let target = Target::wsl(native_client("codex"), "Ubuntu-22.04");
+        if !setup_target_supported(&target) {
+            // Non-Windows or a core without the WSL route: covered by the
+            // rejection test above and the CLI/synthetic route proofs.
+            return;
+        }
+        let routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            setup::Report::new("undo"),
+        ));
+        let mut core = core_with_routes(Arc::clone(&routes));
+
+        let report = core.undo(Selection::new([target.clone()]));
+
+        assert_eq!(routes.calls(), vec!["undo:targets:1"]);
+        assert_eq!(report.outcomes, Vec::new());
+        assert!(
+            !report
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.target.scope.is_native()),
+            "the named WSL target is never widened or swapped to native"
         );
     }
 
@@ -1895,10 +2230,11 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_exact_restore_rejects_wsl_without_native_fallback() {
-        // A synthetic WSL-style backup reference: the exact target is carried
-        // to the adapter, which must reject it before the route. It must not be
-        // rewritten as the native target for the same client.
+    fn ordinary_exact_restore_rejects_unsupported_wsl_without_native_fallback() {
+        // A synthetic WSL-style backup reference for a client with no WSL
+        // adapter: the exact target is carried to the adapter, which must
+        // reject it before the route. It must not be rewritten as the native
+        // target for the same client.
         let routes = Arc::new(RecordingRoutes::new(
             setup::Report::new("configure"),
             setup::Report::new("undo"),
@@ -1906,7 +2242,7 @@ mod tests {
         let mut core = core_with_routes(Arc::clone(&routes));
         let reference = BackupRef {
             mutation_id: "synthetic-wsl-generation".to_owned(),
-            target: Target::wsl(native_client("claude-code"), "Ubuntu-22.04"),
+            target: Target::wsl(native_client("cursor"), "Ubuntu-22.04"),
         };
 
         let report = core.undo(Selection::for_backups([reference.clone()]));
@@ -1918,13 +2254,56 @@ mod tests {
         assert_eq!(outcome.status, OutcomeStatus::Failed);
         assert_eq!(
             outcome.issue.as_ref().expect("issue").code,
-            ErrorCode::UnsupportedReplace
+            ErrorCode::InvalidConfig
         );
+        assert!(
+            report
+                .outcome_for(&Target::native(native_client("cursor")))
+                .is_none(),
+            "an unsupported WSL target must not be redirected to native"
+        );
+    }
+
+    #[test]
+    fn ordinary_exact_restore_routes_the_exact_wsl_generation_when_supported() {
+        let target = Target::wsl(native_client("claude-code"), "Ubuntu-22.04");
+        if !setup_target_supported(&target) {
+            return;
+        }
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let undo_report = setup::Report::with_results(
+            "undo",
+            vec![setup::Row::new(
+                &claude_code,
+                &setup::Scope::Wsl {
+                    distro: "Ubuntu-22.04".to_owned(),
+                },
+                setup::RowState::NotConfigured,
+            )],
+        );
+        let routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            undo_report,
+        ));
+        let mut core = core_with_routes(Arc::clone(&routes));
+        let reference = BackupRef {
+            mutation_id: "synthetic-wsl-generation".to_owned(),
+            target: target.clone(),
+        };
+
+        let report = core.undo(Selection::for_backups([reference.clone()]));
+
+        assert_eq!(routes.calls(), vec!["restore:1"]);
+        let outcome = report
+            .outcome_for(&target)
+            .expect("the exact WSL target outcome");
+        assert_eq!(outcome.status, OutcomeStatus::Undone);
+        assert!(!outcome.can_undo);
         assert!(
             report
                 .outcome_for(&Target::native(native_client("claude-code")))
                 .is_none(),
-            "an unsupported WSL target must not be redirected to native"
+            "the exact WSL generation is never swapped to native"
         );
     }
 
@@ -2273,13 +2652,25 @@ mod tests {
         for target in [
             Target::native(native_client("cursor")),
             Target::native(native_client("cherry-studio")),
-            Target::wsl(native_client("codex"), "Ubuntu"),
+            Target::wsl(native_client("cursor"), "Ubuntu"),
         ] {
             assert!(
                 !core.setup_supported(&target),
                 "{target:?} must not be selectable"
             );
         }
+        // A supported WSL CLI target follows the Windows host and the core's
+        // own WSL-route policy; the window never adds a second allowlist.
+        let wsl = Target::wsl(native_client("codex"), "Ubuntu");
+        assert_eq!(core.setup_supported(&wsl), setup_target_supported(&wsl));
+        assert_eq!(
+            core.setup_supported(&wsl),
+            cfg!(windows)
+                && setup_api::supported(
+                    &setup_api::Target::wsl("codex", "Ubuntu").expect("valid target")
+                )
+                .is_ok()
+        );
     }
 
     #[test]

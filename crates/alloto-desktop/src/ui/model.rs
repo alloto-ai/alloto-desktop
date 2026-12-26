@@ -1876,6 +1876,27 @@ impl UiSession {
         })
     }
 
+    /// Whether this WSL scope is shown from retained last-known evidence
+    /// rather than a fresh running probe. Detection and Rescan list such rows
+    /// without starting the distribution or reading its filesystem; only an
+    /// explicit Replace or Undo on the row may act on the named target. A WSL
+    /// scope that is not last-known and not marked not-running is a current row
+    /// read from a running distribution in this scan.
+    pub fn is_last_known_scope(&self, target: &Target) -> bool {
+        matches!(&target.scope, Scope::Wsl { .. })
+            && self
+                .status_for(target.client)
+                .is_some_and(|status| status.is_last_known(&target.scope))
+    }
+
+    /// Whether this cached WSL scope's distribution is known not to be running.
+    pub fn is_wsl_not_running_scope(&self, target: &Target) -> bool {
+        matches!(&target.scope, Scope::Wsl { .. })
+            && self
+                .status_for(target.client)
+                .is_some_and(|status| status.is_wsl_not_running(&target.scope))
+    }
+
     /// Whether any listed WSL2 scope is a real write target. The footer and
     /// row notes use this to promise a write only when the same policy would
     /// actually allow one.
@@ -2058,6 +2079,20 @@ impl UiSession {
                     } else {
                         RowState::Written
                     }
+                } else if matches!(&target.scope, Scope::Wsl { .. })
+                    && self
+                        .state
+                        .status
+                        .backups
+                        .iter()
+                        .any(|backup| backup.reference.target == *target)
+                {
+                    // A WSL row is never inferred from the host's native config
+                    // file. Its applied exact-target record (offline backup
+                    // inventory, keyed by client + distribution) is the only
+                    // passive evidence that this named row is set up, so a
+                    // reopened app can still offer Undo for that exact row.
+                    RowState::Written
                 } else {
                     RowState::NotWritten
                 }
@@ -2298,6 +2333,11 @@ impl UiSession {
             self.dsh_default = dsh_default;
         }
         let issue = report.issue.clone();
+        // A WSL-only write must not touch unrelated native Codex chat state.
+        let touches_native = report
+            .outcomes
+            .iter()
+            .any(|outcome| outcome.target.scope.is_native());
         match self.state.results.as_mut() {
             Some(results) => {
                 results.replace_outcomes(report);
@@ -2306,7 +2346,7 @@ impl UiSession {
             None => self.state.results = Some(report),
         }
         self.refresh_status();
-        if self.codex_on_alloto() {
+        if touches_native && self.codex_on_alloto() {
             self.change_earlier_chats(Some(self.earlier_chats_on()));
         }
     }
@@ -2515,7 +2555,10 @@ impl UiSession {
         // is claimed only when the adapter explicitly reported this target as
         // undone.
         self.refresh_status();
-        self.change_earlier_chats(None);
+        // Only a native target can affect earlier native Codex chats.
+        if target.scope.is_native() {
+            self.change_earlier_chats(None);
+        }
         self.state.notice = match issue {
             Some(issue) => Some(self.copy().error(&issue).combined()),
             // The row says it.
@@ -2568,7 +2611,10 @@ impl UiSession {
         }
 
         self.refresh_status();
-        self.change_earlier_chats(None);
+        // An exact WSL backup restore never touches earlier native Codex chats.
+        if target.scope.is_native() {
+            self.change_earlier_chats(None);
+        }
         let refresh_issue = self.state.status.issue.clone();
         let label = self.target_label(&target);
         let mut message = match (issue, restored) {
@@ -2605,13 +2651,23 @@ impl UiSession {
         self.observe_network(report.network);
         self.forget_undone(&report);
         let issue = report.issue.clone();
+        // If the bulk undo report names only WSL rows, do not touch unrelated
+        // native Codex chats; an empty or native-containing report keeps the
+        // existing native sync behavior.
+        let wsl_only = !report.outcomes.is_empty()
+            && report
+                .outcomes
+                .iter()
+                .all(|outcome| !outcome.target.scope.is_native());
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
         } else {
             self.state.results = Some(report);
         }
         self.refresh_status();
-        self.change_earlier_chats(None);
+        if !wsl_only {
+            self.change_earlier_chats(None);
+        }
         self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
     }
 
@@ -3601,6 +3657,19 @@ impl UiSession {
                 Some((Tone::Warn, self.undone_text(target)))
             }
             (RowState::Written | RowState::NotWritten, _) => {
+                // A cached WSL row is shown from last-known evidence. Only an
+                // explicit action on its row may act on it; the hint promises a
+                // start only when that effort is actually offered, and only
+                // says "not running" when the safe list established that.
+                if self.is_last_known_scope(target) {
+                    let can_start = self.is_setup_supported(target);
+                    let text = if self.is_wsl_not_running_scope(target) {
+                        copy.wsl_not_running_hint(can_start)
+                    } else {
+                        copy.wsl_last_known_hint()
+                    };
+                    return Some((Tone::Quiet, text.to_owned()));
+                }
                 // The account-switch warning must be visible before Replace.
                 if target.client.as_str() == "antigravity"
                     && target.scope.is_native()

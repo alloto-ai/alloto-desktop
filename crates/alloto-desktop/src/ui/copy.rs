@@ -1000,6 +1000,33 @@ impl Copy {
         }
     }
 
+    /// Under a cached WSL distribution row whose distribution is known not to
+    /// be running: what is shown comes from the last time it was read. Only a
+    /// row that can be written or undone says that action will start the named
+    /// distribution.
+    pub fn wsl_not_running_hint(self, can_start: bool) -> &'static str {
+        if can_start {
+            self.text(
+                "发行版没有运行，显示的是上次看到的内容。点「替换」或「撤销」会启动它。",
+                "This distribution is not running. Showing what was last seen; Replace or Undo will start it.",
+            )
+        } else {
+            self.text(
+                "发行版没有运行，显示的是上次看到的内容。",
+                "This distribution is not running. Showing what was last seen.",
+            )
+        }
+    }
+
+    /// Under a cached WSL row whose distribution is not known to be stopped:
+    /// the row is last-known evidence, not a fresh read of the distribution.
+    pub fn wsl_last_known_hint(self) -> &'static str {
+        self.text(
+            "显示的是上次看到的内容，这一次没有重新读取发行版。",
+            "Showing what was last seen; this check did not read inside the distribution.",
+        )
+    }
+
     pub fn clients_empty(self) -> &'static str {
         self.text(
             "没有找到能配置的客户端。装好后点标题旁边的刷新按钮。",

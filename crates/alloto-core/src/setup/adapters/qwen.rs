@@ -43,7 +43,7 @@ use super::super::store::{
     BuddyEntry, BuddyOwnership, FileRecord, ManagedField, ManagedFormat, Record, managed_value_hash,
 };
 use super::super::types::{Endpoint, ErrorCode, Issue, Model};
-use super::{Plan, PlannedWrite, Snapshot, Wire, decode_text, encode, load_snapshot};
+use super::{Plan, PlannedWrite, ReadContext, Snapshot, Wire, decode_text, encode};
 
 const SETTINGS_FILE: &str = "settings.json";
 const KEY_ENV: &str = "ALLOTO_API_KEY";
@@ -233,8 +233,8 @@ fn strict_error(text: &str) -> Option<serde_json::Error> {
 
 /// Load the user's settings. An absent or blank file is an empty object;
 /// comments are kept, but anything Qwen Code itself would reject is a conflict.
-fn load_qwen_doc(path: &Path) -> Result<(Snapshot, Doc), Issue> {
-    let snapshot = load_snapshot(path, "{}\n").map_err(|issue| {
+fn load_qwen_doc(context: &ReadContext<'_>, path: &Path) -> Result<(Snapshot, Doc), Issue> {
+    let snapshot = context.snapshot(path, "{}\n").map_err(|issue| {
         if issue.code == ErrorCode::InvalidConfig {
             conflict_at(path, issue.message)
         } else {
@@ -902,7 +902,7 @@ fn verify_auth_references(
 
 /// Plan one Qwen Code settings write over a fresh file.
 #[allow(dead_code)]
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     plan_with_record(context, wire, None)
 }
 
@@ -911,14 +911,14 @@ fn existing_file<'a>(existing: Option<&'a Record>, path: &Path) -> Option<&'a Fi
 }
 
 pub(super) fn plan_with_record(
-    context: &TargetContext,
+    context: &ReadContext<'_>,
     wire: &Wire<'_>,
     existing: Option<&Record>,
 ) -> Result<Plan, Issue> {
     let primary = validated_catalog(wire)?;
     let file = path(context);
     let trusted = TrustedBases::from_endpoint(wire.endpoint);
-    let (snapshot, original_doc) = load_qwen_doc(&file)?;
+    let (snapshot, original_doc) = load_qwen_doc(context, &file)?;
     check_root_layout(&original_doc, &file)?;
 
     // Replacing while a saved setup already exists starts from the clean
@@ -1589,7 +1589,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,
@@ -1611,7 +1611,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan_with_record(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,
