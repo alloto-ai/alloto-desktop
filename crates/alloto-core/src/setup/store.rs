@@ -547,6 +547,10 @@ pub struct Record {
     pub files: Vec<FileRecord>,
     #[serde(default)]
     pub opaque: Vec<OpaqueRecord>,
+    /// WSL-only binding. Native records never carry one; a WSL record always
+    /// does. It is part of every journal line and the applied record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<super::wsl::WslRecordBinding>,
 }
 
 impl Record {
@@ -649,6 +653,9 @@ impl Store {
     }
 
     pub fn validate_record(&self, context: &TargetContext, record: &Record) -> Result<(), Issue> {
+        if record.wsl.is_some() || record.scope.starts_with("wsl:") {
+            return self.validate_wsl_record(context, record);
+        }
         if !matches!(record.schema_version, 1 | 2)
             || record.target_key != context.key()
             || context.state_root != self.root
@@ -942,6 +949,47 @@ impl Store {
         Ok(())
     }
 
+    /// WSL records have their own bound shape and never pass through native
+    /// path, parent-chain or rollback-directory validation. Every file is
+    /// validated together before any file is trusted.
+    fn validate_wsl_record(&self, context: &TargetContext, record: &Record) -> Result<(), Issue> {
+        if context.state_root != self.root
+            || context.key() != record.target_key
+            || record.scope != context.scope.as_string()
+            || record.client_id != context.client.as_str()
+        {
+            return Err(recovery());
+        }
+        let Some(binding) = &record.wsl else {
+            return Err(recovery());
+        };
+        super::wsl::validate_binding(record, binding, &self.root)?;
+        for file in &record.files {
+            let path = Path::new(&file.path);
+            if !managed_fields_valid(file.managed_format, &file.managed)
+                || !buddy_ownership_valid(record, file, path)
+                || !goose_file_valid(record, file, path)
+            {
+                return Err(recovery());
+            }
+        }
+        if record.client_id == "hermes-agent"
+            && record.operation == "configure"
+            && (record.files.len() != 2
+                || record.files.iter().any(|file| {
+                    !file.private
+                        || file.managed_format != ManagedFormat::HermesAgent
+                        || !super::adapters::hermes::configure_fields_match(
+                            Path::new(&file.path),
+                            &file.managed,
+                        )
+                }))
+        {
+            return Err(recovery());
+        }
+        Ok(())
+    }
+
     /// V2 metadata is versioned and explicit. A missing or inconsistent mode,
     /// a non-private displacement directory, or a mode that could not have
     /// passed retention makes the record recovery-only rather than guessed at.
@@ -1058,6 +1106,10 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn state_root_path(&self) -> &Path {
+        &self.root
+    }
+
     pub fn record_path(&self, target_key: &str) -> PathBuf {
         self.targets_dir()
             .join(format!("{}.json", digest(target_key)))
@@ -1137,6 +1189,41 @@ impl Store {
         }
         records.sort_by(|left, right| left.target_key.cmp(&right.target_key));
         Ok((records, issues))
+    }
+
+    /// Read-only list of unfinished journal records (complete lines only). A
+    /// torn trailing append is refused like `pending_target_keys`; nothing is
+    /// repaired or applied here.
+    pub(crate) fn pending_records(&self) -> Result<Vec<Record>, Issue> {
+        let path = self.journal_path();
+        #[cfg(not(windows))]
+        let Some(bytes) = fsops::read_optional(&path)? else {
+            return Ok(Vec::new());
+        };
+        #[cfg(windows)]
+        let Some(mut journal) = fsops::PrivateJournal::open_existing(&path, false)? else {
+            return Ok(Vec::new());
+        };
+        #[cfg(windows)]
+        let (bytes, _) = journal.read()?;
+        let (unfinished, complete) = parse_journal(&bytes).map_err(|()| {
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The setup journal contains an unreadable line.",
+            )
+            .at_path(path.display().to_string())
+        })?;
+        if complete < bytes.len() {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The setup journal ends with an incomplete entry; nothing was changed.",
+            )
+            .at_path(path.display().to_string()));
+        }
+        Ok(unfinished
+            .into_values()
+            .filter_map(|line| line.record)
+            .collect())
     }
 
     /// Journal targets with an unfinished mutation. This is a read-only probe:
@@ -1271,6 +1358,21 @@ impl Store {
         self.archive_record(undo)?;
         verify_undo_terminal(undo, credential.as_deref())?;
         self.journal_commit(&undo.mutation_id, &undo.target_key)
+    }
+
+    /// Archive the active record for one already terminal-verified WSL undo.
+    /// The archive is no-clobber and only succeeds while the target still
+    /// names the exact active generation the undo was planned against.
+    pub(crate) fn archive_wsl_undo(&self, undo: &Record) -> Result<(), Issue> {
+        if let Some(active) = self.load_record(&undo.target_key)?
+            && Self::matches_undo_source(undo, &active)
+        {
+            self.archive_record(undo)?;
+        }
+        if !self.undo_archived(undo)? {
+            return Err(recovery());
+        }
+        Ok(())
     }
 
     pub fn backup_dir(&self, target_key: &str, mutation_id: &str) -> PathBuf {
@@ -1502,6 +1604,15 @@ impl Store {
                 {
                     return Err(recovery());
                 }
+                if record.scope.starts_with("wsl:") {
+                    // WSL recovery needs its world/binding proof and only runs
+                    // from an explicit WSL action; generic recovery never
+                    // starts a distribution or touches its files.
+                    return Err(Issue::new(
+                        ErrorCode::RecoveryRequired,
+                        "A WSL change is pending; use an explicit WSL Replace or Undo to recover it.",
+                    ));
+                }
                 let context = resolve(&record)?;
                 self.validate_record(&context, &record)?;
                 // Every recovery path that may touch a client's files holds
@@ -1548,6 +1659,16 @@ impl Store {
                     fsops::sync_directory(&self.targets_dir())?;
                     return Ok(true);
                 }
+                // A native recovery write must not race an active or pending
+                // WSL authority for the same physical path. The global setup
+                // lock for this state root is held by the caller.
+                let native_paths: Vec<PathBuf> = record
+                    .files
+                    .iter()
+                    .map(|file| PathBuf::from(&file.path))
+                    .chain(record.opaque.iter().map(|item| PathBuf::from(&item.path)))
+                    .collect();
+                super::wsl::check_native_paths_against_wsl(self, &native_paths, &context)?;
                 self.try_finalize(&context, &record, credential.as_deref())
             })();
             match outcome {
@@ -2693,6 +2814,7 @@ mod tests {
                     managed: Vec::new(),
                     ..Default::default()
                 }],
+                wsl: None,
             };
             store.save_record(&active).unwrap();
             let mut undo = active.clone();
@@ -2814,6 +2936,7 @@ mod journal_tests {
             rollback_dir: None,
             files: Vec::new(),
             opaque: Vec::new(),
+            wsl: None,
         }
     }
 
@@ -3061,6 +3184,7 @@ mod validation_tests {
                 ..Default::default()
             }],
             opaque: Vec::new(),
+            wsl: None,
         }
     }
 
@@ -4251,6 +4375,7 @@ mod validation_tests {
                 ..Default::default()
             }],
             opaque: Vec::new(),
+            wsl: None,
         };
         verify_applied_record(&record, None).unwrap();
 
@@ -4299,6 +4424,7 @@ mod validation_tests {
                 parents: chain.clone(),
                 backup_parents: Vec::new(),
             }],
+            wsl: None,
         };
         verify_official_restored(&record).unwrap();
 
@@ -4371,6 +4497,7 @@ mod validation_tests {
                 ..Default::default()
             }],
             opaque: Vec::new(),
+            wsl: None,
         };
 
         // A later edit is a different terminal state: report recovery instead
@@ -4574,6 +4701,7 @@ mod validation_tests {
                 },
             ],
             opaque: Vec::new(),
+            wsl: None,
         };
         assert!(client_files_terminal(&record, Some(auth.as_path())).unwrap());
 

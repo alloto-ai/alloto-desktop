@@ -55,7 +55,15 @@ Others: Cherry Studio.
 
 Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way. Real-client checks were done on macOS; Windows only ran fixture tests.
 
-Clients inside WSL are not supported yet.
+### WSL2
+
+On Windows, command-line clients installed inside WSL2 distributions are listed too, with the same one-click setup and Undo: Claude Code, Codex, OpenCode, Kilo Code, OpenClaw, CodeBuddy, pi, Qwen Code, Copilot CLI, Antigravity's `agy`, Kimi Code, Grok Build, Hermes Agent, oh-my-pi and Goose. Desktop apps, VS Code extensions and clients with manual steps are not covered.
+
+- Each client in each distribution has its own row, separate from the one on Windows itself.
+- Checking and refreshing never start a stopped distribution; its rows show what was last seen. It is started only when you press Replace or Undo on its row.
+- Settings go to the default place inside the distribution, such as `~/.claude/settings.json`. Folder variables set inside it, such as `CODEX_HOME`, can't be read, so the default place is still used.
+- If a program inside the distribution is changing the same settings file at the very moment of setup, that change can be lost. Quit the client first to be safe.
+- Real-client checks covered Claude Code and Codex only; the others ran fixture tests.
 
 ## What it changes
 

@@ -41,10 +41,10 @@ use super::super::store::{
     BuddyEntry, BuddyOwnership, FileRecord, ManagedField, ManagedFormat, Record, managed_value_hash,
 };
 use super::super::text::TextStyle;
-use super::super::types::Model;
+use super::super::types::{Model, Scope};
 use super::{
-    ErrorCode, Issue, Plan, PlannedWrite, TargetContext, Wire, decode_text_without_bom,
-    line_from_span, load_snapshot, managed,
+    ErrorCode, Issue, Plan, PlannedWrite, ReadContext, TargetContext, Wire,
+    decode_text_without_bom, line_from_span, managed,
 };
 
 /// The managed-field path that names the default model Alloto selected.
@@ -315,12 +315,15 @@ fn check_model_lists(
 // Enterprise requirements
 // ---------------------------------------------------------------------------
 
-/// Every requirements file Grok Build reads on this platform: the one in its
-/// home, then the system one on Unix. macOS managed preferences have no file
-/// Alloto can inspect and are left to the client.
+/// Every requirements file Grok Build reads for this target: the one in its
+/// home, then the system one on Unix. A WSL distribution is Linux even when
+/// Alloto runs on Windows, so its official system location is included too.
+/// macOS managed preferences have no file Alloto can inspect and are left to
+/// the client.
 fn requirements_paths(context: &TargetContext) -> Vec<PathBuf> {
     let mut paths = vec![folder(context).join("requirements.toml")];
-    if cfg!(unix) {
+    let unix_distro = cfg!(unix) || matches!(context.scope, Scope::Wsl { .. });
+    if unix_distro {
         let system = PathBuf::from("/etc/grok/requirements.toml");
         if !paths.contains(&system) {
             paths.push(system);
@@ -339,12 +342,38 @@ fn unreadable_requirements(path: &Path) -> Issue {
 /// An enterprise `requirements.toml` pins the selectable models by the model id
 /// sent on the wire, not by Alloto's catalog key. A pin that excludes the
 /// default model, a different pinned default, or a pin that cannot be read
-/// (Grok Build fails closed on one) refuses the change.
-fn check_requirements_file(path: &Path, primary: &str, default_key: &str) -> Result<(), Issue> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(unreadable_requirements(path)),
+/// (Grok Build fails closed on one) refuses the change. The file is read
+/// through the operation's read view: a path the view cannot prove (the
+/// distribution's `/etc/grok/requirements.toml` today) refuses the change
+/// instead of being treated as absent.
+fn check_requirements_file(
+    context: &ReadContext<'_>,
+    path: &Path,
+    primary: &str,
+    default_key: &str,
+) -> Result<(), Issue> {
+    let bytes = if context.wsl() {
+        if path == Path::new(super::super::fsops::GROK_SYSTEM_REQUIREMENTS_PATH) {
+            // The one fixed system policy path is read through the dedicated
+            // fixed-path proof, never through a home-scoped or generic read.
+            match context.grok_system_requirements(path) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Ok(()),
+                Err(_) => return Err(unreadable_requirements(path)),
+            }
+        } else {
+            match context.read_optional(path) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Ok(()),
+                Err(_) => return Err(unreadable_requirements(path)),
+            }
+        }
+    } else {
+        match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(unreadable_requirements(path)),
+        }
     };
     let text = String::from_utf8(bytes).map_err(|_| unreadable_requirements(path))?;
     let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -382,11 +411,11 @@ fn check_requirements_file(path: &Path, primary: &str, default_key: &str) -> Res
     Ok(())
 }
 
-fn check_requirements(context: &TargetContext, wire: &Wire<'_>) -> Result<(), Issue> {
+fn check_requirements(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<(), Issue> {
     let primary = wire.primary_model()?;
     let default_key = model_key(primary);
     for path in requirements_paths(context) {
-        check_requirements_file(&path, primary, &default_key)?;
+        check_requirements_file(context, &path, primary, &default_key)?;
     }
     Ok(())
 }
@@ -398,7 +427,7 @@ fn check_requirements(context: &TargetContext, wire: &Wire<'_>) -> Result<(), Is
 /// Read-only conflict preflight before any lock folder, state entry or
 /// transaction exists.
 pub(super) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), Issue> {
-    plan(context, wire).map(|_| ())
+    plan(&ReadContext::native(context), wire).map(|_| ())
 }
 
 fn quoted_key(name: &str, path: &Path) -> Result<toml_edit::Key, Issue> {
@@ -769,7 +798,7 @@ fn set_string_keeping_decor(table: &mut dyn toml_edit::TableLike, key: &str, val
 /// default. The user's other tables, settings, comments and order stay as they
 /// are.
 #[allow(dead_code)]
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     plan_with_record(context, wire, None)
 }
 
@@ -784,12 +813,12 @@ fn existing_file<'a>(existing: Option<&'a Record>, path: &Path) -> Option<&'a Fi
 /// tables are no longer in the catalog leave only while they still match the
 /// exact digest Alloto wrote; an unproven or edited table stays untouched.
 pub(super) fn plan_with_record(
-    context: &TargetContext,
+    context: &ReadContext<'_>,
     wire: &Wire<'_>,
     existing: Option<&Record>,
 ) -> Result<Plan, Issue> {
     let file = path(context);
-    let snapshot = load_snapshot(&file, "")?;
+    let snapshot = context.snapshot(&file, "")?;
     check_requirements(context, wire)?;
     let mut document = if let (Some(previous), Some(current)) =
         (existing_file(existing, &file), snapshot.raw.as_deref())
@@ -1338,7 +1367,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,
@@ -2364,7 +2393,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan_with_record(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,

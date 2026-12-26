@@ -5707,20 +5707,27 @@ fn one_capability_authority_leaves_unsupported_rows_without_a_button() {
     let codex_target = Target::native(codex);
     let cursor_target = Target::native(cursor);
     let codex_wsl = Target::wsl(codex, "Ubuntu-22.04");
-    assert_eq!(
-        writable_targets(&session),
-        vec![claude_target, codex_target]
-    );
+    let codex_wsl_supported = ui::ordinary::setup_target_supported(&codex_wsl);
+    let mut expected_targets = vec![claude_target.clone(), codex_target.clone()];
+    if codex_wsl_supported {
+        expected_targets.push(codex_wsl.clone());
+    }
+    assert_eq!(writable_targets(&session), expected_targets);
 
-    // The unsupported client remains listed, but is no write target.
+    // The unsupported client remains listed, but is no write target on any
+    // host. The WSL scope follows the host/core route policy (supported only on
+    // a Windows test-endpoint build; rejected everywhere else).
     assert!(
         session
             .status_for(cursor)
             .is_some_and(|status| status.installed)
     );
-    for target in [cursor_target, codex_wsl] {
-        assert!(!session.is_setup_supported(&target));
-        assert!(session.write_target(&target).is_none());
+    assert!(!session.is_setup_supported(&cursor_target));
+    assert!(session.write_target(&cursor_target).is_none());
+    assert!(session.state.results.is_none());
+    assert_eq!(session.is_setup_supported(&codex_wsl), codex_wsl_supported);
+    if !codex_wsl_supported {
+        assert!(session.write_target(&codex_wsl).is_none());
         assert!(session.state.results.is_none());
     }
 }
@@ -5793,9 +5800,15 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_a_button() {
         session.client_method(claude_status),
         ConfigureMethod::Automatic
     );
+    let wsl_target = Target::wsl(claude, "Ubuntu-22.04");
+    let wsl_supported = ui::ordinary::setup_target_supported(&wsl_target);
     assert_eq!(
         session.scope_method(claude_status, &Scope::wsl("Ubuntu-22.04")),
-        ConfigureMethod::Unsupported
+        if wsl_supported {
+            ConfigureMethod::Automatic
+        } else {
+            ConfigureMethod::Unsupported
+        }
     );
     assert_eq!(session.client_method(cursor_status), ConfigureMethod::Steps);
     assert_eq!(
@@ -5808,17 +5821,27 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_a_button() {
         ConfigureMethod::Automatic
     );
 
+    let mut expected_targets = vec![Target::native(claude), Target::native(kilo_code)];
+    if wsl_supported {
+        // The WSL scope follows its client's native row.
+        expected_targets.insert(1, wsl_target);
+    }
     assert_eq!(
         writable_targets(&session),
-        vec![Target::native(claude), Target::native(kilo_code)],
-        "only the supported native targets have buttons"
+        expected_targets,
+        "native supported targets and, only on a wired Windows route, the WSL scope have buttons"
     );
 
     let snapshot = session.text_snapshot();
+    let wsl_label = if wsl_supported {
+        "Claude Code · WSL · Ubuntu-22.04 — 替换"
+    } else {
+        "Claude Code · WSL · Ubuntu-22.04 — 暂不支持"
+    };
     for line in [
         "Claude Code — 替换",
         "Kilo Code — 替换",
-        "Claude Code · WSL · Ubuntu-22.04 — 暂不支持",
+        wsl_label,
         "Cursor — 需要手动填写",
         "Cline — 需要手动填写",
     ] {

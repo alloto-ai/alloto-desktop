@@ -60,8 +60,8 @@ use super::super::paths::Platform;
 use super::super::store::Record;
 use super::super::types::IssueReason;
 use super::{
-    ErrorCode, Issue, ManagedField, ManagedFormat, Plan, Snapshot, TargetContext, Wire,
-    decode_text, encode, load_snapshot, managed, managed_value_hash,
+    ErrorCode, Issue, ManagedField, ManagedFormat, Plan, ReadContext, Snapshot, TargetContext,
+    Wire, decode_text, encode, managed, managed_value_hash,
 };
 
 const GATEWAY_FIELD: &str = "gateway";
@@ -150,16 +150,15 @@ fn admin_settings_path_for(platform: Platform, program_data: Option<&Path>) -> P
 
 /// Refuse when an administrator's file is present. It wins over the user file
 /// field by field, and Alloto neither reads nor changes it.
-fn check_admin(admin: &Path) -> Result<(), Issue> {
-    match std::fs::symlink_metadata(admin) {
-        Ok(_) => Err(Issue::new(
+fn check_admin(context: &ReadContext<'_>, admin: &Path) -> Result<(), Issue> {
+    match context.probe(admin)? {
+        Some(_) => Err(Issue::new(
             ErrorCode::Conflict,
             "An administrator's Antigravity admin_settings.json is present, and Antigravity gives it priority over this file; nothing was changed.",
         )
         .with_reason(IssueReason::AntigravityAdminSettings)
         .at_path(admin.display().to_string())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Issue::io(admin, &error)),
+        None => Ok(()),
     }
 }
 
@@ -684,8 +683,12 @@ fn edit_conflict(label: &str, error: super::super::jsonc::ParseError) -> Issue {
 /// Read one of the two files for planning. An absent or blank file is an
 /// empty object; anything that is not strict JSON with an object at the top
 /// is a conflict.
-fn load_config(path: &Path, label: &str) -> Result<(Snapshot, Doc), Issue> {
-    let snapshot = load_snapshot(path, "{}\n")?;
+fn load_config(
+    context: &ReadContext<'_>,
+    path: &Path,
+    label: &str,
+) -> Result<(Snapshot, Doc), Issue> {
+    let snapshot = context.snapshot(path, "{}\n")?;
     let blank = snapshot.text.trim().is_empty();
     let body = if blank { "{}" } else { snapshot.text.as_str() };
     check_strict(body, label, Stage::Plan, Some(path))?;
@@ -733,17 +736,25 @@ fn with_path(mut issue: Issue, path: &Path) -> Issue {
 }
 
 /// Build the plan for Antigravity.
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     plan_with_record(context, wire, None)
 }
 
 /// Build the plan with the saved record, so an older setup recorded for the
 /// legacy desktop file is never silently dropped by a replacement.
 pub(super) fn plan_with_record(
-    context: &TargetContext,
+    context: &ReadContext<'_>,
     wire: &Wire<'_>,
     existing: Option<&Record>,
 ) -> Result<Plan, Issue> {
+    if context.wsl() {
+        // WSL runs the command-line `agy` shared config only: there is no
+        // desktop version detection, no legacy desktop file and no native
+        // install or bootstrap path. The administrator file and the two
+        // gateway environment overrides are proven through the operation's
+        // read view; any present or unprovable answer fails closed.
+        return plan_wsl(context, wire, existing);
+    }
     plan_core(
         context,
         wire,
@@ -754,25 +765,74 @@ pub(super) fn plan_with_record(
     )
 }
 
+/// Fixed Linux administrator settings path whose existence outranks the
+/// shared `agy` config in a WSL distribution.
+pub(in crate::setup) const WSL_ADMIN_SETTINGS_PATH: &str = "/etc/antigravity/admin_settings.json";
+
+/// Refuse when an administrator's Antigravity settings file is present.
+pub(in crate::setup) fn check_wsl_admin_present(present: bool) -> Result<(), Issue> {
+    if present {
+        Err(Issue::new(
+            ErrorCode::Conflict,
+            "An administrator's Antigravity admin_settings.json is present, and Antigravity gives it priority over this file; nothing was changed.",
+        )
+        .with_reason(IssueReason::AntigravityAdminSettings)
+        .at_path(WSL_ADMIN_SETTINGS_PATH))
+    } else {
+        Ok(())
+    }
+}
+
+/// Turn the distribution's proven nonsecret gateway environment presence into
+/// the effective override set. Only both-absent is accepted; a present or
+/// unprovable answer fails closed and values are never read.
+pub(in crate::setup) fn wsl_gateway_env(
+    presence: super::super::fsops::AntigravityGatewayEnvPresence,
+) -> Result<GatewayEnv, Issue> {
+    use super::super::fsops::AntigravityGatewayEnvPresence;
+    match presence {
+        AntigravityGatewayEnvPresence::Absent => Ok(GatewayEnv::default()),
+        AntigravityGatewayEnvPresence::Present { .. } => Err(Issue::new(
+            ErrorCode::Conflict,
+            "An AGY_LLM_GATEWAY_* override is present in the WSL distribution's environment, and the override outranks this file; nothing was changed.",
+        )),
+        AntigravityGatewayEnvPresence::Unsupported => Err(Issue::new(
+            ErrorCode::UnsupportedReplace,
+            "Antigravity's WSL gateway environment could not be proven absent; nothing was changed.",
+        )),
+    }
+}
+
+fn plan_wsl(
+    context: &ReadContext<'_>,
+    wire: &Wire<'_>,
+    existing: Option<&Record>,
+) -> Result<Plan, Issue> {
+    let admin = Path::new(WSL_ADMIN_SETTINGS_PATH);
+    check_wsl_admin_present(context.antigravity_admin_settings_present(admin)?)?;
+    let env = wsl_gateway_env(context.antigravity_gateway_env_presence()?)?;
+    let targets = [(path(context), false, "config.json")];
+    plan_targets(context, wire, existing, &targets, &env)
+}
+
 /// Read-only conflict preflight before any lock folder, state entry or
 /// transaction exists.
 pub(super) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), Issue> {
-    plan(context, wire).map(|_| ())
+    plan(&ReadContext::native(context), wire).map(|_| ())
 }
 
 /// The plan with its machine facts supplied, so tests can name the admin file,
 /// the environment overrides and the detected desktop version without
 /// touching system folders or the process environment.
 fn plan_core(
-    context: &TargetContext,
+    context: &ReadContext<'_>,
     wire: &Wire<'_>,
     admin_settings: &Path,
     newest_desktop: Option<Version>,
     env: &GatewayEnv,
     existing: Option<&Record>,
 ) -> Result<Plan, Issue> {
-    let primary = wire.primary_model()?;
-    check_admin(admin_settings)?;
+    check_admin(context, admin_settings)?;
 
     // 2.15..2.29 desktop apps read only the legacy file. Desktop 2.30 and
     // newer and `agy` read only the new file. The new file is always written;
@@ -817,15 +877,31 @@ fn plan_core(
         (path(context), false, "config.json"),
         (legacy, true, "settings.json"),
     ];
+    let selected: Vec<_> = targets
+        .into_iter()
+        .filter(|(_, legacy, _)| !*legacy || write_legacy)
+        .collect();
+    plan_targets(context, wire, existing, &selected, env)
+}
+
+/// Write the selected Antigravity files (new shared config, and the legacy
+/// desktop file only when a positively identified old desktop reads it).
+fn plan_targets(
+    context: &ReadContext<'_>,
+    wire: &Wire<'_>,
+    existing: Option<&Record>,
+    targets: &[(PathBuf, bool, &str)],
+    env: &GatewayEnv,
+) -> Result<Plan, Issue> {
+    let primary = wire.primary_model()?;
     let gateway = gateway_value(wire);
     let output = Route::from_gateway(Some(&gateway))?;
     let models = models_value(wire, primary);
     let mut plan = Plan::default();
     for (file, legacy, label) in targets {
-        if legacy && !write_legacy {
-            continue;
-        }
-        let (snapshot, mut document) = load_config(&file, label)?;
+        let legacy = *legacy;
+        let label = *label;
+        let (snapshot, mut document) = load_config(context, file, label)?;
         let fields = managed_fields(
             legacy,
             &gateway,
@@ -835,16 +911,16 @@ fn plan_core(
         )?;
         let mut bindings = vec![fields.as_slice()];
         if let Some(prior) = existing
-            .and_then(|record| record.files.iter().find(|prior| prior.path() == file))
+            .and_then(|record| record.files.iter().find(|prior| prior.path() == *file))
             .filter(|prior| prior.managed_format == ManagedFormat::Antigravity)
         {
             bindings.push(&prior.managed);
         }
         let previous = Route::from_gateway(node_value(&document, &[GATEWAY_FIELD]).as_ref())?;
-        check_route(&output, &previous, &bindings, env).map_err(|issue| with_path(issue, &file))?;
-        apply(&mut document, &gateway, &models, &file, label)?;
+        check_route(&output, &previous, &bindings, env).map_err(|issue| with_path(issue, file))?;
+        apply(&mut document, &gateway, &models, file, label)?;
         plan = plan.write_snapshot(
-            file,
+            file.clone(),
             encode(&document),
             true,
             &snapshot,
@@ -1018,7 +1094,7 @@ fn validate_fields(managed: &[ManagedField]) -> Result<&'static str, Issue> {
 }
 
 pub(in crate::setup) fn check_undo_admin(context: &TargetContext) -> Result<(), Issue> {
-    check_admin(&admin_settings_path(context))
+    check_admin(&ReadContext::native(context), &admin_settings_path(context))
 }
 
 /// The executor must also call this for exact restores and already-absent
@@ -1144,7 +1220,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan_core(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,
@@ -2120,7 +2196,7 @@ mod tests {
         let (_temp, context) = home(Platform::MacOs, &[]);
         let admin = context.state_root.join("Antigravity/admin_settings.json");
         std::fs::create_dir_all(admin.parent().unwrap()).unwrap();
-        assert!(check_admin(&admin).is_ok());
+        assert!(check_admin(&ReadContext::native(&context), &admin).is_ok());
 
         let content = "{\"gateway\":{\"enabled\":true,\"url\":\"https://admin.example\"}}\n";
         std::fs::write(&admin, content).unwrap();
@@ -2136,7 +2212,12 @@ mod tests {
 
         // Even an admin file that does not enable a gateway is the admin's.
         std::fs::write(&admin, "{}\n").unwrap();
-        assert_eq!(check_admin(&admin).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(
+            check_admin(&ReadContext::native(&context), &admin)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
     }
 
     #[test]
@@ -2303,7 +2384,7 @@ mod tests {
         let (_temp, context) = home(Platform::MacOs, &[]);
         let endpoint = Endpoint::test_loopback(47654).unwrap();
         let plan = plan_core(
-            &context,
+            &ReadContext::native(&context),
             &Wire {
                 key: &ApiKey::parse(KEY).unwrap(),
                 endpoint: &endpoint,

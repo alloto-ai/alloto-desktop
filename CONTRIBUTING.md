@@ -44,13 +44,44 @@ cargo run -p alloto-desktop -- status
 {"schema_version":1,"command":"status","results":[{"client_id":"claude-code","scope":"native","installed":false},{"client_id":"claude-desktop","scope":"native","installed":true},…]}
 ```
 
-`scope` 是 `native`，或在 Windows 上为 `wsl:<发行版>`；WSL2 只报告已注册的发行版，
-不扫描发行版内部文件系统。出错时保留同一外层结构并带 `error`，进程退出码为 1。
+`scope` 是 `native`，或在 Windows 上为 `wsl:<发行版>`。Windows 上，`status` 冷启动时会
+完成一轮有界的 WSL2 自动发现（第一次不需要先有缓存）：先读注册表，没有任何可用 WSL2 注册
+时不运行 `wsl.exe`；有注册时运行一次不启动发行版的 `wsl.exe -l --running -q`（最多 10 秒），
+只对这次成功列表里写着正在运行的发行版各探测一次固定脚本（每个最多 30 秒）；每次探测前和
+探测结束后，如果运行列表已经超过 3 秒（`RUNNING_MAX_AGE`），会重新确认运行列表，重新确认
+失败就停止探测。刚查完恰好停掉、因此被重新启动的极少见情况可以接受。已经停着的发行版不会
+被检测或刷新启动：只显示按注册 GUID 记下的上次客户端 id（不含路径），只有非启动的运行列表
+确认已停止时才标为没有运行；没有上次记录或探测失败的发行版不显示行。探测成功只记录客户端
+id 到按 GUID 索引的最小缓存，不保存路径。窗口进程用另一条非阻塞路径：只读缓存的发现快照并
+最多启动一轮后台发现，不等待 `wsl.exe`，下一次状态刷新或「重新检测」再显示结果。被动检测和
+批量 `undo --all` 都不会启动停着的发行版，也不会把 `--all` 拆成按发行版的目标；依据运行确认
+读取发行版内文件前必须确认它不超过 3 秒，不能拿过期的运行确认去读文件。没有任何已注册的
+WSL2 发行版时不运行 `wsl.exe`。
+
+显式指定范围的 `configure --client ID --wsl DISTRO --key-stdin` 和 `undo --client ID --wsl
+DISTRO` 在读取标准输入里的 Key 或联网之前，先校验给的客户端、`wsl:` 范围和注册表里的注册
+GUID；只对这一个「客户端 + 发行版」目标操作，不会改成操作本机目标。WSL 替换/撤销只在
+Windows 上可用，只有这类显式操作（以及窗口里对那一行点「替换」或「撤销」）才可能启动指定
+的已注册、已停止发行版；状态读取永远不会启动它。测试用 `test-endpoint` 构建在 Windows 上
+走共享守卫校验过的 `HostedRoot`，不接受用环境变量放宽发行版/注册校验。端到端验收在
+`.github/workflows/wsl2-setup-acceptance.yml`：在 GitHub 托管的 `windows-2025` 上用真的
+WSL2、Claude Code 和 Codex 跑替换、请求和撤销。改了 WSL 的读写或检测，要重新跑一次。出错时保留同一外层结构并带 `error`，进程退出码为 1。
+
+WSL2 范围只包括命令行工具：Claude Code、Codex、OpenCode、Kilo Code、OpenClaw、CodeBuddy、
+pi、Qwen Code、Copilot CLI、Antigravity 的 `agy`、Kimi Code、Grok Build、Hermes Agent、
+oh-my-pi、Goose；桌面应用、VS Code 扩展和只提供手动步骤的客户端不处理。发行版内按默认 Linux
+路径写（例如 `~/.claude/settings.json`、`~/.codex/config.toml`）；在发行版里给客户端设的
+目录环境变量（如 `CODEX_HOME`）读不到，按默认目录写。每个「客户端 + 发行版」有独立的备份和
+撤销记录，和本机那一行分开。只针对 WSL 的替换和撤销不会同步本机的 Codex 旧会话；本机目标
+保持原来的同步行为。密钥只从标准输入读取，不放进 `wsl.exe` 参数，也不写进参数、日志、报告
+或诊断信息；备份在私有目录里，可能含凭据或之后的编辑，同样不写进日志，也不自动清理。
 
 `status` 只读：macOS 检查 `/Applications` 和 `~/Applications` 里的应用程序包、命令行程序
 以及 VS Code 系扩展目录；Linux 检查命令行程序和 VS Code 系扩展目录；Windows 检查卸载
-注册表、`PATH`、VS Code 系扩展目录和 WSL2 注册状态。它不读客户端配置或凭据、不启动
-客户端、不联网、不写文件。
+注册表、`PATH`、VS Code 系扩展目录，以及 WSL2 的注册、运行状态和上次记录的客户端 id。
+它不读客户端配置或凭据、不启动客户端或已停着的发行版、不在已停着的发行版里运行命令、不打开
+`\\wsl.localhost` 共享路径、不联网；只对运行列表刚确认正在运行的发行版运行固定只读探测
+脚本，并可能更新按 GUID 记下的最小客户端 id 缓存（不含路径或密钥）。
 
 `installed: false` 表示**没有找到受支持的证据**，不是确认“没装”。某个来源读不全时，
 依赖它的客户端会从报告里省略并带 `error`，不会把“检测不完整”写成“没装”。
