@@ -17,8 +17,10 @@
 //! the bootstrap `~/.zcode/v2/setting.json` `dataBaseDir` setting and otherwise
 //! keeps `~/.zcode/v2/provider_config.json`; no environment variable moves it.
 //!
-//! WSL scopes are accepted as arguments but not resolved yet: setup returns a
-//! structured `unsupported_replace` error and never falls back to native.
+//! Native targets are resolved from the OS. WSL scopes are only resolved from
+//! an explicit verified snapshot in [`wsl_paths`]; the plain resolver keeps
+//! returning a structured `unsupported_replace` error and never falls back to
+//! native.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -26,6 +28,10 @@ use std::path::{Component, Path, PathBuf};
 
 use super::adapters::dsh_ids::CLIENT_ID;
 use super::types::{ClientId, ErrorCode, Issue, Scope, Target};
+
+pub(crate) mod read_view;
+#[cfg_attr(not(windows), allow(dead_code))] // only Windows reaches WSL2
+pub(crate) mod wsl_paths;
 
 /// The client-owned directory environment variable, if the client documents
 /// one. Only variables whose absolute value replaces the default client
@@ -488,7 +494,7 @@ fn client_dirs(
     client_dirs_for("", native_home, platform, variable_value)
 }
 
-fn client_dirs_for(
+pub(super) fn client_dirs_for(
     target_client: &str,
     native_home: &Path,
     platform: Platform,

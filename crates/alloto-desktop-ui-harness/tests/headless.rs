@@ -29,9 +29,10 @@ use alloto_credentials::CredentialError;
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
 use ui::contract::{
-    ApiKey, AvailableUpdate, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Model,
-    NetworkState, OutcomeStatus, Report, Selection, StagedUpdate, Target, TargetOutcome,
-    UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
+    ApiKey, AvailableUpdate, Catalog, ClientStatus, ConfigureMethod, CoreApi, InstallDetection,
+    Issue, KeyValidation, KeyValidator, Model, NetworkState, OutcomeStatus, Report, Scope,
+    Selection, StagedUpdate, Target, TargetOutcome, UpdateAvailability, UpdateBackend, UpdateCheck,
+    UpdateProgress, ValidatedEndpoint,
 };
 use ui::copy::{CopyPlatform, Language, LanguageSetting};
 use ui::credentials::{
@@ -4002,6 +4003,607 @@ async fn mixed_claude_code_and_cherry_studio_mouse_and_keyboard_only_route_claud
     let requests = handle.join().expect("loopback server");
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(requests.len(), 1);
+}
+
+/// A synthetic WSL-aware core for the GUI end-to-end row route proof. It never
+/// touches a file, credential, distribution, or socket for setup: model
+/// validation uses the existing literal loopback ordinary core, and configure
+/// and undo only record the exact scoped targets they were sent.
+#[cfg(target_os = "macos")]
+struct SyntheticWslCore {
+    inner: ui::ordinary::OrdinaryCore,
+    status: Report,
+    supported: Vec<Target>,
+    events: Rc<RefCell<Vec<String>>>,
+}
+
+#[cfg(target_os = "macos")]
+fn synthetic_target_name(target: &Target) -> String {
+    match &target.scope {
+        Scope::Native => format!("{}@native", target.client.as_str()),
+        Scope::Wsl { distro } => format!("{}@wsl:{distro}", target.client.as_str()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SyntheticWslCore {
+    fn new(
+        port: u16,
+        status: Report,
+        supported: Vec<Target>,
+        events: Rc<RefCell<Vec<String>>>,
+    ) -> Self {
+        Self {
+            inner: ui::ordinary::OrdinaryCore::with_test_endpoint(
+                Detection {
+                    rows: Vec::new(),
+                    issues: Vec::new(),
+                    chatgpt_app: None,
+                },
+                port,
+            )
+            .expect("literal loopback endpoint"),
+            status,
+            supported,
+            events,
+        }
+    }
+
+    fn base(&self) -> Report {
+        let mut report = self.status.clone();
+        report.key_present = true;
+        report
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CoreApi for SyntheticWslCore {
+    fn status(&self) -> Report {
+        self.events.borrow_mut().push("status".to_owned());
+        self.base()
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.events.borrow_mut().push("fetch".to_owned());
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, _key: &ApiKey, _catalog: &Catalog, _targets: &[Target]) -> Report {
+        panic!("the validated fixture must not use the presentation configure path");
+    }
+
+    fn configure_validated(
+        &mut self,
+        key: &ApiKey,
+        catalog: &alloto_core::models::Catalog,
+        targets: &[Target],
+    ) -> Option<Report> {
+        let parsed = alloto_core::models::ApiKey::parse(key.expose()).ok()?;
+        if !catalog.belongs_to(&parsed) {
+            return Some(Report {
+                issue: Some(Issue::new(ErrorCode::InvalidKey)),
+                ..Report::default()
+            });
+        }
+        self.events.borrow_mut().push(format!(
+            "configure:{}",
+            targets
+                .iter()
+                .map(synthetic_target_name)
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+        let mut report = self.base();
+        report.outcomes = targets
+            .iter()
+            .map(|target| TargetOutcome {
+                target: target.clone(),
+                status: OutcomeStatus::Configured,
+                issue: None,
+                backup: None,
+                note: None,
+                can_undo: true,
+            })
+            .collect();
+        Some(report)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        let names = if selection.all_recorded_changes {
+            "all".to_owned()
+        } else {
+            selection
+                .targets
+                .iter()
+                .map(synthetic_target_name)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        self.events.borrow_mut().push(format!("undo:{names}"));
+        // Model the core dropping the applied record after a successful undo so
+        // the refreshed status no longer carries that exact backup.
+        if selection.all_recorded_changes {
+            self.status.backups.clear();
+        } else {
+            for target in &selection.targets {
+                self.status
+                    .backups
+                    .retain(|backup| &backup.reference.target != target);
+            }
+        }
+        let mut report = self.base();
+        if !selection.all_recorded_changes {
+            report.outcomes = selection
+                .targets
+                .iter()
+                .map(|target| TargetOutcome {
+                    target: target.clone(),
+                    status: OutcomeStatus::Undone,
+                    issue: None,
+                    backup: None,
+                    note: None,
+                    can_undo: false,
+                })
+                .collect();
+        }
+        report
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        self.supported.contains(target)
+    }
+
+    fn sync_earlier_chats(
+        &mut self,
+        _follow: Option<bool>,
+        _catalog: Option<&alloto_core::models::Catalog>,
+    ) -> Result<ui::contract::ChatSync, Issue> {
+        self.events
+            .borrow_mut()
+            .push("sync-earlier-chats".to_owned());
+        Ok(Default::default())
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            demo_token: false,
+            configure: true,
+            undo: true,
+            sync_models: false,
+            automatic_sync_models: false,
+            check_updates: false,
+        }
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        self.inner.key_validator()
+    }
+}
+
+/// The synthetic status snapshot for the GUI row reroute proof: a current row
+/// read from a running distribution (`Ubuntu-22.04`), a stopped last-known row
+/// (`Debian`), and the host's native row. The host config path is present on
+/// the status so the test can prove it is never shown or used for the WSL rows.
+#[cfg(target_os = "macos")]
+fn synthetic_wsl_status() -> Report {
+    Report {
+        key_present: false,
+        network: NetworkState::Online,
+        clients: vec![ClientStatus {
+            client: ui::ClientId::from_static("claude-code"),
+            installed: true,
+            method: ConfigureMethod::Automatic,
+            scopes: vec![
+                Scope::Native,
+                Scope::wsl("Ubuntu-22.04"),
+                Scope::wsl("Debian"),
+            ],
+            configured: false,
+            config_path: Some("~/.claude/settings.json".to_owned()),
+            command_line_only: false,
+            // Ubuntu-22.04 is a fresh running-probe row; Debian is last-known
+            // and the safe list confirmed it stopped.
+            last_known_scopes: vec![Scope::wsl("Debian")],
+            wsl_not_running_scopes: vec![Scope::wsl("Debian")],
+        }],
+        outcomes: Vec::new(),
+        backups: Vec::new(),
+        issue: None,
+        install_detection: InstallDetection::Supported,
+    }
+}
+
+/// Cold reopen: a fresh app status carries only the offline exact-target backup
+/// records. The native config path/backup must not mark a WSL row, while the
+/// exact WSL record makes that named row Undo-able; Undo routes only it and
+/// never syncs unrelated native Codex chats.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn reopened_wsl_row_undo_uses_its_exact_backup_and_no_native_sync(cx: &mut TestAppContext) {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let native = Target::native(ui::ClientId::from_static("claude-code"));
+    let running = Target::wsl(ui::ClientId::from_static("claude-code"), "Ubuntu-22.04");
+    let stopped = Target::wsl(ui::ClientId::from_static("claude-code"), "Debian");
+    let mut status = synthetic_wsl_status();
+    let claude = status
+        .clients
+        .iter_mut()
+        .find(|status| status.client.as_str() == "claude-code")
+        .expect("claude status");
+    claude.configured = true;
+    claude.config_path = Some("~/.claude/settings.json".to_owned());
+    status.backups = vec![
+        ui::contract::Backup {
+            reference: ui::contract::BackupRef {
+                mutation_id: "native-generation".to_owned(),
+                target: native.clone(),
+            },
+            path: "~/.alloto/backups/claude-code/native/baseline".to_owned(),
+            created_at: "2026-12-26 10:00".to_owned(),
+        },
+        ui::contract::Backup {
+            reference: ui::contract::BackupRef {
+                mutation_id: "wsl-generation".to_owned(),
+                target: stopped.clone(),
+            },
+            path: "~/.alloto/backups/claude-code/wsl-Debian/baseline".to_owned(),
+            created_at: "2026-12-26 10:01".to_owned(),
+        },
+    ];
+    let core = SyntheticWslCore::new(
+        1,
+        status,
+        vec![native.clone(), running.clone(), stopped.clone()],
+        events.clone(),
+    );
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_screen(Screen::Clients);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    resize(cx, &window, 1180., 820.);
+    draw(&window, cx);
+    settle(cx, &window);
+
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            assert_eq!(session.row_state(&stopped), ui::model::RowState::Written);
+            assert!(session.can_undo(&stopped));
+            assert!(app.is_focus_mounted("btn-undo-claude-code-Debian"));
+            assert_eq!(
+                session.row_state(&running),
+                ui::model::RowState::NotWritten,
+                "another distribution's backup never marks this row"
+            );
+            assert!(!session.can_undo(&running));
+            assert_eq!(session.row_state(&native), ui::model::RowState::Written);
+            let snapshot = session.text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|value| value == "Claude Code · WSL · Debian — 已替换")
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|value| value == "Claude Code · WSL · Ubuntu-22.04 — 替换")
+            );
+        })
+        .expect("window read");
+
+    // Ignore the window-open startup events (the existing intentional native
+    // Codex chat check) and assert only what the reopened WSL row Undo causes.
+    events.borrow_mut().clear();
+    click(cx, &window, "btn-undo-claude-code-Debian");
+    draw(&window, cx);
+    settle(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            let report = session.state.results.as_ref().expect("results");
+            assert_eq!(
+                report.outcome_for(&stopped).map(|outcome| outcome.status),
+                Some(OutcomeStatus::Undone)
+            );
+            assert!(report.outcome_for(&native).is_none());
+            assert!(report.outcome_for(&running).is_none());
+            assert_eq!(session.row_state(&stopped), ui::model::RowState::NotWritten);
+            assert_eq!(session.row_state(&native), ui::model::RowState::Written);
+        })
+        .expect("window read");
+    {
+        let events = events.borrow();
+        let routed: Vec<String> = events
+            .iter()
+            .filter(|event| event.starts_with("undo:"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            routed,
+            vec!["undo:claude-code@wsl:Debian".to_owned()],
+            "the reopened row Undo sends only its exact client + distribution"
+        );
+        assert!(
+            !events.iter().any(|event| event == "sync-earlier-chats"),
+            "a WSL-only Undo never syncs unrelated native Codex chats: {:?}",
+            *events
+        );
+        assert!(
+            !events.iter().any(|event| event.contains("native")),
+            "no native target is routed from a WSL row: {:?}",
+            *events
+        );
+    }
+}
+
+/// GUI end to end: the running/current and stopped/last-known WSL rows keep the
+/// min-window layout, show only their own scoped Replace/Undo, route exactly
+/// that client + distribution (never native, never the other scope), and reuse
+/// the refreshed status without losing the row.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn synthetic_wsl_rows_keep_min_layout_and_reroute_only_the_named_scope(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let native = Target::native(ui::ClientId::from_static("claude-code"));
+    let running = Target::wsl(ui::ClientId::from_static("claude-code"), "Ubuntu-22.04");
+    let stopped = Target::wsl(ui::ClientId::from_static("claude-code"), "Debian");
+    // The fixture validates the key against the literal loopback endpoint on
+    // the port this server bound, so exactly one request reaches it.
+    let core = SyntheticWslCore::new(
+        port,
+        synthetic_wsl_status(),
+        vec![native.clone(), running.clone(), stopped.clone()],
+        events.clone(),
+    );
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    session
+        .paste_key_text(HARNESS_LOOPBACK_KEY)
+        .expect("private draft");
+    // Use the explicit Test job (not Continue) so no automatic-save handoff
+    // is left pending; this test proves the setup route, while the Key screen
+    // flow has its own harness test.
+    let job = session.begin_key_test().expect("Test starts");
+    session.set_screen(Screen::Clients);
+    assert!(session.apply_key_test(job.execute()));
+    assert_eq!(session.state.screen, Screen::Clients);
+    assert_eq!(session.state.key_state, KeyState::Valid);
+
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    resize(cx, &window, 1180., 820.);
+    draw(&window, cx);
+    settle(cx, &window);
+
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            assert_eq!(session.row_state(&native), ui::model::RowState::NotWritten);
+            assert_eq!(session.row_state(&running), ui::model::RowState::NotWritten);
+            assert_eq!(session.row_state(&stopped), ui::model::RowState::NotWritten);
+            assert!(!session.is_last_known_scope(&running));
+            assert!(!session.is_wsl_not_running_scope(&running));
+            assert!(session.is_last_known_scope(&stopped));
+            assert!(session.is_wsl_not_running_scope(&stopped));
+            let snapshot = session.text_snapshot();
+            for line in [
+                "Claude Code · WSL · Ubuntu-22.04 — 替换",
+                "Claude Code · WSL · Debian — 替换",
+            ] {
+                assert!(
+                    snapshot.iter().any(|value| value == line),
+                    "missing WSL row {line}: {snapshot:?}"
+                );
+            }
+            let stopped_hint = session.copy().wsl_not_running_hint(true);
+            assert_eq!(
+                snapshot.iter().filter(|value| *value == stopped_hint).count(),
+                1,
+                "only the stopped row explains it is last-known and Replace may start it: {snapshot:?}"
+            );
+            let last_known_hint = session.copy().wsl_last_known_hint();
+            assert!(
+                !snapshot.iter().any(|value| value == last_known_hint),
+                "the current row is not shown as stale and the stopped row uses its own hint: {snapshot:?}"
+            );
+            let status = session
+                .status_for(ui::ClientId::from_static("claude-code"))
+                .expect("claude status");
+            assert_eq!(
+                session.row_detail(status, &running),
+                None,
+                "the running row shows no host config path and no stale hint"
+            );
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|value| value.contains("Ubuntu-22.04") && value.contains("settings.json")),
+                "the host config path never appears on a WSL row: {snapshot:?}"
+            );
+        })
+        .expect("window read");
+
+    // The same rows fit the minimum window without horizontal overflow.
+    resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    draw(&window, cx);
+    settle(cx, &window);
+    assert_horizontally_inside(cx, &window, "btn-write-claude-code-Ubuntu-22-04");
+    assert_horizontally_inside(cx, &window, "btn-write-claude-code-Debian");
+    resize(cx, &window, 1180., 820.);
+    draw(&window, cx);
+    settle(cx, &window);
+
+    // Replace on the stopped row routes only that client + distribution. The
+    // refreshed status keeps both WSL rows and the native row is untouched.
+    // Ignore the window-open startup events (the existing intentional native
+    // Codex chat check) so this asserts only what the WSL actions cause.
+    events.borrow_mut().clear();
+    let status_before = events
+        .borrow()
+        .iter()
+        .filter(|event| event.as_str() == "status")
+        .count();
+    click(cx, &window, "btn-write-claude-code-Debian");
+    finish_write(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            let report = session.state.results.as_ref().expect("results");
+            assert_eq!(
+                report.outcome_for(&stopped).map(|outcome| outcome.status),
+                Some(OutcomeStatus::Configured)
+            );
+            assert!(report.outcome_for(&native).is_none());
+            assert!(report.outcome_for(&running).is_none());
+            assert_eq!(session.row_state(&stopped), ui::model::RowState::Written);
+            assert_eq!(session.row_state(&native), ui::model::RowState::NotWritten);
+            assert_eq!(session.row_state(&running), ui::model::RowState::NotWritten);
+            assert!(session.can_undo(&stopped));
+            let snapshot = session.text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|value| value == "Claude Code · WSL · Ubuntu-22.04 — 替换")
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|value| value.starts_with("Claude Code · WSL · Debian — "))
+            );
+        })
+        .expect("window read");
+    {
+        let events = events.borrow();
+        let writes: Vec<String> = events
+            .iter()
+            .filter(|event| event.starts_with("configure:"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            writes,
+            vec!["configure:claude-code@wsl:Debian".to_owned()],
+            "only the named stopped WSL target was routed"
+        );
+        let status_after = events
+            .iter()
+            .filter(|event| event.as_str() == "status")
+            .count();
+        assert!(
+            status_after > status_before,
+            "the write refreshes status to reuse the same rows"
+        );
+    }
+
+    // Undo sends only the same named WSL target; the native and running rows
+    // are still untouched and the refreshed status keeps both WSL rows.
+    click(cx, &window, "btn-undo-claude-code-Debian");
+    draw(&window, cx);
+    settle(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            let report = session.state.results.as_ref().expect("results");
+            assert_eq!(
+                report.outcome_for(&stopped).map(|outcome| outcome.status),
+                Some(OutcomeStatus::Undone)
+            );
+            assert!(report.outcome_for(&native).is_none());
+            assert!(report.outcome_for(&running).is_none());
+            assert_eq!(session.row_state(&stopped), ui::model::RowState::NotWritten);
+            assert_eq!(session.row_state(&native), ui::model::RowState::NotWritten);
+            assert_eq!(session.row_state(&running), ui::model::RowState::NotWritten);
+            let snapshot = session.text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|value| value == "Claude Code · WSL · Ubuntu-22.04 — 替换")
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|value| value == "Claude Code · WSL · Debian — 替换")
+            );
+        })
+        .expect("window read");
+    {
+        let events = events.borrow();
+        let undos: Vec<String> = events
+            .iter()
+            .filter(|event| event.starts_with("undo:"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            undos,
+            vec!["undo:claude-code@wsl:Debian".to_owned()],
+            "only the named stopped WSL target was undone"
+        );
+        assert!(
+            events
+                .iter()
+                .filter(|event| event.starts_with("configure:") || event.starts_with("undo:"))
+                .all(|event| !event.contains("native") && !event.contains("Ubuntu-22.04")),
+            "no native or other WSL row was routed: {:?}",
+            *events
+        );
+    }
+
+    // Replace on the running/current row routes only that scope too.
+    click(cx, &window, "btn-write-claude-code-Ubuntu-22-04");
+    finish_write(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            let report = session.state.results.as_ref().expect("results");
+            assert_eq!(
+                report.outcome_for(&running).map(|outcome| outcome.status),
+                Some(OutcomeStatus::Configured)
+            );
+            assert!(report.outcome_for(&native).is_none());
+            assert_eq!(
+                report.outcome_for(&stopped).map(|outcome| outcome.status),
+                Some(OutcomeStatus::Undone),
+                "the earlier stopped-row outcome is kept, not rewritten as a new write"
+            );
+            assert_eq!(session.row_state(&running), ui::model::RowState::Written);
+            assert_eq!(session.row_state(&native), ui::model::RowState::NotWritten);
+            assert_eq!(session.row_state(&stopped), ui::model::RowState::NotWritten);
+        })
+        .expect("window read");
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(|event| event.starts_with("configure:"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            "configure:claude-code@wsl:Debian".to_owned(),
+            "configure:claude-code@wsl:Ubuntu-22.04".to_owned(),
+        ]
+    );
+    assert!(
+        !events
+            .borrow()
+            .iter()
+            .any(|event| event == "sync-earlier-chats"),
+        "WSL-only Replace/Undo must not sync unrelated native Codex chats: {:?}",
+        *events.borrow()
+    );
+
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {}", HARNESS_LOOPBACK_KEY))
+    );
 }
 
 #[cfg(target_os = "macos")]

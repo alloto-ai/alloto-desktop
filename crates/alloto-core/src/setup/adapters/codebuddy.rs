@@ -23,7 +23,7 @@ use super::super::store::{
 };
 use super::super::text::{Newline, TextStyle};
 use super::super::types::{Endpoint, ErrorCode, Issue};
-use super::{Plan, Snapshot, Wire};
+use super::{Plan, ReadContext, Snapshot, Wire};
 
 const CLIENT_CODEBUDDY: &str = "codebuddy";
 const CLIENT_WORKBUDDY: &str = "workbuddy";
@@ -1122,12 +1122,12 @@ fn recorded_file<'a>(
 }
 
 fn plan_codebuddy(
-    context: &TargetContext,
+    context: &ReadContext<'_>,
     wire: &Wire<'_>,
     existing: Option<&Record>,
 ) -> Result<Plan, Issue> {
     let [models_path, settings_path] = codebuddy_paths(context);
-    let models_snapshot = super::load_snapshot(&models_path, "")?;
+    let models_snapshot = context.snapshot(&models_path, "")?;
     let models = plan_models(
         &models_path,
         &models_snapshot,
@@ -1136,7 +1136,7 @@ fn plan_codebuddy(
         ManagedFormat::CodeBuddy,
         recorded_file(existing, &models_path),
     )?;
-    let settings_snapshot = super::load_snapshot(&settings_path, "")?;
+    let settings_snapshot = context.snapshot(&settings_path, "")?;
     let settings = plan_settings(&settings_path, &settings_snapshot, wire)?;
     let mut plan = Plan::default();
     plan.writes.push(models);
@@ -1145,7 +1145,7 @@ fn plan_codebuddy(
 }
 
 fn plan_workbuddy(
-    context: &TargetContext,
+    context: &ReadContext<'_>,
     wire: &Wire<'_>,
     existing: Option<&Record>,
 ) -> Result<Plan, Issue> {
@@ -1153,7 +1153,7 @@ fn plan_workbuddy(
     let mut plan = Plan::default();
     for dir in dirs {
         let path = dir.join(MODELS_FILE);
-        let snapshot = super::load_snapshot(&path, "")?;
+        let snapshot = context.snapshot(&path, "")?;
         let write = plan_models(
             &path,
             &snapshot,
@@ -1168,7 +1168,7 @@ fn plan_workbuddy(
 }
 
 pub(super) fn plan_with_record(
-    context: &TargetContext,
+    context: &ReadContext<'_>,
     wire: &Wire<'_>,
     existing: Option<&Record>,
 ) -> Result<Plan, Issue> {
@@ -1188,7 +1188,8 @@ pub(super) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), 
     let pending = super::super::store::Store::new(&context.state_root).pending_target_keys();
     match pending {
         Ok(keys) if !keys.contains(&context.key()) => {
-            plan_with_record(context, wire, None).map(|_| ())
+            let reads = ReadContext::native(context);
+            plan_with_record(&reads, wire, None).map(|_| ())
         }
         _ => Ok(()),
     }
@@ -1664,7 +1665,7 @@ mod tests {
     fn plan_for_models(context: &TargetContext, models: &[Model]) -> Result<Plan, Issue> {
         let key = ApiKey::parse(KEY).unwrap();
         plan_with_record(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &Endpoint::production(),

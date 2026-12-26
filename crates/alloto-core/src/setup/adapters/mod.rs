@@ -39,9 +39,12 @@ use super::fsops::ContentHash;
 use super::jsonc::{Doc, Kind};
 use super::paths::Platform;
 use super::paths::TargetContext;
+use super::paths::read_view::{self, AdapterReads, ProbeKind, ReadContext, ViewCapture};
 use super::store::{BuddyOwnership, ManagedField, ManagedFormat, Record, managed_value_hash};
 use super::text::TextStyle;
-use super::types::{ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, SetupMode};
+use super::types::{
+    ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, Scope, SetupMode,
+};
 
 /// Clients with an adapter in this batch.
 pub const IMPLEMENTED: [&str; 21] = [
@@ -420,7 +423,76 @@ pub(super) fn plan_with_record(
     wire: &Wire<'_>,
     existing: Option<&Record>,
 ) -> Result<Plan, Issue> {
-    validate_paths(context, &potential_paths(context))?;
+    // Native planning (and the existing synthetic mirror tests) keep the exact
+    // host filesystem policy.
+    let reads = ReadContext::native(context);
+    plan_in(&reads, wire, existing)
+}
+
+/// Clients whose WSL planning reads are routed through an injected read view.
+/// Every other WSL client fails closed here instead of falling back to a native
+/// read of a Linux logical path.
+///
+/// `openclaw` is included because its config-leaf link check is routed through
+/// the world's verified logical leaf probe; until a world actually answers
+/// that probe the defaulted world method fails closed, so normal WSL OpenClaw
+/// planning only proceeds when the leaf delegate is wired for that world.
+pub(crate) fn wsl_view_ready(client: &str) -> bool {
+    matches!(
+        client,
+        "claude-code"
+            | "codex"
+            | "pi"
+            | "qwen-code"
+            | "copilot-cli"
+            | "kimi-code"
+            | "hermes-agent"
+            | "codebuddy"
+            | "opencode"
+            | "kilo-code"
+            | "omp"
+            | "openclaw"
+            | "antigravity"
+            | "grok-build"
+            | "goose"
+    )
+}
+
+/// Structured refusal for a WSL client whose planning reads are not routed
+/// through an injected read view.
+pub(crate) fn wsl_view_unavailable() -> Issue {
+    Issue::new(
+        ErrorCode::UnsupportedReplace,
+        "WSL setup for this client is not available in this build; the native target was not changed.",
+    )
+}
+
+/// Bridge for a WSL transaction: plan with one operation-scoped read backend.
+///
+/// The transaction owner builds the backend from the verified world (see
+/// [`read_view::WorldReads`]) and calls this instead of [`plan_with_record`].
+/// A WSL client whose adapter reads are not yet routed fails closed with
+/// `UnsupportedReplace`; native planning is unaffected.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn plan_with_view(
+    context: &TargetContext,
+    wire: &Wire<'_>,
+    existing: Option<&Record>,
+    reads: &dyn AdapterReads,
+) -> Result<Plan, Issue> {
+    if matches!(context.scope, Scope::Wsl { .. }) && !wsl_view_ready(context.client.as_str()) {
+        return Err(wsl_view_unavailable());
+    }
+    let reads = ReadContext::new(context, reads);
+    plan_in(&reads, wire, existing)
+}
+
+fn plan_in(
+    context: &ReadContext<'_>,
+    wire: &Wire<'_>,
+    existing: Option<&Record>,
+) -> Result<Plan, Issue> {
+    validate_paths(context, &plan_potential_paths(context)?)?;
     match context.client.as_str() {
         "claude-code" => claude_code(context, wire),
         "codex" => codex(context, wire),
@@ -457,8 +529,12 @@ pub(crate) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), 
         "codebuddy" | "workbuddy" => codebuddy::preflight(context, wire),
         "antigravity" => antigravity::preflight(context, wire),
         "grok-build" => grok::preflight(context, wire),
-        "hermes-agent" => preflight_via_plan(context, wire, hermes::plan),
-        "omp" => preflight_via_plan(context, wire, omp::plan),
+        "hermes-agent" => preflight_via_plan(context, wire, |context, wire| {
+            hermes::plan(&ReadContext::native(context), wire)
+        }),
+        "omp" => preflight_via_plan(context, wire, |context, wire| {
+            omp::plan(&ReadContext::native(context), wire)
+        }),
         "goose" => goose::preflight(context, wire),
         "strix" => preflight_via_plan(context, wire, strix::plan),
         "zcode" => zcode::preflight(context, wire),
@@ -472,7 +548,7 @@ pub(crate) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), 
 fn preflight_via_plan(
     context: &TargetContext,
     wire: &Wire<'_>,
-    plan: fn(&TargetContext, &Wire<'_>) -> Result<Plan, Issue>,
+    plan: impl Fn(&TargetContext, &Wire<'_>) -> Result<Plan, Issue>,
 ) -> Result<(), Issue> {
     let pending = super::store::Store::new(&context.state_root).pending_target_keys();
     match pending {
@@ -537,14 +613,31 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
         "openclaw" => openclaw::paths(context).to_vec(),
         "codebuddy" | "workbuddy" => codebuddy::potential_paths(context),
         "pi" => pi::paths(context).to_vec(),
-        "antigravity" => antigravity::paths(context).to_vec(),
+        "antigravity" => {
+            if matches!(context.scope, Scope::Wsl { .. }) {
+                // WSL runs the command-line `agy` shared config only; the
+                // legacy desktop settings file is never a potential WSL path.
+                vec![antigravity::path(context)]
+            } else {
+                antigravity::paths(context).to_vec()
+            }
+        }
         "zed" => zed::paths(context).to_vec(),
         "qwen-code" => qwen::paths(context).to_vec(),
         "copilot-cli" => copilot::paths(context).to_vec(),
         "grok-build" => grok::paths(context).to_vec(),
         "kimi-code" => kimi::paths(context).to_vec(),
         "hermes-agent" => hermes::paths(context).to_vec(),
-        "omp" => omp::paths(context).to_vec(),
+        "omp" => {
+            if matches!(context.scope, Scope::Wsl { .. }) {
+                // A WSL target has no host probe: list every candidate spelling
+                // and let the plan choose through the read view, keeping the
+                // chosen spelling as the record's provenance.
+                omp::candidate_paths(context).to_vec()
+            } else {
+                omp::paths(context).to_vec()
+            }
+        }
         "goose" => goose::paths(context).to_vec(),
         "strix" => vec![strix::path(context)],
         "zcode" => zcode::paths(context).to_vec(),
@@ -560,14 +653,30 @@ pub(crate) fn credential_path(context: &TargetContext) -> Option<PathBuf> {
     }
 }
 
-fn validate_paths(context: &TargetContext, paths: &[PathBuf]) -> Result<(), Issue> {
+/// The paths a plan may touch. omp's file choice depends on which file exists,
+/// so it picks through the operation's read view: a WSL plan never probes the
+/// host filesystem to choose its target. Every other adapter's potential paths
+/// are pure path construction.
+fn plan_potential_paths(context: &ReadContext<'_>) -> Result<Vec<PathBuf>, Issue> {
+    if context.client.as_str() == "omp" {
+        return Ok(omp::plan_paths(context)?.to_vec());
+    }
+    Ok(potential_paths(context))
+}
+
+fn validate_paths(context: &ReadContext<'_>, paths: &[PathBuf]) -> Result<(), Issue> {
     let roots = context.allowed_roots();
     for path in paths {
-        // OpenClaw reports its own linked config file as a structured
-        // conflict, so only its final component may be a link here; every
-        // parent folder still has to be link-free and inside the roots. This
-        // planning-only allowance is never used by record validation or undo.
-        if context.client.as_str() == "openclaw" {
+        if context.wsl() {
+            // A WSL plan path is checked structurally only; the verified WSL
+            // proof owns the real filesystem checks and the host must never
+            // walk a Linux logical path.
+            read_view::check_plan_path(&roots, path)?;
+        } else if context.client.as_str() == "openclaw" {
+            // OpenClaw reports its own linked config file as a structured
+            // conflict, so only its final component may be a link here; every
+            // parent folder still has to be link-free and inside the roots. This
+            // planning-only allowance is never used by record validation or undo.
             super::paths::ensure_safe_path_allow_leaf_link(&roots, path)?;
         } else {
             super::paths::ensure_safe_path(&roots, path)?;
@@ -670,9 +779,9 @@ fn claude_code_path(context: &TargetContext) -> PathBuf {
     claude_code_dir(context).join("settings.json")
 }
 
-fn claude_code(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+fn claude_code(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     let path = claude_code_path(context);
-    let (snapshot, mut doc) = load_jsonc_snapshot(&path)?;
+    let (snapshot, mut doc) = context.jsonc_snapshot(&path)?;
     ensure_object(&mut doc, &["env"])?;
     let base = wire.anthropic_base();
     let token = wire.key.expose();
@@ -955,8 +1064,9 @@ fn check_codex_profile(document: &toml_edit::DocumentMut, path: &Path) -> Result
 }
 
 /// Whether Codex is signed in with a ChatGPT account, decided the way Codex
-/// does. Only the kind of sign-in is looked at.
-fn codex_has_chatgpt_account(context: &TargetContext) -> bool {
+/// does. Only the kind of sign-in is looked at. A read that cannot be proven is
+/// an error, never treated as an absent sign-in.
+fn codex_has_chatgpt_account(context: &ReadContext<'_>) -> Result<bool, Issue> {
     #[derive(serde::Deserialize)]
     struct SignIn {
         auth_mode: Option<String>,
@@ -964,22 +1074,22 @@ fn codex_has_chatgpt_account(context: &TargetContext) -> bool {
         api_key: Option<serde::de::IgnoredAny>,
         tokens: Option<serde::de::IgnoredAny>,
     }
-    let Ok(Some(bytes)) = super::fsops::read_optional(&codex_auth_path(context)) else {
-        return false;
+    let Some(bytes) = context.read_optional(&codex_auth_path(context))? else {
+        return Ok(false);
     };
     let bytes = zeroize::Zeroizing::new(bytes);
     let Ok(sign_in) = serde_json::from_slice::<SignIn>(&bytes) else {
-        return false;
+        return Ok(false);
     };
-    match sign_in.auth_mode {
+    Ok(match sign_in.auth_mode {
         Some(mode) => mode.starts_with("chatgpt"),
         None => sign_in.api_key.is_none() && sign_in.tokens.is_some(),
-    }
+    })
 }
 
-fn codex(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+fn codex(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     let path = codex_config_path(context);
-    let snapshot = load_snapshot(&path, "")?;
+    let snapshot = context.snapshot(&path, "")?;
     let text = &snapshot.text;
     let mut document = if text.trim().is_empty() {
         toml_edit::DocumentMut::new()
@@ -1004,7 +1114,7 @@ fn codex(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
     provider["base_url"] = toml_edit::value(&base);
     provider["wire_api"] = toml_edit::value("responses");
     provider["experimental_bearer_token"] = toml_edit::value(wire.key.expose());
-    if codex_has_chatgpt_account(context) {
+    if codex_has_chatgpt_account(context)? {
         // Keeps the account, its chats and its projects in the ChatGPT app.
         // Without a ChatGPT sign-in this would make the app ask for one.
         provider["requires_openai_auth"] = toml_edit::value(true);
@@ -1090,11 +1200,24 @@ fn managed(path: &str, value: &str) -> ManagedField {
 }
 
 pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issue> {
-    match super::fsops::read_optional_captured(path)? {
+    let capture = super::fsops::read_optional_captured(path)?.map(|captured| ViewCapture {
+        bytes: captured.bytes,
+        identity: Some(captured.identity),
+        source: Some(captured.file),
+    });
+    snapshot_from_capture(path, default, capture)
+}
+
+fn snapshot_from_capture(
+    path: &Path,
+    default: &str,
+    capture: Option<ViewCapture>,
+) -> Result<Snapshot, Issue> {
+    match capture {
         Some(captured) => {
             let bytes = captured.bytes;
             let identity = captured.identity;
-            let source = Some(captured.file);
+            let source = captured.source;
             let (style, _) = TextStyle::detect(&bytes);
             // Reject invalid UTF-8 instead of silently replacing bytes.
             let text = String::from_utf8(bytes_without_bom(&bytes).to_vec()).map_err(|_| {
@@ -1106,7 +1229,7 @@ pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issu
             })?;
             Ok(Snapshot {
                 hash: Some(super::fsops::hash_bytes(&bytes)),
-                identity: Some(identity),
+                identity,
                 source,
                 raw: Some(bytes),
                 style,
@@ -1127,6 +1250,37 @@ pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issu
     }
 }
 
+/// Read helpers on the planning context. Every one of these reads goes through
+/// the one read view for this operation; nothing touches the host filesystem by
+/// spelling a WSL logical path as a host path.
+impl ReadContext<'_> {
+    pub(crate) fn snapshot(&self, path: &Path, default: &str) -> Result<Snapshot, Issue> {
+        snapshot_from_capture(path, default, self.read_captured(path)?)
+    }
+
+    pub(crate) fn jsonc_snapshot(&self, path: &Path) -> Result<(Snapshot, Doc), Issue> {
+        let snapshot = self.snapshot(path, "{}\n")?;
+        jsonc_snapshot_from(path, snapshot)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn jsonc(&self, path: &Path) -> Result<Doc, Issue> {
+        Ok(self.jsonc_snapshot(path)?.1)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn text(&self, path: &Path) -> Result<String, Issue> {
+        Ok(String::from_utf8_lossy(&self.read_optional(path)?.unwrap_or_default()).into_owned())
+    }
+
+    /// The entries of a directory through the one read view. A backend that
+    /// cannot attest directory contents (the WSL world today) fails closed
+    /// here; it never falls back to a host directory listing.
+    pub(crate) fn list_files(&self, dir: &Path) -> Result<Option<Vec<PathBuf>>, Issue> {
+        self.reads().list_files(dir)
+    }
+}
+
 fn bytes_without_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)
 }
@@ -1137,6 +1291,10 @@ fn load_jsonc(path: &Path) -> Result<Doc, Issue> {
 
 fn load_jsonc_snapshot(path: &Path) -> Result<(Snapshot, Doc), Issue> {
     let snapshot = load_snapshot(path, "{}\n")?;
+    jsonc_snapshot_from(path, snapshot)
+}
+
+fn jsonc_snapshot_from(path: &Path, snapshot: Snapshot) -> Result<(Snapshot, Doc), Issue> {
     let text = if snapshot.text.trim().is_empty() {
         "{}\n".to_owned()
     } else {
@@ -1159,6 +1317,7 @@ fn read_jsonc(path: &Path) -> Result<Doc, Issue> {
     load_jsonc(path)
 }
 
+#[allow(dead_code)]
 fn read_text(path: &Path) -> Result<String, Issue> {
     Ok(
         String::from_utf8_lossy(&super::fsops::read_optional(path)?.unwrap_or_default())
@@ -2870,5 +3029,606 @@ mod restore_tests {
             "even an Alloto-created file without managed fields must conflict when edited",
         );
         assert_eq!(error.code, ErrorCode::Conflict);
+    }
+}
+
+#[cfg(test)]
+mod wsl_bridge_tests {
+    use super::*;
+    use crate::setup::execute::test_tempdir;
+    use crate::setup::paths::Platform;
+    use crate::setup::paths::read_view::{AdapterReads, ProbeKind, ViewCapture, WorldReads};
+    use crate::setup::types::{ApiKey, Catalog, ClientId, Endpoint, Model};
+    use crate::setup::wsl::WslWorld;
+    use crate::setup::wsl::synthetic::SyntheticWorld;
+    use std::collections::BTreeMap;
+
+    const HOME: &str = "/home/{{USERNAME_bridge_test_home_000001}}";
+    const GUID: &str = "12345678-1234-5678-9abc-123456789abc";
+    const KEY: &str = "alloto-synthetic-bridge-test-key-0001";
+
+    fn fixture() -> (tempfile::TempDir, SyntheticWorld) {
+        let temp = test_tempdir();
+        let world = SyntheticWorld::new(temp.path());
+        world.add_distro("Ubuntu", GUID, HOME, true);
+        (temp, world)
+    }
+
+    fn context_at(client: &str, home: &Path, state: &Path) -> TargetContext {
+        TargetContext {
+            client: ClientId::parse(client).expect("client"),
+            scope: Scope::wsl("Ubuntu").expect("scope"),
+            home: home.to_path_buf(),
+            state_root: state.to_path_buf(),
+            platform: Platform::Linux,
+            dirs: BTreeMap::new(),
+            hosted: false,
+        }
+    }
+
+    fn key() -> ApiKey {
+        ApiKey::parse(KEY).expect("key")
+    }
+
+    fn catalog(key: &ApiKey) -> Catalog {
+        Catalog::new(
+            vec![Model {
+                id: "claude-sonnet-4-5".to_owned(),
+                name: None,
+            }],
+            Endpoint::production(),
+            key,
+        )
+    }
+
+    fn wire<'a>(key: &'a ApiKey, catalog: &'a Catalog) -> Wire<'a> {
+        Wire {
+            key,
+            endpoint: catalog.endpoint(),
+            models: catalog.models(),
+        }
+    }
+
+    struct FailingReads;
+    impl AdapterReads for FailingReads {
+        fn read_captured(&self, _path: &Path) -> Result<Option<ViewCapture>, Issue> {
+            Err(Issue::new(
+                ErrorCode::UnsafePath,
+                "The WSL read could not be proven; nothing was changed.",
+            ))
+        }
+        fn probe(&self, _path: &Path) -> Result<Option<ProbeKind>, Issue> {
+            Err(Issue::new(
+                ErrorCode::UnsafePath,
+                "The WSL probe could not be proven; nothing was changed.",
+            ))
+        }
+        fn list_files(&self, _dir: &Path) -> Result<Option<Vec<PathBuf>>, Issue> {
+            Err(Issue::code(ErrorCode::UnsupportedReplace))
+        }
+    }
+
+    #[test]
+    fn opencode_plan_is_routed_through_the_world_read_view_and_fails_closed() {
+        let (temp, world) = fixture();
+        let logical = format!("{HOME}/.config/opencode/opencode.json");
+        let original = b"{\"theme\":\"dark\"}\n".to_vec();
+        world.write_file("Ubuntu", &logical, &original, 0o600);
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let k = key();
+        let c = catalog(&k);
+        let ctx = context_at("opencode", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("opencode plan");
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].path, world.view_path("Ubuntu", &logical));
+        assert_eq!(
+            plan.writes[0].expected,
+            Some(super::super::fsops::hash_bytes(&original))
+        );
+        let body = String::from_utf8_lossy(&plan.writes[0].bytes).into_owned();
+        assert!(body.contains("dark") && body.contains("alloto"));
+
+        let error = plan_with_view(&ctx, &wire(&k, &c), None, &FailingReads)
+            .expect_err("opencode unknown read must fail closed");
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+
+        world.add_distro(
+            "Debian",
+            "abcdef01-2345-6789-abcd-ef0123456789",
+            "/home/{{USERNAME_bridge_other_home_000002}}",
+            true,
+        );
+        let other = world.distro("Debian", false).expect("other distro");
+        let wrong = WorldReads::new(&world, &other);
+        let error = plan_with_view(&ctx, &wire(&k, &c), None, &wrong)
+            .expect_err("opencode must not read outside the bound distro");
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+    }
+
+    #[test]
+    fn kilo_code_reads_priority_files_and_restrictions_through_the_view() {
+        let (temp, world) = fixture();
+        let target = format!("{HOME}/.config/kilo/kilo.json");
+        let original = b"{\"theme\":\"dark\"}\n".to_vec();
+        world.write_file("Ubuntu", &target, &original, 0o600);
+        world.write_file(
+            "Ubuntu",
+            &format!("{HOME}/.kilo/kilo.jsonc"),
+            b"{\"theme\":\"dark\"}\n",
+            0o600,
+        );
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let k = key();
+        let c = catalog(&k);
+        let ctx = context_at("kilo-code", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("kilo plan");
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].path, world.view_path("Ubuntu", &target));
+        assert_eq!(
+            plan.writes[0].expected,
+            Some(super::super::fsops::hash_bytes(&original))
+        );
+
+        // A higher-priority home config the world holds overrides the target.
+        world.write_file(
+            "Ubuntu",
+            &format!("{HOME}/.kilo/kilo.jsonc"),
+            b"{\"model\":\"other/one\"}\n",
+            0o600,
+        );
+        let error = plan_with_view(&ctx, &wire(&k, &c), None, &reads)
+            .expect_err("higher priority model conflict");
+        assert_eq!(error.code, ErrorCode::Conflict);
+
+        let error = opencode::kilo_plan(&ReadContext::new(&ctx, &FailingReads), &wire(&k, &c))
+            .expect_err("kilo unknown read must fail closed");
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        let error = plan_with_view(&ctx, &wire(&k, &c), None, &FailingReads)
+            .expect_err("kilo unknown read must fail closed at the bridge");
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+    }
+
+    #[test]
+    fn kilo_code_chooses_normal_and_alternate_files_through_the_view() {
+        // Normal: the default kilo.jsonc is what the user has.
+        let (temp, world) = fixture();
+        let normal = format!("{HOME}/.config/kilo/kilo.jsonc");
+        world.write_file("Ubuntu", &normal, b"{\"theme\":\"dark\"}\n", 0o600);
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let k = key();
+        let c = catalog(&k);
+        let ctx = context_at("kilo-code", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("kilo normal plan");
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].path, world.view_path("Ubuntu", &normal));
+
+        // Alternate: only a plain kilo.json exists, so it is edited in place.
+        let (temp, world) = fixture();
+        let alternate = format!("{HOME}/.config/kilo/kilo.json");
+        world.write_file("Ubuntu", &alternate, b"{\"theme\":\"dark\"}\n", 0o600);
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let ctx = context_at("kilo-code", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("kilo alternate plan");
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].path, world.view_path("Ubuntu", &alternate));
+        assert!(
+            !world
+                .view_path("Ubuntu", &format!("{HOME}/.config/kilo/kilo.jsonc"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn omp_reads_file_preference_and_roles_through_the_view() {
+        let (temp, world) = fixture();
+        let logical = format!("{HOME}/.omp/agent/models.yaml");
+        let original = b"theme: dark\n".to_vec();
+        world.write_file("Ubuntu", &logical, &original, 0o600);
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let k = key();
+        let c = catalog(&k);
+        let ctx = context_at("omp", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("omp plan");
+        assert_eq!(plan.writes.len(), 2);
+        assert_eq!(plan.writes[0].path, world.view_path("Ubuntu", &logical));
+        assert_eq!(
+            plan.writes[0].expected,
+            Some(super::super::fsops::hash_bytes(&original))
+        );
+        assert!(plan.writes[1].path.ends_with("config.yml"));
+        let config_body = String::from_utf8_lossy(&plan.writes[1].bytes).into_owned();
+        assert!(config_body.contains("default: alloto/claude-sonnet-4-5"));
+
+        let error = omp::plan(&ReadContext::new(&ctx, &FailingReads), &wire(&k, &c))
+            .expect_err("omp unknown probe must fail closed");
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        let error = plan_with_view(&ctx, &wire(&k, &c), None, &FailingReads)
+            .expect_err("omp unknown probe must fail closed at the bridge");
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+    }
+
+    #[test]
+    fn omp_normal_paths_and_legacy_conflict_through_the_view() {
+        // Normal: both default spellings exist and are edited in place.
+        let (temp, world) = fixture();
+        let models = format!("{HOME}/.omp/agent/models.yml");
+        let config = format!("{HOME}/.omp/agent/config.yaml");
+        world.write_file("Ubuntu", &models, b"theme: dark\n", 0o600);
+        world.write_file(
+            "Ubuntu",
+            &config,
+            b"modelRoles:\n  smol: other/small\n",
+            0o600,
+        );
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let k = key();
+        let c = catalog(&k);
+        let ctx = context_at("omp", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("omp normal plan");
+        assert_eq!(plan.writes.len(), 2);
+        assert_eq!(plan.writes[0].path, world.view_path("Ubuntu", &models));
+        assert_eq!(plan.writes[1].path, world.view_path("Ubuntu", &config));
+        assert!(
+            !world
+                .view_path("Ubuntu", &format!("{HOME}/.omp/agent/models.yaml"))
+                .exists()
+        );
+
+        // An old legacy models.json blocks setup instead of reading as absent.
+        let (temp, world) = fixture();
+        let legacy = format!("{HOME}/.omp/agent/models.json");
+        world.write_file("Ubuntu", &legacy, b"{\"providers\":{}}", 0o600);
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let ctx = context_at("omp", &mirror_home, &temp.path().join("state"));
+        let error = plan_with_view(&ctx, &wire(&k, &c), None, &reads)
+            .expect_err("legacy models.json must conflict");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(
+            error.path.as_deref(),
+            Some(
+                world
+                    .view_path("Ubuntu", &legacy)
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+
+        // A non-empty legacy settings.json blocks setup the same way.
+        let (temp, world) = fixture();
+        let legacy = format!("{HOME}/.omp/agent/settings.json");
+        world.write_file("Ubuntu", &legacy, b"{\"theme\":\"dark\"}", 0o600);
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let ctx = context_at("omp", &mirror_home, &temp.path().join("state"));
+        let error = plan_with_view(&ctx, &wire(&k, &c), None, &reads)
+            .expect_err("legacy settings.json must conflict");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(
+            error.path.as_deref(),
+            Some(
+                world
+                    .view_path("Ubuntu", &legacy)
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn omp_wsl_potential_paths_list_every_candidate_without_host_probing() {
+        let temp = test_tempdir();
+        let home = temp.path().join("mirror-home");
+        // A host file at one alternate spelling would narrow a host-probing
+        // selection; the WSL candidate set stays complete and unprobed.
+        std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
+        std::fs::write(home.join(".omp/agent/models.yaml"), b"theme: dark\n").unwrap();
+        let ctx = TargetContext {
+            client: ClientId::parse("omp").expect("client"),
+            scope: Scope::wsl("Ubuntu").expect("scope"),
+            home: home.clone(),
+            state_root: temp.path().join("state"),
+            platform: Platform::Linux,
+            dirs: BTreeMap::new(),
+            hosted: false,
+        };
+        assert_eq!(
+            potential_paths(&ctx),
+            vec![
+                home.join(".omp/agent/models.yml"),
+                home.join(".omp/agent/models.yaml"),
+                home.join(".omp/agent/config.yml"),
+                home.join(".omp/agent/config.yaml"),
+            ]
+        );
+        // The native target keeps its existence-based choice.
+        let native = TargetContext {
+            scope: Scope::Native,
+            ..ctx
+        };
+        assert_eq!(
+            potential_paths(&native),
+            vec![
+                home.join(".omp/agent/models.yaml"),
+                home.join(".omp/agent/config.yml"),
+            ]
+        );
+    }
+
+    #[test]
+    fn omp_projected_pair_uses_only_the_exact_allowlisted_basenames() {
+        let models = format!("{HOME}/.omp/agent/models.yaml");
+        let roles = format!("{HOME}/.omp/agent/config.yml");
+        let pair = omp::projected_pair_from_wsl_record([roles.as_str(), models.as_str()])
+            .expect("exact pair");
+        assert_eq!(pair, [models.as_str(), roles.as_str()]);
+        assert!(omp::projected_pair_from_wsl_record([models.as_str()]).is_none());
+        assert!(
+            omp::projected_pair_from_wsl_record([
+                format!("{HOME}/.omp/agent/models.json").as_str(),
+                format!("{HOME}/.omp/agent/config.yml").as_str(),
+            ])
+            .is_none()
+        );
+        assert!(
+            omp::projected_pair_from_wsl_record([
+                models.as_str(),
+                format!("{HOME}/.omp/agent/models.yml").as_str(),
+                roles.as_str(),
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn openclaw_wsl_leaf_kind_is_routed_and_rejects_a_linked_config() {
+        let k = key();
+        let c = catalog(&k);
+
+        // An ordinary existing config is planned through the world read view.
+        let (temp, world) = fixture();
+        let config = format!("{HOME}/.openclaw/openclaw.json");
+        let original =
+            b"{ // keep\n  models: { mode: 'merge' },\n  agents: { defaults: { model: 'keep/old' } },\n}\n"
+                .to_vec();
+        world.write_file("Ubuntu", &config, &original, 0o600);
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let view_config = world.view_path("Ubuntu", &config);
+        assert_eq!(reads.probe(&view_config).unwrap(), Some(ProbeKind::File));
+        let ctx = context_at("openclaw", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("openclaw plan");
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].path, view_config);
+        assert_eq!(
+            plan.writes[0].expected,
+            Some(super::super::fsops::hash_bytes(&original))
+        );
+        let body = String::from_utf8_lossy(&plan.writes[0].bytes).into_owned();
+        assert!(body.contains("// keep"), "{body}");
+        assert!(body.contains("alloto/claude-sonnet-4-5"), "{body}");
+        assert!(body.contains("api.alloto.ai"), "{body}");
+
+        // A config file that is itself a symbolic link is a structured
+        // conflict before any snapshot or write, and its target is untouched.
+        let (temp, world) = fixture();
+        let target = format!("{HOME}/real/openclaw.json");
+        let original = b"{ \"theme\": \"dark\" }\n".to_vec();
+        world.write_file("Ubuntu", &target, &original, 0o600);
+        world.write_file("Ubuntu", &config, &original, 0o600);
+        world.link("Ubuntu", &config, &target);
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let view_config = world.view_path("Ubuntu", &config);
+        assert_eq!(reads.probe(&view_config).unwrap(), Some(ProbeKind::Symlink));
+        let ctx = context_at("openclaw", &mirror_home, &temp.path().join("state"));
+        let error = plan_with_view(&ctx, &wire(&k, &c), None, &reads)
+            .expect_err("a linked config leaf must conflict");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(
+            error.path.as_deref(),
+            Some(view_config.display().to_string().as_str())
+        );
+        assert_eq!(world.read_file("Ubuntu", &config), Some(original.clone()));
+        assert_eq!(world.read_file("Ubuntu", &target), Some(original));
+
+        // An ordinary file behind an approved linked directory is allowed,
+        // exactly like the original native rule (only the leaf's own link-ness
+        // is refused).
+        let (temp, world) = fixture();
+        let real_dir = format!("{HOME}/.config/openclaw");
+        let real_config = format!("{real_dir}/openclaw.json");
+        let original = b"{ \"theme\": \"dark\" }\n".to_vec();
+        world.write_file("Ubuntu", &real_config, &original, 0o600);
+        world.link("Ubuntu", &format!("{HOME}/.openclaw"), &real_dir);
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let view_config = world.view_path("Ubuntu", &config);
+        assert_eq!(reads.probe(&view_config).unwrap(), Some(ProbeKind::File));
+        let ctx = context_at("openclaw", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads)
+            .expect("an ordinary file behind a linked directory is allowed");
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].path, view_config);
+        assert_eq!(
+            plan.writes[0].expected,
+            Some(super::super::fsops::hash_bytes(&original))
+        );
+
+        // An unprovable probe is an error, never treated as an absent config.
+        let error = plan_with_view(&ctx, &wire(&k, &c), None, &FailingReads)
+            .expect_err("openclaw unknown probe must fail closed");
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+    }
+
+    #[test]
+    fn routed_wsl_protective_adapters_use_the_view_and_unwired_delegates_fail_closed() {
+        use crate::setup::wsl::{
+            WslBackendKind, WslDirId, WslDistro, WslLocation, WslObjectRef, WslStat, WslWorld,
+        };
+        struct NoProtectiveWorld<'a>(&'a SyntheticWorld);
+        impl WslWorld for NoProtectiveWorld<'_> {
+            fn distro(&self, _name: &str, _action_may_start: bool) -> Result<WslDistro, Issue> {
+                unimplemented!()
+            }
+            fn logical_of_view(&self, distro: &WslDistro, view: &Path) -> Result<String, Issue> {
+                self.0.logical_of_view(distro, view)
+            }
+            fn location(
+                &self,
+                _distro: &WslDistro,
+                _physical: &str,
+                _backend: WslBackendKind,
+            ) -> Result<WslLocation, Issue> {
+                unimplemented!()
+            }
+            fn resolve(&self, distro: &WslDistro, logical: &str) -> Result<WslLocation, Issue> {
+                self.0.resolve(distro, logical)
+            }
+            fn parents(
+                &self,
+                _distro: &WslDistro,
+                _location: &WslLocation,
+            ) -> Result<Vec<WslDirId>, Issue> {
+                unimplemented!()
+            }
+            fn stat(
+                &self,
+                distro: &WslDistro,
+                location: &WslLocation,
+            ) -> Result<Option<WslStat>, Issue> {
+                self.0.stat(distro, location)
+            }
+            fn create_stage(
+                &self,
+                _distro: &WslDistro,
+                _target: &WslLocation,
+                _name: &str,
+            ) -> Result<WslStat, Issue> {
+                unimplemented!()
+            }
+            fn fill_stage(
+                &self,
+                _distro: &WslDistro,
+                _stage: &WslObjectRef,
+                _bytes: &[u8],
+            ) -> Result<WslStat, Issue> {
+                unimplemented!()
+            }
+            fn read(
+                &self,
+                distro: &WslDistro,
+                location: &WslLocation,
+                expected: &WslStat,
+            ) -> Result<Vec<u8>, Issue> {
+                self.0.read(distro, location, expected)
+            }
+            fn rename_no_replace(
+                &self,
+                _distro: &WslDistro,
+                _from: &WslLocation,
+                _to: &WslLocation,
+                _expected: &WslStat,
+            ) -> Result<(), Issue> {
+                unimplemented!()
+            }
+            fn remove_if_match(
+                &self,
+                _distro: &WslDistro,
+                _location: &WslLocation,
+                _expected: &WslStat,
+            ) -> Result<(), Issue> {
+                unimplemented!()
+            }
+            fn chmod_owner_only(
+                &self,
+                _distro: &WslDistro,
+                _location: &WslLocation,
+                _expected: &WslStat,
+            ) -> Result<WslStat, Issue> {
+                unimplemented!()
+            }
+            fn sync_parent(
+                &self,
+                _distro: &WslDistro,
+                _location: &WslLocation,
+            ) -> Result<(), Issue> {
+                unimplemented!()
+            }
+            fn host_key(&self, _location: &WslLocation) -> String {
+                unimplemented!()
+            }
+            fn native_key(&self, _path: &Path) -> Option<String> {
+                unimplemented!()
+            }
+        }
+
+        // Positive: the three protective adapters plan through the synthetic
+        // world's operation-scoped proof delegates.
+        let (temp, world) = fixture();
+        let mirror_home = world.view_home("Ubuntu");
+        let distro = world.distro("Ubuntu", false).expect("distro");
+        let reads = WorldReads::new(&world, &distro);
+        let k = key();
+        let c = catalog(&k);
+
+        let ctx = context_at("antigravity", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("antigravity plan");
+        assert_eq!(plan.writes.len(), 1);
+        assert!(plan.writes[0].path.ends_with(".gemini/config/config.json"));
+
+        let ctx = context_at("grok-build", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("grok plan");
+        assert_eq!(plan.writes.len(), 1);
+        assert!(plan.writes[0].path.ends_with(".grok/config.toml"));
+
+        let ctx = context_at("goose", &mirror_home, &temp.path().join("state"));
+        let plan = plan_with_view(&ctx, &wire(&k, &c), None, &reads).expect("goose plan");
+        assert_eq!(plan.writes.len(), 2);
+
+        // Negative: a world that inherits the fail-closed defaults for the
+        // protective delegates stays refused; never host-read or absent.
+        let no_protective = NoProtectiveWorld(&world);
+        let reads = WorldReads::new(&no_protective, &distro);
+        let ctx = context_at("antigravity", &mirror_home, &temp.path().join("state"));
+        assert_eq!(
+            plan_with_view(&ctx, &wire(&k, &c), None, &reads)
+                .expect_err("antigravity admin/env not attestable")
+                .code,
+            ErrorCode::UnsupportedReplace
+        );
+        let ctx = context_at("grok-build", &mirror_home, &temp.path().join("state"));
+        assert_eq!(
+            plan_with_view(&ctx, &wire(&k, &c), None, &reads)
+                .expect_err("grok system requirements not provable")
+                .code,
+            ErrorCode::Conflict
+        );
+        let ctx = context_at("goose", &mirror_home, &temp.path().join("state"));
+        assert_eq!(
+            plan_with_view(&ctx, &wire(&k, &c), None, &reads)
+                .expect_err("goose folder listing unsupported")
+                .code,
+            ErrorCode::UnsupportedReplace
+        );
     }
 }

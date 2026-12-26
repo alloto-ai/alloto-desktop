@@ -12,10 +12,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::super::jsonc::{Doc, Kind, ParseError};
-use super::super::paths::is_link;
 use super::{
-    ErrorCode, Issue, ManagedField, ManagedFormat, Plan, TargetContext, Wire, decode_text, encode,
-    load_snapshot, managed, managed_value_hash,
+    ErrorCode, Issue, ManagedField, ManagedFormat, Plan, ProbeKind, ReadContext, TargetContext,
+    Wire, decode_text, encode, load_snapshot, managed, managed_value_hash,
 };
 
 const PROVIDER: &str = "alloto";
@@ -58,7 +57,7 @@ pub(super) fn paths(context: &TargetContext) -> [PathBuf; 1] {
 /// Alloto's address in OpenClaw's configuration, if it is there.
 pub(super) fn address(context: &TargetContext) -> Option<String> {
     let path = path(context);
-    check_not_symlink(&path).ok()?;
+    check_not_symlink(&ReadContext::native(context), &path).ok()?;
     let snapshot = load_snapshot(&path, "").ok()?;
     if snapshot.text.trim().is_empty() {
         return None;
@@ -89,24 +88,22 @@ fn line_conflict(path: Option<&Path>, error: ParseError, message: &str) -> Issue
     }
 }
 
-fn check_not_symlink(path: &Path) -> Result<(), Issue> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if is_link(&metadata) => Err(conflict(
+fn check_not_symlink(context: &ReadContext<'_>, path: &Path) -> Result<(), Issue> {
+    match context.probe(path)? {
+        Some(ProbeKind::Symlink) => Err(conflict(
             path,
             "OpenClaw's config file is a symbolic link, which OpenClaw does not write through; nothing was changed.",
         )),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Issue::io(path, &error)),
+        _ => Ok(()),
     }
 }
 
 /// Read and parse the config as JSON5. An absent or blank file is an empty
 /// object. Any syntax the lossless editor cannot handle is a conflict, not a
 /// partial rewrite.
-fn load_json5(path: &Path) -> Result<(super::Snapshot, Doc), Issue> {
-    check_not_symlink(path)?;
-    let snapshot = load_snapshot(path, "{}").map_err(|issue| {
+fn load_json5(context: &ReadContext<'_>, path: &Path) -> Result<(super::Snapshot, Doc), Issue> {
+    check_not_symlink(context, path)?;
+    let snapshot = context.snapshot(path, "{}").map_err(|issue| {
         if issue.code == ErrorCode::InvalidConfig {
             Issue::new(ErrorCode::Conflict, issue.message).at_path(path.display().to_string())
         } else {
@@ -261,10 +258,17 @@ fn provider(wire: &Wire<'_>, base: &str) -> Value {
     })
 }
 
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
+    // The config leaf's own link status comes from the operation's read view:
+    // a native probe reads the leaf's own metadata and a WSL probe uses the
+    // world's verified logical leaf evidence. A view that cannot prove the leaf
+    // (including a world without the wired leaf probe) fails closed in probe()
+    // before any snapshot or write, so a linked config is never written
+    // through while an ordinary file behind an approved linked directory is
+    // still allowed, exactly as on the native target.
     let path = path(context);
-    check_not_symlink(&path)?;
-    let (snapshot, mut document) = load_json5(&path)?;
+    check_not_symlink(context, &path)?;
+    let (snapshot, mut document) = load_json5(context, &path)?;
     validate_shape(&document, &path)?;
 
     let base = wire.openai_base();
@@ -596,7 +600,7 @@ mod tests {
             name: name.map(str::to_owned),
         };
         plan(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &ApiKey::parse(KEY).unwrap(),
                 endpoint: &Endpoint::production(),
@@ -1063,7 +1067,7 @@ mod tests {
         let key = ApiKey::parse(KEY).unwrap();
         let endpoint = Endpoint::production();
         let error = plan(
-            &context,
+            &ReadContext::native(&context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,

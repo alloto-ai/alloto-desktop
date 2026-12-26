@@ -59,7 +59,7 @@ use super::super::store::{FileRecord, ManagedField, ManagedFormat, managed_value
 use super::super::text::{Newline, TextStyle};
 use super::super::types::{Endpoint, ErrorCode, Issue};
 use super::super::yaml::{self, Document, Edit, Entry, Mapping, Node, Scalar};
-use super::{Plan, Snapshot, Wire};
+use super::{Plan, ProbeKind, ReadContext, Snapshot, Wire};
 
 const CONFIG_FILE: &str = "config.yaml";
 const CUSTOM_DIR: &str = "custom_providers";
@@ -632,72 +632,109 @@ fn validate_existing_provider_file(snapshot: &Snapshot, path: &Path) -> Result<(
 /// Another `custom_providers/*.json` file must neither claim Alloto's provider
 /// id nor be unreadable, because Goose loads every JSON file in that folder
 /// and any failure or shared name prevents the declarative providers from
-/// loading. Other provider files are only read, never changed.
-fn check_sibling_providers(provider: &Path) -> Result<(), Issue> {
+/// loading. Other provider files are only read, never changed. The folder and
+/// its files are read through the operation's read view; a view that cannot
+/// attest the directory contents (the WSL world today) fails closed here.
+fn validate_sibling_provider_file(path: &Path, bytes: Vec<u8>) -> Result<(), Issue> {
+    let text = String::from_utf8(bytes).map_err(|_| {
+        conflict(
+            "Another file in Goose's custom_providers folder is not valid JSON; nothing was changed.",
+        )
+        .at_path(path.display().to_string())
+    })?;
+    let value: Value = serde_json::from_str(&text).map_err(|_| {
+        conflict(
+            "Another file in Goose's custom_providers folder is not valid JSON; nothing was changed.",
+        )
+        .at_path(path.display().to_string())
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        conflict(
+            "Another file in Goose's custom_providers folder is not a provider object; nothing was changed.",
+        )
+        .at_path(path.display().to_string())
+    })?;
+    match object.get("name").and_then(Value::as_str) {
+        Some(PROVIDER_ID) => Err(conflict(
+            "Another Goose custom provider file already uses the provider name alloto; nothing was changed.",
+        )
+        .at_path(path.display().to_string())),
+        Some(_) => Ok(()),
+        None => Err(conflict(
+            "Another Goose custom provider file has no provider name; nothing was changed.",
+        )
+        .at_path(path.display().to_string())),
+    }
+}
+
+/// Validate the proven WSL provider-folder listing: every regular `.json`
+/// sibling other than Alloto's own file must be a readable provider object
+/// with a provider name that is not Alloto's. Kinds other than regular files
+/// are skipped exactly like the native rule. `None` is a proven absent folder.
+pub(in crate::setup) fn validate_wsl_sibling_listing(
+    listing: &Option<fsops::GooseProvidersListing>,
+    directory: &Path,
+) -> Result<(), Issue> {
+    let Some(listing) = listing else {
+        return Ok(());
+    };
+    let mut siblings: Vec<(String, Vec<u8>)> = Vec::new();
+    for leaf in &listing.entries {
+        if leaf.name == PROVIDER_FILE || leaf.kind != fsops::GooseProviderKind::File {
+            continue;
+        }
+        let Some(bytes) = leaf.content.clone() else {
+            return Err(conflict(
+                "Another file in Goose's custom_providers folder could not be read; nothing was changed.",
+            )
+            .at_path(directory.join(&leaf.name).display().to_string()));
+        };
+        siblings.push((leaf.name.clone(), bytes));
+    }
+    siblings.sort_by(|left, right| left.0.cmp(&right.0));
+    for (name, bytes) in siblings {
+        validate_sibling_provider_file(&directory.join(&name), bytes)?;
+    }
+    Ok(())
+}
+
+fn check_sibling_providers(context: &ReadContext<'_>, provider: &Path) -> Result<(), Issue> {
     let Some(directory) = provider.parent() else {
         return Ok(());
     };
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(Issue::io(directory, &error)),
+    if context.wsl() {
+        // WSL gets one bounded, operation-scoped proof of the fixed provider
+        // folder: names, kinds, directory identity and the captured bytes of
+        // every regular `.json` leaf are validated together by the world.
+        let listing = context.goose_custom_providers(directory)?;
+        return validate_wsl_sibling_listing(&listing, directory);
+    }
+    let Some(entries) = context.list_files(directory)? else {
+        return Ok(());
     };
     let mut sibling_paths = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| Issue::io(directory, &error))?;
-        let path = entry.path();
+    for path in entries {
         if path.file_name().is_some_and(|name| name == PROVIDER_FILE) {
             continue;
         }
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(Issue::io(&path, &error)),
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            continue;
+        match context.probe(&path)? {
+            Some(ProbeKind::File) => sibling_paths.push(path),
+            // A link, folder or other object is skipped as before.
+            Some(_) | None => continue,
         }
-        sibling_paths.push(path);
     }
     sibling_paths.sort();
     for path in sibling_paths {
-        let bytes = std::fs::read(&path).map_err(|error| Issue::io(&path, &error))?;
-        let text = String::from_utf8(bytes).map_err(|_| {
-            conflict(
-                "Another file in Goose's custom_providers folder is not valid JSON; nothing was changed.",
+        let Some(bytes) = context.read_optional(&path)? else {
+            return Err(conflict(
+                "Another file in Goose's custom_providers folder could not be read; nothing was changed.",
             )
-            .at_path(path.display().to_string())
-        })?;
-        let value: Value = serde_json::from_str(&text).map_err(|_| {
-            conflict(
-                "Another file in Goose's custom_providers folder is not valid JSON; nothing was changed.",
-            )
-            .at_path(path.display().to_string())
-        })?;
-        let object = value.as_object().ok_or_else(|| {
-            conflict(
-                "Another file in Goose's custom_providers folder is not a provider object; nothing was changed.",
-            )
-            .at_path(path.display().to_string())
-        })?;
-        match object.get("name").and_then(Value::as_str) {
-            Some(PROVIDER_ID) => {
-                return Err(conflict(
-                    "Another Goose custom provider file already uses the provider name alloto; nothing was changed.",
-                )
-                .at_path(path.display().to_string()));
-            }
-            Some(_) => {}
-            None => {
-                return Err(conflict(
-                    "Another Goose custom provider file has no provider name; nothing was changed.",
-                )
-                .at_path(path.display().to_string()));
-            }
-        }
+            .at_path(path.display().to_string()));
+        };
+        validate_sibling_provider_file(&path, bytes)?;
     }
     Ok(())
 }
@@ -965,8 +1002,8 @@ fn validated_catalog<'a>(wire: &'a Wire<'_>) -> Result<&'a str, Issue> {
     Ok(primary)
 }
 
-fn load_config_snapshot(path: &Path) -> Result<Snapshot, Issue> {
-    super::load_snapshot(path, "").map_err(|issue| {
+fn load_config_snapshot(context: &ReadContext<'_>, path: &Path) -> Result<Snapshot, Issue> {
+    context.snapshot(path, "").map_err(|issue| {
         let issue = if issue.code == ErrorCode::InvalidConfig {
             Issue::new(ErrorCode::Conflict, issue.message)
         } else {
@@ -979,17 +1016,17 @@ fn load_config_snapshot(path: &Path) -> Result<Snapshot, Issue> {
 /// Plan one Goose setup: `config.yaml` with the full owned-field proof and
 /// `custom_providers/alloto.json` as a whole-file write with no managed
 /// fields (so an edited provider file conflicts instead of being deleted).
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     let selected = validated_catalog(wire)?;
     let base = wire.openai_base();
     let config = config_path(context);
     let provider = provider_path(context);
 
-    let provider_snapshot = load_config_snapshot(&provider)?;
+    let provider_snapshot = load_config_snapshot(context, &provider)?;
     validate_existing_provider_file(&provider_snapshot, &provider)?;
-    check_sibling_providers(&provider)?;
+    check_sibling_providers(context, &provider)?;
 
-    let config_snapshot = load_config_snapshot(&config)?;
+    let config_snapshot = load_config_snapshot(context, &config)?;
     let (config_body, management) = plan_config_text(&config, &config_snapshot, selected)?;
     let config_bytes = encode_body(&config_snapshot.style, &config_body);
     validate_applied_managed(&config_bytes, &management).map_err(|_| {
@@ -1022,7 +1059,7 @@ pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Iss
 /// Read-only conflict preflight before any lock folder, state entry or
 /// transaction exists.
 pub(super) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), Issue> {
-    plan(context, wire).map(|_| ())
+    plan(&ReadContext::native(context), wire).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -2169,7 +2206,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,

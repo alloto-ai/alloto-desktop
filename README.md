@@ -50,7 +50,15 @@ macOS 版已签名，并通过了 Apple 公证。
 
 标为实验性的客户端还在和真实客户端逐项核对，替换和撤销的方式不变。真客户端核对是在 macOS 上做的，Windows 只跑过夹具测试。
 
-暂不支持 WSL 里的客户端。
+### WSL2
+
+在 Windows 上，WSL2 发行版里装的命令行客户端也会列出来，同样点一下替换、可以撤销：Claude Code、Codex、OpenCode、Kilo Code、OpenClaw、CodeBuddy、pi、Qwen Code、Copilot CLI、Antigravity 的 `agy`、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose。桌面应用、VS Code 扩展和只提供手动步骤的客户端不在范围内。
+
+- 每个「客户端 + 发行版」单独一行，和本机那一行互不影响。
+- 检测和刷新不会把停着的发行版启动起来，只显示上次看到的内容；只有你在那一行点「替换」或「撤销」时才会启动它。
+- 配置写到发行版里的默认位置，比如 `~/.claude/settings.json`。在发行版里另外设的目录变量（如 `CODEX_HOME`）读不到，仍写默认位置。
+- 替换的那一瞬间，如果发行版里有程序正在改同一个配置文件，那次改动可能会丢。替换前最好先退出客户端。
+- 真客户端核对只做过 Claude Code 和 Codex，其余只跑过夹具测试。
 
 <details>
 <summary>会检测的全部客户端</summary>
