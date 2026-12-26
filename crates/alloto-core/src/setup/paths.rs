@@ -437,7 +437,7 @@ fn client_dirs(
     client_dirs_for("", native_home, platform, variable_value)
 }
 
-fn client_dirs_for(
+pub(super) fn client_dirs_for(
     target_client: &str,
     native_home: &Path,
     platform: Platform,

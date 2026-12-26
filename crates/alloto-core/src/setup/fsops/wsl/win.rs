@@ -11,9 +11,9 @@
 //!
 //! Share operations are path-based plus Linux `ls` verification around each
 //! operation, with the owner-only/write-safe parent proof and the exact inode
-//! identity compared immediately before and after; this is not a claim that
-//! live 9p atomicity is proven until the Windows acceptance lane runs. Windows
-//! drive targets use the existing native pinned-parent DACL proofs.
+//! identity compared immediately before and after. This is not a lock on guest
+//! writes: deleting a retained original through the share is unsupported.
+//! Windows drive targets use the existing native pinned-parent DACL proofs.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -865,6 +865,30 @@ impl WorldState {
                 share_remove(distro, &location.physical, &expected.id)
             }
         }
+    }
+
+    pub(super) fn remove_retained(
+        &self,
+        distro: &WslDistro,
+        location: &WslLocation,
+        expected: &WslStat,
+        hash: super::super::ContentHash,
+    ) -> Result<(), Issue> {
+        // The UNC redirector's share mode is not a Linux inode write lock;
+        // it cannot exclude a direct guest fd or writable mmap on ext4.
+        if location.backend == WslBackendKind::WslShare {
+            return Err(super::super::super::wsl::retained_cleanup_unproven(
+                location,
+            ));
+        }
+        self.verify_identity(distro)?;
+        if !expected.valid() || expected.mode != 0o600 {
+            return Err(recovery("The retained WSL original metadata is not valid."));
+        }
+        let parts = parse_drive_host(&location.physical)?;
+        let parent = PinnedParent::open(&parts.parent_path)?;
+        parent.verify_owned_config()?;
+        parent.unlink_wsl_retained(&OsString::from(&parts.leaf), parse_stat(expected)?, hash)
     }
 
     pub(super) fn chmod_owner_only(

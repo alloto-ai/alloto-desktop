@@ -1180,7 +1180,7 @@ fn execute_plan_locked(
     } else {
         Vec::new().into_iter()
     };
-    super::wsl::check_native_paths_against_wsl(store, &plan.paths())?;
+    super::wsl::check_native_paths_against_wsl(store, &plan.paths(), context)?;
     let mut lock_paths: Vec<PathBuf> = plan.paths();
     if let Some(record) = existing {
         lock_paths.extend(record.files.iter().map(FileRecord::path));
@@ -2650,7 +2650,7 @@ fn undo_record_inner(
         .map(FileRecord::path)
         .chain(record.opaque.iter().map(OpaqueRecord::path))
         .collect();
-    if let Err(issue) = super::wsl::check_native_paths_against_wsl(store, &native_paths) {
+    if let Err(issue) = super::wsl::check_native_paths_against_wsl(store, &native_paths, context) {
         return Ok(conflict_row(Some(issue)));
     }
     for opaque in &record.opaque {

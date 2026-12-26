@@ -868,6 +868,18 @@ pub(crate) trait WslWorld {
         expected: &WslStat,
     ) -> Result<(), Issue>;
 
+    /// A retained user original may only be deleted under one protection
+    /// that covers both the content comparison and deletion.
+    fn remove_retained(
+        &self,
+        _distro: &WslDistro,
+        location: &WslLocation,
+        _expected: &WslStat,
+        _hash: ContentHash,
+    ) -> Result<(), Issue> {
+        Err(retained_cleanup_unproven(location))
+    }
+
     /// Tighten a published file to owner-only (`chmod go-rwx` through WSL for
     /// share paths; never passing key material in argv). Returns the new stat.
     fn chmod_owner_only(
@@ -921,17 +933,27 @@ pub(crate) trait WslWorld {
     /// alias of an active/pending native record.
     fn native_key(&self, path: &Path) -> Option<String>;
 
-    /// Collision keys for one physical destination, including safely resolved
-    /// aliases of an existing Windows parent. A world that cannot prove the
-    /// alias set returns an error so callers fail closed.
-    fn host_collision_keys(&self, location: &WslLocation) -> Result<Vec<String>, Issue> {
+    fn native_collision_keys(&self, path: &Path) -> Result<Vec<String>, Issue> {
+        let key = self.native_key(path).ok_or_else(unproven_collision)?;
         #[allow(unused_mut)]
-        let mut keys = vec![self.host_key(location)];
+        let mut keys = vec![key];
         #[cfg(windows)]
-        if location.backend == WslBackendKind::WindowsDrive {
-            keys.extend(windows_parent_alias_keys(&location.physical)?);
+        if keys[0].starts_with("drive:") {
+            keys.extend(windows_parent_alias_keys(path)?);
         }
         Ok(keys)
+    }
+
+    /// Compare both ends of a drive mapping with the same alias proof.
+    fn host_collision_keys(&self, location: &WslLocation) -> Result<Vec<String>, Issue> {
+        if location.backend == WslBackendKind::WindowsDrive {
+            if !valid_host_path(&location.physical) || location.physical.starts_with(r"\\") {
+                return Err(unproven_collision());
+            }
+            self.native_collision_keys(Path::new(&location.physical))
+        } else {
+            Ok(vec![self.host_key(location)])
+        }
     }
 
     /// Fixed native supported-client configuration paths under the correct
@@ -946,15 +968,34 @@ pub(crate) trait WslWorld {
     }
 }
 
-/// Every fixed default configuration path of a supported native client under
-/// one native root. Environment directory overrides are deliberately not
-/// followed: this is the fixed platform layout, and `hosted` prevents a
-/// compiled acceptance build from consulting a real Known Folder.
+pub(super) fn retained_cleanup_unproven(location: &WslLocation) -> Issue {
+    Issue::new(
+        ErrorCode::RecoveryRequired,
+        "Cannot exclude writers while checking and deleting the retained WSL original. It was kept; this target is pending recovery.",
+    )
+    .at_path(location.physical.clone())
+}
+
+/// Protect defaults and effective supported native overrides. The hosted
+/// layout uses only its synthetic root and never asks for environment overrides
+/// or native Known Folders.
 pub(crate) fn protected_native_paths_for(
     home: &Path,
     state_root: &Path,
     platform: super::paths::Platform,
     hosted: bool,
+) -> Result<Vec<PathBuf>, Issue> {
+    protected_native_paths_with_env(home, state_root, platform, hosted, |name| {
+        std::env::var_os(name)
+    })
+}
+
+fn protected_native_paths_with_env(
+    home: &Path,
+    state_root: &Path,
+    platform: super::paths::Platform,
+    hosted: bool,
+    variable_value: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<Vec<PathBuf>, Issue> {
     if platform != super::paths::Platform::Windows {
         // WSL DrvFS is a Windows-drive namespace; a non-Windows host has no
@@ -964,7 +1005,7 @@ pub(crate) fn protected_native_paths_for(
     let mut paths = BTreeSet::new();
     for id in super::adapters::IMPLEMENTED {
         let client = super::types::ClientId::parse(id)?;
-        let context = TargetContext {
+        let mut context = TargetContext {
             client,
             scope: Scope::Native,
             home: home.to_path_buf(),
@@ -973,17 +1014,21 @@ pub(crate) fn protected_native_paths_for(
             dirs: BTreeMap::new(),
             hosted,
         };
-        if id == "omp" {
-            // omp's native path helper probes the existing file to choose one
-            // spelling. Protect every fixed spelling without touching disk.
-            let folder = context.omp_agent_dir();
-            for name in ["models.yml", "models.yaml", "config.yml", "config.yaml"] {
-                paths.insert(folder.join(name));
+        let mut protect = |context: &TargetContext| {
+            if id == "omp" {
+                // Protect every choice without inspecting the user's files.
+                let folder = context.omp_agent_dir();
+                for name in ["models.yml", "models.yaml", "config.yml", "config.yaml"] {
+                    paths.insert(folder.join(name));
+                }
+            } else {
+                paths.extend(super::adapters::potential_paths(context));
             }
-            continue;
-        }
-        for path in super::adapters::potential_paths(&context) {
-            paths.insert(path);
+        };
+        protect(&context);
+        if !hosted {
+            context.dirs = super::paths::client_dirs_for(id, home, platform, &variable_value)?;
+            protect(&context);
         }
     }
     Ok(paths.into_iter().collect())
@@ -993,6 +1038,9 @@ pub(crate) fn protected_native_paths_for(
 /// contract (case-insensitive local drive paths and the two WSL share hosts).
 pub(crate) fn canonical_native_path_key(path: &Path) -> Option<String> {
     let text = path.to_str()?;
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return canonical_native_path_key(Path::new(&format!(r"\\{rest}")));
+    }
     let trimmed = text.strip_prefix(r"\\?\").unwrap_or(text);
     let is_share = trimmed.starts_with(r"\\wsl.localhost\") || trimmed.starts_with(r"\\wsl$\");
     let bytes = trimmed.as_bytes();
@@ -1056,16 +1104,45 @@ pub(crate) fn canonical_physical_key(physical: &str) -> String {
 pub(crate) fn check_native_paths_against_wsl(
     store: &super::store::Store,
     paths: &[PathBuf],
+    _context: &TargetContext,
 ) -> Result<(), Issue> {
-    let keys: BTreeSet<String> = paths
-        .iter()
-        .filter_map(|path| canonical_native_path_key(path))
-        .collect();
+    check_native_paths_against_wsl_with(store, paths, |path| {
+        #[cfg(windows)]
+        {
+            if _context.hosted {
+                super::paths::ensure_safe_path(&_context.allowed_roots(), path)?;
+            }
+            windows_parent_alias_keys(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Ok(Vec::new())
+        }
+    })
+}
+
+fn check_native_paths_against_wsl_with(
+    store: &super::store::Store,
+    paths: &[PathBuf],
+    alias_keys: impl Fn(&Path) -> Result<Vec<String>, Issue>,
+) -> Result<(), Issue> {
+    let mut keys = BTreeSet::new();
+    let mut drive_paths = Vec::new();
+    for path in paths {
+        if let Some(key) = canonical_native_path_key(path) {
+            if key.starts_with("drive:") {
+                drive_paths.push(path);
+            }
+            keys.insert(key);
+        }
+    }
     if keys.is_empty() {
         return Ok(());
     }
     let mut records = store.list_records()?;
     records.extend(store.pending_records()?);
+    let mut drive_aliases = None;
     for record in records {
         if record.wsl.is_none() && !record.scope.starts_with("wsl:") {
             continue;
@@ -1077,7 +1154,30 @@ pub(crate) fn check_native_paths_against_wsl(
             ));
         };
         for bound in &binding.files {
-            if keys.contains(&canonical_physical_key(&bound.physical)) {
+            let direct = keys.contains(&canonical_physical_key(&bound.physical));
+            let aliased = if !direct
+                && bound.backend == WslBackendKind::WindowsDrive
+                && !drive_paths.is_empty()
+            {
+                if !valid_host_path(&bound.physical) || bound.physical.starts_with(r"\\") {
+                    return Err(unproven_collision());
+                }
+                if drive_aliases.is_none() {
+                    let mut aliases = keys.clone();
+                    for path in &drive_paths {
+                        aliases.extend(alias_keys(path)?);
+                    }
+                    drive_aliases = Some(aliases);
+                }
+                let aliases = drive_aliases.as_ref().unwrap();
+                alias_keys(Path::new(&bound.physical))?
+                    .into_iter()
+                    .chain([canonical_physical_key(&bound.physical)])
+                    .any(|key| aliases.contains(&key))
+            } else {
+                false
+            };
+            if direct || aliased {
                 return Err(Issue::new(
                     ErrorCode::Conflict,
                     format!(
@@ -1092,56 +1192,95 @@ pub(crate) fn check_native_paths_against_wsl(
     Ok(())
 }
 
+fn unproven_collision() -> Issue {
+    Issue::new(
+        ErrorCode::Conflict,
+        "A native or WSL configuration destination could not be compared safely; nothing was changed.",
+    )
+}
+
 #[cfg(windows)]
-fn windows_parent_alias_keys(physical: &str) -> Result<Vec<String>, Issue> {
-    let path = Path::new(physical);
+fn windows_parent_alias_keys(path: &Path) -> Result<Vec<String>, Issue> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, VOLUME_NAME_GUID,
+    };
+
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = path.to_path_buf();
     loop {
         match std::fs::symlink_metadata(&cursor) {
             Ok(_) => {
-                let canonical = std::fs::canonicalize(&cursor).map_err(|error| {
-                    Issue::new(
-                        ErrorCode::Conflict,
-                        format!("The WSL destination parent could not be resolved safely: {error}"),
-                    )
-                })?;
-                let mut rebuilt = canonical;
-                for part in missing.iter().rev() {
-                    rebuilt.push(part);
+                let file = std::fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&cursor)
+                    .map_err(|_| unproven_collision())?;
+                if !missing.is_empty()
+                    && !file.metadata().map_err(|_| unproven_collision())?.is_dir()
+                {
+                    return Err(unproven_collision());
                 }
-                let text = rebuilt.to_string_lossy();
-                let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
-                return Ok(vec![canonical_physical_key(stripped)]);
+                // Use the same resolved handle for volume-qualified name and
+                // identity, including hard links and alternate drive letters.
+                let mut final_name = vec![0; 32768];
+                let name_len = unsafe {
+                    GetFinalPathNameByHandleW(
+                        file.as_raw_handle(),
+                        final_name.as_mut_ptr(),
+                        final_name.len() as u32,
+                        VOLUME_NAME_GUID,
+                    )
+                } as usize;
+                if name_len == 0 || name_len >= final_name.len() {
+                    return Err(unproven_collision());
+                }
+                let mut identity = FILE_ID_INFO::default();
+                if unsafe {
+                    GetFileInformationByHandleEx(
+                        file.as_raw_handle(),
+                        FileIdInfo,
+                        (&raw mut identity).cast(),
+                        std::mem::size_of::<FILE_ID_INFO>() as u32,
+                    )
+                } == 0
+                    || identity.FileId.Identifier == [0; 16]
+                {
+                    return Err(unproven_collision());
+                }
+                let mut destination = String::from_utf16(&final_name[..name_len])
+                    .map_err(|_| unproven_collision())?
+                    .trim_end_matches('\\')
+                    .to_uppercase();
+                let mut object = format!(
+                    "object:{}:{:02x?}",
+                    identity.VolumeSerialNumber, identity.FileId.Identifier
+                );
+                for part in missing.iter().rev() {
+                    let part = part.to_str().ok_or_else(unproven_collision)?;
+                    let part = part.trim_end_matches([' ', '.']).to_uppercase();
+                    if !super::paths::wsl_paths::is_windows_safe_name(&part) {
+                        return Err(unproven_collision());
+                    }
+                    for key in [&mut destination, &mut object] {
+                        key.push('\\');
+                        key.push_str(&part);
+                    }
+                }
+                return Ok(vec![destination, object]);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = cursor.file_name() else {
-                    return Err(Issue::new(
-                        ErrorCode::Conflict,
-                        "The WSL destination parent could not be resolved safely.",
-                    ));
-                };
+                let name = cursor.file_name().ok_or_else(unproven_collision)?;
                 missing.push(name.to_os_string());
-                let Some(parent) = cursor.parent() else {
-                    return Err(Issue::new(
-                        ErrorCode::Conflict,
-                        "The WSL destination parent could not be resolved safely.",
-                    ));
-                };
-                if parent == cursor {
-                    return Err(Issue::new(
-                        ErrorCode::Conflict,
-                        "The WSL destination parent could not be resolved safely.",
-                    ));
-                }
-                cursor = parent.to_path_buf();
+                cursor = cursor
+                    .parent()
+                    .ok_or_else(unproven_collision)?
+                    .to_path_buf();
             }
-            Err(_) => {
-                return Err(Issue::new(
-                    ErrorCode::Conflict,
-                    "The WSL destination parent could not be resolved safely.",
-                ));
-            }
+            Err(_) => return Err(unproven_collision()),
         }
     }
 }
@@ -1894,6 +2033,17 @@ impl WslWorld for BoundWorld {
         self.inner.remove_if_match(distro, location, expected)
     }
 
+    fn remove_retained(
+        &self,
+        distro: &WslDistro,
+        location: &WslLocation,
+        expected: &WslStat,
+        hash: ContentHash,
+    ) -> Result<(), Issue> {
+        self.authorize_location(distro, location)?;
+        self.inner.remove_retained(distro, location, expected, hash)
+    }
+
     fn chmod_owner_only(
         &self,
         distro: &WslDistro,
@@ -1930,6 +2080,20 @@ impl WslWorld for BoundWorld {
 
     fn native_key(&self, path: &Path) -> Option<String> {
         self.inner.native_key(path)
+    }
+
+    fn native_collision_keys(&self, path: &Path) -> Result<Vec<String>, Issue> {
+        let roots = [self.native_home.clone(), self.native_state.clone()];
+        super::paths::ensure_safe_path(&roots, path)?;
+        self.inner.native_collision_keys(path)
+    }
+
+    fn host_collision_keys(&self, location: &WslLocation) -> Result<Vec<String>, Issue> {
+        if location.backend == WslBackendKind::WindowsDrive {
+            let path = Path::new(&location.physical);
+            super::paths::ensure_safe_path(std::slice::from_ref(&self.scope.workspace), path)?;
+        }
+        self.inner.host_collision_keys(location)
     }
 
     fn protected_native_paths(&self) -> Result<Vec<PathBuf>, Issue> {

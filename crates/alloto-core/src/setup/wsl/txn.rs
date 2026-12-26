@@ -85,6 +85,7 @@ fn owned_keys(
     store: &Store,
     world: &dyn WslWorld,
     skip_target: &str,
+    compare_drives: bool,
 ) -> Result<BTreeMap<String, String>, Issue> {
     let mut keys = BTreeMap::new();
     let mut add_record = |record: &Record| -> Result<(), Issue> {
@@ -92,27 +93,42 @@ fn owned_keys(
             return Ok(());
         }
         if let Some(binding) = &record.wsl {
-            let mut distro_ref = binding.distro.clone();
             for file in &binding.files {
                 keys.insert(
-                    logical_key(&distro_ref.name, &file.logical),
+                    logical_key(&binding.distro.name, &file.logical),
                     record.target_key.clone(),
                 );
                 let location = file.location();
-                keys.insert(world.host_key(&location), record.target_key.clone());
+                let physical = if compare_drives && file.backend == WslBackendKind::WindowsDrive {
+                    world.host_collision_keys(&location)?
+                } else {
+                    vec![world.host_key(&location)]
+                };
+                keys.extend(
+                    physical
+                        .into_iter()
+                        .map(|key| (key, record.target_key.clone())),
+                );
             }
-            // Keep the closure type simple: mutating the local copy is not
-            // needed beyond this point.
-            let _ = &mut distro_ref;
         } else {
-            for file in &record.files {
-                if let Some(key) = world.native_key(Path::new(&file.path)) {
-                    keys.insert(key, record.target_key.clone());
-                }
-            }
-            for opaque in &record.opaque {
-                if let Some(key) = world.native_key(Path::new(&opaque.path)) {
-                    keys.insert(key, record.target_key.clone());
+            for path in record
+                .files
+                .iter()
+                .map(|file| &file.path)
+                .chain(record.opaque.iter().map(|item| &item.path))
+                .map(Path::new)
+            {
+                if let Some(key) = world.native_key(path) {
+                    let physical = if compare_drives && key.starts_with("drive:") {
+                        world.native_collision_keys(path)?
+                    } else {
+                        vec![key]
+                    };
+                    keys.extend(
+                        physical
+                            .into_iter()
+                            .map(|key| (key, record.target_key.clone())),
+                    );
                 }
             }
         }
@@ -128,33 +144,33 @@ fn owned_keys(
     Ok(keys)
 }
 
-/// Reject a WSL DrvFS destination that is (or safely resolves to) any fixed
+/// Reject a WSL DrvFS destination that is (or safely resolves to) any
 /// native supported-client configuration path, even when no native record
 /// exists. Unknown native root or alias proof fails closed.
 fn check_protected_native_destinations(
     world: &dyn WslWorld,
     candidates: &[(String, WslLocation)],
 ) -> Result<(), Issue> {
+    if !candidates
+        .iter()
+        .any(|(_, loc)| loc.backend == WslBackendKind::WindowsDrive)
+    {
+        return Ok(());
+    }
     let protected = world.protected_native_paths()?;
     if protected.is_empty() {
         return Ok(());
     }
-    let mut keys = BTreeMap::new();
+    let mut keys = BTreeSet::new();
     for path in &protected {
-        let key = world.native_key(path).ok_or_else(|| {
-            Issue::new(
-                ErrorCode::Conflict,
-                "A native supported client configuration path could not be compared safely; nothing was changed.",
-            )
-        })?;
-        keys.insert(key, path.display().to_string());
+        keys.extend(world.native_collision_keys(path)?);
     }
     for (logical, location) in candidates {
         if location.backend != WslBackendKind::WindowsDrive {
             continue;
         }
         let candidate_keys = world.host_collision_keys(location)?;
-        if candidate_keys.iter().any(|key| keys.contains_key(key)) {
+        if candidate_keys.iter().any(|key| keys.contains(key)) {
             return Err(Issue::new(
                 ErrorCode::Conflict,
                 "This WSL path overlaps a native supported client configuration; nothing was changed.",
@@ -172,12 +188,16 @@ fn check_collisions(
     target_key: &str,
     candidates: &[(String, WslLocation)],
 ) -> Result<(), Issue> {
-    let owned = owned_keys(store, world, target_key)?;
+    let compare_drives = candidates
+        .iter()
+        .any(|(_, loc)| loc.backend == WslBackendKind::WindowsDrive);
+    let owned = owned_keys(store, world, target_key, compare_drives)?;
     let mut batch = BTreeSet::new();
     for (logical, location) in candidates {
         let logical = logical_key(&distro.name, logical);
-        let physical = world.host_key(location);
-        for key in [logical, physical] {
+        let mut keys: BTreeSet<_> = world.host_collision_keys(location)?.into_iter().collect();
+        keys.insert(logical);
+        for key in keys {
             if let Some(owner) = owned.get(&key) {
                 return Err(Issue::new(
                     ErrorCode::Conflict,
@@ -952,30 +972,22 @@ fn cleanup_displaced(
         match world.stat(distro, &loc) {
             Ok(None) => {}
             Ok(Some(stat)) if stat == displaced.stat => {
-                // The retained original is deletable only while it still has
-                // the exact source identity and bytes. A changed object or a
-                // stable-identity in-place edit is kept for the user.
-                if !object_has_hash(
-                    world,
-                    distro,
-                    &loc,
-                    &displaced.stat,
-                    file.rollback_hash.as_deref(),
-                ) {
-                    return Err(Issue::new(
-                        ErrorCode::RecoveryRequired,
-                        "The retained WSL original changed after publication; it was kept untouched and the target is pending recovery.",
-                    ));
-                }
-                if world
-                    .remove_if_match(distro, &loc, &displaced.stat)
-                    .is_err()
-                {
-                    return Err(Issue::new(
-                        ErrorCode::RecoveryRequired,
-                        "The retained WSL original could not be removed; it was kept and the target is pending recovery.",
-                    ));
-                }
+                let hash = file
+                    .rollback_hash
+                    .as_deref()
+                    .and_then(ContentHash::parse)
+                    .ok_or_else(recovery)?;
+                world.remove_retained(distro, &loc, &displaced.stat, hash).map_err(|issue| {
+                    if issue.code == ErrorCode::RecoveryRequired {
+                        issue
+                    } else {
+                        Issue::new(
+                            ErrorCode::RecoveryRequired,
+                            "The retained WSL original could not be safely cleaned up; the target is pending recovery.",
+                        )
+                        .at_path(loc.physical.clone())
+                    }
+                })?;
             }
             Ok(Some(_)) => {
                 return Err(Issue::new(
@@ -1424,7 +1436,11 @@ pub(crate) fn undo_world(
         .iter()
         .map(|bound| (bound.logical.clone(), bound.location()))
         .collect();
-    if let Err(issue) = check_protected_native_destinations(world, &protected_candidates) {
+    if let Err(issue) =
+        check_protected_native_destinations(world, &protected_candidates).and_then(|()| {
+            check_collisions(store, world, &distro, &context.key(), &protected_candidates)
+        })
+    {
         return Ok(conflict_row(issue));
     }
     // A WSL undo proves the distribution's own machine facts before planning
@@ -1879,6 +1895,7 @@ pub(crate) fn recover_pending_world(
             .map(|bound| (bound.logical.clone(), bound.location()))
             .collect();
         check_protected_native_destinations(world, &protected_candidates)?;
+        check_collisions(store, world, &distro, &context.key(), &protected_candidates)?;
         recover_record(world, &distro, store, context, &record)?;
     }
     Ok(())
@@ -2559,16 +2576,16 @@ fn recover_record(
                 store.validate_record(context, &applied)?;
                 store.save_record(&applied)?;
                 verify_terminal(world, distro, &applied)?;
-                cleanup_displaced(world, distro, &applied)?;
-                store.journal_commit(&applied.mutation_id, &applied.target_key)?;
             } else {
                 store.archive_wsl_undo(&record)?;
-                cleanup_displaced(world, distro, &record)?;
-                store.journal_commit(&record.mutation_id, &record.target_key)?;
             }
             Ok(())
         })();
         if attempt.is_ok() {
+            // After terminal publication and record save/archive, a refused
+            // cleanup is not authority to reverse or abort the journal.
+            cleanup_displaced(world, distro, &record)?;
+            store.journal_commit(&record.mutation_id, &record.target_key)?;
             return Ok(());
         }
         // Forward repair failed; fall through to reverse only when every file

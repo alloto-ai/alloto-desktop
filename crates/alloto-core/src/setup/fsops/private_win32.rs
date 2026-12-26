@@ -1191,6 +1191,46 @@ impl PinnedParent {
         Ok(true)
     }
 
+    /// DrvFS targets are files on the pinned local Windows volume, not a
+    /// distro UNC share. DrvFS I/O on the host file goes through that same
+    /// filesystem's share-access checks.
+    pub(super) fn unlink_wsl_retained(
+        &self,
+        name: &OsStr,
+        expected: ObjectIdentity,
+        hash: super::ContentHash,
+    ) -> Result<(), Issue> {
+        let path = self.path.join(name);
+        let changed = || {
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The retained WSL original no longer matches the recorded file; it was not removed.",
+            )
+            .at_path(path.display().to_string())
+        };
+        let mut file = nt_open_shared(
+            Some(&self.dir),
+            name,
+            FILE_READ | DELETE,
+            FILE_OPTIONS,
+            SHARE_STABLE,
+        )
+        .map_err(|status| status_issue(&path, status))?;
+        if object_identity_from_handle(&file, &path)? != expected {
+            return Err(changed());
+        }
+        retention_eligible(&file, &path, false)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| Issue::io(&path, &error))?;
+        if super::hash_bytes(&bytes) != hash {
+            return Err(changed());
+        }
+        mark_delete(&file, &path)?;
+        drop(file);
+        self.sync()
+    }
+
     fn open_delete(&self, name: &OsStr) -> Result<(File, PathBuf), Issue> {
         let path = self.path.join(name);
         let file = nt_open(
@@ -1384,10 +1424,43 @@ pub(super) fn create_retention_directory_fixture(path: &Path, writable_by_others
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use windows_sys::Win32::Security::{
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, WinBuiltinGuestsSid,
         WinBuiltinUsersSid, WinWorldSid,
     };
+
+    #[test]
+    fn wsl_retained_delete_refuses_open_writer_and_changed_contents() {
+        let tmp = crate::setup::execute::test_tempdir();
+        let name = OsStr::new("retained");
+        let path = tmp.path().join(name);
+        let parent = PinnedParent::open(tmp.path()).unwrap();
+        let mut writer = create_retention_fixture(&path, false);
+        writer.write_all(b"original").unwrap();
+        let identity = object_identity_from_handle(&writer, &path).unwrap();
+        let original = super::super::hash_bytes(b"original");
+        assert!(
+            parent
+                .unlink_wsl_retained(name, identity, original)
+                .is_err()
+        );
+        writer.set_len(0).unwrap();
+        std::io::Seek::rewind(&mut writer).unwrap();
+        writer.write_all(b"modified").unwrap();
+        drop(writer);
+        assert!(
+            parent
+                .unlink_wsl_retained(name, identity, original)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"modified");
+        let modified = super::super::hash_bytes(b"modified");
+        parent
+            .unlink_wsl_retained(name, identity, modified)
+            .unwrap();
+        assert!(!path.exists());
+    }
 
     fn well_known_sid(
         kind: WELL_KNOWN_SID_TYPE,

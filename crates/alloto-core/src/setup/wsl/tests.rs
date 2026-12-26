@@ -2550,6 +2550,26 @@ fn drvfs_native_supported_config_is_rejected_without_a_native_record() {
         assert!(!protected_parent.join("settings.json").exists());
     }
 
+    // The native path, not the WSL path, may be the alias.
+    #[cfg(unix)]
+    {
+        let f = fixture();
+        f.world.set_native_home(Some(&native_home));
+        let direct = f.world.drive_local("elsewhere");
+        std::fs::create_dir_all(&direct).unwrap();
+        let alias = f.world.drive_local(&format!("Users/{native_user}/.codex"));
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&direct, alias).unwrap();
+        f.world
+            .link("Ubuntu", &format!("{HOME}/.codex"), "/mnt/c/elsewhere");
+        let context = wsl_context(&f.world, "Ubuntu", "codex", &f.state);
+        let error = configure(&f.world, &context, &f.state, &key, &catalog, None)
+            .expect_err("the native alias owns the absent Codex destination");
+        assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+        assert!(!direct.join("config.toml").exists());
+        assert!(Store::new(&f.state).pending_records().unwrap().is_empty());
+    }
+
     // Positive control: a DrvFS destination whose user profile is not the
     // native root still configures and undoes normally.
     let f = fixture();
@@ -2656,6 +2676,38 @@ fn wsl_undo_and_recovery_also_refuse_a_native_protected_destination() {
 }
 
 #[test]
+fn native_guard_protects_effective_codex_home_but_hosted_uses_only_defaults() {
+    let temp = test_tempdir();
+    let home = temp.path().join("home");
+    let override_dir = temp.path().join("custom-codex");
+    let resolve = |hosted| {
+        super::protected_native_paths_with_env(
+            &home,
+            &home.join("state"),
+            Platform::Windows,
+            hosted,
+            |name| (name == "CODEX_HOME").then(|| override_dir.as_os_str().to_owned()),
+        )
+        .unwrap()
+    };
+    let native = resolve(false);
+    for leaf in ["config.toml", "auth.json"] {
+        assert!(native.contains(&home.join(".codex").join(leaf)));
+        assert!(native.contains(&override_dir.join(leaf)));
+    }
+    let hosted = super::protected_native_paths_with_env(
+        &home,
+        &home.join("state"),
+        Platform::Windows,
+        true,
+        |_| panic!("hosted must not consult the process environment"),
+    )
+    .unwrap();
+    assert!(hosted.contains(&home.join(".codex").join("config.toml")));
+    assert!(!hosted.contains(&override_dir.join("config.toml")));
+}
+
+#[test]
 fn native_guard_rejects_active_and_pending_wsl_authorities_and_aliases() {
     let native_user = "native-guard-user";
     let f = fixture();
@@ -2699,16 +2751,19 @@ fn native_guard_rejects_active_and_pending_wsl_authorities_and_aliases() {
     .into_iter()
     .enumerate()
     {
-        match super::check_native_paths_against_wsl(&store, &[PathBuf::from(&alias)]) {
+        match super::check_native_paths_against_wsl_with(&store, &[PathBuf::from(&alias)], |_| {
+            Ok(Vec::new())
+        }) {
             Ok(()) => panic!("alias {index} not blocked: {alias:?}"),
             Err(error) => assert_eq!(error.code, ErrorCode::Conflict, "{alias}: {error:?}"),
         }
     }
-    super::check_native_paths_against_wsl(
+    super::check_native_paths_against_wsl_with(
         &store,
         &[PathBuf::from(format!(
             r"C:\Users\{native_user}\.codex\config.toml"
         ))],
+        |_| Ok(Vec::new()),
     )
     .expect("an unrelated native path is not blocked");
 
@@ -2722,14 +2777,41 @@ fn native_guard_rejects_active_and_pending_wsl_authorities_and_aliases() {
     pending.wsl.as_mut().unwrap().files[0].physical =
         format!(r"C:\Users\{pending_user}\.claude\settings.json");
     store.journal_begin(&pending).unwrap();
-    let error = super::check_native_paths_against_wsl(
+    let error = super::check_native_paths_against_wsl_with(
         &store,
         &[PathBuf::from(format!(
             "c:/users/{pending_user}/.claude/settings.json"
         ))],
+        |_| Ok(Vec::new()),
     )
     .expect_err("pending WSL authority must block native");
     assert_eq!(error.code, ErrorCode::Conflict);
+
+    #[cfg(unix)]
+    {
+        let parent = f
+            .world
+            .drive_local(&format!("Users/{pending_user}/.claude"));
+        std::fs::create_dir_all(&parent).unwrap();
+        let alias = f.world.drive_local("native-parent-alias");
+        std::os::unix::fs::symlink(&parent, &alias).unwrap();
+        assert!(!parent.join("settings.json").exists());
+        let error = super::check_native_paths_against_wsl_with(
+            &store,
+            &[PathBuf::from(r"C:\native-parent-alias\settings.json")],
+            |path| {
+                let physical = path.to_str().unwrap().to_owned();
+                f.world.host_collision_keys(&WslLocation {
+                    logical: String::new(),
+                    physical,
+                    backend: WslBackendKind::WindowsDrive,
+                })
+            },
+        )
+        .expect_err("an absent leaf through a native parent alias is WSL-owned");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(!parent.join("settings.json").exists());
+    }
 }
 
 #[test]
@@ -2832,6 +2914,56 @@ fn partial_recovery_refuses_a_changed_displaced_original() {
     assert_eq!(f.world.read_physical(&displaced), Some(edited));
     assert_eq!(f.world.read_file("Ubuntu", &claude_logical()), None);
     assert!(store.load_record(&context.key()).unwrap().is_some());
+}
+
+#[test]
+fn cleanup_preserves_a_retained_original_edited_at_delete() {
+    let f = fixture();
+    let original = b"{\"env\":{\"OLD\":\"1\"}}\n";
+    let edited = b"{\"env\":{\"OLD\":\"2\"}}\n";
+    f.world
+        .write_file("Ubuntu", &claude_logical(), original, 0o600);
+    let context = wsl_context(&f.world, "Ubuntu", "claude-code", &f.state);
+    let key = key();
+    f.world.mutate_next_remove(edited);
+    let error = configure(&f.world, &context, &f.state, &key, &catalog(&key), None)
+        .expect_err("the newly edited retained original must not be removed");
+    let store = Store::new(&f.state);
+    assert_eq!(error.code, ErrorCode::RecoveryRequired);
+    assert_eq!(store.pending_records().unwrap().len(), 1);
+    assert_eq!(
+        f.world
+            .read_physical(&pending_displaced_physical(&store, 0)),
+        Some(edited.to_vec())
+    );
+}
+
+#[test]
+fn unsupported_share_cleanup_leaves_original_and_journal_pending_on_retry() {
+    let f = fixture();
+    let original = b"{\"env\":{\"OLD\":\"1\"}}\n";
+    f.world
+        .write_file("Ubuntu", &claude_logical(), original, 0o600);
+    let context = wsl_context(&f.world, "Ubuntu", "claude-code", &f.state);
+    let key = key();
+    f.world.refuse_retained_share_cleanup();
+    let error = configure(&f.world, &context, &f.state, &key, &catalog(&key), None)
+        .expect_err("unsupported cleanup must not report success");
+    assert_eq!(error.code, ErrorCode::RecoveryRequired);
+    let store = Store::new(&f.state);
+    let displaced = pending_displaced_physical(&store, 0);
+    let published = f.world.read_file("Ubuntu", &claude_logical()).unwrap();
+    assert_ne!(published, original);
+    let _lock = SetupLock::acquire(&f.state, Vec::<PathBuf>::new()).unwrap();
+    let retry = super::recover_pending_world(&context, &store, &f.world)
+        .expect_err("an explicit retry cannot establish writer exclusion");
+    assert_eq!(retry.code, ErrorCode::RecoveryRequired);
+    assert_eq!(store.pending_records().unwrap().len(), 1);
+    assert_eq!(f.world.read_physical(&displaced), Some(original.to_vec()));
+    assert_eq!(
+        f.world.read_file("Ubuntu", &claude_logical()),
+        Some(published)
+    );
 }
 
 #[test]

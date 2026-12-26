@@ -1038,6 +1038,8 @@ const MAX_MOUNTINFO_RECORDS: usize = 1024;
 /// `source` are already unescaped; `super_options` is the raw remainder after
 /// fstype and source (upstream 9p super options may contain a raw space).
 struct MountInfoRecord {
+    id: u32,
+    parent: u32,
     linux: String,
     root: String,
     fstype: String,
@@ -1122,6 +1124,11 @@ fn parse_mountinfo_line(line: &str) -> Option<MountInfoRecord> {
     if !digits_only(left_fields[0]) || !digits_only(left_fields[1]) {
         return None;
     }
+    let id = left_fields[0].parse().ok()?;
+    let parent = left_fields[1].parse().ok()?;
+    if id == 0 {
+        return None;
+    }
     let mut device = left_fields[2].split(':');
     let major = device.next()?;
     let minor = device.next()?;
@@ -1155,6 +1162,8 @@ fn parse_mountinfo_line(line: &str) -> Option<MountInfoRecord> {
         return None;
     }
     Some(MountInfoRecord {
+        id,
+        parent,
         linux,
         root,
         fstype: fstype.to_owned(),
@@ -1278,24 +1287,47 @@ fn classify_mount(record: &MountInfoRecord) -> WslMount {
 }
 
 /// Prove the distribution's mount layout from the fixed mountinfo records.
-/// Every record must frame and escape strictly; the namespace must carry a
-/// mount at `/`; stacked records are kept so the effective-mount proof can
-/// refuse their mount point as ambiguous.
+/// A mount is reachable only from its recorded parent. An overmount can hide
+/// a child whose path still appears in mountinfo, even with no repeated path.
+/// Keep every boundary, but don't grant authority through an unproven chain.
 fn prove_mount_layout(lines: &[String]) -> Result<Vec<WslMount>, ProbeParseError> {
     if lines.is_empty() || lines.len() > MAX_MOUNTINFO_RECORDS {
         return Err(ProbeParseError);
     }
-    let mut mounts = Vec::with_capacity(lines.len());
-    let mut has_root = false;
+    let mut by_path = BTreeMap::<String, Vec<MountInfoRecord>>::new();
+    let mut ids = BTreeSet::new();
     for line in lines {
         let record = parse_mountinfo_line(line).ok_or(ProbeParseError)?;
-        if record.linux == "/" {
-            has_root = true;
+        if !ids.insert(record.id) {
+            return Err(ProbeParseError);
         }
-        mounts.push(classify_mount(&record));
+        by_path
+            .entry(record.linux.clone())
+            .or_default()
+            .push(record);
     }
-    if !has_root {
+    if !by_path.contains_key("/") {
         return Err(ProbeParseError);
+    }
+    let mut proven = BTreeMap::<String, Option<u32>>::new();
+    let mut mounts = Vec::with_capacity(lines.len());
+    // A strict component prefix sorts before the paths beneath it.
+    for (path, records) in by_path {
+        let visible = records.len() == 1
+            && (path == "/"
+                || path
+                    .rmatch_indices('/')
+                    .find_map(|(index, _)| proven.get(&path[..index.max(1)]))
+                    .is_some_and(|id| *id == Some(records[0].parent)));
+        proven.insert(path, visible.then_some(records[0].id));
+        for record in records {
+            let mut mount = classify_mount(&record);
+            if !visible {
+                mount.kind = WslMountKind::Unmapped;
+                mount.drive.clear();
+            }
+            mounts.push(mount);
+        }
     }
     mounts.sort_by(|left, right| {
         left.linux
@@ -3010,7 +3042,7 @@ mod tests {
 
         // A non-block root filesystem is not vetted distro root storage; the
         // probe still parses and verified whole-drive mounts still map.
-        let tmpfs_root = r"1 0 0:18 / / rw - tmpfs rootfs rw";
+        let tmpfs_root = r"1095 920 0:18 / / rw - tmpfs rootfs rw";
         let output = mountinfo_probe_output("/home/me", &[], &[tmpfs_root, MI_MNT_C], &[]);
         let probe = parse_probe_output(&output).unwrap();
         assert_eq!(
@@ -3020,7 +3052,7 @@ mod tests {
 
         // A WSL1 drvfs record (fstype `drvfs`, whole-drive source) is also a
         // legitimate whole-drive layout.
-        let wsl1_drive = r"25 1 0:30 / /mnt/e rw,noatime - drvfs E:\134 rw,noatime,uid=1000,gid=1000,metadata,umask=22,fmask=11";
+        let wsl1_drive = r"25 1095 0:30 / /mnt/e rw,noatime - drvfs E:\134 rw,noatime,uid=1000,gid=1000,metadata,umask=22,fmask=11";
         let output = mountinfo_probe_output("/home/me", &[], &[MI_ROOT, wsl1_drive], &[]);
         let probe = parse_probe_output(&output).unwrap();
         assert_eq!(
@@ -3063,7 +3095,7 @@ mod tests {
         }
 
         // The fixed escaped forms decode to the real mount point and source.
-        let spaced = r"1095 920 8:64 / /mnt/My\040Drive rw - ext4 /dev/sde rw";
+        let spaced = r"1096 1095 8:64 / /mnt/My\040Drive rw - ext4 /dev/sde rw";
         let output = mountinfo_probe_output("/home/me", &[], &[MI_ROOT, spaced], &[]);
         let probe = parse_probe_output(&output).unwrap();
         assert!(

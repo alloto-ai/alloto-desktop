@@ -638,7 +638,8 @@ impl WslRuntimeProof {
         roles
     }
 
-    /// The effective deepest mount record for a canonical physical path. A
+    /// The effective deepest mount record for a canonical physical path. The
+    /// mountinfo parser grants roles only to records with proven ancestry. A
     /// mount point claimed by more than one record is stacked and ambiguous,
     /// so it is refused instead of guessing which record is visible. A path
     /// whose effective mount is not a verified whole-drive Windows drive or

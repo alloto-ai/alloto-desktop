@@ -1668,7 +1668,7 @@ impl Store {
                     .map(|file| PathBuf::from(&file.path))
                     .chain(record.opaque.iter().map(|item| PathBuf::from(&item.path)))
                     .collect();
-                super::wsl::check_native_paths_against_wsl(self, &native_paths)?;
+                super::wsl::check_native_paths_against_wsl(self, &native_paths, &context)?;
                 self.try_finalize(&context, &record, credential.as_deref())
             })();
             match outcome {

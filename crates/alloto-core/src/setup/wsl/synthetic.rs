@@ -57,6 +57,10 @@ pub(crate) struct SyntheticFaults {
     pub mutate_before_rename: Option<(usize, Vec<u8>)>,
     /// Make the next `remove_if_match` fail before removing anything.
     pub fail_next_remove: bool,
+    /// Simulate an already-open writer just before the next removal.
+    pub mutate_before_remove: Option<Vec<u8>>,
+    /// The share has no protection that excludes direct guest writes.
+    pub refuse_retained_share_cleanup: bool,
 }
 
 struct SyntheticDistro {
@@ -107,16 +111,7 @@ impl SyntheticWorld {
             links: RefCell::new(BTreeMap::new()),
             rename_calls: Cell::new(0),
             antigravity_env: RefCell::new(AntigravityGatewayEnvPresence::Absent),
-            native_home: RefCell::new(std::env::var_os("USERPROFILE").map(PathBuf::from).filter(
-                |path| {
-                    let text = path.to_string_lossy();
-                    let bytes = text.as_bytes();
-                    bytes.len() >= 3
-                        && bytes[0].is_ascii_alphabetic()
-                        && bytes[1] == b':'
-                        && matches!(bytes[2], b'\\' | b'/')
-                },
-            )),
+            native_home: RefCell::new(None),
             #[cfg(not(unix))]
             modes: RefCell::new(BTreeMap::new()),
         }
@@ -237,6 +232,14 @@ impl SyntheticWorld {
 
     pub(crate) fn take_fault_remove(&self, set: bool) {
         self.faults.borrow_mut().fail_next_remove = set;
+    }
+
+    pub(crate) fn mutate_next_remove(&self, bytes: &[u8]) {
+        self.faults.borrow_mut().mutate_before_remove = Some(bytes.to_vec());
+    }
+
+    pub(crate) fn refuse_retained_share_cleanup(&self) {
+        self.faults.borrow_mut().refuse_retained_share_cleanup = true;
     }
 
     pub(crate) fn mutate_next_rename(&self, bytes: &[u8]) {
@@ -1390,6 +1393,9 @@ impl WslWorld for SyntheticWorld {
                 "The WSL object is not the recorded one; it was not removed.",
             ));
         }
+        if let Some(bytes) = self.faults.borrow_mut().mutate_before_remove.take() {
+            fs::write(&local, bytes).map_err(|error| io_issue(&local, &error))?;
+        }
         if self.faults.borrow_mut().fail_next_remove {
             self.faults.borrow_mut().fail_next_remove = false;
             return Err(Issue::new(
@@ -1404,6 +1410,28 @@ impl WslWorld for SyntheticWorld {
             self.sync_local_dir(parent)?;
         }
         Ok(())
+    }
+
+    fn remove_retained(
+        &self,
+        distro: &WslDistro,
+        location: &WslLocation,
+        expected: &WslStat,
+        hash: fsops::ContentHash,
+    ) -> Result<(), Issue> {
+        if location.backend == WslBackendKind::WslShare
+            && self.faults.borrow().refuse_retained_share_cleanup
+        {
+            return Err(super::retained_cleanup_unproven(location));
+        }
+        // Inject the simulated writer before the fixture's protected region.
+        if let Some(bytes) = self.faults.borrow_mut().mutate_before_remove.take() {
+            self.write_physical_in_place(&location.physical, &bytes);
+        }
+        if fsops::hash_bytes(&self.read(distro, location, expected)?) != hash {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
+        self.remove_if_match(distro, location, expected)
     }
 
     fn chmod_owner_only(
@@ -1519,6 +1547,19 @@ impl WslWorld for SyntheticWorld {
             ));
         }
         None
+    }
+
+    fn native_collision_keys(&self, path: &Path) -> Result<Vec<String>, Issue> {
+        let drive = self.root.join("drives").join("c");
+        let physical = match path.strip_prefix(drive) {
+            Ok(relative) => format!(r"C:\{}", relative.to_string_lossy().replace('/', r"\")),
+            Err(_) => path.to_string_lossy().replace('/', r"\"),
+        };
+        self.host_collision_keys(&WslLocation {
+            logical: String::new(),
+            physical,
+            backend: WslBackendKind::WindowsDrive,
+        })
     }
 
     fn host_collision_keys(&self, location: &WslLocation) -> Result<Vec<String>, Issue> {

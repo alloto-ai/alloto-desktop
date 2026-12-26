@@ -471,6 +471,24 @@ impl WslWorld for WindowsWslWorld {
         }
     }
 
+    fn remove_retained(
+        &self,
+        distro: &WslDistro,
+        location: &WslLocation,
+        expected: &WslStat,
+        hash: super::ContentHash,
+    ) -> Result<(), Issue> {
+        #[cfg(windows)]
+        {
+            self.inner.remove_retained(distro, location, expected, hash)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (distro, location, expected, hash);
+            Err(transport_issue())
+        }
+    }
+
     fn chmod_owner_only(
         &self,
         distro: &WslDistro,
@@ -1798,6 +1816,56 @@ mod tests {
         }
         out.push_str("ok\t1\n");
         out.into_bytes()
+    }
+
+    #[test]
+    fn mount_layout_refuses_a_shadowed_drive_for_existing_and_missing_targets() {
+        let root = "10 1 8:64 / / rw - ext4 /dev/sde rw";
+        let cover = "20 10 0:18 / /mnt rw - tmpfs tmpfs rw";
+        let hidden = r"30 10 0:185 / /mnt/c rw - 9p C:\134 rw,aname=drvfs;path=C:\";
+        let visible = r"30 20 0:185 / /mnt/c rw - 9p C:\134 rw,aname=drvfs;path=C:\";
+        let stacked = "21 20 0:19 / /mnt rw - tmpfs tmpfs rw";
+        let logical = "/home/alice/.claude/settings.json";
+        let physical = "/mnt/c/config/settings.json";
+        let distro = distro();
+        for (mounts, expected_drive) in [
+            (vec![hidden, root], true),
+            (vec![cover, visible, root], true),
+            (vec![hidden, root, cover], false),
+            (vec![cover, visible, root, stacked], false),
+        ] {
+            for exists in [true, false] {
+                let mut probe =
+                    crate::wsl::parse_probe_output(&layout_probe_output(physical, &mounts))
+                        .unwrap();
+                if !exists {
+                    let leaf = probe.paths.get_mut(".claude/settings.json").unwrap();
+                    leaf.exists = false;
+                    leaf.kind = crate::wsl::WslPathKind::Missing;
+                    leaf.symlink = false;
+                }
+                let result = prove_fresh_target(&distro, &probe, logical);
+                if expected_drive {
+                    assert_eq!(
+                        result.unwrap().1.windows_drive_path(),
+                        Some(r"C:\config\settings.json")
+                    );
+                } else {
+                    assert_eq!(result.unwrap_err().code, ErrorCode::UnsafePath);
+                    assert!(probe.windows_path(physical).is_none());
+                }
+            }
+            let probe =
+                crate::wsl::parse_probe_output(&layout_probe_output(logical, &mounts)).unwrap();
+            assert_eq!(
+                prove_fresh_target(&distro, &probe, logical)
+                    .unwrap()
+                    .1
+                    .location()
+                    .share_relative(),
+                Some(r"home\alice\.claude\settings.json")
+            );
+        }
     }
 
     #[test]
