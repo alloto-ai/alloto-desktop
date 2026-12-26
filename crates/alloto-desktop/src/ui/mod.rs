@@ -10,6 +10,8 @@
 //! credential read. A recovered key opens Clients while the same read-only
 //! model check used by Continue runs in the background. Client setup still
 //! requires successful validation and an explicit user action.
+//! After successful validation the sidebar also reads subscription usage
+//! for the verified key on a background worker.
 
 // The preview example intentionally exposes the whole slice while exercising
 // only a subset of it. The production entry point and the tests use the rest.

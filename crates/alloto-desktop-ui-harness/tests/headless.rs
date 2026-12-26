@@ -221,6 +221,7 @@ struct MixedSetupCore {
     inner: ui::ordinary::OrdinaryCore,
     detection: Detection,
     configured: Rc<RefCell<Vec<Target>>>,
+    subscription: bool,
 }
 
 impl MixedSetupCore {
@@ -230,7 +231,20 @@ impl MixedSetupCore {
                 .expect("literal loopback endpoint"),
             detection,
             configured,
+            subscription: false,
         }
+    }
+}
+
+struct SubscriptionValidator(Arc<dyn KeyValidator>);
+
+impl KeyValidator for SubscriptionValidator {
+    fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.0.validate(key)
+    }
+
+    fn subscription_reads(&self) -> bool {
+        true
     }
 }
 
@@ -296,7 +310,12 @@ impl CoreApi for MixedSetupCore {
     }
 
     fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
-        self.inner.key_validator()
+        let validator = self.inner.key_validator()?;
+        if self.subscription {
+            Some(Arc::new(SubscriptionValidator(validator)))
+        } else {
+            Some(validator)
+        }
     }
 }
 
@@ -5705,4 +5724,149 @@ async fn the_menus_move_under_the_model_list_in_a_narrow_window(cx: &mut TestApp
             assert!(row.left() >= menus.left() && row.right() <= menus.right());
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &mut TestAppContext) {
+    use alloto_core::models::{QuotaWindow, SubscriptionQuota};
+    for language in [LanguageSetting::Chinese, LanguageSetting::English] {
+        let session = preview_session(Scenario::Full, Screen::Clients, language);
+        let window = cx.add_window(|_, _| AllotoApp::new(session).with_demo_badge(false));
+        resize(cx, &window, 760., 480.);
+        settle(cx, &window);
+        let console = debug_bounds(cx, &window, "btn-console");
+        let status = debug_bounds(cx, &window, "connection-status");
+        assert!(!has_debug_bounds(cx, &window, "quota-summary"));
+        let at = jiff::Timestamp::now().as_second();
+        let quota = SubscriptionQuota {
+            plan: "A long display name for the current plan".into(),
+            as_of: at,
+            window_5h: Some(QuotaWindow {
+                used_percent: 100,
+                resets_at: Some(at + 1800),
+            }),
+            window_7d: Some(QuotaWindow {
+                used_percent: 50,
+                resets_at: Some(at + 250000),
+            }),
+            month: QuotaWindow {
+                used_percent: 58,
+                resets_at: Some(at + 900000),
+            },
+        };
+        window
+            .update(cx, |app, _, cx| {
+                app.set_test_quota(Some(quota.clone()), true, false);
+                app.session_mut().state.settings.update = UpdateState::Staged("1.2.3".into());
+                cx.notify();
+            })
+            .unwrap();
+        settle(cx, &window);
+        let shared = debug_bounds(cx, &window, "quota-summary");
+        let current = debug_bounds(cx, &window, "btn-console");
+        assert_eq!(current.origin.y, console.origin.y);
+        assert_eq!(status, debug_bounds(cx, &window, "connection-status"));
+        assert!(current.right() <= shared.left(), "{current:?} {shared:?}");
+        assert!(shared.right() <= gpui::px(200.));
+        assert!(
+            debug_bounds(cx, &window, "nav-settings").bottom()
+                <= debug_bounds(cx, &window, "update-ready").top()
+        );
+        assert!(debug_bounds(cx, &window, "btn-update-ready").bottom() <= current.top());
+        click(cx, &window, "quota-summary");
+        settle(cx, &window);
+        let panel = debug_bounds(cx, &window, "quota-details");
+        assert!(
+            panel.left() >= gpui::px(200.)
+                && panel.top() > gpui::px(0.)
+                && panel.bottom() <= gpui::px(480.),
+            "{panel:?}"
+        );
+        assert!(has_debug_bounds(cx, &window, "quota-retry"));
+        assert_eq!(debug_bounds(cx, &window, "btn-console"), current);
+        press(cx, &window, "escape");
+        draw(&window, cx);
+        assert!(!has_debug_bounds(cx, &window, "quota-details"));
+        window
+            .update(cx, |app, _, cx| {
+                app.set_test_quota(Some(quota), false, false);
+                app.session_mut().state.settings.update = UpdateState::Idle;
+                cx.notify();
+            })
+            .unwrap();
+        settle(cx, &window);
+        assert!(debug_bounds(cx, &window, "quota-summary").bottom() <= console.top());
+        click(cx, &window, "quota-summary");
+        settle(cx, &window);
+        click(cx, &window, "nav-settings");
+        settle(cx, &window);
+        assert!(!has_debug_bounds(cx, &window, "quota-details"));
+        resize(cx, &window, 1080., 700.);
+        settle(cx, &window);
+        assert!(debug_bounds(cx, &window, "quota-details").right() <= gpui::px(200.));
+        click(cx, &window, "quota-fold");
+        resize(cx, &window, 760., 480.);
+        resize(cx, &window, 1080., 700.);
+        settle(cx, &window);
+        assert!(has_debug_bounds(cx, &window, "quota-summary"));
+        assert!(!has_debug_bounds(cx, &window, "quota-details"));
+        click(cx, &window, "quota-summary");
+        settle(cx, &window);
+        assert!(has_debug_bounds(cx, &window, "quota-details"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn subscription_quota_tracks_verified_startup_refresh_and_removal(cx: &mut TestAppContext) {
+    let now = jiff::Timestamp::now().as_second();
+    let quota = format!(
+        r#"{{"plan":"Go","as_of":{now},"month":{{"used_percent":58,"resets_at":{}}}}}"#,
+        now + 86400
+    );
+    let (port, count, handle) = harness_loopback(vec![
+        harness_response("200 OK", r#"{"data":[{"id":"alpha"}]}"#),
+        harness_response("200 OK", &quota),
+        harness_response("503 Service Unavailable", "{}"),
+        harness_response("204 No Content", ""),
+    ]);
+    let mut core = MixedSetupCore::new(
+        port,
+        harness_detection(&[]),
+        Rc::new(RefCell::new(Vec::new())),
+    );
+    core.subscription = true;
+    let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api)
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    resize(cx, &window, 1080., 700.);
+    drain_background(cx, &window);
+    settle(cx, &window);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert!(has_debug_bounds(cx, &window, "quota-details"));
+    assert!(!has_debug_bounds(cx, &window, "quota-retry"));
+
+    cx.background_executor
+        .advance_clock(StdDuration::from_secs(61));
+    drain_background(cx, &window);
+    settle(cx, &window);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert!(has_debug_bounds(cx, &window, "quota-details"));
+    assert!(has_debug_bounds(cx, &window, "quota-retry"));
+    click(cx, &window, "quota-retry");
+    drain_background(cx, &window);
+    settle(cx, &window);
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+    assert!(!has_debug_bounds(cx, &window, "quota-details"));
+    assert!(!has_debug_bounds(cx, &window, "quota-summary"));
+    let requests = handle.join().expect("local model and quota responses");
+    assert!(requests[0].starts_with("GET /v1/models "));
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|request| request.starts_with("GET /v1/desktop/quota "))
+    );
 }

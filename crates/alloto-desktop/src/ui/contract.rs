@@ -400,6 +400,11 @@ pub struct ValidatedEndpoint {
 /// serialize, or otherwise expose the supplied key.
 pub trait KeyValidator: Send + Sync {
     fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue>;
+
+    /// Synthetic validators and preview sessions never initiate extra reads.
+    fn subscription_reads(&self) -> bool {
+        false
+    }
 }
 
 /// Whether this build ships a usable signed-update helper.
