@@ -8209,13 +8209,16 @@ fn qwen_and_copilot_notes_explain_env_overrides_and_copilot_restart() {
         assert!(session.can_undo(&target));
     }
     let notes = session.clients_notes();
+    let note = copy.experimental_setup_note();
     assert!(
-        notes
-            .iter()
-            .any(|note| note == copy.experimental_setup_note()),
-        "{notes:?}"
+        !notes.iter().any(|line| line == note),
+        "non-experimental clients must not show the experimental note: {notes:?}"
     );
-    assert!(copy.experimental_setup_note().contains("Grok Build"));
+    assert!(note.contains("WorkBuddy"));
+    assert!(note.contains("Zed"));
+    assert!(note.contains("Antigravity"));
+    assert!(!note.contains("Qwen Code"));
+    assert!(!note.contains("Copilot CLI"));
 }
 
 #[test]
@@ -8241,11 +8244,11 @@ fn batch_three_clients_reopen_and_goose_explains_env_precedence() {
     assert!(goose_text.contains("GOOSE_MODEL"));
 
     let note = copy.experimental_setup_note();
-    assert!(note.contains("Hermes Agent"));
-    assert!(note.contains("Goose"));
-    assert!(note.contains("oh-my-pi"));
+    for name in ["Hermes Agent", "Goose", "oh-my-pi"] {
+        assert!(!note.contains(name), "{name}: {note}");
+    }
     assert!(
-        session.clients_notes().iter().any(|line| line == note),
-        "experimental note must be visible"
+        !session.clients_notes().iter().any(|line| line == note),
+        "non-experimental clients must not show the experimental note"
     );
 }

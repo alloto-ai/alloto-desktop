@@ -3618,6 +3618,22 @@ async fn manual_steps_and_their_values_fit_the_window(cx: &mut TestAppContext) {
                     draw(&window, cx);
                     settle(cx, &window);
                     let page = content_scroll_viewport(cx, &window);
+                    let title_selector = if width == MIN_WINDOW_WIDTH {
+                        "steps-title-generic"
+                    } else {
+                        "steps-title-specific"
+                    };
+                    assert!(
+                        has_debug_bounds(cx, &window, title_selector),
+                        "{client}/{language:?} at {width}x{height} should show {title_selector}"
+                    );
+                    assert_horizontally_inside(cx, &window, title_selector);
+                    let title_bounds = painted(cx, &window, title_selector);
+                    let first_tab = painted(cx, &window, tabs[0]);
+                    assert!(
+                        title_bounds.right() <= first_tab.left() + gpui::px(1.),
+                        "{client}/{language:?} title overlaps the tabs at {width}x{height}: {title_bounds:?}, first tab {first_tab:?}"
+                    );
                     let mut previous_right = None;
                     for tab in tabs {
                         let bounds = painted(cx, &window, tab);
@@ -3678,6 +3694,17 @@ async fn manual_step_tabs_switch_between_five_clients_at_the_minimum_width(
                 assert_eq!(app.session().steps_client().as_str(), client);
             })
             .expect("window read");
+        assert!(has_debug_bounds(cx, &window, "steps-title-generic"));
+        let tab_bounds = painted(cx, &window, tab);
+        let thumb_bounds = painted(cx, &window, "steps-thumb");
+        assert!(
+            (thumb_bounds.left() - tab_bounds.left()).abs() <= gpui::px(1.)
+                && ((thumb_bounds.right() - thumb_bounds.left())
+                    - (tab_bounds.right() - tab_bounds.left()))
+                .abs()
+                    <= gpui::px(1.),
+            "{tab} thumb should match the selected tab: thumb {thumb_bounds:?}, tab {tab_bounds:?}"
+        );
         for step in ["steps-step-1", "steps-step-2", "steps-step-3"] {
             assert_horizontally_inside(cx, &window, step);
         }

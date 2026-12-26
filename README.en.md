@@ -46,14 +46,14 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 | --- | --- |
 | Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness, OpenCode, Strix | Written for you, with Undo |
 | Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy (experimental) | Written for you, with Undo |
-| Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build (experimental) | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
-| Hermes Agent, oh-my-pi, Goose (experimental) | Written for you, with Undo |
+| Qwen Code, Copilot CLI, Antigravity (experimental), Zed (experimental), Kimi Code, Grok Build | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
+| Hermes Agent, oh-my-pi, Goose | Written for you, with Undo |
 | Cursor, Cline, OpenHands, Zoo Code, Qoder | By hand, following the steps in the app |
 | Others | Not supported yet; the app only shows whether they are installed |
 
 Others: Cherry Studio.
 
-Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way.
+Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way. Real-client checks were done on macOS; Windows only ran fixture tests.
 
 Clients inside WSL are not supported yet.
 

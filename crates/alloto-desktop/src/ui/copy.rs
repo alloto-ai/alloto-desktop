@@ -734,11 +734,11 @@ impl Copy {
         }
     }
 
-    /// The clients added together are still being checked against their real apps.
+    /// The clients whose setup is still being checked against their real apps.
     pub fn experimental_setup_note(self) -> &'static str {
         self.text(
-            "Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose 的替换还是实验功能，替换后请确认客户端里能看到 Alloto 的模型。",
-            "Setup for Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build, Hermes Agent, oh-my-pi and Goose is still experimental. After setup, check that the client lists Alloto's models.",
+            "WorkBuddy、Zed、Antigravity 的替换还是实验功能，替换后请确认客户端里能看到 Alloto 的模型。",
+            "Setup for WorkBuddy, Zed and Antigravity is still experimental. After setup, check that the client lists Alloto's models.",
         )
     }
 
@@ -1061,6 +1061,16 @@ impl Copy {
         match self.language {
             Language::Chinese => format!("手动配置 {name}"),
             Language::English => format!("Set up {name}"),
+        }
+    }
+
+    /// The manual steps heading. When the client-specific title does not fit,
+    /// the page simply says what it is instead of clipping the client's name.
+    pub fn manual_heading(self, client: ClientId, client_fits: bool) -> String {
+        if client_fits {
+            self.manual_title(client)
+        } else {
+            self.screen_title(Screen::Steps).to_owned()
         }
     }
 
@@ -1770,26 +1780,10 @@ fn is_default_dsh_profiles(path: &str) -> bool {
     )
 }
 
-/// Clients in the experimental setup batch. Their setup is still being checked
-/// against the real apps; the list and its note use this one set.
+/// Clients whose setup is still being checked against the real apps.
+/// The list and its note use this one set.
 pub fn is_experimental_client(client: ClientId) -> bool {
-    matches!(
-        client.as_str(),
-        "kilo-code"
-            | "pi"
-            | "openclaw"
-            | "codebuddy"
-            | "workbuddy"
-            | "qwen-code"
-            | "copilot-cli"
-            | "antigravity"
-            | "zed"
-            | "kimi-code"
-            | "grok-build"
-            | "hermes-agent"
-            | "omp"
-            | "goose"
-    )
+    matches!(client.as_str(), "workbuddy" | "zed" | "antigravity")
 }
 
 #[cfg(test)]
@@ -1852,9 +1846,24 @@ mod tests {
             }
             let note = copy.experimental_setup_note();
             assert_ne!(note, reopen);
-            assert!(note.contains("Hermes Agent"));
-            assert!(note.contains("Goose"));
-            assert!(note.contains("oh-my-pi"));
+            for name in ["WorkBuddy", "Zed", "Antigravity"] {
+                assert!(note.contains(name), "{name}: {note}");
+            }
+            for name in [
+                "Kilo Code",
+                "pi",
+                "OpenClaw",
+                "CodeBuddy",
+                "Qwen Code",
+                "Copilot CLI",
+                "Kimi Code",
+                "Grok Build",
+                "Hermes Agent",
+                "Goose",
+                "oh-my-pi",
+            ] {
+                assert!(!note.contains(name), "{name}: {note}");
+            }
         }
         let chinese = Copy::new(Language::Chinese);
         assert!(
@@ -1921,24 +1930,8 @@ mod tests {
     }
 
     #[test]
-    fn experimental_labels_cover_all_three_batches_only() {
-        let experimental = [
-            "kilo-code",
-            "pi",
-            "openclaw",
-            "codebuddy",
-            "workbuddy",
-            "qwen-code",
-            "copilot-cli",
-            "antigravity",
-            "zed",
-            "kimi-code",
-            "grok-build",
-            "hermes-agent",
-            "omp",
-            "goose",
-        ];
-        for id in experimental {
+    fn experimental_labels_cover_only_workbuddy_zed_and_antigravity() {
+        for id in ["workbuddy", "zed", "antigravity"] {
             assert!(is_experimental_client(client(id)), "{id}");
         }
         for id in [
@@ -1951,8 +1944,33 @@ mod tests {
             "zoo-code",
             "qoder",
             "strix",
+            "kilo-code",
+            "pi",
+            "openclaw",
+            "codebuddy",
+            "qwen-code",
+            "copilot-cli",
+            "kimi-code",
+            "grok-build",
+            "hermes-agent",
+            "omp",
+            "goose",
         ] {
             assert!(!is_experimental_client(client(id)), "{id}");
+        }
+    }
+
+    #[test]
+    fn manual_heading_uses_the_generic_name_only_when_the_client_title_does_not_fit() {
+        let chinese = Copy::new(Language::Chinese);
+        let english = Copy::new(Language::English);
+        for (copy, specific, generic) in [
+            (&chinese, "手动配置 OpenHands", "手动配置"),
+            (&english, "Set up OpenHands", "Manual setup"),
+        ] {
+            let target = client("openhands");
+            assert_eq!(copy.manual_heading(target, true), specific);
+            assert_eq!(copy.manual_heading(target, false), generic);
         }
     }
 
