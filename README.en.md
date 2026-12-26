@@ -172,8 +172,8 @@ Clients inside WSL are not supported yet.
 - Undo in ZCode removes only the exact entry setup wrote. If the address, key or headers were changed inside ZCode,
   or the data folder was moved afterwards, Undo reports a conflict and leaves the entry alone: delete Alloto inside
   ZCode. Nothing is undone across folders.
-- ZCode setup has so far passed fixture tests for the v4.0.0 configuration format only. Verification against the real
-  ZCode command line and the signed-in ZCode window is still pending.
+- ZCode setup and Undo have been checked with the real v4.0.0 command line on macOS. The signed-in ZCode window is still
+  to be checked by hand.
 
 The Alloto folder holds the backups and the `claude-desktop` folder above. There are keys in both, so don't share them:
 

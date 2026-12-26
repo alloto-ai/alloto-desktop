@@ -714,8 +714,8 @@ impl Copy {
     /// folders.
     pub fn zcode_undo_entry_conflict(self) -> &'static str {
         self.text(
-            "Alloto 写入 ZCode 的条目被改过，或者 ZCode 的数据目录换了位置；这次没有改动，文件保持原样。Alloto 不会跨目录撤销，请到 ZCode 里删除 Alloto，再重新添加。",
-            "The Alloto entry Alloto wrote in ZCode was changed, or ZCode's data folder moved; nothing was modified and the files are left as they are. Alloto does not undo across folders: delete Alloto inside ZCode, then add it again.",
+            "替换时写进 ZCode 的那一条后来被改过，或者 ZCode 的数据目录换了位置，所以这次没有改动任何文件。请到 ZCode 里删除 Alloto，再回来重新替换。",
+            "The entry written during setup was changed in ZCode, or ZCode's data folder moved, so nothing was modified. Delete Alloto in ZCode, then choose Set up here again.",
         )
     }
 
@@ -2018,18 +2018,18 @@ mod tests {
                 "{folder}"
             );
 
-            // An edited entry or moved data folder: untouched files, delete
-            // Alloto inside ZCode, and never undo across folders.
+            // An edited entry or moved data folder: untouched files, and
+            // delete Alloto inside ZCode.
             assert!(
-                undo.contains("删除 Alloto") || undo.contains("delete Alloto"),
+                undo.contains("删除 Alloto") || undo.contains("Delete Alloto"),
                 "{undo}"
             );
             assert!(
-                undo.contains("跨目录") || undo.contains("across folders"),
+                undo.contains("换了位置") || undo.contains("folder moved"),
                 "{undo}"
             );
             assert!(
-                undo.contains("保持原样") || undo.contains("left as they are"),
+                undo.contains("没有改动任何文件") || undo.contains("nothing was modified"),
                 "{undo}"
             );
 
