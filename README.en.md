@@ -154,8 +154,9 @@ Clients inside WSL are not supported yet.
 - Cherry Studio keeps its settings in its own database. Alloto changes none of its files, so there is no Undo. "Add" makes
   Cherry Studio ask you to confirm a provider named Alloto. The address is filled in, and the key field holds the
   placeholder `REPLACE-WITH-YOUR-ALLOTO-KEY`: your key is never put in the link. After you confirm, click "Copy key" and
-  replace the placeholder in Cherry Studio. If Alloto is already there, don't add it again, because that stores the
-  placeholder next to your key. To stop using it, delete the provider in Cherry Studio.
+  replace the placeholder in Cherry Studio, then choose "Sync models" there and add the ones you want. If Alloto is already
+  there, don't add it again, because that stores the placeholder next to your key. To stop using it, delete the provider in
+  Cherry Studio.
 - OpenHands Agent Canvas stores LLM profiles encrypted in its backend and has no file that can be written safely, so
   setup only shows manual steps. The older OpenHands command-line app is no longer maintained and is not supported.
 - Zoo Code is manual steps only: its key stays in VS Code Secret Storage, and the automatic settings import was removed

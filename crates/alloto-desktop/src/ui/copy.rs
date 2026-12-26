@@ -641,8 +641,8 @@ impl Copy {
     /// controls are the ones it shows.
     pub fn cherry_studio_after_add(self) -> &'static str {
         self.text(
-            "确认添加后，把“API 密钥”里的占位文字换成你的密钥，再点“同步模型”；不换会报密钥错误。不用了就在 Cherry Studio 里删掉 Alloto。",
-            "After adding it, replace the placeholder under API Key with your key, then choose Sync models. Requests fail until you do. To remove it, delete Alloto in Cherry Studio.",
+            "确认添加后，把“API 密钥”里的占位文字换成你的密钥，再点“同步模型”，把要用的模型加进去。不想用了，在 Cherry Studio 里删掉 Alloto。",
+            "After adding it, replace the placeholder under API Key with your key, then choose Sync models and add the ones you want. To remove it, delete Alloto in Cherry Studio.",
         )
     }
 

@@ -150,7 +150,7 @@ macOS 版已签名，并通过了 Apple 公证。
 - Strix 原来那家的子 Agent 模型、附加请求头和请求体，以及没有单独设地址的去重模型和审批模型，换到 Alloto 后都用不了，替换时会一起拿掉，由主模型来做，撤销时放回。
   Strix 不认带注释的配置文件，这样的文件不会改。
 - Cherry Studio 的设置在它自己的数据库里，Alloto 不改它的文件，也没有「撤销」。点「添加」后，Cherry Studio 会让你确认一个名叫 Alloto 的模型服务，
-  地址已经填好，密钥那一栏是占位文字 `REPLACE-WITH-YOUR-ALLOTO-KEY`：你的密钥不会放进链接。确认后点「复制密钥」，在 Cherry Studio 里换掉占位文字。
+  地址已经填好，密钥那一栏是占位文字 `REPLACE-WITH-YOUR-ALLOTO-KEY`：你的密钥不会放进链接。确认后点「复制密钥」，在 Cherry Studio 里换掉占位文字，再点「同步模型」把要用的模型加进去。
   已经加过 Alloto 的不用再加，再加一次会把占位文字也存进它的密钥里。不想用了，在 Cherry Studio 里删掉这个模型服务。
 - OpenHands Agent Canvas 的模型配置由它的后台加密保存，没有可以直接写的文件，只提供手动步骤；旧的 OpenHands 命令行版已停止维护，不做。
 - Zoo Code 只提供手动步骤：密钥存在 VS Code 的加密存储里，自动导入设置的功能在 v3.104.0 已移除。Roo Code 已归档，不再列出和检测；已经装好的 Roo Code 和它的配置不会被动。
