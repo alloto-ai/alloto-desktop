@@ -133,6 +133,21 @@ impl SyntheticWorld {
         self.faults.borrow_mut().inject_gateway_env_on_next_stage = Some(presence);
     }
 
+    /// A real distribution only answers for the paths its fixed probe reports,
+    /// so a client file missing from that list has to fail here as well.
+    fn probed(&self, distro: &WslDistro, logical: &str) -> Result<(), Issue> {
+        let relative = logical
+            .strip_prefix(&distro.home)
+            .and_then(|rest| rest.strip_prefix('/'));
+        match relative {
+            Some(relative) if !crate::wsl::PROBE_PATHS.contains(&relative) => Err(Issue::new(
+                ErrorCode::UnsupportedReplace,
+                "The WSL path was not part of the verified distribution probe; nothing was changed.",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn verify_distro_identity(&self, distro: &WslDistro) -> Result<(), Issue> {
         let distros = self.distros.borrow();
         let registered = distros.get(&distro.name).ok_or_else(unsafe_path)?;
@@ -700,6 +715,7 @@ impl WslWorld for SyntheticWorld {
     }
 
     fn resolve(&self, distro: &WslDistro, logical: &str) -> Result<WslLocation, Issue> {
+        self.probed(distro, logical)?;
         if !valid_logical(logical) {
             return Err(unsafe_path());
         }
@@ -928,6 +944,7 @@ impl WslWorld for SyntheticWorld {
         if logical.strip_prefix(&prefix).is_none_or(str::is_empty) {
             return Err(unsafe_path());
         }
+        self.probed(distro, logical)?;
         let kind_of = |meta: &fs::Metadata| -> ProbeKind {
             if meta.file_type().is_symlink() {
                 ProbeKind::Symlink

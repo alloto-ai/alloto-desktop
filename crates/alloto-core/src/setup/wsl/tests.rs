@@ -455,6 +455,47 @@ fn symlink_elsewhere_in_distro_writes_resolved_share_path_and_keeps_link() {
     );
 }
 
+/// Everything a client reads or writes has to be in the fixed probe, or the
+/// real distribution refuses it. A file added later and not listed fails here.
+#[test]
+fn every_wsl_client_is_set_up_again_and_undone_through_the_fixed_probe() {
+    for client in crate::wsl::CLIENTS.iter().filter(|client| client.writable) {
+        let id = client.client_id;
+        let f = fixture();
+        let context = wsl_context(&f.world, "Ubuntu", id, &f.state);
+        let key = key();
+        let catalog = catalog(&key).with_client_lists(None, Some(Vec::new()));
+        let menu =
+            crate::setup::menu::menu_for(id, &catalog, &crate::setup::ModelChoice::All).unwrap();
+        let mut existing: Option<Record> = None;
+        for _ in 0..2 {
+            let wire = Wire {
+                menu: Some(&menu),
+                ..wire_for(&key, &catalog)
+            };
+            let distro = f.world.distro("Ubuntu", true).expect("distro");
+            let reads = WorldReads::new(&f.world, &distro);
+            let recorded = super::RecordingReads::new(&reads);
+            let plan = adapters::plan_with_view(&context, &wire, existing.as_ref(), &recorded)
+                .unwrap_or_else(|issue| panic!("{id} plan: {issue:?}"));
+            let store = Store::new(&f.state);
+            let _lock = SetupLock::acquire(&f.state, Vec::<PathBuf>::new()).unwrap();
+            let record = super::configure_world_checked(
+                &context,
+                &store,
+                plan,
+                existing.as_ref(),
+                &f.world,
+                Some(&recorded),
+            )
+            .unwrap_or_else(|issue| panic!("{id} configure: {issue:?}"));
+            existing = Some(record);
+        }
+        undo(&f.world, &context, &f.state, UndoPolicy::ExactOnly)
+            .unwrap_or_else(|issue| panic!("{id} undo: {issue:?}"));
+    }
+}
+
 /// Codex inside the distribution opens the list by the path its settings name,
 /// and does not start without it.
 #[test]
@@ -1419,7 +1460,8 @@ fn omp_wsl_exact_restore_refuses_changed_file_or_path_with_no_writes() {
 #[test]
 fn omp_wsl_tampered_record_pair_fails_closed_before_undo_writes() {
     // Wrong logical directory: the pair still resolves to the same physical
-    // files through a link, but is outside omp's recorded agent directory.
+    // files through a link, but one is outside omp's recorded agent directory.
+    // It is another client's file, so the distribution does answer for it.
     let f = fixture();
     let [models, config] = omp_alternate_logicals();
     let original_models =
@@ -1437,16 +1479,18 @@ fn omp_wsl_tampered_record_pair_fails_closed_before_undo_writes() {
     let active = configure(&f.world, &context, &f.state, &key, &catalog, None).expect("configure");
     let configured_models = f.world.read_file("Ubuntu", &models).unwrap();
     let configured_config = f.world.read_file("Ubuntu", &config).unwrap();
-    let other = format!("{HOME}/other");
-    let other_models = format!("{other}/models.yaml");
+    let other = format!("{HOME}/.hermes");
     let other_config = format!("{other}/config.yaml");
     f.world
         .link("Ubuntu", &other, &format!("{HOME}/.omp/agent"));
     let mut tampered = active.clone();
-    for (index, logical) in [&other_models, &other_config].into_iter().enumerate() {
-        tampered.files[index].path = logical.clone();
-        tampered.wsl.as_mut().unwrap().files[index].logical = logical.clone();
-    }
+    let roles = tampered
+        .files
+        .iter()
+        .position(|file| file.path == config)
+        .unwrap();
+    tampered.files[roles].path = other_config.clone();
+    tampered.wsl.as_mut().unwrap().files[roles].logical = other_config;
     let store = Store::new(&f.state);
     store.save_record(&tampered).unwrap();
     let _lock = SetupLock::acquire(&f.state, Vec::<PathBuf>::new()).unwrap();
