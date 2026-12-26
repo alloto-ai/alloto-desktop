@@ -65,13 +65,25 @@ On Windows, command-line clients installed inside WSL2 distributions are listed 
 - If a program inside the distribution is changing the same settings file at the very moment of setup, that change can be lost. Quit the client first to be safe.
 - Real-client checks covered Claude Code and Codex only; the others ran fixture tests.
 
+## Choose the models in your menus
+
+The **Models** page decides which models appear in the model menu of each client. Every model in your plan is shown by
+default. Switch to **Only selected**, tick the ones you want and save: every client that uses Alloto is updated.
+
+- This changes menus only. A model you leave out still works when you type its name in the client.
+- Claude Code and Claude Desktop list the Claude models you selected, or all of them when you selected none. Other clients
+  list everything you selected, so Codex can offer models other than GPT.
+- With **Only selected**, new models do not appear by themselves. The Models page tells you about them.
+- Claude Desktop, Codex and most other clients have to be restarted to apply it.
+- Clients you set up by hand are not affected. Saving never starts a stopped WSL2 distribution; press **Retry** on its row.
+
 ## What it changes
 
 | Client | File | Change |
 | --- | --- | --- |
-| Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env`, and turns on reading the model list from Alloto |
-| Claude Desktop | `configLibrary` in its settings folder, `claude-desktop` in the Alloto folder | Adds a connection named Alloto and selects it. The key is in a small script in `claude-desktop`, and Claude gets it from there |
-| ChatGPT app / Codex | `~/.codex/config.toml` | Adds a model provider named Alloto, with the service address and your key, and selects it and a model |
+| Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env`, and turns on reading the model list from Alloto. With only selected models shown, also writes a menu (`modelPicker`) |
+| Claude Desktop | `configLibrary` in its settings folder, `claude-desktop` in the Alloto folder | Adds a connection named Alloto and selects it. The key is in a small script in `claude-desktop`, and Claude gets it from there. With only selected models shown, also writes the model list (`inferenceModels`) |
+| ChatGPT app / Codex | `~/.codex/config.toml`, and `alloto-models.json` in the same folder | Adds a model provider named Alloto, with the service address and your key, and selects it and a model. `alloto-models.json` is the model menu of Codex; Undo deletes it |
 | DeepSeek Harness | `~/.dsh/.credentials.yaml`, `~/.dsh/profiles/web/cordis.patch.yml`, `~/.dsh/profiles/desktop/cordis.patch.yml` | Adds your key, a model provider named Alloto, and makes Alloto the default for new sessions in both the web and desktop apps |
 | OpenCode | `~/.config/opencode/opencode.jsonc`, or `opencode.json` if that is the only one | Adds a model provider named Alloto, with the service address, your key and the models in your plan, and makes one of them the default |
 | Kilo Code | `~/.config/kilo/kilo.jsonc`, or `kilo.json` if that is the only one; `KILO_CONFIG_DIR` when set | Adds a model provider named alloto, with the service address, your key and the models in your plan, and makes one of them the default |
@@ -106,6 +118,9 @@ On Windows, command-line clients installed inside WSL2 distributions are listed 
 - To use Alloto for old sessions too, turn on "Use Alloto for old sessions too" under Codex. What you see in them stays the
   same, and Undo puts them back. Sessions that are open change after you quit the ChatGPT app. In very long sessions, the
   parts Codex compacted earlier do not carry over, so the model forgets them.
+- Do not delete `alloto-models.json` by itself: `config.toml` points at it, and Codex does not start without it. If that
+  happens, open Alloto and press **Set up** next to Codex. A `model_catalog_json` of your own is put back by Undo, and one
+  you set after setup is left alone.
 - If the Codex profile you selected sets its own model or provider, the app leaves it alone and tells you why.
 - DeepSeek Harness keeps its settings in `~/.dsh`, or the folder in `DSH_HOME` when set. You do not have to restart it:
   new sessions use Alloto. Setup writes the model list as it was at that moment. New sessions use DeepSeek V4.1 Flash when
