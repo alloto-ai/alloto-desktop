@@ -11,9 +11,6 @@
 #![allow(clippy::field_reassign_with_default)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloto_desktop::ui::contract::Scope;
 use alloto_desktop::ui::copy::LanguageSetting;
@@ -25,40 +22,9 @@ use alloto_desktop::ui::preferences::{
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-/// A synthetic temporary tree that is removed even when an assertion fails.
-struct TempTree {
-    root: PathBuf,
-}
-
-impl TempTree {
-    fn new() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .expect("canonical temp path")
-            .join(format!(
-                "alloto-preferences-store-{}-{nanos}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-        fs::create_dir_all(&root).expect("create temporary tree");
-        Self { root }
-    }
-
-    fn file(&self) -> PathBuf {
-        self.root.join("data").join("preferences.conf")
-    }
-}
-
-impl Drop for TempTree {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
+#[path = "../src/ui/preferences/store/test_tree.rs"]
+mod test_tree;
+use test_tree::{TempTree, mode};
 
 fn sample_record() -> StoredPreferences {
     let mut record = StoredPreferences::default();
@@ -157,8 +123,7 @@ fn disabled_switches_are_written_explicitly_and_survive_a_restart() {
 #[test]
 fn partial_older_record_defaults_every_missing_field() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     fs::write(&path, "version = 1\nsync_new_models = true\n").expect("write old record");
 
     let record = FilePreferences::new(&path)
@@ -180,8 +145,7 @@ fn partial_older_record_defaults_every_missing_field() {
 #[test]
 fn unknown_boolean_flags_survive_a_settings_save_verbatim() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     let original = "\
 version = 1
 language = chinese
@@ -239,8 +203,7 @@ another_tool = true
 #[test]
 fn save_changes_updates_only_the_submitted_switch() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     fs::write(
         &path,
         "version = 1\nsync_new_models = false\nauto_update = true\n",
@@ -270,8 +233,7 @@ fn save_changes_updates_only_the_submitted_switch() {
 #[test]
 fn only_submitted_fields_change() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     fs::write(
         &path,
         "\
@@ -358,8 +320,7 @@ fn a_no_op_update_is_byte_stable() {
 #[test]
 fn future_version_is_refused_and_the_original_is_retained() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     let future = "version = 999\nsync_new_models = true\nunknown_from_future = keep\n";
     fs::write(&path, future).expect("write future record");
     let before = fs::read(&path).expect("read before");
@@ -399,8 +360,7 @@ fn future_version_is_refused_and_the_original_is_retained() {
 #[test]
 fn corrupt_record_is_refused_and_the_original_is_retained() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     let corrupt = "version = 1\nsync_new_models = maybe\n";
     fs::write(&path, corrupt).expect("write corrupt record");
     let before = fs::read(&path).expect("read before");
@@ -430,9 +390,7 @@ fn corrupt_record_is_refused_and_the_original_is_retained() {
 fn prohibited_secret_catalog_and_validation_fields_are_refused_without_echoing_values() {
     const CANARY: &str = "canary-do-not-echo-this-value";
     let tree = TempTree::new();
-    let path = tree.file();
-    let parent = path.parent().expect("parent").to_owned();
-    fs::create_dir_all(&parent).expect("create parent");
+    let path = tree.existing_file();
 
     for key in [
         "api_key",
@@ -480,8 +438,7 @@ fn prohibited_secret_catalog_and_validation_fields_are_refused_without_echoing_v
 #[test]
 fn structural_problems_are_reported() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     let store = FilePreferences::new(&path);
 
     fs::write(&path, "sync_new_models = true\n").expect("write missing version");
@@ -570,9 +527,8 @@ fn impossible_destination_reports_failure_without_disturbing_the_original() {
 #[test]
 fn opaque_extensions_are_not_copied_into_a_replacement() {
     let tree = TempTree::new();
-    let path = tree.file();
+    let path = tree.existing_file();
     let parent = path.parent().unwrap();
-    fs::create_dir(parent).unwrap();
     for line in [
         "# sk-synthetic-canary",
         "legacy_hint = sk-synthetic-canary",
@@ -601,6 +557,30 @@ fn opaque_extensions_are_not_copied_into_a_replacement() {
                 .to_string_lossy()
                 .contains(".tmp-")
         }));
+    }
+}
+
+#[test]
+fn group_or_other_writable_records_are_refused_and_left_unchanged() {
+    let tree = TempTree::new();
+    let path = tree.existing_file();
+    let original = b"version = 1\nauto_update = false\n";
+    fs::write(&path, original).expect("write valid record");
+    let store = FilePreferences::new(&path);
+    assert!(!store.load_record().expect("private record").auto_update);
+    let inode = fs::metadata(&path).unwrap().ino();
+
+    for permissions in [0o660, 0o602] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(permissions)).unwrap();
+        assert_eq!(mode(&path), permissions);
+        assert_eq!(store.load_record(), Err(StoreError::Unreadable));
+        assert_eq!(
+            store.update(PreferenceChanges::default()),
+            Err(StoreError::Unreadable)
+        );
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(mode(&path), permissions);
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 }
 
@@ -761,12 +741,13 @@ fn a_missing_nested_parent_is_created_private() {
 #[test]
 fn replacing_a_loose_file_tightens_its_permissions() {
     let tree = TempTree::new();
-    let path = tree.file();
+    let path = tree.existing_file();
     let directory = path.parent().expect("parent");
-    fs::create_dir_all(directory).expect("create existing directory");
     fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).expect("loosen directory");
     fs::write(&path, "version = 1\n").expect("write valid record");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("loosen record");
+    assert_eq!(mode(directory), 0o755);
+    assert_eq!(mode(&path), 0o644);
 
     FilePreferences::new(&path)
         .update(PreferenceChanges::default())
@@ -782,9 +763,8 @@ fn replacing_a_loose_file_tightens_its_permissions() {
 #[test]
 fn a_read_only_directory_fails_before_replacing_the_record() {
     let tree = TempTree::new();
-    let path = tree.file();
+    let path = tree.existing_file();
     let directory = path.parent().expect("parent");
-    fs::create_dir_all(directory).expect("create existing directory");
     fs::write(&path, "version = 1\nauto_update = false\n").expect("write valid record");
     let before = fs::read(&path).expect("read before");
     fs::set_permissions(directory, fs::Permissions::from_mode(0o500))
@@ -827,8 +807,7 @@ fn serialized_bytes_over_the_read_bound_are_rejected_before_replacing() {
 #[test]
 fn non_round_trip_values_are_rejected_before_replacing() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     fs::write(&path, "version = 1\nsync_new_models = true\n").expect("write valid record");
     let before = fs::read(&path).expect("read before");
     let store = FilePreferences::new(&path);
@@ -856,10 +835,6 @@ fn non_round_trip_values_are_rejected_before_replacing() {
         before,
         "a rejected update leaves the record untouched"
     );
-}
-
-fn mode(path: &Path) -> u32 {
-    fs::metadata(path).expect("metadata").permissions().mode() & 0o777
 }
 
 #[test]
@@ -954,8 +929,7 @@ fn the_full_snapshot_roundtrips_language_and_the_remember_choice() {
 #[test]
 fn a_genuinely_absent_remember_field_is_not_an_explicit_false() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     fs::write(&path, "version = 1\nlanguage = english\n").expect("write older record");
 
     let store = FilePreferences::new(&path);
@@ -976,8 +950,7 @@ fn a_genuinely_absent_remember_field_is_not_an_explicit_false() {
 #[test]
 fn first_change_seeds_a_genuinely_absent_remember_field() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     fs::write(&path, "version = 1\nlanguage = system\n").expect("write older record");
 
     let store = FilePreferences::new(&path);
@@ -1001,8 +974,7 @@ fn first_change_seeds_a_genuinely_absent_remember_field() {
 #[test]
 fn a_stale_first_launch_seed_never_overwrites_an_explicit_false() {
     let tree = TempTree::new();
-    let path = tree.file();
-    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    let path = tree.existing_file();
     fs::write(
         &path,
         "version = 1\nlanguage = system\nremember_key = false\n",
