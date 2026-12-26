@@ -42,12 +42,15 @@ pub use execute::{
 };
 #[cfg(feature = "test-endpoint")]
 pub use execute::{configure_hosted, undo_hosted};
+pub(crate) use fsops::ensure_private_dirs;
 pub use paths::Platform;
 pub use types::{
     ApiKey, BackupInventory, BackupRef, Catalog, ClientId, EligibleBackup, ErrorCode, Issue,
     IssueReason, Model, NextAction, Report, Row, RowState, SCHEMA_VERSION, Scope, Selection,
     SetupMode, Target,
 };
+#[cfg(test)]
+pub(crate) use {execute::test_tempdir, fsops::verify_private_directory, lock::SetupLock};
 
 impl crate::ClientSpec {
     /// How Alloto configures this client.

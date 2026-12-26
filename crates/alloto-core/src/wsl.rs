@@ -1606,7 +1606,9 @@ impl LastSeenStore for FileLastSeen {
         let Some(directory) = path.parent() else {
             return;
         };
-        if std::fs::create_dir_all(directory).is_err() {
+        // This is the setup state directory too. Creating it with inherited
+        // permissions would make every later setup lock refuse it.
+        if crate::setup::ensure_private_dirs(directory).is_err() {
             return;
         }
         let cache = PersistedCache {
@@ -3853,7 +3855,7 @@ mod tests {
 
         // The file-store fixture seam reads and writes only inside that
         // synthetic directory, never a native Known Folder.
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = crate::setup::test_tempdir();
         let fixture_core = scratch
             .path()
             .join("home")
@@ -3875,9 +3877,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_saved_first_leaves_the_state_folder_usable_for_setup() {
+        // Discovery runs before the first setup, so on a fresh profile the
+        // cache is what creates the shared state folder.
+        let scratch = crate::setup::test_tempdir();
+        let state = scratch.path().join("Alloto").join("desktop");
+        FileLastSeen::at(state.join("wsl-last-seen.json")).save(&BTreeMap::from([(
+            GUID_A.to_owned(),
+            vec!["claude-code".to_owned()],
+        )]));
+        assert!(state.join("wsl-last-seen.json").is_file());
+        crate::setup::verify_private_directory(&state)
+            .expect("the cache creates an owner-only state folder");
+        crate::setup::SetupLock::acquire(&state, Vec::<PathBuf>::new())
+            .expect("setup can lock the folder the cache created");
+    }
+
+    #[test]
     fn persisted_file_cache_is_written_by_successful_probe_without_paths_and_validated() {
-        let directory = tempfile::tempdir().unwrap();
-        let path: PathBuf = directory.path().join("Alloto/desktop/wsl-last-seen.json");
+        let directory = crate::setup::test_tempdir();
+        let path: PathBuf = directory
+            .path()
+            .join("Alloto")
+            .join("desktop")
+            .join("wsl-last-seen.json");
         let store = Arc::new(FileLastSeen::at(path.clone()));
         let regs = registered(&[(GUID_A, "Ubuntu")]);
         let clock = Arc::new(FakeClock::new());
