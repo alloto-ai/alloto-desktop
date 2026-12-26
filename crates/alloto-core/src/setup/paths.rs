@@ -15,8 +15,10 @@
 //! runtime does and required to stay there) and its default profile's
 //! `PI_CODING_AGENT_DIR` (an independent absolute override).
 //!
-//! WSL scopes are accepted as arguments but not resolved yet: setup returns a
-//! structured `unsupported_replace` error and never falls back to native.
+//! Native targets are resolved from the OS. WSL scopes are only resolved from
+//! an explicit verified snapshot in [`wsl_paths`]; the plain resolver keeps
+//! returning a structured `unsupported_replace` error and never falls back to
+//! native.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -24,6 +26,9 @@ use std::path::{Component, Path, PathBuf};
 
 use super::adapters::dsh_ids::CLIENT_ID;
 use super::types::{ClientId, ErrorCode, Issue, Scope, Target};
+
+pub(crate) mod read_view;
+pub(crate) mod wsl_paths;
 
 /// The client-owned directory environment variable, if the client documents
 /// one. Only variables whose absolute value replaces the default client

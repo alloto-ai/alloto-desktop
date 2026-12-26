@@ -26,7 +26,7 @@ use super::super::store::{ManagedField, ManagedFormat, managed_value_hash};
 use super::super::text::{Newline, TextStyle};
 use super::super::types::{Endpoint, ErrorCode, Issue, Model};
 use super::super::yaml::{self, Document, Edit, Entry, Mapping, Node, Scalar};
-use super::{Plan, Snapshot, Wire};
+use super::{Plan, ReadContext, Snapshot, Wire};
 
 const PROVIDER_KEY: &str = "alloto";
 const PROVIDER_ROUTE: &str = "custom:alloto";
@@ -113,14 +113,14 @@ pub(super) fn address(context: &TargetContext) -> Option<String> {
 // Planning
 // ---------------------------------------------------------------------------
 
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     let selected = wire.primary_model()?;
     let base = wire.openai_base();
     let config = config_path(context);
     let env = env_path(context);
 
-    let config_snapshot = super::load_snapshot(&config, "")?;
-    let env_snapshot = super::load_snapshot(&env, "")?;
+    let config_snapshot = context.snapshot(&config, "")?;
+    let env_snapshot = context.snapshot(&env, "")?;
     let env_entries =
         parse_env_entries(&env_snapshot.text).map_err(|issue| at_path(issue, &env))?;
     let (config_body, config_managed) =
@@ -2630,7 +2630,10 @@ mod tests {
         let key = key();
         let endpoint = Endpoint::production();
         let models = models();
-        plan(context, &wire(&key, &endpoint, &models))
+        plan(
+            &ReadContext::native(context),
+            &wire(&key, &endpoint, &models),
+        )
     }
 
     fn write_file(context: &TargetContext, name: &str, bytes: &[u8]) {
@@ -2971,7 +2974,11 @@ mod tests {
             let key = ApiKey::parse(special).unwrap();
             let endpoint = Endpoint::production();
             let models = models();
-            let plan = plan(&context, &wire(&key, &endpoint, &models)).unwrap();
+            let plan = plan(
+                &ReadContext::native(&context),
+                &wire(&key, &endpoint, &models),
+            )
+            .unwrap();
             let env_text = plan_text(&plan, ".env");
             assert!(env_text.starts_with("# keep\nOTHER=1\n"), "{env_text:?}");
             let assignment = parse_env_assignments(&env_text, KEY_ENV).unwrap();
@@ -2992,7 +2999,11 @@ mod tests {
         let key = ApiKey::parse("sk-${HOME}").unwrap();
         let endpoint = Endpoint::production();
         let models = models();
-        let error = plan(&context, &wire(&key, &endpoint, &models)).unwrap_err();
+        let error = plan(
+            &ReadContext::native(&context),
+            &wire(&key, &endpoint, &models),
+        )
+        .unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);
         assert_eq!(std::fs::read(env_path(&context)).unwrap(), b"OTHER=1\n");
         assert!(!config_path(&context).exists());

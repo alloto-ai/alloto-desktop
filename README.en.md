@@ -55,7 +55,27 @@ Others: Cherry Studio.
 
 Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way. Real-client checks were done on macOS; Windows only ran fixture tests.
 
-Clients inside WSL are not supported yet.
+On Windows, the list also includes command-line clients inside WSL2 distributions (Claude Code,
+Codex, OpenCode, Kilo Code, OpenClaw, CodeBuddy, pi, Qwen Code, Copilot CLI, Antigravity's `agy`,
+Kimi Code, Grok Build, Hermes Agent, oh-my-pi, Goose). Desktop apps, VS Code
+extensions and manual-steps clients are not in WSL scope.
+
+- A running distribution is checked directly and lists the command-line tools installed in it; the
+  first check needs no prior cache. A stopped distribution is never started by checking or
+  refreshing: only what was last seen is shown, marked "not running" when the check confirms it is
+  stopped. A distribution that has never been seen shows no rows.
+- Each client + distribution is its own row. Setup and Undo change only that row and do not affect
+  the native row for the same client. A stopped distribution can only be started by pressing
+  Replace or Undo on its row, or by naming `--wsl` on the command line.
+- Configuration inside a distribution uses the default Linux paths (for example
+  `~/.claude/settings.json`, `~/.codex/config.toml`). Client directory environment variables set
+  inside the distribution (such as `CODEX_HOME`) are not read; the default directory is used.
+- The key is read only from standard input. It never appears in `wsl.exe` arguments and is not
+  written to logs, reports, or diagnostics. Backups live in Alloto's private folder and may contain
+  keys, so don't share them.
+- WSL2 Replace and Undo entry points are wired, but Windows end-to-end acceptance is still pending;
+  until the `windows-2025` acceptance has actually passed, treat this as a local candidate rather
+  than an accepted feature.
 
 ## What it changes
 

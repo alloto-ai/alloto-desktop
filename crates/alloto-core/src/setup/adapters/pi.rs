@@ -21,9 +21,9 @@ use serde_json::{Value, json};
 use super::super::jsonc::Kind;
 use super::super::types::Model;
 use super::{
-    Doc, ErrorCode, Issue, ManagedField, ManagedFormat, Plan, Snapshot, TargetContext, Wire,
-    decode_text, encode, ensure_object, json_error, jsonc_parse_issue, load_jsonc_snapshot,
-    managed, managed_value_hash, read_jsonc,
+    Doc, ErrorCode, Issue, ManagedField, ManagedFormat, Plan, ReadContext, Snapshot, TargetContext,
+    Wire, decode_text, encode, ensure_object, json_error, jsonc_parse_issue, managed,
+    managed_value_hash, read_jsonc,
 };
 
 const PROVIDER: &str = "alloto";
@@ -125,8 +125,12 @@ fn provider(wire: &Wire<'_>, base: &str, anthropic_base: &str) -> Value {
 
 /// Read a pi file and refuse a layout pi itself could not parse. `models.json`
 /// tolerates comments (pi strips them); `settings.json` must be strict JSON.
-fn load_pi_jsonc(path: &Path, allow_comments: bool) -> Result<(Snapshot, Doc), Issue> {
-    let (snapshot, document) = load_jsonc_snapshot(path)?;
+fn load_pi_jsonc(
+    context: &ReadContext<'_>,
+    path: &Path,
+    allow_comments: bool,
+) -> Result<(Snapshot, Doc), Issue> {
+    let (snapshot, document) = context.jsonc_snapshot(path)?;
     if snapshot.raw.is_some()
         && !snapshot.text.trim().is_empty()
         && let Some(error) = strict_json_error(&snapshot.text, allow_comments)
@@ -385,15 +389,15 @@ fn glob_from(pattern: &[char], mut pi: usize, text: &[char], mut ti: usize) -> b
     ti == text.len()
 }
 
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     let model = wire.primary_model()?;
     let base = wire.openai_base();
     let anthropic_base = wire.anthropic_base();
     let models_file = models_path(context);
     let settings_file = settings_path(context);
 
-    let (models_snapshot, mut models_document) = load_pi_jsonc(&models_file, true)?;
-    let (settings_snapshot, mut settings_document) = load_pi_jsonc(&settings_file, false)?;
+    let (models_snapshot, mut models_document) = load_pi_jsonc(context, &models_file, true)?;
+    let (settings_snapshot, mut settings_document) = load_pi_jsonc(context, &settings_file, false)?;
     check_enabled_models(&settings_document, &settings_file, wire)?;
 
     let pi_provider = provider(wire, &base, anthropic_base);
@@ -625,7 +629,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,

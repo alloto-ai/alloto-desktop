@@ -1,0 +1,401 @@
+# Opt-in WSL2 setup acceptance on one ordinary free GitHub-hosted Windows
+# runner. It has two reviewed, user-controlled entry points only:
+#
+#   * `pull_request: labeled` on a same-repository PR into `main` whose head
+#     branch is exactly the trusted `feat/wsl2-client-setup`, when a human user
+#     with repository label permission (triage/write) applies the dedicated
+#     label `wsl2-setup-acceptance`. This lets the live windows-2025 acceptance
+#     run BEFORE merge. New commits are not run automatically: only the
+#     `labeled` action triggers, so the label must be removed and re-applied
+#     after any new head commit. Forks, `pull_request_target`, any other base
+#     or head branch, bot/app labels, and all other PR actions are rejected in
+#     the job guard before a runner or checkout is used;
+#   * manual `workflow_dispatch` on `main` after this workflow is merged.
+#
+# GitHub runs a `pull_request: labeled` workflow from the PR merge ref
+# (`refs/pull/<n>/merge`) using the workflow file in that merge ref, so this
+# workflow does NOT need to exist on `main` first and no separate bootstrap PR
+# is required: the PR that carries this file can itself be labeled and
+# verified before merge. The main-branch existence requirement applies only to
+# `workflow_dispatch`. Label events created by `GITHUB_TOKEN` (for example a
+# step in another workflow) cannot trigger new workflow runs; a maintainer must
+# apply the label through a user-authenticated `gh` CLI session or the GitHub
+# UI. The guard pins checkout to the exact immutable PR head SHA.
+#
+# It is intentionally NOT referenced by ci.yml, is not a required check, changes
+# no PR-target or required-check settings, and has no push, schedule, or
+# MergeSpan trigger. It uses no secrets, requests only `contents: read`, takes
+# no paid runner action, uploads no artifact, and cannot weaken or block the
+# required ci / ci-full gate.
+#
+# The lane runs on `windows-2025` (x64) with the runner image's already
+# installed WSL2 components. It never enables an OS feature, never reboots, and
+# never starts a shutdown of the host WSL VM. It provisions exactly one uniquely
+# named disposable test distribution from a pinned official Ubuntu rootfs,
+# asserts registry Version=2 and a boot, then:
+#
+#   * with zero registered distributions, runs `alloto-desktop status` under a
+#     Windows process-start trace and asserts no wsl.exe process started;
+#   * installs pinned official Node, Claude Code, and Codex inside the
+#     disposable distribution, then verifies cold discovery: with the fixture
+#     already running and no prior cache, `status` finds both installed clients
+#     in `wsl:<distro>` before any explicit configure;
+#   * stops the fixture and verifies passive `alloto-desktop status` does not
+#     start an already-stopped distribution (the rare stop-after-running-list
+#     transition race is accepted and is not a negative case);
+#   * starts only literal 127.0.0.1 fake gateways with synthetic keys (one
+#     outside WSL on Windows for Alloto's model-list fetch, one inside the
+#     distribution for the real Linux clients), stops the fixture and runs the
+#     compiled `test-endpoint` CLI's explicit `configure --client ID --wsl
+#     DISTRO --key-stdin` action, which must bootstrap the stopped distribution
+#     as a user action; has each real Linux client binary send one benign inert
+#     prompt to the in-distribution loopback gateway; then runs `undo`
+#     (explicitly from stopped for claude-code) and compares every original
+#     byte and the exact file set;
+#   * tests both config-directory symlink targets: `~/.claude` -> a directory on
+#     the Windows drive mount (fixture with private Windows ACLs), and `~/.codex`
+#     -> a directory elsewhere inside the distribution; configure must write the
+#     true target, preserve the link, and undo must restore exact bytes;
+#   * verifies the real hosted runner profile hash is unchanged before/after.
+#
+# It never reads a real client config, keychain, or login, never uses a real
+# API key or production endpoint, and never makes a paid API call. The fixture
+# key is the repository's public synthetic loopback key. No credential is put
+# in process arguments; the synthetic key travels on configure's standard input
+# or in a private fixture JSON file read by the in-distribution gateway.
+#
+# What this lane does NOT claim: production traffic, real credentials or login,
+# other distributions, a user's own machine, GUI interaction, Wine, signing,
+# packaging, updates, release, publication, or Windows WSL behavior outside
+# this disposable synthetic root.
+
+name: wsl2-setup-acceptance
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Independently reviewed lowercase 40- or 64-hex commit SHA (must equal the main dispatch SHA).
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  WSL2_ACCEPTANCE_LABEL: wsl2-setup-acceptance
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}\target
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+concurrency:
+  group: wsl2-setup-acceptance-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  wsl2-setup:
+    name: wsl2 setup acceptance (windows-2025)
+    # Only a same-repository PR from the exact trusted head branch
+    # feat/wsl2-client-setup into main labeled by a human user with the
+    # dedicated opt-in label, or a manual main dispatch after merge. Every
+    # other event/ref/action is a skipped no-op and never reaches a runner.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' &&
+       github.event.action == 'labeled' &&
+       github.event.sender.type == 'User' &&
+       github.event.label.name == 'wsl2-setup-acceptance' &&
+       github.event.pull_request.state == 'open' &&
+       github.event.pull_request.base.ref == 'main' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.repo.fork == false &&
+       github.event.pull_request.head.ref == 'feat/wsl2-client-setup')
+    runs-on: windows-2025
+    # Nested virtualization can hang a whole VM; this bounds every step.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Guard exact workflow, repository, opt-in trigger, runner, and immutable SHA
+        id: guard
+        shell: pwsh
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          PR_STATE: ${{ github.event.pull_request.state }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          PR_LABEL: ${{ github.event.label.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+          SENDER_LOGIN: ${{ github.event.sender.login }}
+          EXPECTED_LABEL: ${{ env.WSL2_ACCEPTANCE_LABEL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Fail([string]$message) { throw "FAIL: $message" }
+          if ($env:GITHUB_WORKFLOW -cne 'wsl2-setup-acceptance') {
+            Fail "unexpected workflow name: $env:GITHUB_WORKFLOW"
+          }
+          if ($env:GITHUB_REPOSITORY -cne 'alloto-ai/alloto-desktop') {
+            Fail "unexpected repository: $env:GITHUB_REPOSITORY"
+          }
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            Fail "this acceptance requires the real GitHub-hosted runner markers"
+          }
+          if ($env:RUNNER_OS -cne 'Windows') {
+            Fail "this acceptance requires RUNNER_OS=Windows, got $env:RUNNER_OS"
+          }
+          if ($env:RUNNER_ARCH -cne 'X64') {
+            Fail "this acceptance requires RUNNER_ARCH=X64, got $env:RUNNER_ARCH"
+          }
+          $workflowRef = $env:GITHUB_WORKFLOW_REF
+          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
+            if ($workflowRef -cne 'alloto-ai/alloto-desktop/.github/workflows/wsl2-setup-acceptance.yml@refs/heads/main') {
+              Fail "workflow ref is not the exact protected main workflow: $workflowRef"
+            }
+            if ($env:GITHUB_REF -cne 'refs/heads/main') {
+              Fail "this acceptance must be dispatched from main: $env:GITHUB_REF"
+            }
+            if ($env:REVIEWED_SHA -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+              Fail "reviewed_sha must be a full lowercase 40- or 64-hex commit SHA"
+            }
+            if ($env:REVIEWED_SHA -cne $env:GITHUB_SHA) {
+              Fail "reviewed_sha must equal the main dispatch GITHUB_SHA"
+            }
+            $expectedSha = $env:REVIEWED_SHA
+            $checkoutRef = $env:GITHUB_SHA
+            $trigger = 'workflow_dispatch'
+            $actor = $env:GITHUB_ACTOR
+          }
+          elseif ($env:GITHUB_EVENT_NAME -ceq 'pull_request') {
+            if ($env:EVENT_ACTION -cne 'labeled') {
+              Fail "pull_request acceptance requires the exact labeled action: $env:EVENT_ACTION"
+            }
+            if ($env:PR_LABEL -cne $env:EXPECTED_LABEL) {
+              Fail "pull_request acceptance requires the dedicated opt-in label"
+            }
+            if ($env:PR_STATE -cne 'open') {
+              Fail "pull_request acceptance requires an open pull request"
+            }
+            if ($env:PR_BASE_REF -cne 'main') {
+              Fail "pull_request acceptance must target main only"
+            }
+            if ($env:PR_HEAD_REF -cne 'feat/wsl2-client-setup') {
+              Fail "pull_request acceptance requires head branch feat/wsl2-client-setup, got: $env:PR_HEAD_REF"
+            }
+            if ($env:PR_HEAD_REPO -cne $env:GITHUB_REPOSITORY) {
+              Fail "pull_request acceptance requires a same-repository head"
+            }
+            if ($env:PR_HEAD_FORK -cne 'false') {
+              Fail "pull_request acceptance refuses fork heads"
+            }
+            if ($env:SENDER_TYPE -cne 'User' -or [string]::IsNullOrWhiteSpace($env:SENDER_LOGIN)) {
+              Fail "pull_request acceptance requires a human user applying the label"
+            }
+            if ($env:PR_NUMBER -cnotmatch '^[1-9][0-9]*$') {
+              Fail "pull_request number is invalid"
+            }
+            if ($env:PR_HEAD_SHA -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+              Fail "pull_request head SHA must be a full lowercase 40- or 64-hex commit SHA"
+            }
+            $expectedWorkflowRef = 'alloto-ai/alloto-desktop/.github/workflows/wsl2-setup-acceptance.yml@refs/pull/' + $env:PR_NUMBER + '/merge'
+            if ($workflowRef -cne $expectedWorkflowRef) {
+              Fail "workflow ref is not the exact pull_request merge workflow: $workflowRef"
+            }
+            $expectedSha = $env:PR_HEAD_SHA
+            $checkoutRef = $expectedSha
+            $trigger = 'pull_request_labeled'
+            $actor = $env:SENDER_LOGIN
+          }
+          else {
+            Fail "unsupported acceptance event: $env:GITHUB_EVENT_NAME"
+          }
+          if ($expectedSha -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+            Fail "expected reviewed commit SHA is invalid"
+          }
+          if ($checkoutRef -cne $expectedSha) {
+            Fail "checkout ref must be the exact immutable reviewed SHA"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "checkout_ref=$checkoutRef" -Encoding ascii
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "expected_sha=$expectedSha" -Encoding ascii
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "trigger=$trigger" -Encoding ascii
+          Write-Output "guard=passed trigger=$trigger sha=$expectedSha actor=$actor runner=$env:RUNNER_OS/$env:RUNNER_ARCH image=windows-2025"
+
+      - name: Checkout the reviewed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.guard.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Verify checked-out HEAD is the exact reviewed commit SHA
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ steps.guard.outputs.expected_sha }}
+          TRIGGER: ${{ steps.guard.outputs.trigger }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:EXPECTED_SHA -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+            throw "FAIL: expected reviewed SHA was not set by the guard"
+          }
+          $head = (& git rev-parse --verify 'HEAD^{commit}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:EXPECTED_SHA) {
+            throw "FAIL: checked-out HEAD is not the reviewed SHA"
+          }
+          if ($env:TRIGGER -ceq 'pull_request_labeled') {
+            if ($env:PR_HEAD_SHA -cne $env:EXPECTED_SHA) {
+              throw "FAIL: pull_request head SHA changed after the guard"
+            }
+            $branch = (& git branch --show-current).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAIL: cannot determine whether the pull_request checkout is detached"
+            }
+            if ($branch) {
+              throw "FAIL: pull_request checkout is a mutable branch ref, not the exact head SHA"
+            }
+          }
+          if ((& git status --porcelain)) {
+            throw "FAIL: the reviewed checkout is dirty"
+          }
+          Write-Output "verified HEAD=$env:EXPECTED_SHA trigger=$env:TRIGGER"
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) { throw "rust-toolchain.toml has no pinned channel" }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$($match.Groups[1].Value)" -Encoding ascii
+
+      - name: Setup Rust (native rustup)
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) { throw "pinned Rust toolchain channel is empty" }
+          rustup toolchain install $channel --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed for $channel" }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) { throw "pinned Rust toolchain $channel is not usable" }
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-wsl2-acceptance
+          save-if: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run inert WSL2 harness contract tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B -m unittest discover -s scripts/wsl2-verification/tests -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { throw "WSL2 harness contract tests failed" }
+          python -B -m py_compile scripts/wsl2-verification/wsl2_acceptance.py
+          if ($LASTEXITCODE -ne 0) { throw "WSL2 acceptance adapter did not compile" }
+          $node = Get-Command node -ErrorAction SilentlyContinue
+          if ($null -ne $node) {
+            node --check scripts/wsl2-verification/wsl_gateway.mjs
+            if ($LASTEXITCODE -ne 0) { throw "WSL gateway fixture did not parse" }
+          } else {
+            Write-Output "host node not present; the in-distribution Node fixture is checked by tests when available"
+          }
+
+      - name: Hash the real runner profile before the lane
+        id: profile-before
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $hash = (python -B scripts/wsl2-verification/wsl2_acceptance.py profile-hash --profile $env:USERPROFILE).Trim()
+          if ($LASTEXITCODE -ne 0 -or $hash -notmatch '^[0-9a-f]{64}$') {
+            throw "cannot snapshot the original hosted runner profile"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_WSL_PROFILE_BEFORE=$hash" -Encoding ascii
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "hash=$hash" -Encoding ascii
+          Write-Output "original profile pre-hash: $hash"
+
+      - name: Build the test-endpoint CLI
+        id: build
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked -p alloto-desktop --features test-endpoint --bin alloto-desktop
+          if ($LASTEXITCODE -ne 0) { throw "test-endpoint CLI build failed" }
+          $binary = Join-Path $env:GITHUB_WORKSPACE 'target\debug\alloto-desktop.exe'
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+            throw "test-endpoint CLI is missing at the expected path"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ALLOTO_TEST_ENDPOINT_BINARY=$binary" -Encoding ascii
+          Write-Output "test-endpoint CLI built; compilation alone is not an acceptance result"
+
+      - name: Run disposable WSL2 setup acceptance
+        id: accept
+        shell: pwsh
+        timeout-minutes: 40
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $output = python -B scripts/wsl2-verification/wsl2_acceptance.py accept `
+            --alloto-binary $env:ALLOTO_TEST_ENDPOINT_BINARY `
+            --runner-temp $env:RUNNER_TEMP 2>&1
+          $code = $LASTEXITCODE
+          $output | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($code -ne 0) { throw "WSL2 setup acceptance failed with $code" }
+
+      - name: Verify the real hosted profile is unchanged
+        id: profile-after
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $before = $env:ALLOTO_WSL_PROFILE_BEFORE
+          if ([string]::IsNullOrWhiteSpace($before)) {
+            throw "the profile pre-hash did not complete; cannot prove profile isolation"
+          }
+          $after = (python -B scripts/wsl2-verification/wsl2_acceptance.py profile-hash --profile $env:USERPROFILE).Trim()
+          if ($LASTEXITCODE -ne 0 -or $after -notmatch '^[0-9a-f]{64}$') {
+            throw "cannot snapshot the hosted runner profile after the lane"
+          }
+          if ($after -cne $before) {
+            throw "the hosted runner profile changed during the lane (before=$before after=$after)"
+          }
+          $line = "- Real hosted profile (``.claude``, ``.codex``, ``AppData\Roaming\Claude*``, ``AppData\Local\AnthropicClaude``, ``AppData\Local\Alloto``): unchanged (sha256 ``$after``)."
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $line -Encoding utf8
+          Write-Output "hosted profile unchanged (sha256 $after)"
+
+      - name: Record capability limits and non-claims
+        if: always()
+        shell: pwsh
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          ACCEPT_OUTCOME: ${{ steps.accept.outcome }}
+          PROFILE_AFTER_OUTCOME: ${{ steps.profile-after.outcome }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $lines = @("", "### WSL2 setup acceptance capability record", "")
+          if ($env:ACCEPT_OUTCOME -eq 'success' -and $env:PROFILE_AFTER_OUTCOME -eq 'success') {
+            $lines += "Observed on this fresh hosted windows-2025 x64 runner: zero-registration status invoked no wsl.exe; cold status discovered the already-running disposable WSL2 fixture distribution's pinned Claude Code and Codex before any explicit configure; with the fixture stopped, passive status left it stopped; explicit --wsl configure from stopped bootstrapped the fixture, the outside Windows and inside-distribution literal loopback fake gateways received authenticated expected-model requests from Alloto and the real pinned Linux Claude Code and Codex binaries (with explicit undo bootstrap for claude-code), and undo restored exact original bytes, exact file sets and owner-only modes; both Windows-mount (private Windows ACL fixture) and in-distribution config-dir symlink targets were written through their true paths with links preserved and bytes restored; and the real hosted runner profile hash was unchanged."
+          } else {
+            $lines += "No WSL2 setup acceptance is claimed: build, acceptance, or the hosted-profile verification did not pass. Compilation or partial provisioning alone is never an acceptance result. The product WSL2 executor and cold-discovery status are expected to land before this lane can pass live."
+          }
+          $lines += "Not claimed: the rare running-list-to-next-command transition race (a distribution that stops just after the running-list check may be restarted; accepted, not a failure and not a negative test case), production endpoint or traffic, real credentials or login, any user's real system or existing distributions, GUI interaction, Wine, updates, signing, notarization, packaging, release, publication, or artifact upload."
+          $lines += "This workflow runs only via pull_request: labeled on a same-repository PR from the exact trusted head branch feat/wsl2-client-setup into main (dedicated human-applied label, exact immutable head SHA) or manual workflow_dispatch on merged main, uses no secrets, requests only contents: read, takes no paid runner action, does not use pull_request_target, and does not change required-check or PR-target settings or the required ci / ci-full merge gate."
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

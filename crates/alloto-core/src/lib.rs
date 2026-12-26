@@ -14,6 +14,7 @@ pub mod install;
 pub mod models;
 mod probe;
 pub mod setup;
+pub mod wsl;
 
 pub use clients::{CLIENTS, ClientSpec};
 pub use probe::{PROBE_MARKER_COLORS, WINDOW_BACKGROUND_RGB};

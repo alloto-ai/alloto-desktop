@@ -52,6 +52,17 @@ use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(windows)]
 mod private_win32;
 
+mod wsl;
+pub(crate) use wsl::{
+    ANTIGRAVITY_ADMIN_SETTINGS_PATH, AntigravityGatewayEnvPresence, GROK_SYSTEM_REQUIREMENTS_PATH,
+    GooseProviderKind, GooseProvidersListing, WindowsWslWorld, goose_custom_providers_logical_dir,
+};
+#[cfg(test)]
+pub(crate) use wsl::{
+    GooseProviderLeaf, MAX_GOOSE_PROVIDER_ENTRIES, MAX_GOOSE_PROVIDER_FILE_BYTES,
+    MAX_GOOSE_PROVIDER_NAME_BYTES, MAX_GOOSE_PROVIDER_TOTAL_BYTES, MAX_GROK_REQUIREMENTS_BYTES,
+};
+
 #[cfg(windows)]
 use private_win32::PinnedParent;
 

@@ -27,6 +27,7 @@ mod paths;
 mod store;
 mod text;
 mod types;
+mod wsl;
 mod yaml;
 
 /// The registered client id of the harness adapter.

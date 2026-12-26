@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::adapters::{self, Plan, Wire};
 use super::fsops::{self, StagedWrite};
+use super::paths::read_view::WorldReads;
 use super::paths::{self, Platform, TargetContext, ensure_safe_path, state_root};
 use super::store::{
     FileRecord, ManagedFormat, OpaqueRecord, Record, Store, new_mutation_id, now_nanos,
@@ -68,26 +69,122 @@ fn hosted_root_guard() -> Result<(), Issue> {
     Ok(())
 }
 
-/// Pure support policy for one target: a native scope and a client that has an
-/// adapter in this batch. It applies the same rules as the executor with the
-/// same structured errors, and it reads no file, environment variable,
-/// standard input, or network. Front ends call it before acquiring a secret or
-/// touching a home directory; the executor reuses it for each target.
+/// Pure support policy for one target: a native scope with a client that has
+/// an adapter in this batch, or a WSL scope with one of the settled
+/// command-line clients when this build carries a WSL transport (never a native
+/// fallback). It applies the same rules as the executor with the same
+/// structured errors, and it reads no file, environment variable, standard
+/// input, or network. Front ends call it before acquiring a secret or touching
+/// a home directory; the executor reuses it for each target.
 pub fn supported(target: &Target) -> Result<(), Issue> {
     support_parts(&target.client, &target.scope)
 }
 
 fn support_parts(client: &ClientId, scope: &Scope) -> Result<(), Issue> {
-    if matches!(scope, Scope::Wsl { .. }) {
-        return Err(paths::unsupported_wsl());
+    match scope {
+        Scope::Native => {
+            if !adapters::implemented(client) {
+                return Err(Issue::new(
+                    ErrorCode::InvalidConfig,
+                    "This client is not supported yet.",
+                ));
+            }
+            Ok(())
+        }
+        Scope::Wsl { distro } => {
+            // A WSL target is its own scope: never resolved or written as
+            // native. The distribution name is revalidated before anything
+            // else, and only the settled command-line client list is accepted.
+            Scope::wsl(distro.clone())?;
+            if !adapters::implemented(client) || !super::wsl::supports_client(client.as_str()) {
+                return Err(Issue::new(
+                    ErrorCode::InvalidConfig,
+                    "This client is not supported yet.",
+                ));
+            }
+            if !super::wsl::transport_available() {
+                return Err(super::wsl::unavailable());
+            }
+            if !adapters::wsl_view_ready(client.as_str()) {
+                // A client whose WSL planning reads are not routed through the
+                // injected read view is refused here, before any explicit
+                // action world or probe can start its distribution.
+                return Err(adapters::wsl_view_unavailable());
+            }
+            Ok(())
+        }
     }
-    if !adapters::implemented(client) {
-        return Err(Issue::new(
-            ErrorCode::InvalidConfig,
-            "This client is not supported yet.",
-        ));
+}
+
+fn wsl_explicit_action_only() -> Issue {
+    Issue::new(
+        ErrorCode::UnsupportedReplace,
+        "WSL rows are changed only by their own explicit Replace, Undo or exact restore action; nothing was changed.",
+    )
+}
+
+/// Private state root for one explicit WSL action. The hosted acceptance route
+/// and the ordinary route share this exact explicit-action path; the root is
+/// only the caller-supplied private state directory.
+#[derive(Clone)]
+struct WslRoute {
+    state_root: PathBuf,
+    /// The validated hosted root for a compiled `test-endpoint` route. The
+    /// ordinary route never carries one and never resolves a WSL target
+    /// without the executable's own hosted guard.
+    #[cfg(feature = "test-endpoint")]
+    hosted: Option<super::hosted::HostedRoot>,
+}
+
+impl WslRoute {
+    #[cfg_attr(feature = "test-endpoint", allow(dead_code))]
+    fn new(state_root: PathBuf) -> Self {
+        Self {
+            state_root,
+            #[cfg(feature = "test-endpoint")]
+            hosted: None,
+        }
     }
-    Ok(())
+
+    /// A route whose Core state and re-proof come from the already validated
+    /// hosted root. The hosted build never derives a WSL route from a native
+    /// Known Folder or the real profile.
+    #[cfg(feature = "test-endpoint")]
+    fn hosted(root: super::hosted::HostedRoot) -> Self {
+        let state_root = root.core_state().to_path_buf();
+        Self {
+            state_root,
+            hosted: Some(root),
+        }
+    }
+}
+
+/// The private state root for an explicit WSL action in the ordinary build,
+/// resolved only when a WSL target is actually selected. Returns `None` when
+/// the native home is unavailable, the transport is not available in this
+/// build, or no WSL target is named. A compiled `test-endpoint` build takes
+/// its state root from the validated hosted root instead and refuses when
+/// that root is not a valid Windows hosted root.
+fn production_wsl_route(targets: impl Iterator<Item = Scope>) -> Option<WslRoute> {
+    if !super::wsl::transport_available() {
+        return None;
+    }
+    if !targets
+        .into_iter()
+        .any(|scope| matches!(scope, Scope::Wsl { .. }))
+    {
+        return None;
+    }
+    #[cfg(feature = "test-endpoint")]
+    {
+        let root = super::hosted::HostedRoot::validate().ok()?;
+        (root.platform() == Platform::Windows).then(|| WslRoute::hosted(root))
+    }
+    #[cfg(not(feature = "test-endpoint"))]
+    {
+        let native = paths::native_home_public().ok()?;
+        Some(WslRoute::new(state_root(&native, Platform::current())))
+    }
 }
 
 /// Codex chats from before Alloto, or `None` when there are none to move.
@@ -157,6 +254,10 @@ pub fn status() -> Report {
         };
         rows.push(status_row(&context, &store));
     }
+    // WSL rows come from the private state only (records and pending journal);
+    // no distribution is started and no WSL file is read here. Installed but
+    // not configured WSL rows belong to the last-seen probe snapshot.
+    rows.extend(super::wsl::status_rows(&state));
     Report::with_results("status", rows)
 }
 
@@ -386,17 +487,29 @@ pub fn configure(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report 
 /// Internal route used by unit, hosted and CLI tests after the public entry
 /// point's reviewed activation check. This function is not exported.
 pub(crate) fn configure_internal(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
-    configure_internal_at(key, catalog, targets, TargetContext::resolve)
+    let route = production_wsl_route(targets.iter().map(|target| target.scope.clone()));
+    configure_internal_routed(key, catalog, targets, TargetContext::resolve, route)
 }
 
 /// Configure against a caller-supplied target resolution. The production route
 /// resolves from the OS home; the hosted acceptance route resolves every
 /// client and state path from the already validated synthetic root.
+#[cfg_attr(not(test), allow(dead_code))]
 fn configure_internal_at(
     key: &ApiKey,
     catalog: &Catalog,
     targets: &[Target],
     resolve: impl Fn(&Target) -> Result<TargetContext, Issue>,
+) -> Report {
+    configure_internal_routed(key, catalog, targets, resolve, None)
+}
+
+fn configure_internal_routed(
+    key: &ApiKey,
+    catalog: &Catalog,
+    targets: &[Target],
+    resolve: impl Fn(&Target) -> Result<TargetContext, Issue>,
+    wsl_route: Option<WslRoute>,
 ) -> Report {
     if !catalog.belongs_to(key) {
         return Report::failed(
@@ -419,6 +532,23 @@ fn configure_internal_at(
 
     let mut rows = Vec::new();
     for target in targets {
+        if matches!(target.scope, Scope::Wsl { .. }) {
+            // A WSL target is its own scope and is routed only through the
+            // explicit named WSL action; it never resolves as native.
+            match wsl_route.as_ref() {
+                Some(route) => rows.push(wsl_configure_one(key, catalog, target, route)),
+                None => {
+                    let issue = match support_parts(&target.client, &target.scope) {
+                        Ok(()) => super::wsl::unavailable(),
+                        Err(issue) => issue,
+                    };
+                    rows.push(
+                        Row::new(&target.client, &target.scope, RowState::Error).with_error(issue),
+                    );
+                }
+            }
+            continue;
+        }
         let context = match resolve(target) {
             Ok(context) => context,
             Err(issue) => {
@@ -454,14 +584,160 @@ pub fn configure_hosted(
     let home = root.home();
     let state = root.core_state().to_path_buf();
     let platform = root.platform();
-    configure_internal_at(key, catalog, targets, |target| {
-        TargetContext::resolve_hosted(target, home, state.clone(), platform)
-    })
+    let wsl_route = WslRoute::hosted(root.clone());
+    configure_internal_routed(
+        key,
+        catalog,
+        targets,
+        |target| TargetContext::resolve_hosted(target, home, state.clone(), platform),
+        Some(wsl_route),
+    )
+}
+
+/// Resolve one explicit WSL target into its verified action world, fresh
+/// distribution context and Linux-default planning context. Only an explicit
+/// named Replace, Undo or exact restore calls this; it never falls back to the
+/// native profile and never accepts a distribution other than the one named.
+fn wsl_action_target(
+    target: &Target,
+    route: &WslRoute,
+) -> Result<
+    (
+        super::wsl::ActionWorld,
+        super::wsl::WslDistro,
+        TargetContext,
+    ),
+    Issue,
+> {
+    support_parts(&target.client, &target.scope)?;
+    // Re-prove the hosted root immediately before the explicit WSL action.
+    #[cfg(feature = "test-endpoint")]
+    if let Some(root) = route.hosted.as_ref() {
+        root.verify()?;
+    }
+    let distro_name = target
+        .scope
+        .distro()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?
+        .to_owned();
+    let (world, distro) = super::wsl::explicit_world(&distro_name)?;
+    let context = super::wsl::context_for(target, &distro, &route.state_root)?;
+    Ok((world, distro, context))
+}
+
+fn wsl_configure_one(key: &ApiKey, catalog: &Catalog, target: &Target, route: &WslRoute) -> Row {
+    let error =
+        |issue: Issue| Row::new(&target.client, &target.scope, RowState::Error).with_error(issue);
+    let (world, distro, context) = match wsl_action_target(target, route) {
+        Ok(resolved) => resolved,
+        Err(issue) => return error(issue),
+    };
+    let store = Store::new(&route.state_root);
+    let _lock = match super::lock::SetupLock::acquire(&route.state_root, Vec::<PathBuf>::new()) {
+        Ok(lock) => lock,
+        Err(issue) => return error(issue),
+    };
+    // An explicit Replace is allowed to finish or reverse its own unfinished
+    // change before planning the new one.
+    if let Err(issue) = super::wsl::recover_pending_world(&context, &store, &world) {
+        return error(issue);
+    }
+    let existing = match store.load_record(&context.key()) {
+        Ok(record) => record,
+        Err(issue) => return error(issue),
+    };
+    let wire = Wire {
+        key,
+        endpoint: catalog.endpoint(),
+        models: catalog.models(),
+    };
+    let reads = WorldReads::new(&world, &distro);
+    let recorded = super::wsl::RecordingReads::new(&reads);
+    let plan = match adapters::plan_with_view(&context, &wire, existing.as_ref(), &recorded) {
+        Ok(plan) => plan,
+        Err(issue) => return error(issue),
+    };
+    match super::wsl::configure_world_checked(
+        &context,
+        &store,
+        plan,
+        existing.as_ref(),
+        &world,
+        Some(&recorded),
+    ) {
+        Ok(_) => configured_row(&context, adapters::default_action(&context), true),
+        Err(issue) => error(issue),
+    }
+}
+
+fn wsl_undo_one(target: &Target, route: &WslRoute) -> Row {
+    let error =
+        |issue: Issue| Row::new(&target.client, &target.scope, RowState::Error).with_error(issue);
+    let (world, _distro, context) = match wsl_action_target(target, route) {
+        Ok(resolved) => resolved,
+        Err(issue) => return error(issue),
+    };
+    let store = Store::new(&route.state_root);
+    let _lock = match super::lock::SetupLock::acquire(&route.state_root, Vec::<PathBuf>::new()) {
+        Ok(lock) => lock,
+        Err(issue) => return error(issue),
+    };
+    if let Err(issue) = super::wsl::recover_pending_world(&context, &store, &world) {
+        return error(issue);
+    }
+    let active = match store.load_record(&context.key()) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Row::new(&target.client, &target.scope, RowState::NotConfigured),
+        Err(issue) => return error(issue),
+    };
+    match super::wsl::undo_world(
+        &context,
+        &store,
+        &active,
+        UndoPolicy::AllowMerge,
+        &world,
+        &adapters::antigravity::GatewayEnv::default(),
+    ) {
+        Ok(row) => row,
+        Err(issue) => error(issue),
+    }
+}
+
+fn wsl_restore_one(reference: &BackupRef, route: &WslRoute) -> Row {
+    let target = &reference.target;
+    let error =
+        |issue: Issue| Row::new(&target.client, &target.scope, RowState::Error).with_error(issue);
+    let (world, _distro, context) = match wsl_action_target(target, route) {
+        Ok(resolved) => resolved,
+        Err(issue) => return error(issue),
+    };
+    let store = Store::new(&route.state_root);
+    let _lock = match super::lock::SetupLock::acquire(&route.state_root, Vec::<PathBuf>::new()) {
+        Ok(lock) => lock,
+        Err(issue) => return error(issue),
+    };
+    match super::wsl::restore_world(
+        &context,
+        &store,
+        &reference.mutation_id,
+        &world,
+        &adapters::antigravity::GatewayEnv::default(),
+    ) {
+        Ok(row) => row,
+        Err(issue) => error(issue),
+    }
 }
 
 fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) -> Row {
     if let Err(issue) = support_parts(&context.client, &context.scope) {
         return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+    }
+    if matches!(context.scope, Scope::Wsl { .. }) {
+        // The native executor never handles a WSL context. The scoped WSL
+        // transaction is driven only by a verified world (hosted acceptance
+        // fixture or a later wired transport), never by a placeholder write.
+        return Row::new(&context.client, &context.scope, RowState::Error)
+            .with_error(super::wsl::unavailable());
     }
     let wire = Wire {
         key,
@@ -583,7 +859,8 @@ fn configured_row(context: &TargetContext, action: Option<NextAction>, can_undo:
 }
 
 /// What an undo after this write puts back for one file.
-enum Baseline {
+#[derive(Clone)]
+pub(crate) enum Baseline {
     /// The file is as Alloto left it: keep the original recorded back then.
     Carried,
     /// The file is new to Alloto, or it changed since. This is what it holds
@@ -592,7 +869,7 @@ enum Baseline {
     Absent,
 }
 
-fn baseline_for(
+pub(crate) fn baseline_for(
     existing: Option<&FileRecord>,
     write: &adapters::PlannedWrite,
     model_undo: Option<&adapters::codebuddy::ModelUndo>,
@@ -674,7 +951,7 @@ fn baseline_for(
 }
 
 /// The proven bytes a file had before Alloto, or `None` when it did not exist.
-pub(super) fn recorded_baseline(file: &FileRecord) -> Result<Option<Vec<u8>>, Issue> {
+pub(crate) fn recorded_baseline(file: &FileRecord) -> Result<Option<Vec<u8>>, Issue> {
     let Some(backup) = file.backup_path() else {
         return Ok(None);
     };
@@ -688,7 +965,7 @@ pub(super) fn recorded_baseline(file: &FileRecord) -> Result<Option<Vec<u8>>, Is
     }
 }
 
-fn at_file(issue: Issue, file: &FileRecord) -> Issue {
+pub(crate) fn at_file(issue: Issue, file: &FileRecord) -> Issue {
     if issue.path.is_none() {
         issue.at_path(file.path.clone())
     } else {
@@ -903,6 +1180,7 @@ fn execute_plan_locked(
     } else {
         Vec::new().into_iter()
     };
+    super::wsl::check_native_paths_against_wsl(store, &plan.paths())?;
     let mut lock_paths: Vec<PathBuf> = plan.paths();
     if let Some(record) = existing {
         lock_paths.extend(record.files.iter().map(FileRecord::path));
@@ -1197,6 +1475,7 @@ fn execute_plan_locked(
         rollback_dir: Some(rollback_dir.display().to_string()),
         files,
         opaque,
+        wsl: None,
     };
     // The exact journaled shape must pass record validation before a pending
     // entry exists or any client file can be committed.
@@ -1398,16 +1677,32 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
         Err(issue) => return Report::failed("undo", issue),
     };
     let state = state_root(&native, platform);
-    undo_internal_at(selection, state, &TargetContext::resolve)
+    let scopes: Vec<Scope> = match &selection {
+        Selection::Targets(targets) => targets.iter().map(|target| target.scope.clone()).collect(),
+        // Group undo never touches a WSL row, so it never resolves a WSL route.
+        Selection::All => Vec::new(),
+    };
+    let route = production_wsl_route(scopes.into_iter());
+    undo_internal_routed(selection, state, &TargetContext::resolve, route)
 }
 
 /// Undo against an explicit state root and target resolution. The production
 /// route uses the OS home; the hosted acceptance route supplies the already
 /// validated synthetic root and never reads a native Known Folder.
+#[cfg_attr(not(test), allow(dead_code))]
 fn undo_internal_at(
     selection: Selection,
     state: PathBuf,
     resolve: &impl Fn(&Target) -> Result<TargetContext, Issue>,
+) -> Report {
+    undo_internal_routed(selection, state, resolve, None)
+}
+
+fn undo_internal_routed(
+    selection: Selection,
+    state: PathBuf,
+    resolve: &impl Fn(&Target) -> Result<TargetContext, Issue>,
+    wsl_route: Option<WslRoute>,
 ) -> Report {
     match selection {
         Selection::All => {
@@ -1431,6 +1726,12 @@ fn undo_internal_at(
                 reported.insert(record.target_key.clone());
                 if let Some(issue) = blocked.get(&record.target_key) {
                     rows.push(record_error_row(&record, issue.clone()));
+                    continue;
+                }
+                if record.wsl.is_some() || record.scope.starts_with("wsl:") {
+                    // Group undo never starts a distribution and never touches
+                    // a WSL row: each WSL row is undone explicitly.
+                    rows.push(record_error_row(&record, wsl_explicit_action_only()));
                     continue;
                 }
                 let context = match context_for_record_with(&record, resolve) {
@@ -1475,6 +1776,21 @@ fn undo_internal_at(
                 let row = |issue: Issue| {
                     Row::new(&target.client, &target.scope, RowState::Error).with_error(issue)
                 };
+                if matches!(target.scope, Scope::Wsl { .. }) {
+                    // Explicit per-row WSL Undo uses the scoped WSL engine; the
+                    // native executor never resolves or writes it.
+                    match wsl_route.as_ref() {
+                        Some(route) => rows.push(wsl_undo_one(&target, route)),
+                        None => {
+                            let issue = match support_parts(&target.client, &target.scope) {
+                                Ok(()) => super::wsl::unavailable(),
+                                Err(issue) => issue,
+                            };
+                            rows.push(row(issue));
+                        }
+                    }
+                    continue;
+                }
                 let context = match resolve(&target) {
                     Ok(context) => context,
                     Err(issue) => {
@@ -1550,7 +1866,8 @@ pub fn undo_hosted(root: &super::hosted::HostedRoot, selection: Selection) -> Re
     let platform = root.platform();
     let resolve =
         |target: &Target| TargetContext::resolve_hosted(target, home, state.clone(), platform);
-    undo_internal_at(selection, state.clone(), &resolve)
+    let wsl_route = WslRoute::hosted(root.clone());
+    undo_internal_routed(selection, state.clone(), &resolve, Some(wsl_route))
 }
 
 /// Read the eligible applied backups for this platform.
@@ -1638,14 +1955,35 @@ fn eligible_backup(
     resolve: &impl Fn(&Record) -> Result<TargetContext, Issue>,
     issues: &mut Vec<Issue>,
 ) -> Option<EligibleBackup> {
-    let context = match resolve(record) {
-        Ok(context) => context,
-        Err(issue) => {
-            issues.push(issue);
-            return None;
+    let wsl = record.wsl.is_some();
+    let context = if wsl {
+        // WSL backups are listed offline from the private state only; no
+        // distribution is started or read during inventory.
+        match super::wsl::offline_context(record, store.state_root_path()) {
+            Ok(context) => context,
+            Err(issue) => {
+                issues.push(issue);
+                return None;
+            }
+        }
+    } else {
+        match resolve(record) {
+            Ok(context) => context,
+            Err(issue) => {
+                issues.push(issue);
+                return None;
+            }
         }
     };
-    if let Err(issue) = support_parts(&context.client, &context.scope) {
+    if wsl {
+        if !super::wsl::supports_client(record.client_id.as_str()) {
+            issues.push(Issue::new(
+                ErrorCode::InvalidConfig,
+                "This client is not supported yet.",
+            ));
+            return None;
+        }
+    } else if let Err(issue) = support_parts(&context.client, &context.scope) {
         issues.push(issue);
         return None;
     }
@@ -1720,18 +2058,40 @@ pub fn restore_selected(references: &[BackupRef]) -> Report {
     if let Err(issue) = hosted_root_guard() {
         return Report::failed("undo", issue);
     }
-    restore_selected_with(
+    let route = production_wsl_route(
+        references
+            .iter()
+            .map(|reference| reference.target.scope.clone()),
+    );
+    restore_selected_routed(
         references,
         TargetContext::resolve,
         #[cfg(test)]
         || {},
+        route.as_ref(),
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn restore_selected_with(
     references: &[BackupRef],
     resolve: impl Fn(&Target) -> Result<TargetContext, Issue>,
     #[cfg(test)] before_undo_plan: impl Fn(),
+) -> Report {
+    restore_selected_routed(
+        references,
+        resolve,
+        #[cfg(test)]
+        before_undo_plan,
+        None,
+    )
+}
+
+fn restore_selected_routed(
+    references: &[BackupRef],
+    resolve: impl Fn(&Target) -> Result<TargetContext, Issue>,
+    #[cfg(test)] before_undo_plan: impl Fn(),
+    wsl_route: Option<&WslRoute>,
 ) -> Report {
     let mut counts = std::collections::BTreeMap::new();
     for reference in references {
@@ -1757,6 +2117,19 @@ fn restore_selected_with(
                 ErrorCode::Conflict,
                 "The selection names more than one backup for the same target; nothing was changed.",
             )));
+            continue;
+        }
+        if matches!(target.scope, Scope::Wsl { .. }) {
+            match wsl_route {
+                Some(route) => rows.push(wsl_restore_one(reference, route)),
+                None => {
+                    let issue = match support_parts(&target.client, &target.scope) {
+                        Ok(()) => super::wsl::unavailable(),
+                        Err(issue) => issue,
+                    };
+                    rows.push(row(issue));
+                }
+            }
             continue;
         }
         let context = match resolve(target) {
@@ -1946,7 +2319,7 @@ fn undo_one_with_context(record: &Record, context: &TargetContext) -> Row {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum UndoPolicy {
+pub(crate) enum UndoPolicy {
     AllowMerge,
     ExactOnly,
 }
@@ -1984,7 +2357,7 @@ fn undo_record_locked(
 /// is a field-level merge of the baseline with later user edits and stays at
 /// the private `0600` mode.
 #[derive(Debug, PartialEq, Eq)]
-enum Restore {
+pub(crate) enum Restore {
     Opaque,
     Exact(Vec<u8>),
     Merged(Vec<u8>),
@@ -2101,6 +2474,40 @@ fn plan_config_undo(
     policy: UndoPolicy,
     buddy_models: &adapters::codebuddy::ModelUndo,
 ) -> Result<ConfigUndoOutcome, Issue> {
+    match decide_config_restore(
+        file,
+        &captured.bytes,
+        current_hash,
+        baseline,
+        policy,
+        buddy_models,
+    )? {
+        RestoreDecision::Conflict(issue) => Ok(ConfigUndoOutcome::Conflict(issue)),
+        RestoreDecision::Plan(restore) => Ok(ConfigUndoOutcome::Plan(UndoFilePlan::Config {
+            captured,
+            current_hash,
+            restore,
+        })),
+    }
+}
+
+/// Result of the shared exact/merged/absent restore decision.
+pub(crate) enum RestoreDecision {
+    Conflict(Issue),
+    Plan(Restore),
+}
+
+/// Decide one non-credential file's restore from its current bytes alone. The
+/// native executor and the WSL transaction engine share this exact rule for
+/// exact, merged (field-level) and absent restores, including entry receipts.
+pub(crate) fn decide_config_restore(
+    file: &FileRecord,
+    current: &[u8],
+    current_hash: fsops::ContentHash,
+    baseline: Option<&[u8]>,
+    policy: UndoPolicy,
+    buddy_models: &adapters::codebuddy::ModelUndo,
+) -> Result<RestoreDecision, Issue> {
     let unchanged = file.after() == Some(current_hash);
     let at_baseline = file.before() == Some(current_hash);
     let to_baseline = || baseline.map_or(Restore::Absent, |bytes| Restore::Exact(bytes.to_vec()));
@@ -2108,7 +2515,7 @@ fn plan_config_undo(
         if unchanged || at_baseline {
             if unchanged && let Some(ownership) = &file.buddy_ownership {
                 adapters::codebuddy::validate_applied_models(
-                    &captured.bytes,
+                    current,
                     ownership,
                     file.managed_format == ManagedFormat::WorkBuddy,
                 )
@@ -2116,7 +2523,7 @@ fn plan_config_undo(
             }
             Ok(to_baseline())
         } else {
-            restore_buddy_models(file, &captured.bytes, baseline)
+            restore_buddy_models(file, current, baseline)
                 .map(|out| out.map_or(Restore::Absent, Restore::Merged))
         }
     } else if file.managed_format == ManagedFormat::CodeBuddy {
@@ -2124,7 +2531,7 @@ fn plan_config_undo(
             Ok(to_baseline())
         } else {
             adapters::codebuddy::restore_settings(
-                &captured.bytes,
+                current,
                 baseline,
                 &file.managed,
                 unchanged,
@@ -2141,12 +2548,12 @@ fn plan_config_undo(
     } else if is_receipt_format(file.managed_format) {
         if unchanged || at_baseline {
             if unchanged {
-                receipt_validate_applied(file.managed_format, &captured.bytes, file)
+                receipt_validate_applied(file.managed_format, current, file)
                     .map_err(|issue| at_file(issue, file))?;
             }
             Ok(to_baseline())
         } else {
-            receipt_restore_file(file.managed_format, &captured.bytes, baseline, file)
+            receipt_restore_file(file.managed_format, current, baseline, file)
                 .map_err(|issue| at_file(issue, file))
                 .map(|restored| match restored {
                     Some(bytes) if baseline == Some(bytes.as_slice()) => to_baseline(),
@@ -2159,7 +2566,7 @@ fn plan_config_undo(
             file.after(),
             file.before(),
             current_hash,
-            &captured.bytes,
+            current,
             baseline,
             file.managed_format,
             &file.managed,
@@ -2192,16 +2599,12 @@ fn plan_config_undo(
         Err(issue) => {
             let issue = at_file(issue, file);
             if issue.code == ErrorCode::Conflict {
-                return Ok(ConfigUndoOutcome::Conflict(issue));
+                return Ok(RestoreDecision::Conflict(issue));
             }
             return Err(issue);
         }
     };
-    Ok(ConfigUndoOutcome::Plan(UndoFilePlan::Config {
-        captured,
-        current_hash,
-        restore,
-    }))
+    Ok(RestoreDecision::Plan(restore))
 }
 
 fn undo_record_inner(
@@ -2241,6 +2644,15 @@ fn undo_record_inner(
             .at_path(file.path.clone())
         })
     };
+    let native_paths: Vec<PathBuf> = record
+        .files
+        .iter()
+        .map(FileRecord::path)
+        .chain(record.opaque.iter().map(OpaqueRecord::path))
+        .collect();
+    if let Err(issue) = super::wsl::check_native_paths_against_wsl(store, &native_paths) {
+        return Ok(conflict_row(Some(issue)));
+    }
     for opaque in &record.opaque {
         if !kept_aside(record, opaque)? {
             return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
@@ -2648,6 +3060,7 @@ fn undo_record_inner(
             .map(|directory| directory.display().to_string()),
         files,
         opaque: record.opaque.clone(),
+        wsl: None,
     };
     if let Err(issue) = store.validate_record(context, &undo_record) {
         discard_reserved_stages(&undo_record);
@@ -2789,6 +3202,23 @@ fn commit_undo_transaction(
     // rollback above only moves our own auth back if this step fails.
     super::store::restore_official_auth(undo_record)?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn undo_internal_at_for_test(
+    selection: Selection,
+    state: PathBuf,
+    resolve: &impl Fn(&Target) -> Result<TargetContext, Issue>,
+) -> Report {
+    undo_internal_at(selection, state, resolve)
+}
+
+#[cfg(test)]
+pub(crate) fn backup_inventory_in_for_test(
+    state: &Path,
+    resolve: impl Fn(&Record) -> Result<TargetContext, Issue>,
+) -> BackupInventory {
+    backup_inventory_in(state, resolve)
 }
 
 #[cfg(test)]
@@ -2980,6 +3410,7 @@ mod tests {
             rollback_dir: None,
             files: Vec::new(),
             opaque: Vec::new(),
+            wsl: None,
         };
         let error = context_for_record_with(&record, &|target| {
             TargetContext::resolve_hosted(target, &home, state.clone(), Platform::MacOs)
@@ -3735,6 +4166,7 @@ mod tests {
                 ..Default::default()
             }],
             opaque: Vec::new(),
+            wsl: None,
         };
         assert_ne!(undo.files[0].after_hash, undo.files[0].before_hash);
         store.journal_begin(&undo).unwrap();
@@ -3827,6 +4259,7 @@ mod tests {
                 ..Default::default()
             }],
             opaque: Vec::new(),
+            wsl: None,
         };
         store.journal_begin(&undo).unwrap();
         store.recover_target(&context).unwrap();
@@ -4211,6 +4644,7 @@ mod tests {
                 ..Default::default()
             }],
             opaque: Vec::new(),
+            wsl: None,
         }
     }
 
@@ -4228,13 +4662,45 @@ mod tests {
         assert_eq!(unimplemented.code, ErrorCode::InvalidConfig);
         assert_eq!(unimplemented.message, "This client is not supported yet.");
 
-        let wsl = supported(&Target::wsl("codex", "Ubuntu").expect("valid target"))
-            .expect_err("WSL is not supported");
-        assert_eq!(wsl.code, ErrorCode::UnsupportedReplace);
+        // A WSL scope is its own scope: the settled command-line client list
+        // is accepted without ever falling back to the native target, while a
+        // client outside that list is refused as not supported.
+        assert!(supported(&Target::wsl("codex", "Ubuntu").expect("valid target")).is_ok());
+        for excluded in [
+            "claude-desktop",
+            super::super::DSH_CLIENT_ID,
+            "workbuddy",
+            "zed",
+            "cursor",
+        ] {
+            let error = supported(&Target::wsl(excluded, "Ubuntu").expect("scope is valid"))
+                .expect_err("excluded WSL client");
+            assert_eq!(error.code, ErrorCode::InvalidConfig, "{excluded}");
+        }
+        // A WSL name is still validated as one safe component before policy.
         assert_eq!(
-            wsl.message,
-            "WSL setup is not supported yet; the native target was not changed."
+            Target::wsl("codex", "bad/name")
+                .expect_err("unsafe name")
+                .code,
+            ErrorCode::UnsafePath
         );
+        // Every settled command-line client is routed through the operation's
+        // injected read view; a world whose protective delegates are not wired
+        // still fails closed through the defaulted trait methods.
+        for client in [
+            "antigravity",
+            "grok-build",
+            "goose",
+            "openclaw",
+            "claude-code",
+            "codex",
+        ] {
+            assert!(adapters::wsl_view_ready(client), "{client}");
+            assert!(
+                supported(&Target::wsl(client, "Ubuntu").expect("scope is valid")).is_ok(),
+                "{client}"
+            );
+        }
     }
 
     // --- D4: exact backup inventory and selected restore ------------------

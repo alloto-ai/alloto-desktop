@@ -148,7 +148,12 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
   production build should pass the platform UI locale into
   `UiSession::new(core, system_language)` instead of relying on shell locale.
 - WSL distributions are fake data in every preview scenario so the UI can be
-  tested off Windows. Real detection and scopes belong to D1.
+  tested off Windows. The headless suite also drives a synthetic WSL-aware core:
+  a running/current row and a stopped/last-known row keep the minimum-window
+  layout, Replace/Undo route only the named client + distribution target, the
+  refreshed status is reused, and WSL-only actions do not sync native Codex
+  chats. Real detection and scopes belong to the core and the separate
+  Windows `windows-2025` acceptance lane.
 - Restart, Cherry Studio confirmation, update checks, and backup restore are
   UI-only state changes in this slice. The client list says what to do next but
   does not launch an app. They do not affect the host.
