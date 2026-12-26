@@ -14,6 +14,7 @@
 //! probe. A resolved target on an unverified mount or a pseudo filesystem is
 //! refused rather than written through a guessed spelling.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fmt;
 #[cfg(test)]
@@ -338,11 +339,6 @@ impl WslMountEntry {
     }
 
     #[cfg(test)]
-    pub(crate) fn linux(&self) -> &LinuxPath {
-        &self.linux
-    }
-
-    #[cfg(test)]
     pub(crate) fn role(&self) -> WslMountRole {
         self.role
     }
@@ -440,6 +436,7 @@ impl WslRuntimeProof {
     /// mounts plus an implicit vetted distro root and no other mounts. Real
     /// probes must use [`Self::from_entries`] with the complete proven layout.
     /// Duplicate drive mount points are rejected outright.
+    #[cfg(test)]
     pub(crate) fn new(
         distro: &str,
         distro_guid: &str,

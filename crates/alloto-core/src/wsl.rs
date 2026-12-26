@@ -3066,12 +3066,11 @@ mod tests {
         let spaced = r"1095 920 8:64 / /mnt/My\040Drive rw - ext4 /dev/sde rw";
         let output = mountinfo_probe_output("/home/me", &[], &[MI_ROOT, spaced], &[]);
         let probe = parse_probe_output(&output).unwrap();
-        assert_eq!(
+        assert!(
             probe
                 .mounts
                 .iter()
-                .any(|mount| mount.linux == "/mnt/My Drive"),
-            true
+                .any(|mount| mount.linux == "/mnt/My Drive")
         );
 
         // Oversized records and the script's overflow marker are rejected, so
