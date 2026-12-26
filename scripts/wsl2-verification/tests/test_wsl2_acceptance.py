@@ -696,6 +696,8 @@ class PinnedClientLayoutTests(unittest.TestCase):
             str(caught.exception), "pinned_clients_native_binary_unresolved"
         )
 
+    # The script runs inside the Linux distribution, never on the Windows host.
+    @unittest.skipUnless(Path("/bin/sh").is_file(), "requires a POSIX shell")
     def test_probe_script_reads_hex_headers_and_prepares_fixture_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
