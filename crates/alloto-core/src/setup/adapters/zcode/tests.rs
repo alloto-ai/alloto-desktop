@@ -893,3 +893,23 @@ fn lock_requires_a_real_parent_directory() {
     assert_eq!(error.code, ErrorCode::UnsafePath);
     assert_eq!(std::fs::read(&parent).unwrap(), b"not a directory");
 }
+
+#[test]
+fn a_data_folder_moved_before_the_lock_is_a_conflict_that_leaves_no_lock() {
+    let (temp, context) = new_context();
+    let home = temp.path().join("home");
+    let before = fixture_bytes("normal", "before");
+    let config = write_config(&home, &before);
+    // ZCode moves its data after Alloto resolved the folder.
+    let moved = temp.path().join("moved");
+    std::fs::create_dir_all(moved.join(".zcode").join("v2")).unwrap();
+    std::fs::write(bootstrap_settings_path(&context), setting_bytes(&moved)).unwrap();
+
+    for purpose in [LockPurpose::Configure, LockPurpose::Existing] {
+        let error = lock(&context, purpose).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+        assert!(!lock_path(&config).exists());
+        assert!(!lock_path(&default_config_path(&moved)).exists());
+    }
+}

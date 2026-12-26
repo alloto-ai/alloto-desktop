@@ -1374,7 +1374,18 @@ fn lock_config(
 pub(super) fn lock(context: &TargetContext, purpose: LockPurpose) -> Result<Lock, Issue> {
     let config = path(context);
     let roots = context.allowed_roots();
-    lock_config(&config, &roots, purpose, LOCK_WAIT_TIMEOUT)
+    let lock = lock_config(&config, &roots, purpose, LOCK_WAIT_TIMEOUT)?;
+    // The folder was read before the wait for the lock, and ZCode may have
+    // moved its data since. The lock lives inside the folder, so once this
+    // holds the folder cannot be swapped for an empty one unnoticed.
+    if !fsops::same_path(&resolve_provider_path(context), &config) {
+        return Err(at(
+            &config,
+            "ZCode's data folder changed while Alloto was starting. Nothing was changed; try again.",
+            None,
+        ));
+    }
+    Ok(lock)
 }
 
 #[cfg(test)]
