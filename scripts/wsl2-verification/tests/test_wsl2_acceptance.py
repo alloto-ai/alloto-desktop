@@ -831,6 +831,26 @@ class RestoreAndDiscoveryHelperTests(unittest.TestCase):
         with self.assertRaises(wsl.WslAcceptanceError):
             wsl.verify_cold_discovery_rows({"schema_version": 1, "command": "status", "results": rows, "error": {"code": "unavailable"}}, distro)
 
+    def test_codex_menu_must_be_the_named_list_with_the_selected_model(self) -> None:
+        path = f"{wsl.FIXTURE_HOME}/.codex/{wsl.CODEX_MENU}"
+        config = f'model = "one"\nmodel_catalog_json = "{path}"\n'.encode()
+        menu = b'{"models":[{"slug":"one"}]}'
+        wsl.verify_codex_menu(config, menu, path)
+        for bad_config, bad_menu, code in (
+            (b'model = "one"\n', menu, "codex_menu_path"),
+            (config, b'{"models":[]}', "codex_menu_models"),
+            (config, b'{"models":[{"slug":"two"}]}', "codex_menu_models"),
+            (config, b"{", "codex_menu_unreadable"),
+            (config, b"[]", "codex_menu_unreadable"),
+        ):
+            with self.assertRaises(wsl.WslAcceptanceError) as caught:
+                wsl.verify_codex_menu(bad_config, bad_menu, path)
+            self.assertEqual(str(caught.exception), code)
+        self.assertEqual(
+            wsl.managed_names("codex", ["config.toml"]), {"config.toml", wsl.CODEX_MENU}
+        )
+        self.assertEqual(wsl.managed_names("claude-code", ["a"]), {"a"})
+
     def test_restored_config_requires_exact_bytes_file_set_and_mode(self) -> None:
         originals = {"settings.json": b"original", "auth.json": b"\x00auth\xff"}
         wsl.verify_restored_config(

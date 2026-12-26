@@ -1181,6 +1181,7 @@ def accept(
     key = loopback.TEST_API_KEY
 
     server = loopback.LoopbackServer()
+    server.serves_codex_list = True
     server.publish_evidence_to(proof / "evidence.json")
     server.start()
     try:

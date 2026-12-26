@@ -124,6 +124,7 @@ PROCESS_TRACE_STOP_SECONDS = 10
 SUPPORTED_MODEL = loopback.TEST_MODEL
 PRODUCTION_ORIGIN = "api.alloto.ai"
 CLIENT_IDS = ("claude-code", "codex")
+CODEX_MENU = "alloto-models.json"
 EXPECTED_REQUEST_PATH = {
     "claude-code": loopback.MESSAGES_PATH,
     "codex": loopback.RESPONSES_PATH,
@@ -613,6 +614,28 @@ def verify_codex_config(
     require(document.get("model") == model, "codex_model")
     require(document.get("approval_policy") == "never", "codex_unrelated_lost")
     require(PRODUCTION_ORIGIN not in text, "codex_production_origin")
+
+
+def verify_codex_menu(config: bytes, menu: bytes, path: str) -> None:
+    """Codex does not start when the list its settings name is missing or empty."""
+
+    document = tomllib.loads(config.decode("utf-8"))
+    require(document.get("model_catalog_json") == path, "codex_menu_path")
+    try:
+        models = json.loads(menu.decode("utf-8")).get("models")
+    except (UnicodeDecodeError, ValueError, AttributeError) as error:
+        raise WslAcceptanceError("codex_menu_unreadable") from error
+    require(
+        isinstance(models, list)
+        and [entry.get("slug") for entry in models] == [document.get("model")],
+        "codex_menu_models",
+    )
+
+
+def managed_names(client_id: str, originals: Iterable[str]) -> set[str]:
+    """What the client's folder holds while Alloto is set up there."""
+
+    return set(originals) | ({CODEX_MENU} if client_id == "codex" else set())
 
 
 def verify_managed_bytes(
@@ -1473,6 +1496,7 @@ class WslAcceptance:
     def start_windows_gateway(self) -> None:
         self.windows_gateway_evidence_path = self.proof / "windows-gateway-evidence.json"
         self.server = loopback.LoopbackServer()
+        self.server.serves_codex_list = True
         self.server.publish_evidence_to(self.windows_gateway_evidence_path)
         self.server.start()
         config = self.server.fixture_config()
@@ -1744,6 +1768,9 @@ class WslAcceptance:
             verify_managed_bytes(
                 client_id, read("config.toml"), self.key, self.port
             )
+            verify_codex_menu(
+                read("config.toml"), read(CODEX_MENU), f"{FIXTURE_HOME}/.codex/{CODEX_MENU}"
+            )
             require(
                 read("auth.json") == originals["auth.json"],
                 "codex_sign_in_changed",
@@ -1926,7 +1953,7 @@ class WslAcceptance:
             moder = lambda relative: self.wsl_mode(f"{root}/{relative}")
             self.verify_managed(client_id, read=reader, mode=moder)
             managed = self.wsl_list_dir(root)
-            changed = sorted(managed ^ set(originals))
+            changed = sorted(managed ^ managed_names(client_id, originals))
             require(not changed, f"managed_extra_files:{client_id}:{','.join(changed)}")
             offset = len(self._wsl_gateway_rows())
             try:
@@ -2081,7 +2108,7 @@ class WslAcceptance:
                 mode=lambda relative_path: self.wsl_mode(f"{target_wsl}/{relative_path}"),
             )
             require(
-                self.wsl_list_dir(target_wsl) == {"config.toml", "auth.json"},
+                self.wsl_list_dir(target_wsl) == managed_names(client_id, originals),
                 "distro_target_extra_files",
             )
         except BaseException as error:

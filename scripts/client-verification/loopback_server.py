@@ -456,7 +456,13 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
                 status=200,
                 rejected=None,
             )
-            self._send_json(200, models_payload())
+            asks_for_codex = "client_version=" in urlsplit(self.path).query
+            self._send_json(
+                200,
+                {"models": []}
+                if asks_for_codex and self.server.serves_codex_list
+                else models_payload(),
+            )
             return
 
         body = self._read_body(method, path)
@@ -719,6 +725,9 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False  # stop() drains admitted requests with a deadline.
     api_key = TEST_API_KEY
+    # Answer Codex's own model list the way the service does for a key without
+    # GPT models. Setup then writes the list Codex reads, next to its settings.
+    serves_codex_list = False
 
     def server_bind(self) -> None:
         # `http.server.HTTPServer.server_bind` resolves the bound address with
