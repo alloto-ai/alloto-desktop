@@ -92,6 +92,7 @@ fn wsl_status() -> Report {
                 ],
                 configured: false,
                 config_path: Some("~/.claude/settings.json".to_owned()),
+                menu_broken: false,
                 command_line_only: false,
                 last_known_scopes: vec![Scope::wsl("Ubuntu-22.04"), Scope::wsl("Ubuntu-24.04")],
                 wsl_not_running_scopes: vec![
@@ -106,6 +107,7 @@ fn wsl_status() -> Report {
                 scopes: vec![Scope::wsl("Debian"), Scope::wsl("Ubuntu-22.04")],
                 configured: false,
                 config_path: None,
+                menu_broken: false,
                 command_line_only: false,
                 // Debian is stopped; Ubuntu-22.04 is only cached evidence (its
                 // running state is not claimed by a passive read).
@@ -119,6 +121,7 @@ fn wsl_status() -> Report {
                 scopes: vec![Scope::Native],
                 configured: false,
                 config_path: Some("~/.codex/config.toml".to_owned()),
+                menu_broken: false,
                 command_line_only: true,
                 last_known_scopes: Vec::new(),
                 wsl_not_running_scopes: Vec::new(),
@@ -130,6 +133,7 @@ fn wsl_status() -> Report {
                 scopes: vec![Scope::Native],
                 configured: false,
                 config_path: None,
+                menu_broken: false,
                 command_line_only: false,
                 last_known_scopes: Vec::new(),
                 wsl_not_running_scopes: Vec::new(),

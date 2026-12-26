@@ -211,6 +211,7 @@ pub fn fake_status(scenario: Scenario) -> Report {
                 "opencode" => Some("~/.config/opencode/opencode.jsonc".to_owned()),
                 _ => None,
             },
+            menu_broken: false,
             command_line_only: false,
             last_known_scopes: Vec::new(),
             wsl_not_running_scopes: Vec::new(),

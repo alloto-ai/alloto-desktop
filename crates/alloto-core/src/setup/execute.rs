@@ -308,6 +308,9 @@ pub struct ClientFile {
     pub path: String,
     /// Whether the client already uses Alloto's address, whoever wrote it.
     pub points_at_alloto: bool,
+    /// Codex is told to read Alloto's model list and that file is gone or
+    /// damaged, so Codex does not start. Writing the client again repairs it.
+    pub menu_broken: bool,
 }
 
 /// Read one supported target's configuration file. Nothing is written and no
@@ -330,6 +333,7 @@ fn client_file_in(context: &TargetContext) -> Option<ClientFile> {
             |inside| format!("{home}{separator}{}", inside.display()),
         ),
         points_at_alloto: adapters::detect_configured(context) && !signed_in_since(context),
+        menu_broken: context.client.as_str() == "codex" && adapters::codex_menu_lost(context),
     })
 }
 

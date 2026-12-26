@@ -14,7 +14,8 @@
 #[path = "../../alloto-desktop/src/ui/mod.rs"]
 mod ui;
 
-use std::cell::RefCell; use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
@@ -24,7 +25,8 @@ use std::thread::JoinHandle;
 use std::time::Duration as StdDuration;
 use std::time::Instant;
 
-use alloto_core::install::Detection; use alloto_core::setup::ModelChoice;
+use alloto_core::install::Detection;
+use alloto_core::setup::ModelChoice;
 use alloto_credentials::CredentialError;
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
@@ -4216,6 +4218,7 @@ fn synthetic_wsl_status() -> Report {
             ],
             configured: false,
             config_path: Some("~/.claude/settings.json".to_owned()),
+            menu_broken: false,
             command_line_only: false,
             // Ubuntu-22.04 is a fresh running-probe row; Debian is last-known
             // and the safe list confirmed it stopped.
@@ -5284,18 +5287,17 @@ async fn zed_row_waits_for_key_and_only_copy_key_click_writes_the_clipboard(
     assert!(requests[0].starts_with("GET /v1/models HTTP/1.1"));
 }
 
+/// Clients whose next write fails, and why.
+type Failures = Rc<RefCell<BTreeMap<&'static str, ErrorCode>>>;
+
 /// Two clients use Alloto, one of them in a way that cannot be written now,
 /// and the models page is open.
 fn models_window(
     cx: &mut TestAppContext,
     stored: ModelChoice,
-) -> (
-    WindowHandle<AllotoApp>,
-    Rc<RefCell<ModelChoice>>,
-    Rc<RefCell<BTreeMap<&'static str, ErrorCode>>>,
-) {
+) -> (WindowHandle<AllotoApp>, Rc<RefCell<ModelChoice>>, Failures) {
     let choice = Rc::new(RefCell::new(stored));
-    let failures = Rc::default();
+    let failures = Failures::default();
     let core = FakeCore::new(Scenario::Full)
         .with_model_choice(Rc::clone(&choice))
         .with_failures(Rc::clone(&failures));
@@ -5388,7 +5390,11 @@ async fn the_model_search_takes_typing_and_paste_and_escape_clears_it(cx: &mut T
         window
             .read_with(cx, |app, _| {
                 let session = app.session();
-                let rows = session.model_groups().iter().map(|group| group.rows.len()).sum();
+                let rows = session
+                    .model_groups()
+                    .iter()
+                    .map(|group| group.rows.len())
+                    .sum();
                 (session.models_find().to_owned(), rows)
             })
             .expect("window read")

@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alloto_core::setup::ModelChoice;
 use gpui::{
     AppContext as _, HeadlessAppContext, InputEvent as _, Keystroke, MouseMoveEvent, ScrollDelta,
     ScrollEvent, WindowAppearance, WindowHandle, point, px, size,
@@ -33,7 +34,6 @@ use ui::contract::{
 };
 use ui::copy::Language;
 use ui::credentials::SyntheticCredentials;
-use alloto_core::setup::ModelChoice;
 use ui::mock::{FakeCore, catalog_of, fake_catalog, preview_session, unbound};
 use ui::model::UiSession;
 use ui::preferences::SyntheticPreferences;
@@ -282,7 +282,9 @@ fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
         Shot::Models(shot) => FakeCore::new(scenario)
             .with_model_choice(Rc::new(RefCell::new(models_choice(shot))))
             .with_failures(FAILURES.with(Rc::clone)),
-        Shot::ChatsWritten => FakeCore::new(scenario).with_earlier_chats(696, Rc::new(Cell::new(2))),
+        Shot::ChatsWritten => {
+            FakeCore::new(scenario).with_earlier_chats(696, Rc::new(Cell::new(2)))
+        }
         _ => FakeCore::new(scenario).with_earlier_chats(696, Rc::default()),
     };
     let catalog = match shot {
@@ -537,7 +539,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("models-no-key", Shot::Models(Models::NoKey)),
         ("models-row-hovered", Shot::Models(Models::RowHovered)),
         ("models-row-focused", Shot::Models(Models::RowFocused)),
-        ("models-heading-focused", Shot::Models(Models::HeadingFocused)),
+        (
+            "models-heading-focused",
+            Shot::Models(Models::HeadingFocused),
+        ),
         ("models-find-focused", Shot::Models(Models::FindFocused)),
         ("steps", Shot::Page(Screen::Steps)),
         ("connection", Shot::Page(Screen::Key)),

@@ -829,6 +829,7 @@ pub fn status_report_from(detection: Detection) -> Report {
             scopes,
             configured: false,
             config_path: None,
+            menu_broken: false,
             command_line_only: spec.id == "codex" && detection.chatgpt_app == Some(false),
             // Running-probe rows are current as soon as core detection returns
             // them; retained last-known and not-running markers are added in
@@ -876,6 +877,7 @@ fn read_client_files(report: &mut Report) {
         };
         if let Some(file) = setup_api::client_file(&target) {
             status.configured = file.points_at_alloto;
+            status.menu_broken = file.menu_broken;
             status.config_path = Some(file.path);
         }
     }

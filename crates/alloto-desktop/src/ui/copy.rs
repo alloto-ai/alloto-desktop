@@ -990,6 +990,14 @@ impl Copy {
         )
     }
 
+    /// Codex names Alloto's model list and the file is unusable.
+    pub fn codex_list_lost(self) -> &'static str {
+        self.text(
+            "模型列表文件丢了或坏了，Codex 现在打不开。点「替换」修好。",
+            "Its model list is missing or damaged, so Codex does not start. Set it up to repair it.",
+        )
+    }
+
     /// Why OpenCode was left alone: what it has would hide Alloto.
     pub fn opencode_conflict(self) -> &'static str {
         self.text(

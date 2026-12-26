@@ -545,6 +545,9 @@ pub struct ClientStatus {
     pub configured: bool,
     /// The native file a write changes, when this build can write the client.
     pub config_path: Option<String>,
+    /// Codex names Alloto's model list and that file is gone or damaged, so
+    /// Codex does not start until it is written again.
+    pub menu_broken: bool,
     /// Only the command-line tool of a client that is also in an app is here.
     /// This is Codex without the ChatGPT app.
     pub command_line_only: bool,

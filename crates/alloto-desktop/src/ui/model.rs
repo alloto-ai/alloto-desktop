@@ -1848,6 +1848,15 @@ impl UiSession {
             .and_then(|evidence| evidence.shared_catalog.as_ref())
         {
             self.core.refresh_menus(catalog);
+            if self
+                .state
+                .status
+                .clients
+                .iter()
+                .any(|status| status.menu_broken)
+            {
+                self.refresh_status();
+            }
         }
     }
 
@@ -3634,6 +3643,11 @@ impl UiSession {
             }
             (RowState::NotWritten, Some(OutcomeStatus::Undone)) => {
                 Some((Tone::Warn, self.undone_text(target)))
+            }
+            (RowState::Written | RowState::NotWritten, _)
+                if status.menu_broken && target.scope.is_native() =>
+            {
+                Some((Tone::Bad, copy.codex_list_lost().to_owned()))
             }
             (RowState::Written | RowState::NotWritten, _) => {
                 // A cached WSL row is shown from last-known evidence. Only an

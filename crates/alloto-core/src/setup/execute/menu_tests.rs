@@ -318,6 +318,8 @@ fn a_missing_or_damaged_codex_list_asks_for_repair_and_is_repaired() {
                 !matches!(fixture.status().state, RowState::Configured),
                 "{name}"
             );
+            let lost = |fixture: &Fixture| client_file_in(&fixture.context).unwrap().menu_broken;
+            assert!(lost(&fixture), "{name}");
             if by_refresh {
                 assert!(refresh_codex_menu_at(&fixture.context, &catalog()).unwrap());
             } else {
@@ -325,7 +327,9 @@ fn a_missing_or_damaged_codex_list_asks_for_repair_and_is_repaired() {
             }
             assert_eq!(std::fs::read(fixture.path(LIST)).unwrap(), good, "{name}");
             assert!(matches!(fixture.status().state, RowState::Configured));
+            assert!(!lost(&fixture), "{name}");
             fixture.undo();
+            assert!(!lost(&fixture), "{name}");
             assert!(!fixture.path(LIST).exists(), "{name}");
             assert!(!fixture.path(CONFIG).exists() || fixture.text(CONFIG).trim().is_empty());
         }

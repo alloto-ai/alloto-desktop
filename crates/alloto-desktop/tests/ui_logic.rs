@@ -8803,3 +8803,84 @@ fn names_only_claude_lists_are_offered_and_never_given_to_other_clients() {
         .expect("the checked key has a model");
     assert_eq!(copied, "gpt-6.2-sol");
 }
+
+/// Codex names a list whose file is gone; reading the service's models puts it
+/// back when `repairs` is set, the way the real core does.
+struct LostListCore {
+    inner: FakeCore,
+    lost: Cell<bool>,
+    repairs: bool,
+}
+
+impl CoreApi for LostListCore {
+    fn status(&self) -> Report {
+        let mut report = self.inner.status();
+        for status in &mut report.clients {
+            if status.client.as_str() == "codex" {
+                status.menu_broken = self.lost.get();
+                status.configured = !self.lost.get();
+            }
+        }
+        report
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.lost.set(false);
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        self.inner.setup_supported(target)
+    }
+
+    fn refresh_menus(&mut self, _: &alloto_core::models::Catalog) {
+        if self.repairs {
+            self.lost.set(false);
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+#[test]
+fn a_codex_that_lost_its_list_says_so_and_is_repaired_by_a_press_or_by_itself() {
+    let reason = "模型列表文件丢了或坏了，Codex 现在打不开。点「替换」修好。";
+    let codex = native("codex");
+    let detail = |session: &UiSession| {
+        let status = session.status_for(codex.client).expect("codex status");
+        session.row_detail(status, &codex)
+    };
+    for repairs in [false, true] {
+        let core = LostListCore {
+            inner: FakeCore::new(Scenario::Full),
+            lost: Cell::new(true),
+            repairs,
+        };
+        let mut session = UiSession::new(Box::new(core), Language::Chinese);
+        assert_eq!(detail(&session), Some((Tone::Bad, reason.to_owned())));
+        assert_eq!(session.row_state(&codex), RowState::NotWritten);
+        session.set_test_key_input("sk-test-key");
+        session.submit_key().expect("key validates");
+        if repairs {
+            assert_eq!(session.row_state(&codex), RowState::Written);
+        } else {
+            assert_eq!(detail(&session), Some((Tone::Bad, reason.to_owned())));
+            session.write_target(&codex).expect("the repair is routed");
+        }
+        assert_ne!(
+            detail(&session).map(|(tone, _)| tone),
+            Some(Tone::Bad),
+            "the reason goes once it is repaired"
+        );
+    }
+}

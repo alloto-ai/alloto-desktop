@@ -1129,10 +1129,16 @@ fn codex_menu_broken(context: &TargetContext, document: &toml_edit::DocumentMut)
 
 /// Whether Codex's settings name Alloto's list now.
 pub(super) fn codex_menu_in_use(context: &TargetContext) -> bool {
-    read_text(&codex_config_path(context))
-        .ok()
-        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
-        .is_some_and(|document| codex_menu_named(context, &document))
+    codex_document(context).is_some_and(|document| codex_menu_named(context, &document))
+}
+
+/// Whether they name it while the list cannot be used.
+pub(super) fn codex_menu_lost(context: &TargetContext) -> bool {
+    codex_document(context).is_some_and(|document| codex_menu_broken(context, &document))
+}
+
+fn codex_document(context: &TargetContext) -> Option<toml_edit::DocumentMut> {
+    read_text(&codex_config_path(context)).ok()?.parse().ok()
 }
 
 /// The provider Alloto adds to Codex.
