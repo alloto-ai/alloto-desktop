@@ -112,24 +112,10 @@ impl AllotoApp {
     fn models_card(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
         let Look { copy, theme } = look;
         let session = &self.session;
-        let refresh = session.capabilities().sync_models.then(|| {
-            let mark = if session.key_entry_is_syncing() {
-                spinner(16., color(theme.muted))
-            } else {
-                icon(assets::ICON_REFRESH, 16., color(theme.muted)).into_any_element()
-            };
-            self.icon_button(
-                "btn-sync-now",
-                ButtonLabel::RefreshModels,
-                mark,
-                look,
-                cx,
-                |this, _, cx| {
-                    this.start_sync(cx);
-                    cx.notify();
-                },
-            )
-        });
+        let refresh = session
+            .capabilities()
+            .sync_models
+            .then(|| self.models_refresh("btn-sync-now", look, cx));
         let models = session
             .state
             .catalog

@@ -4,11 +4,13 @@
 //! integration tests and by the GPUI view, so the transitions can be checked
 //! without opening a window.
 
+mod menus;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloto_core::models as model_api;
-use alloto_core::setup::IssueReason;
+use alloto_core::setup::{IssueReason, client_menu};
 
 use super::contract::{
     ApiKey, AvailableUpdate, Backup, Capabilities, Catalog, ClientId, ClientStatus,
@@ -22,6 +24,8 @@ use super::credentials::{
     KeyEditError, KeyEntry, KeyEntryStatus, KeyValidationJob, KeyValidationOutcome,
 };
 use super::preferences::{LoadedPreferences, PreferenceApi, PreferenceError, SettingsChanges};
+
+pub use menus::{MenuRow, ModelGroup, ModelKind, ModelRow};
 
 /// Stable registry id of DeepSeek Harness.
 pub const DSH_CLIENT_ID: &str = "deepseek-harness";
@@ -50,14 +54,17 @@ pub enum Screen {
     Key,
     /// The client list. A write shows its result in the same rows.
     Clients,
+    /// Which models the clients list.
+    Models,
     Steps,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 4] = [
+    pub const ALL: [Screen; 5] = [
         Screen::Key,
         Screen::Clients,
+        Screen::Models,
         Screen::Steps,
         Screen::Settings,
     ];
@@ -66,6 +73,7 @@ impl Screen {
         match self {
             Self::Key => "key",
             Self::Clients => "clients",
+            Self::Models => "models",
             Self::Steps => "steps",
             Self::Settings => "settings",
         }
@@ -467,6 +475,15 @@ pub struct UiState {
     pub simulated_offline: bool,
 }
 
+/// The model shown to someone who sets a client up by hand. The page lists
+/// Claude's own names too, and those work only in Claude's clients.
+fn model_for_any_client(catalog: &Catalog, shared: Option<&model_api::Catalog>) -> Option<String> {
+    match shared {
+        Some(shared) => shared.primary_model().map(|model| model.id.clone()),
+        None => catalog.first_model_id().map(str::to_owned),
+    }
+}
+
 /// Intent for the one in-flight validation started by Continue. It is consumed
 /// only when that exact request and key revision are accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -577,6 +594,7 @@ pub struct UiSession {
     earlier_chats_failed: bool,
     /// How many of them were put back since Codex itself last changed.
     earlier_chats_restored: usize,
+    menus: menus::Menus,
     core: Box<dyn CoreApi>,
 }
 
@@ -643,6 +661,7 @@ impl UiSession {
     pub fn new(core: Box<dyn CoreApi>, system_language: Language) -> Self {
         let status = core.status();
         let earlier_chats = core.earlier_chats();
+        let menus = menus::Menus::new(core.model_choice());
         let validator = core.key_validator();
         let update_backend = core.update_backend();
         let initial_update = match update_backend.as_ref() {
@@ -703,6 +722,7 @@ impl UiSession {
             earlier_chats_choice: None,
             earlier_chats_failed: false,
             earlier_chats_restored: 0,
+            menus,
             core,
         }
     }
@@ -814,6 +834,7 @@ impl UiSession {
             }
         }
         if self.state.screen != screen {
+            self.menus_follow_screen(screen);
             // Both messages answer an action on the page being left.
             self.state.settings.notice = None;
             self.state.settings.restore = None;
@@ -897,6 +918,9 @@ impl UiSession {
     /// of lending its replacement model to the old key.
     #[cfg(test)]
     pub fn set_test_catalog(&mut self, catalog: Option<Catalog>) {
+        if let Some(evidence) = self.manual.as_mut() {
+            evidence.shared_catalog = catalog.as_ref().map(super::mock::unbound);
+        }
         self.state.catalog = catalog;
     }
 
@@ -1005,17 +1029,18 @@ impl UiSession {
             // changed the key after this evidence was captured.
             return Err(ManualCopyUnavailable::NoKey);
         }
-        let Some(model) = self
+        let listed = self
             .state
             .catalog
-            .as_ref()
-            .and_then(Catalog::first_model_id)
+            .iter()
+            .flat_map(|catalog| &catalog.models);
+        let Some(model) = evidence
+            .model
+            .as_deref()
+            .filter(|model| listed.into_iter().any(|listed| listed.id == **model))
         else {
             return Err(ManualCopyUnavailable::NoCatalog);
         };
-        if evidence.model.as_deref() != Some(model) {
-            return Err(ManualCopyUnavailable::NoCatalog);
-        }
         let Some(endpoint) = evidence
             .endpoint
             .as_ref()
@@ -1735,13 +1760,14 @@ impl UiSession {
                 self.evidence_request = accepted.request;
                 self.manual = Some(ManualEvidence {
                     endpoint,
-                    model: catalog.first_model_id().map(str::to_owned),
+                    model: model_for_any_client(&catalog, shared_catalog.as_ref()),
                     shared_catalog,
                     request: accepted.request,
                     revision: accepted.revision,
                 });
                 self.state.catalog = Some(catalog);
                 self.state.key_state = KeyState::Valid;
+                self.refresh_menus();
                 self.forget_failed_writes();
                 self.state.notice = None;
             }
@@ -1794,13 +1820,14 @@ impl UiSession {
                 self.evidence_request = self.written_with.values().max().map_or(1, |last| last + 1);
                 self.manual = Some(ManualEvidence {
                     endpoint,
-                    model: catalog.first_model_id().map(str::to_owned),
+                    model: model_for_any_client(&catalog, shared_catalog.as_ref()),
                     shared_catalog,
                     request: self.evidence_request,
                     revision: 0,
                 });
                 self.state.catalog = Some(catalog);
                 self.state.key_state = KeyState::Valid;
+                self.refresh_menus();
                 self.state.key_input.clear();
                 self.forget_failed_writes();
                 self.state.screen = Screen::Clients;
@@ -1811,6 +1838,16 @@ impl UiSession {
                 self.state.key_state = KeyState::Invalid(issue.clone());
                 Err(issue)
             }
+        }
+    }
+
+    fn refresh_menus(&mut self) {
+        if let Some(catalog) = self
+            .manual
+            .as_ref()
+            .and_then(|evidence| evidence.shared_catalog.as_ref())
+        {
+            self.core.refresh_menus(catalog);
         }
     }
 
@@ -2040,36 +2077,36 @@ impl UiSession {
             Some(OutcomeStatus::Failed) => RowState::Failed,
             Some(OutcomeStatus::Undone | OutcomeStatus::Skipped | OutcomeStatus::ManualSteps)
             | None => {
-                if target.scope.is_native()
-                    && self
-                        .status_for(target.client)
-                        .is_some_and(|status| status.configured)
-                {
+                if !self.set_up_on_disk(target) {
+                    RowState::NotWritten
+                } else if is_native_zed(target) {
                     // Zed's settings file is written, but the connection is
                     // still unfinished until the user pastes the key in Zed.
-                    if is_native_zed(target) {
-                        RowState::NeedsConfirmation
-                    } else {
-                        RowState::Written
-                    }
-                } else if matches!(&target.scope, Scope::Wsl { .. })
-                    && self
-                        .state
-                        .status
-                        .backups
-                        .iter()
-                        .any(|backup| backup.reference.target == *target)
-                {
-                    // A WSL row is never inferred from the host's native config
-                    // file. Its applied exact-target record (offline backup
-                    // inventory, keyed by client + distribution) is the only
-                    // passive evidence that this named row is set up, so a
-                    // reopened app can still offer Undo for that exact row.
-                    RowState::Written
+                    RowState::NeedsConfirmation
                 } else {
-                    RowState::NotWritten
+                    RowState::Written
                 }
             }
+        }
+    }
+
+    /// Whether the last look at the files found this client using Alloto.
+    fn set_up_on_disk(&self, target: &Target) -> bool {
+        match &target.scope {
+            Scope::Native => self
+                .status_for(target.client)
+                .is_some_and(|status| status.configured),
+            // A WSL row is never inferred from the host's native config file.
+            // Its applied exact-target record (offline backup inventory, keyed
+            // by client + distribution) is the only passive evidence that this
+            // named row is set up, so a reopened app can still offer Undo for
+            // that exact row.
+            Scope::Wsl { .. } => self
+                .state
+                .status
+                .backups
+                .iter()
+                .any(|backup| backup.reference.target == *target),
         }
     }
 
@@ -2177,6 +2214,7 @@ impl UiSession {
     /// Write one client, also after a failure or with a newer key.
     pub fn write_target(&mut self, target: &Target) -> Option<&Report> {
         let routed = self.write_target_requested(target);
+        self.note_menu_write(target, routed);
         self.state.results.as_ref().filter(|_| routed)
     }
 
@@ -2216,16 +2254,12 @@ impl UiSession {
             .catalog
             .clone()
             .filter(|_| self.capabilities().demo_token && self.manual.is_some());
-        let dsh_default = handoff
-            .as_ref()
-            .and_then(|(_, catalog)| {
-                dsh_default_from(catalog.models().iter().map(|model| model.id.as_str()))
-            })
-            .or_else(|| {
-                preview.as_ref().and_then(|catalog| {
-                    dsh_default_from(catalog.models.iter().map(|model| model.id.as_str()))
-                })
-            });
+        let dsh_default = match self.menu_catalog() {
+            Some(catalog) => client_menu(DSH_CLIENT_ID, catalog, &self.core.model_choice()).default,
+            None => preview.as_ref().and_then(|catalog| {
+                dsh_default_from(catalog.models.iter().map(|model| model.id.as_str()))
+            }),
+        };
         // The client may have changed since its button was drawn, so it is
         // checked again before any route is reached.
         if (handoff.is_some() || preview.is_some()) && !self.is_setup_supported(target) {
@@ -2427,6 +2461,7 @@ impl UiSession {
         for outcome in &report.outcomes {
             if outcome.status == OutcomeStatus::Undone {
                 self.written_with.remove(&outcome.target);
+                self.forget_menu_write(&outcome.target);
                 if outcome.target == Self::codex() {
                     self.earlier_chats_restored = 0;
                 }
@@ -3195,10 +3230,14 @@ impl UiSession {
                         .as_ref()
                         .is_some_and(|entry| entry.revision() == evidence.revision)
                 {
-                    evidence.model = validation.catalog.first_model_id().map(str::to_owned);
+                    evidence.model = model_for_any_client(
+                        &validation.catalog,
+                        validation.shared_catalog.as_ref(),
+                    );
                     evidence.endpoint = validation.endpoint;
                     evidence.shared_catalog = validation.shared_catalog;
                     self.state.catalog = Some(validation.catalog);
+                    self.refresh_menus();
                 }
             }
             Err(_) => {
@@ -3404,6 +3443,7 @@ impl UiSession {
             Screen::Key if self.connected() => self.connection_lines(copy, &mut lines),
             Screen::Key => self.key_lines(copy, &mut lines),
             Screen::Clients => self.client_lines(copy, &mut lines),
+            Screen::Models => self.menu_lines(copy, &mut lines),
             Screen::Steps => self.step_lines(copy, &mut lines),
             Screen::Settings => self.settings_lines(copy, &mut lines),
         }

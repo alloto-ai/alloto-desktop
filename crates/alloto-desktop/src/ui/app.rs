@@ -11,12 +11,13 @@
 mod clients;
 mod connection;
 mod gate;
+mod models;
 mod settings;
 mod steps;
 mod widgets;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -45,7 +46,7 @@ use super::model::{
 use super::motion;
 use super::theme::{Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 use widgets::{
-    Button, Look, brand_mark, card, hint, icon, mix, sans, spinner, spring, website_url,
+    Button, Look, brand_mark, card, chip, hint, icon, mix, sans, spinner, spring, website_url,
     window_drag_strip,
 };
 
@@ -75,6 +76,7 @@ enum Page {
     Gate,
     Connection,
     Clients,
+    Models,
     Steps,
     Settings,
 }
@@ -151,6 +153,8 @@ pub struct AllotoApp {
     hovered: RefCell<HashSet<SharedString>>,
     /// The row shown as being written until the write that was asked for runs.
     writing: Option<Target>,
+    /// Clients a saved choice of models still has to reach, after `writing`.
+    to_write: VecDeque<Target>,
     /// Whether the app looks again and again for chats Codex has closed.
     following_chats: bool,
     /// The value whose copy button says so at the moment.
@@ -192,6 +196,7 @@ impl AllotoApp {
             activation_subscription: None,
             hovered: RefCell::new(HashSet::new()),
             writing: None,
+            to_write: VecDeque::new(),
             following_chats: false,
             copied: None,
             copies: 0,
@@ -694,6 +699,7 @@ impl AllotoApp {
 
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         self.paste_key_from_clipboard(window, cx);
+        self.paste_into_model_find(window, cx);
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
@@ -828,6 +834,7 @@ impl AllotoApp {
             Screen::Key if !self.session.connected() => Page::Gate,
             Screen::Key => Page::Connection,
             Screen::Clients => Page::Clients,
+            Screen::Models => Page::Models,
             Screen::Steps => Page::Steps,
             Screen::Settings => Page::Settings,
         }
@@ -869,6 +876,7 @@ impl AllotoApp {
             Page::Gate => self.gate(look, window, cx),
             Page::Connection => self.connection_page(look, cx),
             Page::Clients => self.clients_page(look, cx),
+            Page::Models => self.models_page(look, window, cx),
             Page::Steps => self.steps_page(look, window, cx),
             Page::Settings => self.settings_page(look, cx),
         };
@@ -937,14 +945,17 @@ impl AllotoApp {
         let connected = self.session.connected();
         let items = [
             (Screen::Clients, assets::ICON_CLIENTS),
+            (Screen::Models, assets::ICON_MODELS),
             (Screen::Key, assets::ICON_KEY),
             (Screen::Settings, assets::ICON_SETTINGS),
         ];
         let at = match page {
             Page::Clients | Page::Steps => 0.,
-            Page::Connection | Page::Gate => 1.,
-            Page::Settings => 2.,
+            Page::Models => 1.,
+            Page::Connection | Page::Gate => 2.,
+            Page::Settings => 3.,
         };
+        let new_models = self.session.new_models().len();
         // One highlight slides between the rows.
         let mut nav = div().flex().flex_col().gap(px(NAV_GAP)).child(
             div()
@@ -983,12 +994,28 @@ impl AllotoApp {
                         spring(selected),
                         move |this, on| {
                             let ink = mix(theme.muted, theme.text, on.0);
-                            this.child(icon(path, 16., ink).relative()).child(
-                                div()
-                                    .relative()
-                                    .text_color(ink)
-                                    .child(copy.screen_title(screen)),
-                            )
+                            this.child(icon(path, 16., ink).relative())
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .text_color(ink)
+                                        .child(copy.screen_title(screen)),
+                                )
+                                .when(screen == Screen::Models && new_models > 0, |this| {
+                                    this.child(
+                                        div().debug_selector(|| "nav-models-new".to_owned()).child(
+                                            chip(
+                                                new_models.to_string(),
+                                                Some(Tone::Warn),
+                                                format!("nav-models-new-{new_models}"),
+                                                None,
+                                                0,
+                                                look,
+                                            ),
+                                        ),
+                                    )
+                                })
                         },
                     ),
             );

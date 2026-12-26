@@ -583,10 +583,11 @@ impl AllotoApp {
         self.writing = Some(target);
         cx.notify();
         cx.on_next_frame(window, |_, window, cx| {
-            cx.on_next_frame(window, |this, _, cx| {
+            cx.on_next_frame(window, |this, window, cx| {
                 if let Some(target) = this.writing.take() {
                     let _ = this.session.write_target(&target);
                 }
+                this.write_next_menu(window, cx);
                 this.follow_earlier_chats(cx);
                 cx.notify();
             });
@@ -596,7 +597,7 @@ impl AllotoApp {
 }
 
 /// The name of a target inside element ids.
-fn target_key(target: &Target) -> String {
+pub(super) fn target_key(target: &Target) -> String {
     match &target.scope {
         Scope::Native => target.client.as_str().to_owned(),
         Scope::Wsl { distro } => format!("{}-{}", target.client.as_str(), sanitize(distro)),

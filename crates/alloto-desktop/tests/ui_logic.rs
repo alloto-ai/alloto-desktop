@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -18,6 +18,7 @@ use alloto_core::install::{
     SCOPE_NATIVE,
 };
 use alloto_core::models as model_api;
+use alloto_core::setup::ModelChoice;
 use alloto_credentials::{ApiKey as StoredApiKey, CredentialError};
 use ui::contract::{
     ApiKey, AvailableUpdate, Backup, BackupRef, Capabilities, Catalog, ClientId, ConfigureMethod,
@@ -38,7 +39,7 @@ use ui::mock::{
 };
 use ui::model::{
     ContinueStep, DSH_CLIENT_ID, DSH_PREFERRED_MODEL, KeyState, ManualCopyUnavailable, ManualField,
-    RowState, Screen, UiSession, UpdateGate, UpdateJob, UpdateState,
+    ModelKind, RowState, Screen, Tone, UiSession, UpdateGate, UpdateJob, UpdateState,
 };
 #[cfg(target_os = "macos")]
 use ui::preferences::FilePreferences;
@@ -6115,6 +6116,27 @@ fn json_reply(body: &str) -> LoopbackReply {
 
 /// Serve each reply to one request, then fail the test if any further request
 /// arrives during a quiet window.
+/// The next request that is not for the list of a single client. Those are
+/// optional, and this service has none.
+fn accept_models_request(listener: &TcpListener) -> std::io::Result<(TcpStream, String)> {
+    loop {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_nonblocking(false).ok();
+        stream
+            .set_read_timeout(Some(StdDuration::from_secs(2)))
+            .ok();
+        let mut buf = [0u8; 8192];
+        let size = stream.read(&mut buf).unwrap_or(0);
+        let request = String::from_utf8_lossy(&buf[..size]).into_owned();
+        if !request.starts_with("GET /v1/models?") {
+            return Ok((stream, request));
+        }
+        stream
+            .write_all(&response_bytes("404 Not Found", "{}"))
+            .ok();
+    }
+}
+
 fn loopback_sequence(
     replies: Vec<LoopbackReply>,
 ) -> (u16, Arc<AtomicUsize>, JoinHandle<Vec<String>>) {
@@ -6126,14 +6148,10 @@ fn loopback_sequence(
     let handle = std::thread::spawn(move || {
         let mut requests = Vec::new();
         for reply in replies {
-            let (mut stream, _) = listener.accept().expect("accept model request");
+            let (mut stream, request) =
+                accept_models_request(&listener).expect("accept model request");
             seen.fetch_add(1, Ordering::SeqCst);
-            stream
-                .set_read_timeout(Some(StdDuration::from_secs(2)))
-                .ok();
-            let mut buf = [0u8; 8192];
-            let size = stream.read(&mut buf).unwrap_or(0);
-            requests.push(String::from_utf8_lossy(&buf[..size]).into_owned());
+            requests.push(request);
             match reply {
                 LoopbackReply::Respond(bytes) => {
                     stream.write_all(&bytes).ok();
@@ -6147,7 +6165,7 @@ fn loopback_sequence(
             .expect("nonblocking listener");
         let deadline = Instant::now() + StdDuration::from_millis(200);
         while Instant::now() < deadline {
-            match listener.accept() {
+            match accept_models_request(&listener) {
                 Ok(_) => panic!("an unexpected second model request was sent"),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(StdDuration::from_millis(5));
@@ -6194,6 +6212,13 @@ fn loopback_held(
         assert_eq!(
             stream.read(&mut extra).unwrap_or(0),
             0,
+            "a held Test must not create a second request"
+        );
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        assert!(
+            accept_models_request(&listener).is_err(),
             "a held Test must not create a second request"
         );
     });
@@ -8274,4 +8299,507 @@ fn batch_three_clients_reopen_and_goose_explains_env_precedence() {
         !session.clients_notes().iter().any(|line| line == note),
         "non-experimental clients must not show the experimental note"
     );
+}
+
+// ---- the models page ----------------------------------------------------
+
+const MENU_MODELS: [&str; 6] = [
+    "gpt-6.2-astra",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "kimi-k3",
+    "deepseek-v4.1-flash",
+    "gpt-6.2-sol",
+];
+
+struct MenuFixture {
+    session: UiSession,
+    choice: Rc<RefCell<ModelChoice>>,
+    failures: Rc<RefCell<std::collections::BTreeMap<&'static str, ErrorCode>>>,
+    stats: Rc<RefCell<FakeStats>>,
+}
+
+fn only(picked: &[&str], known: &[&str]) -> ModelChoice {
+    let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+    ModelChoice::Only {
+        picked: ids(picked),
+        known: ids(known),
+    }
+}
+
+/// Claude Code, Claude Desktop, Codex and OpenCode use Alloto, and the page is
+/// open with this choice stored.
+fn menus(models: &[&str], stored: ModelChoice) -> MenuFixture {
+    let choice = Rc::new(RefCell::new(stored));
+    let failures = Rc::default();
+    let core = FakeCore::new(Scenario::Full)
+        .with_catalog(catalog_with(models))
+        .with_model_choice(Rc::clone(&choice))
+        .with_failures(Rc::clone(&failures));
+    let stats = core.stats();
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_test_key_input("sk-test-key");
+    session.submit_key().expect("key validates");
+    for client in ["claude-code", "claude-desktop", "codex", "opencode"] {
+        session
+            .write_target(&native(client))
+            .expect("the client is written");
+    }
+    session.set_screen(Screen::Models);
+    stats.borrow_mut().configure_calls = 0;
+    MenuFixture {
+        session,
+        choice,
+        failures,
+        stats,
+    }
+}
+
+fn native(client: &'static str) -> Target {
+    Target::native(ClientId::from_static(client))
+}
+
+fn untick(session: &mut UiSession, ids: &[&str]) {
+    session.pick_models(ids.iter().map(|id| (*id).to_owned()), false);
+}
+
+/// What the view does with the clients a save returns.
+fn save(session: &mut UiSession) -> Vec<Target> {
+    let targets = session.save_models();
+    for target in &targets {
+        session.write_target(target);
+    }
+    targets
+}
+
+fn menu_texts(session: &UiSession) -> Vec<(&'static str, String)> {
+    let rows = session.menu_rows().into_iter();
+    rows.map(|row| (row.target.client.as_str(), row.text))
+        .collect()
+}
+
+#[test]
+fn the_models_page_starts_with_every_model_in_every_menu() {
+    let MenuFixture { session, .. } = menus(&MENU_MODELS, ModelChoice::All);
+    assert!(!session.models_only());
+    assert!(!session.models_changed());
+    let groups: Vec<_> = session
+        .model_groups()
+        .into_iter()
+        .map(|group| (group.kind, group.rows.len()))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (ModelKind::Claude, 2),
+            (ModelKind::Gpt, 2),
+            (ModelKind::DeepSeek, 1),
+            (ModelKind::Other, 1),
+        ]
+    );
+    assert_eq!(
+        menu_texts(&session),
+        [
+            ("claude-code", "2 个 Claude 模型".to_owned()),
+            ("claude-desktop", "2 个 Claude 模型".to_owned()),
+            ("codex", "6 个 · 默认 gpt-6.2-astra".to_owned()),
+            ("opencode", "6 个 · 默认 gpt-6.2-astra".to_owned()),
+        ]
+    );
+    assert_eq!(session.menus_result(), None);
+}
+
+#[test]
+fn a_smaller_choice_is_stored_and_reaches_every_client_that_uses_alloto() {
+    let MenuFixture {
+        mut session,
+        choice,
+        stats,
+        ..
+    } = menus(&MENU_MODELS, ModelChoice::All);
+    session.set_models_only(true);
+    // It starts from the menus as they are.
+    assert_eq!(session.picked_count(), MENU_MODELS.len());
+    untick(&mut session, &["claude-sonnet-5-6", "gpt-6.2-astra"]);
+    assert!(session.models_changed() && session.can_save_models());
+    assert_eq!(*choice.borrow(), ModelChoice::All, "nothing is stored yet");
+    assert_eq!(stats.borrow().configure_calls, 0);
+    assert_eq!(menu_texts(&session)[2].1, "4 个 · 默认 gpt-6.2-sol");
+
+    let written = save(&mut session);
+    assert_eq!(
+        written,
+        ["claude-code", "claude-desktop", "codex", "opencode"].map(native)
+    );
+    assert_eq!(stats.borrow().configure_calls, 4);
+    assert_eq!(
+        *choice.borrow(),
+        only(
+            &[
+                "gpt-6.2-sol",
+                "claude-opus-5-6",
+                "kimi-k3",
+                "deepseek-v4.1-flash"
+            ],
+            &MENU_MODELS
+        )
+        .sorted_like(&MENU_MODELS)
+    );
+    assert!(!session.models_changed());
+    assert_eq!(
+        session.menus_result(),
+        Some((Tone::Good, "已更新 4 个客户端。".to_owned()))
+    );
+    assert_eq!(
+        menu_texts(&session),
+        [
+            ("claude-code", "1 个 Claude 模型 · 已生效".to_owned()),
+            ("claude-desktop", "1 个 Claude 模型 · 重启后生效".to_owned()),
+            ("codex", "4 个 · 重启后生效".to_owned()),
+            ("opencode", "4 个 · 重启后生效".to_owned()),
+        ]
+    );
+
+    // Back to all of them, which forgets the list for good.
+    session.set_models_only(false);
+    assert!(session.models_changed());
+    assert_eq!(session.menus_result(), None, "the old result is about less");
+    assert_eq!(save(&mut session).len(), 4);
+    assert_eq!(*choice.borrow(), ModelChoice::All);
+}
+
+trait SortedLike {
+    fn sorted_like(self, ids: &[&str]) -> Self;
+}
+
+impl SortedLike for ModelChoice {
+    /// A choice is stored in the order of the model list.
+    fn sorted_like(self, ids: &[&str]) -> Self {
+        let ModelChoice::Only { mut picked, known } = self else {
+            return self;
+        };
+        picked.sort_by_key(|id| ids.iter().position(|other| other == id));
+        ModelChoice::Only { picked, known }
+    }
+}
+
+#[test]
+fn an_empty_choice_cannot_be_saved() {
+    let MenuFixture {
+        mut session,
+        choice,
+        stats,
+        ..
+    } = menus(&MENU_MODELS, ModelChoice::All);
+    session.set_models_only(true);
+    untick(&mut session, &MENU_MODELS);
+    assert!(session.models_changed());
+    assert!(!session.can_save_models());
+    assert!(session.save_models().is_empty());
+    assert_eq!(*choice.borrow(), ModelChoice::All);
+    assert_eq!(stats.borrow().configure_calls, 0);
+}
+
+#[test]
+fn a_client_that_cannot_be_written_keeps_its_reason_and_can_be_retried() {
+    let MenuFixture {
+        mut session,
+        failures,
+        ..
+    } = menus(&MENU_MODELS, ModelChoice::All);
+    session.set_models_only(true);
+    untick(&mut session, &["kimi-k3"]);
+    failures.borrow_mut().insert("codex", ErrorCode::FileBusy);
+    assert_eq!(save(&mut session).len(), 4, "the others are written anyway");
+    assert_eq!(
+        session.menus_result(),
+        Some((Tone::Warn, "已更新 3 个客户端，1 个没更新。".to_owned()))
+    );
+    let row = session.menu_rows().remove(2);
+    assert_eq!(row.text, "没更新，配置文件正被占用");
+    assert!(row.retry && row.tone == Tone::Bad);
+    assert!(!session.menu_needs_list(&native("codex")));
+
+    // The failure is still there after a look at another page.
+    session.set_screen(Screen::Clients);
+    session.set_screen(Screen::Models);
+    assert!(session.menu_rows()[2].retry);
+
+    failures.borrow_mut().clear();
+    session.write_target(&native("codex"));
+    assert_eq!(
+        session.menus_result(),
+        Some((Tone::Good, "已更新 4 个客户端。".to_owned()))
+    );
+    assert!(!session.menu_rows()[2].retry);
+    session.set_screen(Screen::Clients);
+    session.set_screen(Screen::Models);
+    assert_eq!(session.menus_result(), None, "good news is told once");
+}
+
+#[test]
+fn a_client_whose_list_was_not_read_asks_for_the_list_again() {
+    let MenuFixture {
+        mut session,
+        failures,
+        ..
+    } = menus(&MENU_MODELS, ModelChoice::All);
+    session.set_models_only(true);
+    failures
+        .borrow_mut()
+        .insert("claude-code", ErrorCode::Network);
+    save(&mut session);
+    assert!(session.menu_needs_list(&native("claude-code")));
+    assert_eq!(menu_texts(&session)[0].1, "没更新，没读到它的模型列表");
+}
+
+#[test]
+fn unsaved_ticks_stay_while_other_pages_are_open_and_can_be_dropped() {
+    let stored = only(&["claude-opus-5-6"], &MENU_MODELS);
+    let MenuFixture {
+        mut session,
+        choice,
+        ..
+    } = menus(&MENU_MODELS, stored.clone());
+    assert!(session.models_only() && !session.models_changed());
+    assert_eq!(session.picked_count(), 1);
+    session.pick_models(["kimi-k3".to_owned()], true);
+    session.set_models_find("kimi".to_owned());
+    session.set_screen(Screen::Settings);
+    session.set_language_setting(LanguageSetting::English);
+    // Something else stores a choice meanwhile; the half-made one stays.
+    *choice.borrow_mut() = only(&["gpt-6.2-sol"], &MENU_MODELS);
+    session.set_screen(Screen::Models);
+    assert_eq!(session.picked_count(), 2);
+    assert_eq!(session.models_find(), "");
+    session.discard_models();
+    assert!(!session.models_changed());
+    assert_eq!(session.picked_count(), 1);
+
+    // Without one, the page shows what is stored now.
+    session.set_screen(Screen::Clients);
+    session.set_screen(Screen::Models);
+    let picked: Vec<_> = session
+        .model_groups()
+        .into_iter()
+        .flat_map(|group| group.rows)
+        .filter(|row| row.picked)
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(picked, ["gpt-6.2-sol"]);
+}
+
+#[test]
+fn new_models_are_pointed_out_until_they_are_taken_or_ignored() {
+    let known = &MENU_MODELS[..4];
+    let stored = only(&["claude-opus-5-6"], known);
+    let MenuFixture {
+        mut session,
+        choice,
+        stats,
+        ..
+    } = menus(&MENU_MODELS, stored.clone());
+    assert_eq!(session.new_models(), ["deepseek-v4.1-flash", "gpt-6.2-sol"]);
+    assert!(!session.models_changed());
+    let marked = |session: &UiSession| {
+        let groups = session.model_groups().into_iter();
+        groups
+            .flat_map(|group| group.rows)
+            .filter(|row| row.new)
+            .count()
+    };
+    assert_eq!(marked(&session), 2);
+
+    session.pick_models(session.new_models(), true);
+    assert!(session.new_models().is_empty());
+    assert_eq!(marked(&session), 2, "the rows keep their mark until a save");
+    assert_eq!(session.picked_count(), 3);
+    session.discard_models();
+
+    // Ignoring them stores that they were seen and changes no menu.
+    session.ignore_new_models();
+    assert!(session.new_models().is_empty() && marked(&session) == 0);
+    assert_eq!(*choice.borrow(), only(&["claude-opus-5-6"], &MENU_MODELS));
+    assert_eq!(stats.borrow().configure_calls, 0);
+
+    // All models means the new ones too, so there is nothing to point out.
+    let MenuFixture { mut session, .. } = menus(&MENU_MODELS, stored);
+    session.set_models_only(false);
+    assert!(session.new_models().is_empty());
+}
+
+#[test]
+fn models_that_are_gone_are_reported_and_never_leave_an_empty_menu() {
+    let stored = only(&["claude-opus-4-1", "gpt-6.2-sol"], &MENU_MODELS);
+    let MenuFixture {
+        mut session,
+        choice,
+        ..
+    } = menus(&MENU_MODELS, stored);
+    assert_eq!((session.gone_models(), session.picked_count()), (1, 1));
+    assert!(session.can_save_models());
+    assert_eq!(save(&mut session).len(), 4);
+    assert_eq!(*choice.borrow(), only(&["gpt-6.2-sol"], &MENU_MODELS));
+    assert_eq!(session.gone_models(), 0);
+    assert_eq!(menu_texts(&session)[0].1, "没选 Claude 模型，仍显示全部");
+
+    let stored = only(&["claude-opus-4-1"], &MENU_MODELS);
+    let MenuFixture { session, .. } = menus(&MENU_MODELS, stored);
+    assert_eq!((session.gone_models(), session.picked_count()), (1, 0));
+    assert!(!session.can_save_models());
+    assert_eq!(menu_texts(&session)[2].1, "没选它能用的模型，仍显示全部");
+    assert!(snapshot_contains(&session, "选中的模型都下架了"));
+}
+
+#[test]
+fn a_choice_that_cannot_be_stored_changes_no_client() {
+    let core = FakeCore::new(Scenario::Full).with_unwritable_choice();
+    let stats = core.stats();
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_test_key_input("sk-test-key");
+    session.submit_key().expect("key validates");
+    session.write_target(&native("codex"));
+    session.set_screen(Screen::Models);
+    session.set_models_only(true);
+    session.pick_models(["qwen3-coder".to_owned()], false);
+    assert!(session.save_models().is_empty());
+    assert!(session.models_changed(), "what was ticked is still there");
+    assert_eq!(stats.borrow().configure_calls, 1);
+    let notice = session.state.notice.as_deref().expect("a reason");
+    assert!(notice.contains("没能保存"), "{notice}");
+}
+
+#[test]
+fn a_choice_saved_before_any_client_uses_alloto_waits_for_the_first_one() {
+    let choice = Rc::new(RefCell::new(ModelChoice::All));
+    let core = FakeCore::new(Scenario::Full).with_model_choice(Rc::clone(&choice));
+    let mut session = UiSession::new(Box::new(core), Language::English);
+    session.set_screen(Screen::Models);
+    assert!(!session.models_available());
+    assert!(session.save_models().is_empty());
+    assert!(snapshot_contains(&session, "Add your API key"));
+
+    session.set_test_key_input("sk-test-key");
+    session.submit_key().expect("key validates");
+    session.set_screen(Screen::Models);
+    assert!(session.menu_rows().is_empty());
+    session.set_models_only(true);
+    session.pick_models(["qwen3-coder".to_owned()], false);
+    assert!(session.save_models().is_empty());
+    assert_ne!(*choice.borrow(), ModelChoice::All);
+    assert_eq!(
+        session.menus_result(),
+        Some((
+            Tone::Good,
+            "Saved. Clients you set up later use this selection.".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn an_undone_client_leaves_the_list_of_menus() {
+    let MenuFixture { mut session, .. } = menus(&MENU_MODELS, ModelChoice::All);
+    session.set_models_only(true);
+    save(&mut session);
+    session.undo_target(native("codex"));
+    let clients: Vec<_> = menu_texts(&session).into_iter().map(|row| row.0).collect();
+    assert_eq!(clients, ["claude-code", "claude-desktop", "opencode"]);
+    assert_eq!(
+        session.menus_result(),
+        Some((Tone::Good, "已更新 3 个客户端。".to_owned()))
+    );
+}
+
+#[test]
+fn a_search_narrows_what_select_all_touches() {
+    let stored = only(&["kimi-k3"], &MENU_MODELS);
+    let MenuFixture { mut session, .. } = menus(&MENU_MODELS, stored);
+    session.set_models_find(" OPUS ".to_owned());
+    let groups = session.model_groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].rows.len(), 1);
+    assert!(!groups[0].all_picked());
+    let ids: Vec<_> = groups[0].rows.iter().map(|row| row.id.clone()).collect();
+    session.pick_models(ids, true);
+    session.set_models_find(String::new());
+    assert_eq!(session.picked_count(), 2);
+    session.set_models_find("llama".to_owned());
+    assert!(session.model_groups().is_empty());
+}
+
+#[test]
+fn a_plan_without_claude_models_says_so() {
+    let MenuFixture { session, .. } = menus(&["gpt-6.2-sol"], ModelChoice::All);
+    let rows = session.menu_rows();
+    assert_eq!(rows[0].text, "套餐里没有 Claude 模型");
+    assert_eq!(rows[2].text, "1 个 · 默认 gpt-6.2-sol");
+}
+
+/// One service, three lists: everything, Claude's own names, and Codex's.
+fn serve_client_lists() -> (u16, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("loopback address").port();
+    let handle = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().expect("a model request");
+            stream
+                .set_read_timeout(Some(StdDuration::from_secs(2)))
+                .ok();
+            let mut buf = [0u8; 8192];
+            let size = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..size]).into_owned();
+            let line = request.lines().next().unwrap_or_default().to_owned();
+            let body = if line.contains("limit=1000") {
+                r#"{"data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"},{"id":"claude-opus-5-6[Eco]","display_name":"Claude Opus 5.6 Eco"}]}"#
+            } else if line.contains("client_version=") {
+                r#"{"models":[]}"#
+            } else {
+                r#"{"data":[{"id":"gpt-6.2-sol"},{"id":"claude-opus-5-6-eco"}]}"#
+            };
+            stream.write_all(&response_bytes("200 OK", body)).ok();
+            lines.push(line);
+        }
+        lines.sort();
+        lines
+    });
+    (port, handle)
+}
+
+#[test]
+fn names_only_claude_lists_are_offered_and_never_given_to_other_clients() {
+    let (port, server) = serve_client_lists();
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = ordinary_loopback_session(port, api);
+    session
+        .paste_key_text(ORDINARY_TEST_KEY)
+        .expect("the key is well formed");
+    let job = session.begin_key_continue().expect("the check starts");
+    assert!(session.apply_key_test(job.execute()));
+    let lines = server.join().expect("loopback server");
+    assert_eq!(
+        lines,
+        [
+            "GET /v1/models HTTP/1.1",
+            "GET /v1/models?client_version=999.0.0 HTTP/1.1",
+            "GET /v1/models?limit=1000 HTTP/1.1",
+        ]
+    );
+    assert_eq!(session.model_count(), 3);
+    let ids: Vec<_> = session
+        .model_groups()
+        .into_iter()
+        .flat_map(|group| group.rows)
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(
+        ids,
+        ["claude-opus-5-6", "claude-opus-5-6-eco", "gpt-6.2-sol"]
+    );
+    // Steps for clients that are set up by hand name a model all of them take.
+    let mut copied = String::new();
+    session
+        .copy_manual_value(ManualField::Model, |value| copied = value.to_owned())
+        .expect("the checked key has a model");
+    assert_eq!(copied, "gpt-6.2-sol");
 }

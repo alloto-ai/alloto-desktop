@@ -15,7 +15,8 @@
 #[path = "../../alloto-desktop/src/ui/mod.rs"]
 mod ui;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -32,7 +33,8 @@ use ui::contract::{
 };
 use ui::copy::Language;
 use ui::credentials::SyntheticCredentials;
-use ui::mock::{FakeCore, fake_catalog, preview_session};
+use alloto_core::setup::ModelChoice;
+use ui::mock::{FakeCore, catalog_of, fake_catalog, preview_session, unbound};
 use ui::model::UiSession;
 use ui::preferences::SyntheticPreferences;
 use ui::{AllotoApp, Capabilities, ErrorCode, LanguageSetting, Scenario, Screen};
@@ -44,10 +46,12 @@ struct PictureCore {
     inner: FakeCore,
     accepts: bool,
     codex_alone: bool,
+    catalog: Catalog,
 }
 
 struct PictureValidator {
     accepts: bool,
+    catalog: Catalog,
 }
 
 impl KeyValidator for PictureValidator {
@@ -56,8 +60,8 @@ impl KeyValidator for PictureValidator {
             return Err(Issue::new(ErrorCode::InvalidKey));
         }
         Ok(KeyValidation {
-            catalog: fake_catalog(),
-            shared_catalog: None,
+            catalog: self.catalog.clone(),
+            shared_catalog: Some(unbound(&self.catalog)),
             endpoint: None,
         })
     }
@@ -75,6 +79,7 @@ impl CoreApi for PictureCore {
     fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         PictureValidator {
             accepts: self.accepts,
+            catalog: self.catalog.clone(),
         }
         .validate(key)
     }
@@ -110,7 +115,16 @@ impl CoreApi for PictureCore {
     fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
         Some(Arc::new(PictureValidator {
             accepts: self.accepts,
+            catalog: self.catalog.clone(),
         }))
+    }
+
+    fn model_choice(&self) -> ModelChoice {
+        self.inner.model_choice()
+    }
+
+    fn save_model_choice(&mut self, choice: &ModelChoice) -> Result<(), Issue> {
+        self.inner.save_model_choice(choice)
     }
 }
 
@@ -184,6 +198,75 @@ enum Shot {
     /// A page with a new version ready, before and after connecting.
     UpdateGate,
     Update(Screen),
+    /// The models page.
+    Models(Models),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Models {
+    /// Every model in every menu, which is how it starts.
+    All,
+    /// A smaller choice, not saved yet, and then saved.
+    Picking,
+    Saved,
+    /// No Claude model, and one client that could not be written.
+    Partly,
+    New,
+    Gone,
+    /// Nothing selected.
+    Nothing,
+    Found,
+    NotFound,
+    /// Before any client uses Alloto, and before a key is there.
+    NoClient,
+    NoKey,
+    /// The pointer or the keyboard on a model, a heading, the search field.
+    RowHovered,
+    RowFocused,
+    HeadingFocused,
+    FindFocused,
+}
+
+const MODELS: [&str; 13] = [
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-6-eco",
+    "claude-sonnet-5-6-eco",
+    "claude-opus-5-5-eco",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-eco",
+    "kimi-k3",
+    "glm-5",
+];
+const NEW_MODELS: [&str; 2] = ["claude-haiku-5-6", "gpt-6.3-sol"];
+const PICKED: [&str; 5] = [
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "deepseek-v4.1-flash",
+];
+
+fn models_choice(shot: Models) -> ModelChoice {
+    let only = |picked: &[&str]| ModelChoice::Only {
+        picked: picked.iter().map(|id| (*id).to_owned()).collect(),
+        known: MODELS.map(str::to_owned).to_vec(),
+    };
+    match shot {
+        Models::All | Models::Picking | Models::Saved | Models::NoKey => ModelChoice::All,
+        Models::Partly => only(&PICKED[2..]),
+        Models::Gone => only(&[&PICKED[..], &["gpt-6.1-sol"]].concat()),
+        _ => only(&PICKED),
+    }
+}
+
+thread_local! {
+    /// The clients that cannot be written, from the moment a picture needs it.
+    static FAILURES: Rc<RefCell<BTreeMap<&'static str, ErrorCode>>> = Rc::default();
 }
 
 /// A session as the app starts with it.
@@ -195,14 +278,22 @@ fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
     if matches!(shot, Shot::Page(Screen::Steps)) {
         return preview_session(scenario, Screen::Steps, language);
     }
+    let inner = match shot {
+        Shot::Models(shot) => FakeCore::new(scenario)
+            .with_model_choice(Rc::new(RefCell::new(models_choice(shot))))
+            .with_failures(FAILURES.with(Rc::clone)),
+        Shot::ChatsWritten => FakeCore::new(scenario).with_earlier_chats(696, Rc::new(Cell::new(2))),
+        _ => FakeCore::new(scenario).with_earlier_chats(696, Rc::default()),
+    };
+    let catalog = match shot {
+        Shot::Models(Models::New) => catalog_of(&[&MODELS[..], &NEW_MODELS].concat()),
+        Shot::Models(_) => catalog_of(&MODELS),
+        _ => fake_catalog(),
+    };
     let mut session = UiSession::new(
         Box::new(PictureCore {
-            inner: match shot {
-                Shot::ChatsWritten => {
-                    FakeCore::new(scenario).with_earlier_chats(696, Rc::new(Cell::new(2)))
-                }
-                _ => FakeCore::new(scenario).with_earlier_chats(696, Rc::default()),
-            },
+            inner,
+            catalog,
             accepts: !matches!(shot, Shot::Refused),
             codex_alone: matches!(shot, Shot::CodexAlone | Shot::CodexAloneWritten),
         }),
@@ -250,8 +341,13 @@ fn prepare(session: &mut UiSession, shot: Shot) {
             .expect("the picture key is well formed");
         return;
     }
+    if matches!(shot, Shot::Models(Models::NoKey)) {
+        session.set_screen(Screen::Models);
+        return;
+    }
     connect(session, "sk-alloto-picture-only-not-a-real-key");
     match shot {
+        Shot::Models(shot) => prepare_models(session, shot),
         Shot::Page(screen) | Shot::Update(screen) => session.set_screen(screen),
         Shot::Written | Shot::PartlyWritten | Shot::CodexAloneWritten => {
             session.set_screen(Screen::Clients);
@@ -279,6 +375,41 @@ fn prepare(session: &mut UiSession, shot: Shot) {
         }
         _ => {}
     }
+}
+
+fn prepare_models(session: &mut UiSession, shot: Models) {
+    if !matches!(shot, Models::NoClient) {
+        for client in ["claude-code", "claude-desktop", "codex", "opencode"] {
+            let _ = session.write_target(&Target::native(ui::ClientId::from_static(client)));
+        }
+    }
+    session.set_screen(Screen::Models);
+    match shot {
+        Models::Picking | Models::Saved => {
+            session.set_models_only(true);
+            session.pick_models(
+                MODELS
+                    .iter()
+                    .filter(|id| !PICKED.contains(id))
+                    .map(|id| (*id).to_owned()),
+                false,
+            );
+        }
+        Models::Nothing => session.pick_models(PICKED.map(str::to_owned), false),
+        Models::Found => session.set_models_find("5-6".to_owned()),
+        Models::NotFound => session.set_models_find("llama".to_owned()),
+        _ => {}
+    }
+    if matches!(shot, Models::Partly) {
+        let busy = ("opencode", ErrorCode::FileBusy);
+        FAILURES.with(|failures| failures.borrow_mut().extend([busy]));
+    }
+    if matches!(shot, Models::Saved | Models::Partly) {
+        for target in session.save_models() {
+            let _ = session.write_target(&target);
+        }
+    }
+    FAILURES.with(|failures| failures.borrow_mut().clear());
 }
 
 /// Transitions finish before a picture is taken.
@@ -393,6 +524,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("clients-chats-undone", Shot::ChatsUndone),
         ("clients-others", Shot::Others),
         ("clients-others-hovered", Shot::OthersHovered),
+        ("models-all", Shot::Models(Models::All)),
+        ("models-picking", Shot::Models(Models::Picking)),
+        ("models-saved", Shot::Models(Models::Saved)),
+        ("models-partly", Shot::Models(Models::Partly)),
+        ("models-new", Shot::Models(Models::New)),
+        ("models-gone", Shot::Models(Models::Gone)),
+        ("models-nothing", Shot::Models(Models::Nothing)),
+        ("models-found", Shot::Models(Models::Found)),
+        ("models-not-found", Shot::Models(Models::NotFound)),
+        ("models-no-client", Shot::Models(Models::NoClient)),
+        ("models-no-key", Shot::Models(Models::NoKey)),
+        ("models-row-hovered", Shot::Models(Models::RowHovered)),
+        ("models-row-focused", Shot::Models(Models::RowFocused)),
+        ("models-heading-focused", Shot::Models(Models::HeadingFocused)),
+        ("models-find-focused", Shot::Models(Models::FindFocused)),
         ("steps", Shot::Page(Screen::Steps)),
         ("connection", Shot::Page(Screen::Key)),
         ("settings", Shot::Page(Screen::Settings)),
@@ -443,6 +589,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if matches!(shot, Shot::ButtonHovered) {
                         let button = "btn-write-claude-code";
                         point_at(&mut cx, window, button, width - 80., height)?;
+                        finish_transitions(&mut cx, window)?;
+                    }
+                    if matches!(shot, Shot::Models(Models::RowHovered)) {
+                        point_at(&mut cx, window, "model-claude-opus-5-5", 300., height)?;
+                        finish_transitions(&mut cx, window)?;
+                    }
+                    let focused = match shot {
+                        Shot::Models(Models::RowFocused) => Some("model-claude-opus-5-5"),
+                        Shot::Models(Models::HeadingFocused) => Some("models-every-claude"),
+                        Shot::Models(Models::FindFocused) => Some("models-find"),
+                        _ => None,
+                    };
+                    if let Some(control) = focused {
+                        tab_to(&mut cx, window, control)?;
                         finish_transitions(&mut cx, window)?;
                     }
                     if matches!(shot, Shot::ButtonFocused) {

@@ -130,16 +130,16 @@ impl ModelValidator {
             }
         };
 
-        let catalog = catalog?;
+        // Some clients get a list of their own; without it they keep working.
+        let catalog = model_api::with_client_lists(&key, catalog?);
         // Keep the transport's actual catalog, which is bound to this key, for
         // the no-write configuration handoff. The presentation list below is
         // display-only and is never rebuilt into a catalog later.
-        let models = catalog
-            .models()
-            .iter()
+        let models = setup_api::listed_models(&catalog)
+            .into_iter()
             .map(|model| Model {
-                id: model.id.clone(),
-                display_name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+                display_name: model.name.unwrap_or_else(|| model.id.clone()),
+                id: model.id,
             })
             .collect();
         let endpoint = Some(ValidatedEndpoint {
@@ -704,7 +704,7 @@ impl OrdinaryCore {
 
     /// A supplied detection stays free of host reads, unless it comes with the
     /// validated synthetic root that the core stays inside.
-    fn reaches_codex_chats(&self) -> bool {
+    fn reaches_own_files(&self) -> bool {
         #[cfg(feature = "test-endpoint")]
         let synthetic = self.hosted_root.is_some();
         #[cfg(not(feature = "test-endpoint"))]
@@ -1106,7 +1106,7 @@ impl CoreApi for OrdinaryCore {
     }
 
     fn earlier_chats(&self) -> Option<super::contract::EarlierChats> {
-        self.reaches_codex_chats()
+        self.reaches_own_files()
             .then(setup_api::codex_chats)
             .flatten()
     }
@@ -1116,10 +1116,32 @@ impl CoreApi for OrdinaryCore {
         follow: Option<bool>,
         catalog: Option<&alloto_core::models::Catalog>,
     ) -> Result<super::contract::ChatSync, Issue> {
-        if !self.reaches_codex_chats() {
+        if !self.reaches_own_files() {
             return Ok(Default::default());
         }
         setup_api::sync_codex_chats(follow, catalog).map_err(map_setup_issue)
+    }
+
+    fn model_choice(&self) -> setup_api::ModelChoice {
+        if self.reaches_own_files() {
+            setup_api::model_choice()
+        } else {
+            setup_api::ModelChoice::All
+        }
+    }
+
+    fn save_model_choice(&mut self, choice: &setup_api::ModelChoice) -> Result<(), Issue> {
+        if !self.reaches_own_files() {
+            return Err(Issue::new(ErrorCode::UnsupportedReplace));
+        }
+        setup_api::save_model_choice(choice).map_err(map_setup_issue)
+    }
+
+    fn refresh_menus(&mut self, catalog: &alloto_core::models::Catalog) {
+        if self.reaches_own_files() {
+            // The list Codex has keeps working; the next one read tries again.
+            let _ = setup_api::refresh_codex_menu(catalog);
+        }
     }
 
     fn capabilities(&self) -> Capabilities {

@@ -19,6 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use alloto_core::CLIENTS;
+use alloto_core::setup::ModelChoice;
 pub use alloto_core::setup::{ChatSync, EarlierChats};
 
 /// One of the thirteen stable D0 client IDs.
@@ -841,6 +842,20 @@ pub trait CoreApi {
     ) -> Result<ChatSync, Issue> {
         Ok(ChatSync::default())
     }
+
+    /// Which models the clients list. Every write reads it again, and so does
+    /// the command line.
+    fn model_choice(&self) -> ModelChoice {
+        ModelChoice::All
+    }
+
+    fn save_model_choice(&mut self, _choice: &ModelChoice) -> Result<(), Issue> {
+        Err(Issue::new(ErrorCode::UnsupportedReplace))
+    }
+
+    /// A newer model list was read. Brings up to date only a list file that
+    /// Alloto keeps for a client, never the client's own settings.
+    fn refresh_menus(&mut self, _catalog: &alloto_core::models::Catalog) {}
 
     /// Whether this exact client + scope may be offered as an automatic setup
     /// target and routed to a write.

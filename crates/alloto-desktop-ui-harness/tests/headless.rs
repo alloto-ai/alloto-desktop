@@ -14,9 +14,9 @@
 #[path = "../../alloto-desktop/src/ui/mod.rs"]
 mod ui;
 
-use std::cell::RefCell;
+use std::cell::RefCell; use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,7 +24,7 @@ use std::thread::JoinHandle;
 use std::time::Duration as StdDuration;
 use std::time::Instant;
 
-use alloto_core::install::Detection;
+use alloto_core::install::Detection; use alloto_core::setup::ModelChoice;
 use alloto_credentials::CredentialError;
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
@@ -805,7 +805,7 @@ async fn tab_focus_reaches_nav_and_enter_or_space_activates(cx: &mut TestAppCont
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    keystrokes(cx, &window, "tab tab");
+    keystrokes(cx, &window, "tab tab tab");
     let nav_key = window
         .read_with(cx, |app, _| app.focus_handle_for("nav-key"))
         .expect("window update/read")
@@ -3883,6 +3883,27 @@ fn loopback_key_session(port: u16, api: Arc<SyntheticCredentials>) -> UiSession 
     UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api)
 }
 
+/// The next request that is not for the list of a single client. Those are
+/// optional, and this service has none.
+fn accept_models_request(listener: &TcpListener) -> std::io::Result<(TcpStream, String)> {
+    loop {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_nonblocking(false).ok();
+        stream
+            .set_read_timeout(Some(StdDuration::from_secs(2)))
+            .ok();
+        let mut buf = [0u8; 8192];
+        let size = stream.read(&mut buf).unwrap_or(0);
+        let request = String::from_utf8_lossy(&buf[..size]).into_owned();
+        if !request.starts_with("GET /v1/models?") {
+            return Ok((stream, request));
+        }
+        stream
+            .write_all(&harness_response("404 Not Found", "{}"))
+            .ok();
+    }
+}
+
 fn harness_loopback(replies: Vec<Vec<u8>>) -> (u16, Arc<AtomicUsize>, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("loopback address").port();
@@ -3891,14 +3912,10 @@ fn harness_loopback(replies: Vec<Vec<u8>>) -> (u16, Arc<AtomicUsize>, JoinHandle
     let handle = std::thread::spawn(move || {
         let mut requests = Vec::new();
         for reply in replies {
-            let (mut stream, _) = listener.accept().expect("accept model request");
+            let (mut stream, request) =
+                accept_models_request(&listener).expect("accept model request");
             seen.fetch_add(1, Ordering::SeqCst);
-            stream
-                .set_read_timeout(Some(StdDuration::from_secs(2)))
-                .ok();
-            let mut buf = [0u8; 8192];
-            let size = stream.read(&mut buf).unwrap_or(0);
-            requests.push(String::from_utf8_lossy(&buf[..size]).into_owned());
+            requests.push(request);
             stream.write_all(&reply).ok();
             stream.flush().ok();
         }
@@ -3907,7 +3924,7 @@ fn harness_loopback(replies: Vec<Vec<u8>>) -> (u16, Arc<AtomicUsize>, JoinHandle
             .expect("nonblocking listener");
         let deadline = Instant::now() + StdDuration::from_millis(200);
         while Instant::now() < deadline {
-            match listener.accept() {
+            match accept_models_request(&listener) {
                 Ok(_) => panic!("a second model request was sent"),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(StdDuration::from_millis(5));
@@ -5265,4 +5282,214 @@ async fn zed_row_waits_for_key_and_only_copy_key_click_writes_the_clipboard(
     let requests = handle.join().expect("loopback server");
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(requests[0].starts_with("GET /v1/models HTTP/1.1"));
+}
+
+/// Two clients use Alloto, one of them in a way that cannot be written now,
+/// and the models page is open.
+fn models_window(
+    cx: &mut TestAppContext,
+    stored: ModelChoice,
+) -> (
+    WindowHandle<AllotoApp>,
+    Rc<RefCell<ModelChoice>>,
+    Rc<RefCell<BTreeMap<&'static str, ErrorCode>>>,
+) {
+    let choice = Rc::new(RefCell::new(stored));
+    let failures = Rc::default();
+    let core = FakeCore::new(Scenario::Full)
+        .with_model_choice(Rc::clone(&choice))
+        .with_failures(Rc::clone(&failures));
+    let mut session = UiSession::new(Box::new(core), Language::English);
+    session.use_demo_token().expect("valid demo token");
+    for client in ["claude-code", "codex"] {
+        let target = Target::native(ui::ClientId::from_static(client));
+        session.write_target(&target).expect("the client is set up");
+    }
+    session.set_screen(Screen::Models);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    settle(cx, &window);
+    (window, choice, failures)
+}
+
+fn menu_texts(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> Vec<String> {
+    window
+        .read_with(cx, |app, _| {
+            let rows = app.session().menu_rows().into_iter();
+            rows.map(|row| row.text).collect()
+        })
+        .expect("window read")
+}
+
+fn mounted(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>, id: &str) -> bool {
+    window
+        .read_with(cx, |app, _| app.is_focus_mounted(id))
+        .expect("window read")
+}
+
+#[gpui::test]
+async fn a_choice_is_made_saved_and_written_from_the_keyboard(cx: &mut TestAppContext) {
+    let (window, choice, failures) = models_window(cx, ModelChoice::All);
+    assert!(!mounted(cx, &window, "btn-save-models"));
+    assert!(!mounted(cx, &window, "model-qwen3-coder"), "plain text");
+
+    tab_to(cx, &window, "models-mode-only");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    assert!(mounted(cx, &window, "btn-save-models"));
+    tab_to(cx, &window, "model-qwen3-coder");
+    press(cx, &window, "space");
+    draw(&window, cx);
+    assert_eq!(
+        menu_texts(cx, &window),
+        ["2 Claude models", "4 models · default gpt-5.1-codex"]
+    );
+
+    // Leaving the page and coming back keeps what is not saved.
+    tab_to(cx, &window, "nav-clients");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    tab_to(cx, &window, "nav-models");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    assert_eq!(*choice.borrow(), ModelChoice::All);
+
+    failures.borrow_mut().insert("codex", ErrorCode::FileBusy);
+    tab_to(cx, &window, "btn-save-models");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    // The clients follow one another, and nothing else can start meanwhile.
+    finish_write(cx, &window);
+    finish_write(cx, &window);
+    assert_eq!(
+        menu_texts(cx, &window),
+        ["2 Claude models · in effect", "Not updated: file in use"]
+    );
+    assert!(!mounted(cx, &window, "btn-save-models"));
+    let ModelChoice::Only { picked, known } = choice.borrow().clone() else {
+        panic!("a selection is stored");
+    };
+    assert_eq!((picked.len(), known.len()), (4, 5));
+    assert!(!picked.contains(&"qwen3-coder".to_owned()));
+
+    failures.borrow_mut().clear();
+    tab_to(cx, &window, "btn-retry-menu-codex");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    finish_write(cx, &window);
+    assert_eq!(menu_texts(cx, &window)[1], "4 models · restart to apply");
+    assert!(!mounted(cx, &window, "btn-retry-menu-codex"));
+}
+
+#[gpui::test]
+async fn the_model_search_takes_typing_and_paste_and_escape_clears_it(cx: &mut TestAppContext) {
+    let (window, _, _) = models_window(cx, ModelChoice::All);
+    let find = |cx: &mut TestAppContext| {
+        window
+            .read_with(cx, |app, _| {
+                let session = app.session();
+                let rows = session.model_groups().iter().map(|group| group.rows.len()).sum();
+                (session.models_find().to_owned(), rows)
+            })
+            .expect("window read")
+    };
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(" codex\n".to_owned()));
+    // The field is not focused yet, so nothing on the page takes the text.
+    keystrokes(cx, &window, PASTE);
+    draw(&window, cx);
+    assert_eq!(find(cx), (String::new(), 5));
+
+    tab_to(cx, &window, "models-find");
+    type_text(cx, &window, "gptx");
+    keystrokes(cx, &window, "backspace");
+    draw(&window, cx);
+    assert_eq!(find(cx), ("gpt".to_owned(), 1));
+    keystrokes(cx, &window, "escape");
+    keystrokes(cx, &window, PASTE);
+    draw(&window, cx);
+    assert_eq!(find(cx), ("codex".to_owned(), 1));
+    type_text(cx, &window, "zz");
+    draw(&window, cx);
+    assert_eq!(find(cx).1, 0);
+
+    // Tab leaves the field without typing into it.
+    keystrokes(cx, &window, "tab");
+    draw(&window, cx);
+    assert_eq!(find(cx).0, "codexzz");
+    let field = window
+        .read_with(cx, |app, _| app.focus_handle_for("models-find"))
+        .expect("window read");
+    assert_ne!(focused(cx, &window), field);
+}
+
+#[gpui::test]
+async fn new_models_are_offered_on_the_page_and_counted_in_the_sidebar(cx: &mut TestAppContext) {
+    let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let stored = ModelChoice::Only {
+        picked: ids(&["claude-opus-4-1"]),
+        known: ids(&["claude-opus-4-1", "claude-sonnet-4-5", "gpt-5.1-codex"]),
+    };
+    let (window, choice, _) = models_window(cx, stored.clone());
+    #[cfg(target_os = "macos")]
+    assert!(has_debug_bounds(cx, &window, "nav-models-new"));
+    tab_to(cx, &window, "btn-select-new");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    assert!(!mounted(cx, &window, "btn-select-new"));
+    assert_eq!(*choice.borrow(), stored, "ticking alone stores nothing");
+    tab_to(cx, &window, "btn-discard-models");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+
+    tab_to(cx, &window, "btn-ignore-new");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    settle(cx, &window);
+    assert!(!mounted(cx, &window, "btn-ignore-new"));
+    #[cfg(target_os = "macos")]
+    assert!(!has_debug_bounds(cx, &window, "nav-models-new"));
+    let ModelChoice::Only { picked, known } = choice.borrow().clone() else {
+        panic!("a selection is stored");
+    };
+    assert_eq!((picked.len(), known.len()), (1, 5));
+}
+
+/// The menus stand beside the list in a wide window and under it in a narrow
+/// one, and nothing sticks out of either card.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn the_menus_move_under_the_model_list_in_a_narrow_window(cx: &mut TestAppContext) {
+    let (window, _, _) = models_window(cx, ModelChoice::All);
+    window
+        .update(cx, |app, _, cx| {
+            app.session_mut().set_models_only(true);
+            cx.notify();
+        })
+        .expect("window update");
+    for (width, beside) in [(1080., true), (1040., true), (1039., false), (760., false)] {
+        resize(cx, &window, width, 700.);
+        draw(&window, cx);
+        settle(cx, &window);
+        let list = debug_bounds(cx, &window, "models-card");
+        let menus = debug_bounds(cx, &window, "menus-card");
+        if beside {
+            assert!(menus.left() >= list.right() + gpui::px(18.) - gpui::px(0.5));
+            assert_eq!(menus.size.width, gpui::px(284.));
+            assert_eq!(menus.top(), list.top());
+        } else {
+            assert!(menus.top() >= list.bottom());
+            assert_eq!(menus.size.width, list.size.width);
+        }
+        for name in ["model-claude-opus-4-1", "model-qwen3-coder", "models-find"] {
+            let row = debug_bounds(cx, &window, name);
+            assert!(
+                row.left() >= list.left() && row.right() <= list.right(),
+                "{name} at {width}: {row:?} in {list:?}"
+            );
+        }
+        for row in ["menu-row-claude-code", "menu-row-codex"] {
+            let row = debug_bounds(cx, &window, row);
+            assert!(row.left() >= menus.left() && row.right() <= menus.right());
+        }
+    }
 }
