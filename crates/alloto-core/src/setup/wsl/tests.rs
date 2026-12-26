@@ -455,6 +455,59 @@ fn symlink_elsewhere_in_distro_writes_resolved_share_path_and_keeps_link() {
     );
 }
 
+/// Codex inside the distribution opens the list by the path its settings name,
+/// and does not start without it.
+#[test]
+fn the_codex_list_lands_beside_its_settings_and_goes_with_undo() {
+    for linked in [false, true] {
+        let f = fixture();
+        let own = b"model = \"old-model\"\n".to_vec();
+        let logical = format!("{HOME}/.codex");
+        let real = if linked {
+            f.world
+                .write_file("Ubuntu", "/opt/codex-real/config.toml", &own, 0o600);
+            f.world.link("Ubuntu", &logical, "/opt/codex-real");
+            "/opt/codex-real".to_owned()
+        } else {
+            logical.clone()
+        };
+        f.world
+            .write_file("Ubuntu", &format!("{logical}/config.toml"), &own, 0o600);
+        let context = wsl_context(&f.world, "Ubuntu", "codex", &f.state);
+        let key = key();
+        let catalog = catalog(&key).with_client_lists(None, Some(Vec::new()));
+        let menu = crate::setup::menu::menu_for("codex", &catalog, &crate::setup::ModelChoice::All)
+            .unwrap();
+        let store = Store::new(&f.state);
+        let read = |name: &str| f.world.read_file("Ubuntu", &format!("{real}/{name}"));
+        // Twice: setting it up again finds its own list there.
+        let mut existing: Option<Record> = None;
+        for _ in 0..2 {
+            let wire = Wire {
+                menu: Some(&menu),
+                ..wire_for(&key, &catalog)
+            };
+            let distro = f.world.distro("Ubuntu", true).expect("distro");
+            let reads = WorldReads::new(&f.world, &distro);
+            let plan =
+                adapters::plan_with_view(&context, &wire, existing.as_ref(), &reads).expect("plan");
+            let record =
+                super::configure_world(&context, &store, plan, existing.as_ref(), &f.world)
+                    .expect("configure");
+            existing = Some(record);
+            assert_eq!(read("alloto-models.json"), menu.codex, "linked: {linked}");
+            let config = String::from_utf8(read("config.toml").unwrap()).unwrap();
+            // The test world shows Linux files at a folder of its own.
+            let shown = context.home.join(".codex/alloto-models.json");
+            let named = format!("model_catalog_json = \"{}\"", shown.display());
+            assert!(config.contains(&named), "{config}");
+        }
+        undo(&f.world, &context, &f.state, UndoPolicy::AllowMerge).expect("undo");
+        assert_eq!(read("alloto-models.json"), None, "linked: {linked}");
+        assert_eq!(read("config.toml"), Some(own));
+    }
+}
+
 #[test]
 fn collisions_with_other_distro_and_native_absent_targets_are_rejected() {
     let f = fixture();
