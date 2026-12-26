@@ -115,7 +115,11 @@ pub const CLIENTS: &[WslCliClient] = &[
         client_id: "codex",
         commands: &["codex"],
         config_dirs: &[".codex"],
-        target_paths: &[".codex/config.toml", ".codex/auth.json"],
+        target_paths: &[
+            ".codex/config.toml",
+            ".codex/auth.json",
+            ".codex/alloto-models.json",
+        ],
         writable: true,
     },
     WslCliClient {
@@ -238,6 +242,7 @@ pub const PROBE_PATHS: &[&str] = &[
     ".codex",
     ".codex/config.toml",
     ".codex/auth.json",
+    ".codex/alloto-models.json",
     ".config/opencode",
     ".config/opencode/opencode.jsonc",
     ".config/opencode/opencode.json",
@@ -858,6 +863,7 @@ pinfo .claude/settings.json
 pinfo .codex
 pinfo .codex/config.toml
 pinfo .codex/auth.json
+pinfo .codex/alloto-models.json
 pinfo .config/opencode
 pinfo .config/opencode/opencode.jsonc
 pinfo .config/opencode/opencode.json
