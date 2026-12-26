@@ -4,7 +4,8 @@
 //! and the ChatGPT app), Claude Desktop (a connection profile, the list that
 //! selects it and the script that gives it the key), OpenCode and Kilo Code
 //! (JSONC provider configuration), OpenClaw (JSON5 configuration), CodeBuddy
-//! and WorkBuddy (strict-JSON model lists) adapters. Adapters only produce
+//! and WorkBuddy (strict-JSON model lists) and ZCode (strict-JSON provider
+//! config with its own directory lock) adapters. Adapters only produce
 //! desired file contents plus the managed-field record used by undo; the
 //! executor owns locking, baselines, backups, atomic replacement and recovery.
 //!
@@ -27,6 +28,7 @@ mod opencode;
 mod pi;
 pub(super) mod qwen;
 mod strix;
+pub(super) mod zcode;
 mod zed;
 
 use std::path::{Path, PathBuf};
@@ -45,7 +47,7 @@ use super::types::{
 };
 
 /// Clients with an adapter in this batch.
-pub const IMPLEMENTED: [&str; 20] = [
+pub const IMPLEMENTED: [&str; 21] = [
     "claude-code",
     "claude-desktop",
     "codex",
@@ -66,6 +68,7 @@ pub const IMPLEMENTED: [&str; 20] = [
     "omp",
     "goose",
     "strix",
+    "zcode",
 ];
 
 pub struct Wire<'a> {
@@ -216,7 +219,7 @@ pub fn mode(client: &ClientId) -> SetupMode {
         // finishes the connection by pasting the key inside Zed.
         "zed" => SetupMode::ConfirmInClient,
         id if id == dsh_ids::CLIENT_ID => SetupMode::Automatic,
-        "hermes-agent" | "omp" | "goose" | "strix" => SetupMode::Automatic,
+        "hermes-agent" | "omp" | "goose" | "strix" | "zcode" => SetupMode::Automatic,
         "cursor" | "cline" | "openhands" | "zoo-code" | "qoder" => SetupMode::ManualSteps,
         _ => SetupMode::ManualSteps,
     }
@@ -254,6 +257,7 @@ pub fn installed(context: &TargetContext) -> bool {
             "antigravity" => &["Antigravity"],
             "zed" => &["Zed"],
             "goose" => &["Goose"],
+            "zcode" => &["ZCode"],
             _ => &[],
         };
         if uninstall_labels
@@ -316,6 +320,8 @@ fn install_markers(context: &TargetContext) -> Vec<PathBuf> {
         }
         "strix" => vec![strix::folder(context)],
         // Only the app itself: its data folder outlives an uninstall.
+        "zcode" => mac_app_bundles(context, &["ZCode.app"]),
+        // Only the app itself: its data folder outlives an uninstall.
         "claude-desktop" => mac_app_bundles(context, &["Claude.app"]),
         // The command and the app bundle are the install evidence; its home
         // folder is created by the first run and outlives an uninstall.
@@ -360,6 +366,7 @@ fn commands(client: &str) -> &'static [&'static str] {
         "omp" => &["omp"],
         "goose" => &["goose"],
         "strix" => &["strix"],
+        "zcode" => &["zcode"],
         _ => &[],
     }
 }
@@ -506,6 +513,7 @@ fn plan_in(
         "omp" => omp::plan(context, wire),
         "goose" => goose::plan(context, wire),
         "strix" => strix::plan(context, wire),
+        "zcode" => zcode::plan_with_record(context, wire, existing),
         other => Err(Issue::new(
             ErrorCode::InvalidConfig,
             format!("No adapter is enabled for client {other}."),
@@ -529,6 +537,7 @@ pub(crate) fn preflight(context: &TargetContext, wire: &Wire<'_>) -> Result<(), 
         }),
         "goose" => goose::preflight(context, wire),
         "strix" => preflight_via_plan(context, wire, strix::plan),
+        "zcode" => zcode::preflight(context, wire),
         _ => Ok(()),
     }
 }
@@ -548,25 +557,43 @@ fn preflight_via_plan(
     }
 }
 
-/// Acquire the client's own writer locks without creating folders. Recovery
-/// and undo call this; a missing folder means the client has no file there.
-pub(crate) fn lock_client(context: &TargetContext) -> Result<dsh::ClientLocks, Issue> {
-    if context.client.as_str() == dsh_ids::CLIENT_ID {
-        dsh::lock(context, false)
-    } else {
-        Ok(dsh::ClientLocks::default())
+/// Held client writer locks. Empty for every client without one.
+#[derive(Default)]
+pub(crate) struct ClientLocks {
+    _dsh: dsh::ClientLocks,
+    _zcode: Option<zcode::Lock>,
+}
+
+/// Acquire the client's own writer locks without creating folders. Recovery,
+/// undo and selected restore call this; a missing folder means the client has
+/// no file there.
+pub(crate) fn lock_client(context: &TargetContext) -> Result<ClientLocks, Issue> {
+    match context.client.as_str() {
+        id if id == dsh_ids::CLIENT_ID => Ok(ClientLocks {
+            _dsh: dsh::lock(context, false)?,
+            _zcode: None,
+        }),
+        "zcode" => Ok(ClientLocks {
+            _dsh: dsh::ClientLocks::default(),
+            _zcode: Some(zcode::lock(context, zcode::LockPurpose::Existing)?),
+        }),
+        _ => Ok(ClientLocks::default()),
     }
 }
 
-/// Acquire the client's own writer locks, creating the folders a configure
-/// transaction is about to create anyway.
-pub(crate) fn lock_client_for_configure(
-    context: &TargetContext,
-) -> Result<dsh::ClientLocks, Issue> {
-    if context.client.as_str() == dsh_ids::CLIENT_ID {
-        dsh::lock(context, true)
-    } else {
-        Ok(dsh::ClientLocks::default())
+/// Acquire the client's own writer locks for a configure transaction. ZCode's
+/// folder must already exist; Alloto never creates one for it.
+pub(crate) fn lock_client_for_configure(context: &TargetContext) -> Result<ClientLocks, Issue> {
+    match context.client.as_str() {
+        id if id == dsh_ids::CLIENT_ID => Ok(ClientLocks {
+            _dsh: dsh::lock(context, true)?,
+            _zcode: None,
+        }),
+        "zcode" => Ok(ClientLocks {
+            _dsh: dsh::ClientLocks::default(),
+            _zcode: Some(zcode::lock(context, zcode::LockPurpose::Configure)?),
+        }),
+        _ => Ok(ClientLocks::default()),
     }
 }
 
@@ -613,6 +640,7 @@ pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
         }
         "goose" => goose::paths(context).to_vec(),
         "strix" => vec![strix::path(context)],
+        "zcode" => zcode::paths(context).to_vec(),
         _ => Vec::new(),
     }
 }
@@ -711,6 +739,7 @@ pub fn detect_configured(context: &TargetContext) -> bool {
         "omp" => omp::address(context).is_some_and(|url| url == Endpoint::production().v1()),
         "goose" => goose::detect_configured(context),
         "strix" => strix::address(context).is_some_and(|url| url == Endpoint::production().v1()),
+        "zcode" => zcode::address(context).is_some_and(|url| url == Endpoint::production().v1()),
         _ => false,
     }
 }
@@ -737,6 +766,7 @@ pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
         "omp" => Some(omp::path(context)),
         "goose" => Some(goose::path(context)),
         "strix" => Some(strix::path(context)),
+        "zcode" => Some(zcode::path(context)),
         _ => None,
     }
 }
@@ -1370,6 +1400,9 @@ pub(crate) fn restore_managed(
         ManagedFormat::HermesAgent => hermes::restore(current, baseline, managed),
         ManagedFormat::Omp => omp::restore(current, baseline, managed),
         ManagedFormat::Goose => goose::restore(current, baseline, managed),
+        // ZCode's one entry needs the record's full-entry receipt; the
+        // executor calls its receipt-aware entry point.
+        ManagedFormat::ZCode => zcode::restore(current, baseline, managed),
         ManagedFormat::None => Err(whole_file_changed()),
     }
 }
@@ -1448,6 +1481,25 @@ pub(super) fn validate_receipt_write(write: &PlannedWrite) -> Result<(), Issue> 
                 ..super::store::FileRecord::default()
             };
             goose::validate_file_applied(&write.bytes, &file)
+        }
+        ManagedFormat::ZCode => {
+            let ownership = write
+                .buddy_ownership
+                .as_ref()
+                .ok_or_else(zcode::missing_ownership)?;
+            let after = super::fsops::hash_bytes(&write.bytes);
+            if !zcode::ownership_record_valid(ownership, &write.managed, Some(after)) {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            }
+            let file = super::store::FileRecord {
+                path: write.path.display().to_string(),
+                after_hash: Some(after.hex()),
+                managed_format: write.format,
+                managed: write.managed.clone(),
+                buddy_ownership: write.buddy_ownership.clone(),
+                ..super::store::FileRecord::default()
+            };
+            zcode::validate_file_applied(&write.bytes, &file)
         }
         _ => Ok(()),
     }

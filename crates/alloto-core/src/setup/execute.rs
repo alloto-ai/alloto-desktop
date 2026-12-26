@@ -2183,6 +2183,10 @@ fn restore_selected_routed(
             rows.push(row(stale_backup()));
             continue;
         }
+        if let Some(issue) = zcode_moved_conflict(&context, &record) {
+            rows.push(row(issue));
+            continue;
+        }
         if let Err(issue) = store.validate_record(&context, &record) {
             rows.push(row(issue));
             continue;
@@ -2294,6 +2298,21 @@ fn recovery_only_row(target_key: &str, issue: Issue) -> Row {
     Row::new(&client, &scope, RowState::Error).with_error(issue)
 }
 
+/// A ZCode record whose one file is no longer the effective data directory is
+/// a read-only conflict. Alloto never undoes across directories.
+fn zcode_moved_conflict(context: &TargetContext, record: &Record) -> Option<Issue> {
+    if context.client.as_str() != "zcode"
+        || record.client_id != "zcode"
+        || record.files.len() != 1
+        || record.files[0].managed_format != ManagedFormat::ZCode
+    {
+        return None;
+    }
+    let current = context.zcode_provider_config_path();
+    (!fsops::same_path(&current, &record.files[0].path()))
+        .then(|| adapters::zcode::data_dir_moved(&current))
+}
+
 fn record_paths(record: &Record) -> Vec<PathBuf> {
     record
         .files
@@ -2330,8 +2349,14 @@ fn undo_record_locked(
     store: &Store,
     policy: UndoPolicy,
 ) -> Row {
-    // The caller already holds the Alloto locks. Take the client's writer
-    // locks before the conflict check and keep them through the commit.
+    // The caller already holds the Alloto locks. A ZCode data folder that
+    // moved after the write is refused before any lock or client path in the
+    // new folder is touched.
+    if let Some(issue) = zcode_moved_conflict(context, record) {
+        return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+    }
+    // Take the client's writer locks before the conflict check and keep them
+    // through the commit.
     let _client_locks = match adapters::lock_client(context) {
         Ok(locks) => locks,
         Err(issue) => {
@@ -2407,7 +2432,10 @@ enum ConfigUndoOutcome {
 fn is_receipt_format(format: ManagedFormat) -> bool {
     matches!(
         format,
-        ManagedFormat::QwenCode | ManagedFormat::GrokBuild | ManagedFormat::KimiCode
+        ManagedFormat::QwenCode
+            | ManagedFormat::GrokBuild
+            | ManagedFormat::KimiCode
+            | ManagedFormat::ZCode
     )
 }
 
@@ -2420,6 +2448,7 @@ fn receipt_validate_applied(
         ManagedFormat::QwenCode => adapters::qwen::validate_file_applied(bytes, file),
         ManagedFormat::GrokBuild => adapters::grok::validate_file_applied(bytes, file),
         ManagedFormat::KimiCode => adapters::kimi::validate_file_applied(bytes, file),
+        ManagedFormat::ZCode => adapters::zcode::validate_file_applied(bytes, file),
         _ => Err(Issue::code(ErrorCode::RecoveryRequired)),
     }
 }
@@ -2434,6 +2463,7 @@ fn receipt_restore_file(
         ManagedFormat::QwenCode => adapters::qwen::restore_file(current, baseline, file),
         ManagedFormat::GrokBuild => adapters::grok::restore_file(current, baseline, file),
         ManagedFormat::KimiCode => adapters::kimi::restore_file(current, baseline, file),
+        ManagedFormat::ZCode => adapters::zcode::restore_file(current, baseline, file),
         _ => Err(Issue::code(ErrorCode::RecoveryRequired)),
     }
 }
@@ -3267,6 +3297,9 @@ pub(crate) fn test_context(
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod dsh_tests;
+
+#[cfg(test)]
+mod zcode_tests;
 
 #[cfg(test)]
 mod tests {

@@ -556,11 +556,16 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.antigravity_admin_conflict(),
         copy.kimi_code_conflict(),
         copy.grok_build_conflict(),
+        copy.zcode_lock_timeout(),
+        copy.zcode_folder_missing(),
+        copy.zcode_undo_entry_conflict(),
+        copy.zcode_existing_provider_conflict(),
         copy.replaced_hint(ClientId::from_static("qwen-code")),
         copy.replaced_hint(ClientId::from_static("copilot-cli")),
         copy.replaced_hint(ClientId::from_static("grok-build")),
         copy.replaced_hint(ClientId::from_static("goose")),
         copy.replaced_hint(ClientId::from_static("strix")),
+        copy.replaced_hint(ClientId::from_static("zcode")),
         copy.by_hand(),
         copy.unsupported_heading(),
         copy.backup_note(),
@@ -857,11 +862,11 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
         ["cursor", "cline", "openhands", "zoo-code", "qoder"]
     );
     assert_eq!(session.unsupported_clients().len(), 0);
-    assert_eq!(session.uninstalled_count(), 15);
-    assert_eq!(session.others_count(), 15);
+    assert_eq!(session.uninstalled_count(), 16);
+    assert_eq!(session.others_count(), 16);
 
     let closed = session.text_snapshot();
-    assert!(closed.iter().any(|line| line == "另外 15 个没有检测到"));
+    assert!(closed.iter().any(|line| line == "另外 16 个没有检测到"));
     assert!(closed.iter().any(|line| line == "Cherry Studio — 添加"));
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
@@ -889,6 +894,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
         "Grok Build",
         "oh-my-pi",
         "Goose",
+        "ZCode",
     ] {
         assert!(open.iter().any(|line| line == name), "missing {name}");
     }
@@ -1062,7 +1068,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         .submit_key()
         .expect("empty machine still has models");
     assert!(session.installed_clients().is_empty());
-    assert_eq!(session.uninstalled_count(), 26);
+    assert_eq!(session.uninstalled_count(), 27);
     assert!(
         write_all(&mut session).is_none(),
         "no installed target selected"
@@ -1097,6 +1103,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         "Zoo Code",
         "Qoder",
         "Strix",
+        "ZCode",
     ] {
         assert!(
             expanded.iter().any(|line| line == client),
@@ -5982,7 +5989,7 @@ fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
         "the omitted client is not invented as an uninstalled row"
     );
     assert_eq!(session.installed_clients().len(), 2);
-    assert_eq!(session.uninstalled_count(), 23);
+    assert_eq!(session.uninstalled_count(), 24);
     assert!(
         session
             .state
@@ -8199,7 +8206,7 @@ fn zed_rescan_drops_the_pending_row_when_the_config_is_gone() {
 fn antigravity_warning_is_visible_before_replace_and_conflicts_are_specific() {
     use alloto_core::setup::IssueReason;
     let (mut session, _changed) = batch_two_session(
-        &["antigravity", "kimi-code", "grok-build"],
+        &["antigravity", "kimi-code", "grok-build", "zcode"],
         &[],
         ZED_CATALOG,
     );
@@ -8245,6 +8252,247 @@ fn antigravity_warning_is_visible_before_replace_and_conflicts_are_specific() {
             row_text(&session, &target).as_deref(),
             Some(expected),
             "{id}"
+        );
+    }
+
+    // ZCode's own reasons get their exact next step on the row in both UI
+    // languages, and the row never echoes the issue's personal path.
+    let zcode = Target::native(ClientId::from_static("zcode"));
+    let lock_file = "/home/someone/private/.zcode/v2/provider_config.json.lock";
+    for setting in [LanguageSetting::Chinese, LanguageSetting::English] {
+        session.set_language_setting(setting);
+        let copy = session.copy();
+        for (issue, expected) in [
+            (
+                Issue::new(ErrorCode::FileBusy).with_file(lock_file, None),
+                copy.zcode_lock_timeout(),
+            ),
+            (
+                Issue {
+                    reason: Some(IssueReason::ZcodeDataDirectoryMissing),
+                    ..Issue::new(ErrorCode::Conflict)
+                },
+                copy.zcode_folder_missing(),
+            ),
+            (
+                Issue {
+                    reason: Some(IssueReason::ZcodeUndoEntryConflict),
+                    ..Issue::new(ErrorCode::Conflict)
+                },
+                copy.zcode_undo_entry_conflict(),
+            ),
+            (
+                Issue {
+                    reason: Some(IssueReason::ZcodeExistingProviderConflict),
+                    ..Issue::new(ErrorCode::Conflict)
+                },
+                copy.zcode_existing_provider_conflict(),
+            ),
+        ] {
+            let mut failed = session.state.status.clone();
+            failed.outcomes = vec![TargetOutcome {
+                target: zcode.clone(),
+                status: OutcomeStatus::Failed,
+                issue: Some(issue),
+                backup: None,
+                note: None,
+                can_undo: false,
+            }];
+            session.state.results = Some(failed);
+            assert_eq!(session.row_state(&zcode), RowState::Failed);
+            assert!(!session.can_undo(&zcode));
+            let text = row_text(&session, &zcode).expect("a row detail");
+            assert_eq!(text, expected, "{setting:?}");
+            assert!(
+                !text.contains("someone"),
+                "row echoed a personal path: {text}"
+            );
+        }
+    }
+    session.set_language_setting(LanguageSetting::Chinese);
+    let copy = session.copy();
+
+    // A FileBusy that does not name ZCode's own lock keeps the ordinary
+    // busy-file report and never tells the user ZCode is holding it.
+    for other in [
+        Issue::new(ErrorCode::FileBusy)
+            .with_file("/home/someone/private/.zcode/v2/provider_config.json", None),
+        Issue::new(ErrorCode::FileBusy)
+            .with_file("/home/someone/.alloto/state/locks/setup.lock", None),
+        Issue::new(ErrorCode::FileBusy),
+    ] {
+        let expected = copy.error(&other).combined();
+        assert!(!expected.contains("ZCode"), "{expected}");
+        let mut failed = session.state.status.clone();
+        failed.outcomes = vec![TargetOutcome {
+            target: zcode.clone(),
+            status: OutcomeStatus::Failed,
+            issue: Some(other),
+            backup: None,
+            note: None,
+            can_undo: false,
+        }];
+        session.state.results = Some(failed);
+        let text = row_text(&session, &zcode).expect("a row detail");
+        assert_eq!(text, expected);
+        assert!(
+            !text.contains("someone"),
+            "row echoed a personal path: {text}"
+        );
+        assert!(
+            !text.contains("退出 ZCode") && !text.contains("Quit ZCode"),
+            "{text}"
+        );
+    }
+
+    // A conflict without a ZCode reason, such as a malformed provider config,
+    // keeps the ordinary conflict report and never claims the folder moved.
+    let malformed = Issue::new(ErrorCode::Conflict)
+        .with_file("/home/someone/private/.zcode/v2/provider_config.json", None);
+    let expected = copy.error(&malformed).combined();
+    assert!(
+        !expected.contains("数据目录")
+            && !expected.contains("data folder")
+            && !expected.contains("目录换了位置"),
+        "{expected}"
+    );
+    let mut failed = session.state.status.clone();
+    failed.outcomes = vec![TargetOutcome {
+        target: zcode.clone(),
+        status: OutcomeStatus::Failed,
+        issue: Some(malformed),
+        backup: None,
+        note: None,
+        can_undo: false,
+    }];
+    session.state.results = Some(failed);
+    assert_eq!(
+        row_text(&session, &zcode).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+/// A ZCode Undo whose row fails with one exact issue and no request-level
+/// error.
+struct ZcodeUndoFails {
+    inner: BatchTwoCore,
+    issue: Issue,
+}
+
+impl CoreApi for ZcodeUndoFails {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        let mut report = self.inner.undo(selection);
+        report.issue = None;
+        for outcome in &mut report.outcomes {
+            outcome.status = OutcomeStatus::Failed;
+            outcome.issue = Some(self.issue.clone());
+            outcome.can_undo = false;
+        }
+        report
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        self.inner.setup_supported(target)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+fn zcode_undo_session(issue: Issue, language: Language) -> UiSession {
+    let (inner, _changed) = BatchTwoCore::new(&["zcode"], &["zcode"], None);
+    let mut session = UiSession::new(Box::new(ZcodeUndoFails { inner, issue }), language)
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    session.set_test_key_input("sk-test-key");
+    session.submit_key().expect("synthetic key validates");
+    session.set_screen(Screen::Clients);
+    session
+}
+
+#[test]
+fn zcode_undo_notice_names_the_exact_issue_and_never_echoes_a_path() {
+    use alloto_core::setup::IssueReason;
+    let zcode = Target::native(ClientId::from_static("zcode"));
+    let lock_file = "/home/someone/private/.zcode/v2/provider_config.json.lock";
+    for language in [Language::Chinese, Language::English] {
+        let copy = Copy::new(language);
+        for (issue, expected) in [
+            (
+                Issue {
+                    reason: Some(IssueReason::ZcodeUndoEntryConflict),
+                    ..Issue::new(ErrorCode::Conflict)
+                },
+                copy.zcode_undo_entry_conflict(),
+            ),
+            (
+                Issue {
+                    reason: Some(IssueReason::ZcodeDataDirectoryMissing),
+                    ..Issue::new(ErrorCode::Conflict)
+                },
+                copy.zcode_folder_missing(),
+            ),
+            (
+                Issue::new(ErrorCode::FileBusy).with_file(lock_file, None),
+                copy.zcode_lock_timeout(),
+            ),
+        ] {
+            let mut session = zcode_undo_session(issue, language);
+            assert_eq!(session.copy().language, language);
+            session.undo_target(zcode.clone());
+            let notice = session.state.notice.clone().expect("a notice");
+            assert_eq!(notice, expected, "{language:?}");
+            assert!(
+                !notice.contains("someone"),
+                "notice echoed a path: {notice}"
+            );
+            assert!(!notice.contains("重新打开") && !notice.contains("Reopen"));
+        }
+    }
+
+    // An ordinary conflict or a FileBusy that is not ZCode's own lock keeps
+    // the ordinary report, never the folder-move or quit-ZCode text.
+    for (issue, unexpected) in [
+        (
+            Issue::new(ErrorCode::Conflict)
+                .with_file("/home/someone/private/.zcode/v2/provider_config.json", None),
+            Copy::new(Language::Chinese).zcode_undo_entry_conflict(),
+        ),
+        (
+            Issue::new(ErrorCode::FileBusy)
+                .with_file("/home/someone/.alloto/state/locks/setup.lock", None),
+            Copy::new(Language::Chinese).zcode_lock_timeout(),
+        ),
+    ] {
+        let expected = Copy::new(Language::Chinese).error(&issue).combined();
+        let mut session = zcode_undo_session(issue, Language::Chinese);
+        session.undo_target(zcode.clone());
+        let notice = session.state.notice.clone().expect("a notice");
+        assert_eq!(notice, expected);
+        assert_ne!(notice, unexpected);
+        assert!(
+            !notice.contains("someone"),
+            "notice echoed a path: {notice}"
+        );
+        assert!(
+            !notice.contains("退出 ZCode") && !notice.contains("Quit ZCode"),
+            "{notice}"
+        );
+        assert!(
+            !notice.contains("数据目录") && !notice.contains("data folder"),
+            "{notice}"
         );
     }
 }

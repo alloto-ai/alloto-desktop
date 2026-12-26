@@ -62,6 +62,7 @@ pub const LOGO_OPENHANDS: &str = "logos/openhands.svg";
 pub const LOGO_ZOO_CODE: &str = "logos/zoocode.svg";
 pub const LOGO_QODER: &str = "logos/qoder.svg";
 pub const LOGO_STRIX: &str = "logos/strix.svg";
+pub const LOGO_ZCODE: &str = "logos/zcode.svg";
 /// The blue whale, tinted with its brand color by `widgets::client_mark`.
 pub const LOGO_DSH: &str = "logos/dsh.svg";
 
@@ -109,6 +110,7 @@ const LOGOS: &[&str] = &[
     LOGO_ZOO_CODE,
     LOGO_QODER,
     LOGO_STRIX,
+    LOGO_ZCODE,
     LOGO_DSH,
 ];
 const BRAND: &[&str] = &[BRAND_RING, BRAND_SAIL, BRAND_SAIL_SMALL];
@@ -149,6 +151,7 @@ pub fn logo_path(client_id: &str) -> Option<&'static str> {
         "zoo-code" => Some(LOGO_ZOO_CODE),
         "qoder" => Some(LOGO_QODER),
         "strix" => Some(LOGO_STRIX),
+        "zcode" => Some(LOGO_ZCODE),
         "deepseek-harness" => Some(LOGO_DSH),
         _ => None,
     }
@@ -199,6 +202,7 @@ impl AssetSource for UiAssets {
             LOGO_ZOO_CODE => include_bytes!("../../assets/logos/zoocode.svg"),
             LOGO_QODER => include_bytes!("../../assets/logos/qoder.svg"),
             LOGO_STRIX => include_bytes!("../../assets/logos/strix.svg"),
+            LOGO_ZCODE => include_bytes!("../../assets/logos/zcode.svg"),
             LOGO_DSH => include_bytes!("../../assets/logos/dsh.svg"),
             BRAND_RING => include_bytes!("../../assets/brand/ring.svg"),
             BRAND_SAIL => include_bytes!("../../assets/brand/sail.svg"),
@@ -351,6 +355,17 @@ mod tests {
             assert!(text.contains(title), "{id}");
         }
         assert_eq!(logo_path("roo-code"), None);
+    }
+
+    #[test]
+    fn native_zcode_uses_its_own_bundled_mark() {
+        let path = logo_path("zcode").expect("ZCode has a mark");
+        assert!(LOGOS.contains(&path), "ZCode mark is bundled");
+        let bytes = UiAssets.load(path).unwrap().unwrap();
+        let text = std::str::from_utf8(&bytes).expect("svg is UTF-8");
+        assert!(text.contains("<svg"), "ZCode mark is SVG");
+        assert!(text.contains("<title>ZCode</title>"));
+        assert!(text.contains("fill=\"currentColor\""));
     }
 
     #[test]
