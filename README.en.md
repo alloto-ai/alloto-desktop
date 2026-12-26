@@ -73,6 +73,8 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
   list everything you selected, so Codex can offer models other than GPT.
 - With **Only selected**, new models do not appear by themselves. The Models page tells you about them.
 - Claude Desktop, Codex and most other clients have to be restarted to apply it.
+- An earlier Claude Desktop session that used a model you left out switches to the first one in its menu, and may still
+  show another name. Pick a model again in that session.
 - Clients you set up by hand are not affected. Saving never starts a stopped WSL2 distribution; press **Retry** on its row.
 
 ## What it changes

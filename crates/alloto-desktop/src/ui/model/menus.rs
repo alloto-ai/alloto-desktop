@@ -450,10 +450,25 @@ impl UiSession {
         }
         let failed = self.menus.failed();
         let tone = if failed == 0 { Tone::Good } else { Tone::Warn };
-        Some((
-            tone,
-            copy.menus_updated(self.menus.written.len() - failed, failed),
-        ))
+        let mut text = copy.menus_updated(self.menus.written.len() - failed, failed);
+        if self.claude_desktop_lost_models() {
+            text = copy.with_earlier_sessions(&text);
+        }
+        Some((tone, text))
+    }
+
+    /// Whether the last save left Claude Desktop with fewer models than there
+    /// are.
+    fn claude_desktop_lost_models(&self) -> bool {
+        let client = "claude-desktop";
+        let written = self.menus.written.iter().any(|(target, written)| {
+            target.client.as_str() == client && matches!(written, Written::Done(_))
+        });
+        written
+            && self.menu_catalog().is_some_and(|catalog| {
+                client_menu(client, catalog, &self.drafted_choice()).count
+                    < client_menu(client, catalog, &ModelChoice::All).count
+            })
     }
 
     pub fn menu_rows(&self) -> Vec<MenuRow> {
