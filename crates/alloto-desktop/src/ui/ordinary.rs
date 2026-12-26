@@ -158,6 +158,10 @@ impl ModelValidator {
 }
 
 impl KeyValidator for ModelValidator {
+    fn subscription_reads(&self) -> bool {
+        matches!(self.route, ModelRoute::Production)
+    }
+
     fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         self.fetch(key)
     }

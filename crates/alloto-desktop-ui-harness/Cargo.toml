@@ -15,6 +15,7 @@ description = "Development-only GPUI headless harness for the Alloto D2 UI slice
 alloto-core = { path = "../alloto-core", features = ["test-endpoint"] }
 alloto-credentials = { path = "../alloto-credentials" }
 sys-locale = "0.3.2"
+jiff = "0.2"
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", features = [
     "test-support",

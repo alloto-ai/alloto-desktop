@@ -1,6 +1,6 @@
-//! The single model-list request.
+//! Bounded authenticated reads for the model catalog and subscription quota.
 //!
-//! Exactly one `GET /v1/models` is made per call. Redirects are disabled and
+//! Exactly one request is made per call. Redirects are disabled and
 //! only a 2xx response is accepted. TLS is verified by the bundled roots,
 //! ambient proxies are ignored, and production always uses the immutable
 //! HTTPS literal.
@@ -42,10 +42,10 @@ const MAX_HTTP_INPUT_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum response data, excluding HTTP framing.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// One read of the model list: which view of it, and how much may come back.
+/// One fixed read, and how much may come back.
 #[derive(Clone, Copy)]
 struct Ask {
-    query: &'static str,
+    target: &'static str,
     /// Claude's own clients send this header, and get their own list for it.
     claude: bool,
     timeout: Duration,
@@ -54,7 +54,7 @@ struct Ask {
 }
 
 const PLAIN: Ask = Ask {
-    query: "",
+    target: "/v1/models",
     claude: false,
     timeout: REQUEST_TIMEOUT,
     input_limit: MAX_HTTP_INPUT_BYTES,
@@ -64,7 +64,7 @@ const PLAIN: Ask = Ask {
 /// Asked for right after [`PLAIN`] was answered, so a slow answer is given up
 /// on sooner.
 const CLAUDE: Ask = Ask {
-    query: "?limit=1000",
+    target: "/v1/models?limit=1000",
     claude: true,
     timeout: Duration::from_secs(10),
     ..PLAIN
@@ -73,7 +73,7 @@ const CLAUDE: Ask = Ask {
 /// Codex's list carries each model's full instructions, about 66 KB a model.
 /// The version only selects the newest list the service has.
 const CODEX: Ask = Ask {
-    query: "?client_version=999.0.0",
+    target: "/v1/models?client_version=999.0.0",
     claude: false,
     timeout: Duration::from_secs(10),
     input_limit: 9 * 1024 * 1024,
@@ -125,6 +125,22 @@ pub fn with_client_lists(key: &ApiKey, catalog: Catalog) -> Catalog {
     catalog.with_client_lists(
         claude.as_ref().and_then(claude_rows),
         codex.and_then(codex_rows),
+    )
+}
+
+/// The endpoint is the one that just validated this key. No environment
+/// override, redirect or proxy can forward a credential to another host.
+pub(super) fn quota_body(key: &ApiKey, endpoint: &Endpoint) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    request_body(
+        key,
+        endpoint,
+        Ask {
+            target: super::quota::PATH,
+            claude: false,
+            timeout: Duration::from_secs(8),
+            input_limit: 80 * 1024,
+            body_limit: 8 * 1024,
+        },
     )
 }
 
@@ -255,7 +271,7 @@ async fn connect_and_request(
     endpoint: &Endpoint,
     ask: Ask,
 ) -> Result<Zeroizing<Vec<u8>>, Issue> {
-    let uri: Uri = endpoint.models_url().parse().map_err(|_| unreachable())?;
+    let uri: Uri = endpoint.origin().parse().map_err(|_| unreachable())?;
     let authority = uri.authority().ok_or_else(unreachable)?;
     // Direct dialing: no proxy discovery, pool, redirect or HTTP retry layer.
     let socket = TcpStream::connect((authority.host(), authority.port_u16().unwrap_or(443)))
@@ -264,7 +280,7 @@ async fn connect_and_request(
     let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
     let mut authorization = HeaderValue::from_str(&bearer).map_err(|_| unreachable())?;
     authorization.set_sensitive(true);
-    let mut request = Request::get(format!("{}{}", uri.path(), ask.query))
+    let mut request = Request::get(ask.target)
         .header(HOST, authority.as_str())
         .header(AUTHORIZATION, authorization)
         .header(ACCEPT, "application/json")
@@ -340,6 +356,15 @@ async fn send_request<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .send_request(request)
         .await
         .map_err(|_| unreachable())?;
+    if ask.target == super::quota::PATH {
+        match response.status().as_u16() {
+            // Missing on an older service, explicitly hidden, or authority
+            // withdrawn: never keep a previous snapshot in these cases.
+            204 | 401 | 403 | 404 | 405 => return Ok(Zeroizing::new(Vec::new())),
+            200 => {}
+            _ => return Err(read_failed()),
+        }
+    }
     if !response.status().is_success() {
         return Err(status_issue(response.status().as_u16()));
     }
@@ -354,6 +379,9 @@ async fn send_request<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             bytes.extend_from_slice(&data);
         }
+    }
+    if ask.target == super::quota::PATH && bytes.is_empty() {
+        return Err(read_failed());
     }
     Ok(bytes)
 }
@@ -674,6 +702,50 @@ mod loopback_tests {
             }
         });
         (port, count, handle)
+    }
+
+    #[test]
+    fn desktop_quota_is_one_bounded_key_read_with_no_redirect_or_session() {
+        use super::super::quota::fetch_quota;
+        let read = |reply: Vec<u8>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let head = read_request_head(&mut stream).to_ascii_lowercase();
+                assert!(head.starts_with("get /v1/desktop/quota http/1.1\r\n"));
+                assert!(head.contains("authorization: bearer sk-test\r\n"));
+                assert!(!head.contains("cookie:"));
+                stream.write_all(&reply).ok();
+            });
+            let result = fetch_quota(
+                &ApiKey::parse("sk-test").unwrap(),
+                &Endpoint::test_loopback(port).unwrap(),
+            );
+            server.join().unwrap();
+            result
+        };
+        let body = br#"{"plan":"Go","as_of":1800000000,"window_5h":{"used_percent":100,"resets_at":1800000600},"month":{"used_percent":58,"resets_at":1801000000}}"#;
+        let quota = read(response_with_body(body)).unwrap().unwrap();
+        assert!(quota.window_7d.is_none());
+        assert_eq!(quota.window_5h.unwrap().used_percent, 100);
+        assert_eq!(quota.month.used_percent, 58);
+        for status in [204, 401, 403, 404, 405] {
+            assert!(
+                read(format!("HTTP/1.1 {status} Hidden\r\nContent-Length: 0\r\n\r\n").into_bytes())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for status in [302, 429, 503] {
+            assert!(read(format!("HTTP/1.1 {status} Error\r\nLocation: https://example.org\r\nContent-Length: 0\r\n\r\n").into_bytes()).is_err());
+        }
+        assert!(read(response_with_body(b"")).is_err());
+        assert!(read(response_with_body(&vec![b'x'; 8193])).is_err());
+        let echo = String::from_utf8(body.to_vec())
+            .unwrap()
+            .replace("Go", "sk-test");
+        assert!(read(response_with_body(echo.as_bytes())).is_err());
     }
 
     fn fetch(port: u16) -> Result<Catalog, Issue> {

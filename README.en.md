@@ -39,6 +39,10 @@ You don't need to turn off SmartScreen or Defender.
 When Alloto can read your saved key automatically, it opens **Clients** directly and checks the key
 in the background. You can set up clients once the check succeeds.
 
+After connecting, the sidebar shows your account’s subscription usage and local reset times.
+In short windows, select the summary or **Quota** next to **Console** for details. Exhausted
+windows stay visible. The section disappears when there is no visible subscription quota.
+
 To go back to your original settings, press **Undo**.
 
 The app is in English and Chinese. It follows your system, or you can pick a language in **Settings**.

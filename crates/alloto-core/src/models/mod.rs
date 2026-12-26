@@ -47,6 +47,8 @@
 
 mod http;
 mod inference;
+mod quota;
+pub use quota::{QuotaWindow, SubscriptionQuota, fetch_quota};
 mod types;
 
 #[cfg(any(test, feature = "test-endpoint"))]
