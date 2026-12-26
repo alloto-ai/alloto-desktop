@@ -663,10 +663,8 @@ def verify_restored_config(
     require(client_id in CLIENT_IDS, "unsupported_client")
     require(bool(originals), "restore_originals_missing")
     verify_byte_equality(originals, read)
-    require(
-        set(originals) == set(listing),
-        f"restore_extra_files:{client_id}",
-    )
+    changed = sorted(set(originals) ^ set(listing))
+    require(not changed, f"restore_extra_files:{client_id}:{','.join(changed)}")
     if mode is not None:
         for relative in sorted(originals):
             require(mode(relative) == "600", f"restore_mode:{relative}")
@@ -698,16 +696,27 @@ def verify_gateway_rows(
     require(bool(rows), f"{client_id}_gateway_request_missing")
     expected_path = EXPECTED_REQUEST_PATH[client_id]
     ids: list[int] = []
+    prompts = 0
     for row in rows:
         require(row.get("status") == 200, "gateway_request_status")
-        require(row.get("path") == expected_path, "gateway_request_path")
-        require(row.get("method") == "POST", "gateway_request_method")
+        # Clients also list the models of the service they were pointed at.
+        lists_models = row.get("path") == loopback.MODELS_PATH
+        require(
+            lists_models or row.get("path") == expected_path,
+            f"gateway_request_path:{row.get('path')}",
+        )
+        require(
+            row.get("method") == ("GET" if lists_models else "POST"),
+            "gateway_request_method",
+        )
+        prompts += not lists_models
         require(row.get("authenticated") is True, "gateway_request_auth")
         require(row.get("model") == model, "gateway_request_model")
         require(row.get("rejected") is None, "gateway_request_rejected")
         request_id = row.get("request_id")
         require(isinstance(request_id, int), "gateway_request_id")
         ids.append(request_id)
+    require(prompts > 0, f"{client_id}_gateway_prompt_missing")
     return ids
 
 
@@ -1894,6 +1903,8 @@ class WslAcceptance:
     ) -> list[str]:
         name = self._distro()
         originals, root = self.place_normal_fixture(client_id)
+        # What the client itself creates while it runs is not Alloto's to undo.
+        client_files: set[str] = set()
         failure: BaseException | None = None
         undo_failure: BaseException | None = None
         summary: list[str] = []
@@ -1914,8 +1925,14 @@ class WslAcceptance:
             reader = lambda relative: self.wsl_read(f"{root}/{relative}")
             moder = lambda relative: self.wsl_mode(f"{root}/{relative}")
             self.verify_managed(client_id, read=reader, mode=moder)
+            managed = self.wsl_list_dir(root)
+            changed = sorted(managed ^ set(originals))
+            require(not changed, f"managed_extra_files:{client_id}:{','.join(changed)}")
             offset = len(self._wsl_gateway_rows())
-            self.run_client(client_id)
+            try:
+                self.run_client(client_id)
+            finally:
+                client_files = self.wsl_list_dir(root) - managed
             ids = self.assert_client_gateway_evidence(client_id, offset)
             summary.append(
                 f"- `{client_id}`: `configure --client {client_id} --wsl {name} --key-stdin`"
@@ -1955,7 +1972,7 @@ class WslAcceptance:
                     client_id,
                     originals,
                     read=lambda relative: self.wsl_read(f"{root}/{relative}"),
-                    listing=self.wsl_list_dir(root),
+                    listing=self.wsl_list_dir(root) - client_files,
                     mode=lambda relative: self.wsl_mode(f"{root}/{relative}"),
                 )
             except BaseException as error:
@@ -2105,16 +2122,33 @@ class WslAcceptance:
             summary.extend(self.cold_discovery_case())
             summary.extend(self.stopped_status_no_start_case())
             self.start_windows_gateway()
-            summary.extend(
-                self.main_client_case(
+            # Each case places its own fixture, so one failure does not hide the
+            # result of the others.
+            case_failures: list[BaseException] = []
+
+            def run_case(case: Callable[[], list[str]]) -> None:
+                try:
+                    summary.extend(case())
+                except Exception as error:
+                    print(f"::error::wsl2 acceptance case: {error}", file=sys.stderr)
+                    case_failures.append(error)
+
+            run_case(
+                lambda: self.main_client_case(
                     "claude-code", bootstrap_configure=True, bootstrap_undo=True
                 )
             )
-            summary.extend(
-                self.main_client_case(
+            run_case(
+                lambda: self.main_client_case(
                     "codex", bootstrap_configure=True, bootstrap_undo=False
                 )
             )
+            self.boot_distro(user="root")
+            self._reset_home()
+            run_case(self.symlink_windows_case)
+            run_case(self.symlink_distro_case)
+            if case_failures:
+                raise case_failures[0]
             final_wsl_rows = self._wsl_gateway_rows()
             verify_all_wsl_evidence_credited(final_wsl_rows, self.credited_wsl_requests)
             if self.windows_gateway_evidence_path is not None:
@@ -2124,10 +2158,6 @@ class WslAcceptance:
                 validate_windows_gateway_rows(
                     windows_rows, minimum=WINDOWS_GATEWAY_MIN_REQUESTS
                 )
-            self.boot_distro(user="root")
-            self._reset_home()
-            summary.extend(self.symlink_windows_case())
-            summary.extend(self.symlink_distro_case())
             summary.append(
                 "- All WSL setup cases completed without touching the runner's real client profile."
             )

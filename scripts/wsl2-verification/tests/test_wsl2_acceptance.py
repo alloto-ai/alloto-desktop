@@ -1005,6 +1005,22 @@ class GatewayEvidenceTests(unittest.TestCase):
         with self.assertRaises(wsl.WslAcceptanceError):
             wsl.verify_gateway_rows([], "claude-code")
 
+    def test_model_list_rows_are_allowed_but_never_replace_the_prompt(self) -> None:
+        prompt = {
+            "request_id": 2,
+            "method": "POST",
+            "path": "/v1/messages",
+            "authenticated": True,
+            "model": wsl.SUPPORTED_MODEL,
+            "status": 200,
+            "rejected": None,
+        }
+        models = dict(prompt, request_id=1, method="GET", path="/v1/models")
+        self.assertEqual(wsl.verify_gateway_rows([models, prompt], "claude-code"), [1, 2])
+        for rows in ([models], [dict(models, authenticated=False), prompt]):
+            with self.assertRaises(wsl.WslAcceptanceError):
+                wsl.verify_gateway_rows(rows, "claude-code")
+
     def test_codex_uses_responses_route_and_all_rows_must_be_credited(self) -> None:
         row = {
             "request_id": 7,
@@ -1238,6 +1254,36 @@ class CaseLogicTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "claude-code_client_request_failed")
         self.assertEqual(calls, ["configure", "gateway", "verify", "request", "undo"])
         self.assertEqual(store["settings.json"], b"original")
+
+
+    def test_main_case_ignores_client_files_but_catches_alloto_leftovers(self) -> None:
+        def run(leftover: str | None) -> None:
+            lane = wsl.WslAcceptance.__new__(wsl.WslAcceptance)
+            lane.distro = wsl.make_distro_name("Ab12cd")
+            listing = {"settings.json"}
+            lane.place_normal_fixture = lambda client_id: (  # type: ignore[method-assign]
+                {"settings.json": b"original"},
+                f"{wsl.FIXTURE_HOME}/.claude",
+            )
+            lane.configure = lambda *_: None  # type: ignore[method-assign]
+            lane.verify_managed = lambda *_, **__: None  # type: ignore[method-assign]
+            lane.run_client = lambda _: listing.add("projects")  # type: ignore[method-assign]
+            lane.undo = lambda *_: listing.update({leftover} - {None})  # type: ignore[method-assign]
+            lane._distro = lambda: lane.distro  # type: ignore[method-assign]
+            lane._wsl_gateway_rows = lambda: []  # type: ignore[method-assign]
+            lane.assert_client_gateway_evidence = lambda *_: [1]  # type: ignore[method-assign]
+            lane.wsl_read = lambda path: b"original"  # type: ignore[method-assign]
+            lane.wsl_mode = lambda path: "600"  # type: ignore[method-assign]
+            lane.wsl_list_dir = lambda path: set(listing)  # type: ignore[method-assign]
+            lane.start_wsl_gateway = lambda: None  # type: ignore[method-assign]
+            lane.main_client_case(
+                "claude-code", bootstrap_configure=False, bootstrap_undo=False
+            )
+
+        run(None)
+        with self.assertRaises(wsl.WslAcceptanceError) as caught:
+            run(".settings.json.alloto")
+        self.assertIn(".settings.json.alloto", str(caught.exception))
 
 
 class NodeGatewayTests(unittest.TestCase):
