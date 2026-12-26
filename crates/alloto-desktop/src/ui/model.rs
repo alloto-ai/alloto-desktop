@@ -1153,6 +1153,12 @@ impl UiSession {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_pending)
     }
 
+    pub fn reading_startup_key(&self) -> bool {
+        self.key_entry
+            .as_ref()
+            .is_some_and(KeyEntry::reading_startup_key)
+    }
+
     pub fn key_entry_accepts_edits(&self) -> bool {
         self.key_entry.as_ref().is_some_and(KeyEntry::accepts_edits)
     }
@@ -1252,6 +1258,17 @@ impl UiSession {
         self.key_entry_is_validating()
             || self.key_entry_is_saving()
             || self.state.key_state == KeyState::Validating
+    }
+
+    pub fn connection_status(&self) -> String {
+        if self.key_entry_is_validating() {
+            ButtonLabel::Connecting
+                .text(self.copy().language)
+                .to_owned()
+        } else {
+            self.copy()
+                .connection_status(self.connected(), self.model_count())
+        }
     }
 
     /// Whether loading a key saved earlier can still help: the store may hold
@@ -1722,8 +1739,8 @@ impl UiSession {
         Some(job)
     }
 
-    /// Start exactly one explicit Test check. The private draft is checked when
-    /// present; otherwise the explicitly loaded/active key is checked. No save
+    /// Start one check without saving or navigating on success. The private
+    /// draft is checked when present, otherwise the loaded key is checked. No save
     /// or native write is performed. Starting a second check before the first
     /// lands returns `None`.
     pub fn begin_key_test(&mut self) -> Option<KeyValidationJob> {
@@ -3556,7 +3573,7 @@ impl UiSession {
         if self.state.simulated {
             lines.push(copy.demo_data_badge().to_owned());
         }
-        lines.push(copy.connection_status(self.connected(), self.model_count()));
+        lines.push(self.connection_status());
         match self.state.screen {
             Screen::Key if self.connected() => self.connection_lines(copy, &mut lines),
             Screen::Key => self.key_lines(copy, &mut lines),
@@ -3806,6 +3823,12 @@ impl UiSession {
     /// What stops the list from being useful, most important first.
     pub fn clients_guidance(&self) -> Option<(Tone, String)> {
         let copy = self.copy();
+        if self.key_entry_has_active()
+            && !self.key_entry_has_draft()
+            && let KeyState::Invalid(issue) = &self.state.key_state
+        {
+            return Some((Tone::Warn, copy.saved_key_guidance(issue)));
+        }
         let detection = self.state.status.install_detection;
         if self.writable_clients().is_empty() && self.manual_clients().is_empty() {
             return Some((
@@ -3820,7 +3843,7 @@ impl UiSession {
         if !self.capabilities().configure {
             return Some((Tone::Warn, copy.configure_unavailable_guidance().to_owned()));
         }
-        if !self.connected() {
+        if !self.connected() && !self.key_entry_is_validating() {
             return Some((Tone::Warn, copy.not_connected_guidance().to_owned()));
         }
         None

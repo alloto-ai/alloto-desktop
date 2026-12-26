@@ -646,6 +646,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         strings.push(error.title);
         strings.push(error.guidance);
         strings.push(copy.key_problem(&Issue::new(code)));
+        strings.push(copy.saved_key_guidance(&Issue::new(code)));
     }
 
     // The only allowed parentheses point at a third-party app's English UI.

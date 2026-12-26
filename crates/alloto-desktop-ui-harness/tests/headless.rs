@@ -2205,28 +2205,70 @@ async fn ordinary_key_continue_failure_stays_on_connection_with_redacted_reason(
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn a_stored_key_connects_with_one_press_and_is_not_stored_again(cx: &mut TestAppContext) {
+async fn a_stored_key_opens_clients_without_ever_showing_key_entry(cx: &mut TestAppContext) {
     let (port, count, handle) = harness_loopback(vec![harness_response(
         "200 OK",
         r#"{"data":[{"id":"alpha"}]}"#,
     )]);
     let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
-    let session = loopback_key_session(port, api.clone())
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let core = MixedSetupCore::new(
+        port,
+        harness_detection(&["claude-code"]),
+        configured.clone(),
+    );
+    let session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
         .with_preferences(Arc::new(SyntheticPreferences::default()));
     let window = cx.add_window(|_, _| AllotoApp::new(session));
-    drain_background(cx, &window);
+    draw_without_parking(&window, cx);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
-            assert_eq!(app.session().state.screen, Screen::Key);
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Loading)
+            );
+            assert!(!app.is_focus_mounted("key-input-field"));
         })
         .expect("window read");
 
-    click(cx, &window, "btn-continue-key");
+    // Stop between the local read and the network response, even on a fast host.
+    while window
+        .read_with(cx, |app, _| app.session().reading_startup_key())
+        .expect("window read")
+    {
+        assert!(cx.background_executor.tick(), "startup read stalled");
+    }
+    draw_without_parking(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            let session = app.session();
+            assert_eq!(session.state.screen, Screen::Clients);
+            assert_eq!(session.connection_status(), "正在连接");
+            assert!(!session.connected());
+            assert!(session.clients_guidance().is_none());
+            assert!(!app.is_focus_mounted("btn-write-claude-code"));
+        })
+        .expect("window read");
+    assert!(has_debug_bounds(
+        cx,
+        &window,
+        "btn-write-claude-code-disabled"
+    ));
+
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.screen, Screen::Clients);
+            assert!(app.session().connected());
+            assert_eq!(app.session().model_count(), 1);
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
+            assert!(app.is_focus_mounted("btn-refresh-clients"));
+            assert!(app.is_focus_mounted("btn-write-claude-code"));
+            // Handles survive unmounting, so this also catches a one-frame flash.
+            assert!(app.focus_handle_for("key-input-field").is_none());
+            assert!(app.focus_handle_for("btn-continue-key").is_none());
+            assert!(!snapshot_contains(app.session(), HARNESS_LOOPBACK_KEY));
         })
         .expect("window read");
 
@@ -2239,7 +2281,79 @@ async fn a_stored_key_connects_with_one_press_and_is_not_stored_again(cx: &mut T
     assert!(has_debug_bounds(cx, &window, "btn-remove-key"));
     assert!(!has_debug_bounds(cx, &window, "btn-continue-key"));
     assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(configured.borrow().is_empty());
     assert_eq!(handle.join().expect("loopback server").len(), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+async fn a_network_failure_keeps_clients_open_and_the_saved_key_available_for_retry(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, server) = harness_loopback(vec![
+        harness_response("503 Service Unavailable", ""),
+        harness_response("200 OK", r#"{"data":[{"id":"alpha"}]}"#),
+    ]);
+    let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
+    let session = loopback_key_session(port, api.clone())
+        .with_platform(CopyPlatform::Windows)
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert!(app.focus_handle_for("key-input-field").is_none());
+            assert!(!app.session().connected());
+            assert!(snapshot_contains(app.session(), "在「连接」中重试"));
+        })
+        .expect("window read");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    tab_to(cx, &window, "nav-key");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    press(cx, &window, "enter");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert!(app.session().connected());
+        })
+        .expect("window read");
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert_eq!(server.join().expect("loopback server").len(), 2);
+}
+
+#[gpui::test]
+async fn a_rejected_stored_key_can_be_replaced_without_a_second_startup_attempt(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, server) = harness_loopback(vec![harness_response("401 Unauthorized", "")]);
+    let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
+    let session = loopback_key_session(port, api.clone())
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    drain_background(cx, &window);
+
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert!(!app.session().connected());
+            assert!(app.session().state.catalog.is_none());
+            assert!(snapshot_contains(app.session(), "这个 Key 无效"));
+            assert!(!snapshot_contains(app.session(), HARNESS_LOOPBACK_KEY));
+            assert!(app.is_focus_mounted("btn-continue-key"));
+        })
+        .expect("window read");
+    type_text(cx, &window, "replacement");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| assert!(app.session().key_entry_has_draft()))
+        .expect("window read");
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(api.stored_matches(HARNESS_LOOPBACK_KEY));
+    assert_eq!(server.join().expect("loopback server").len(), 1);
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
@@ -2632,6 +2746,7 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
             assert_eq!(
                 app.session().key_entry_status(),
                 Some(&KeyEntryStatus::Loaded)
@@ -2639,6 +2754,12 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
         })
         .expect("window update/read");
 
+    tab_to(cx, &window, "nav-key");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    tab_to(cx, &window, "btn-change-key");
+    press(cx, &window, "enter");
+    draw(&window, cx);
     type_text(cx, &window, "replacement-secret");
     api.fail_next(CredentialError::AccessDenied);
     press(cx, &window, "enter");
@@ -2750,6 +2871,8 @@ async fn ordinary_startup_uses_the_noninteractive_read_and_explicit_retry_uses_t
                 ["read_noninteractive", "read"],
                 "only the explicit retry may use the interactive read"
             );
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert!(!app.session().connected());
             assert!(api.stored_matches("stored-secret-old"));
             assert!(!api.calls().contains(&"store"));
             let snapshot = app.session().text_snapshot();
@@ -2864,15 +2987,15 @@ async fn refreshing_the_models_updates_the_list_and_keeps_it_when_it_fails(
     ]);
     let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
     let session = loopback_key_session(port, api.clone())
+        .with_platform(CopyPlatform::Windows)
         .with_preferences(Arc::new(SyntheticPreferences::default()));
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     drain_background(cx, &window);
-    tab_to(cx, &window, "btn-continue-key");
-    press(cx, &window, "enter");
-    drain_background(cx, &window);
     window
         .update(cx, |app, _, cx| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
             assert_eq!(app.session().model_count(), 1);
+            assert!(app.focus_handle_for("key-input-field").is_none());
             app.session_mut().set_screen(Screen::Key);
             cx.notify();
         })
@@ -2911,7 +3034,7 @@ async fn refreshing_the_models_updates_the_list_and_keeps_it_when_it_fails(
     assert!(has_debug_bounds(cx, &window, "connection-notice"));
 
     let requests = handle.join().expect("loopback server");
-    assert_eq!(count.load(Ordering::SeqCst), 3, "one GET for each press");
+    assert_eq!(count.load(Ordering::SeqCst), 3, "startup and two refreshes");
     for request in &requests {
         assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
         assert!(
