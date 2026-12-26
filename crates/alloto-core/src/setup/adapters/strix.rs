@@ -220,6 +220,7 @@ mod tests {
                 key: &key,
                 endpoint: &Endpoint::production(),
                 models: &models,
+                menu: None,
             },
         );
         assert_eq!(

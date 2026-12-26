@@ -39,8 +39,9 @@ pub(crate) const DSH_CLIENT_ID: &str = adapters::dsh_ids::CLIENT_ID;
 pub use adapters::dsh::default_model as dsh_default_model;
 pub use codex_chats::{ChatSync, EarlierChats};
 pub use execute::{
-    ClientFile, backup_inventory, client_file, codex_chats, configure, fetch_models,
-    mutations_supported, restore_selected, status, supported, sync_codex_chats, undo,
+    ClientFile, backup_inventory, client_file, codex_chats, configure, fetch_models, model_choice,
+    mutations_supported, refresh_codex_menu, restore_selected, save_model_choice, status,
+    supported, sync_codex_chats, undo,
 };
 #[cfg(feature = "test-endpoint")]
 pub use execute::{configure_hosted, undo_hosted};

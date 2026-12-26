@@ -2211,6 +2211,7 @@ mod tests {
                 key: &key,
                 endpoint: &endpoint,
                 models,
+                menu: None,
             },
         )
     }
@@ -2319,6 +2320,7 @@ mod tests {
                     key: &ApiKey::parse(KEY).unwrap(),
                     endpoint: &Endpoint::production(),
                     models: &sample_models(),
+                    menu: None,
                 },
                 "https://api.alloto.ai/v1"
             )

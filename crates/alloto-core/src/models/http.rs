@@ -681,6 +681,119 @@ mod loopback_tests {
         fetch_models_at(&key, &Endpoint::test_loopback(port).unwrap())
     }
 
+    /// Answer the plain list, Claude's list and Codex's list, each once, by
+    /// what the request looks like. An empty body is a refused request.
+    fn serve_client_lists(
+        claude: &'static str,
+        codex: &'static str,
+    ) -> (u16, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let head = read_request_head(&mut stream).to_ascii_lowercase();
+                let body = if head.contains("client_version=") {
+                    codex
+                } else if head.contains("anthropic-version: 2023-06-01") {
+                    claude
+                } else {
+                    r#"{"data":[{"id":"claude-opus-5-6-eco"},{"id":"gpt-6"}]}"#
+                };
+                if body.is_empty() {
+                    stream
+                        .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(&response_with_body(body.as_bytes()))
+                        .unwrap();
+                }
+                heads.push(head);
+            }
+            heads.sort();
+            heads
+        });
+        (port, handle)
+    }
+
+    fn fetch_all(claude: &'static str, codex: &'static str) -> (Catalog, Vec<String>) {
+        let (port, server) = serve_client_lists(claude, codex);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = with_client_lists(&key, fetch(port).unwrap());
+        (catalog, server.join().unwrap())
+    }
+
+    const CLAUDE_LIST: &str = r#"{"data":[
+        {"id":"claude-opus-5-6[Eco]","display_name":"Opus 5.6 [Eco]","description":"Opus 5.6 Eco","anthropic_family_tier":"opus"},
+        {"id":"claude-opus-5-6[Eco]"},{"id":"gpt-6"},{"id":"claude-bad\u0007"},{"name":"no id"}]}"#;
+    const CODEX_LIST: &str = r#"{"models":[{"slug":"gpt-6","priority":1}]}"#;
+
+    #[test]
+    fn reads_the_list_each_kind_of_client_gets() {
+        let (catalog, heads) = fetch_all(CLAUDE_LIST, CODEX_LIST);
+        assert_eq!(catalog.models().len(), 2);
+        let claude = catalog.claude_models().unwrap();
+        assert_eq!(claude.len(), 1);
+        assert_eq!(claude[0].id, "claude-opus-5-6[Eco]");
+        assert_eq!(claude[0].plain_id(), "claude-opus-5-6-eco");
+        assert_eq!(claude[0].display_name.as_deref(), Some("Opus 5.6 [Eco]"));
+        assert_eq!(claude[0].family.as_deref(), Some("opus"));
+        assert_eq!(
+            catalog.codex_entries().unwrap(),
+            [json!({ "slug": "gpt-6", "priority": 1 })]
+        );
+        // One request for each list, and only Claude's carries Claude's header.
+        assert!(heads[0].starts_with("get /v1/models http/1.1"), "{heads:?}");
+        assert!(heads[1].starts_with("get /v1/models?client_version="));
+        assert!(heads[2].starts_with("get /v1/models?limit=1000"));
+        for (head, claude) in heads.iter().zip([false, false, true]) {
+            assert!(head.contains("authorization: bearer sk-test"));
+            assert_eq!(head.contains("anthropic-version"), claude, "{head}");
+        }
+    }
+
+    #[test]
+    fn a_client_list_that_cannot_be_used_leaves_the_rest_alone() {
+        let (catalog, _) = fetch_all("", CODEX_LIST);
+        assert!(catalog.claude_models().is_none());
+        assert_eq!(catalog.codex_entries().unwrap().len(), 1);
+
+        for codex in [
+            "",
+            "not json",
+            r#"{"data":[{"id":"gpt-6"}]}"#,
+            r#"{"models":[{"slug":"gpt-6"},{"id":"no slug"}]}"#,
+            // An answer that repeats the key is never written into a file.
+            r#"{"models":[{"slug":"gpt-6","description":"for sk-test"}]}"#,
+            r#"{"models":[{"slug":"gpt-6","sk-test":1}]}"#,
+        ] {
+            let (catalog, _) = fetch_all(CLAUDE_LIST, codex);
+            assert!(catalog.codex_entries().is_none(), "{codex}");
+            assert_eq!(catalog.claude_models().unwrap().len(), 1);
+            assert_eq!(catalog.models().len(), 2);
+        }
+
+        // A key without GPT models gets an empty list, which is an answer.
+        let (catalog, _) = fetch_all(CLAUDE_LIST, r#"{"models":[]}"#);
+        assert_eq!(catalog.codex_entries(), Some(&[][..]));
+    }
+
+    #[test]
+    fn a_catalog_of_another_key_is_not_extended() {
+        let catalog = Catalog::new(
+            vec![Model {
+                id: "gpt-6".to_owned(),
+                name: None,
+            }],
+            Endpoint::test_loopback(9).unwrap(),
+            &ApiKey::parse("sk-other").unwrap(),
+        );
+        let catalog = with_client_lists(&ApiKey::parse("sk-test").unwrap(), catalog);
+        assert!(catalog.claude_models().is_none() && catalog.codex_entries().is_none());
+    }
+
     #[test]
     fn makes_exactly_one_get_and_hides_the_key() {
         let (port, count, handle) = serve(response_with_body(br#"{"data":[{"id":"m1"}]}"#));

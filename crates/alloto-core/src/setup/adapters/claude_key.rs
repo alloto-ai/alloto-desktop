@@ -163,6 +163,7 @@ mod tests {
             key: &ApiKey::parse(raw).unwrap(),
             endpoint: &endpoint,
             models: &[],
+            menu: None,
         };
         let script_path = script_path(&context);
         std::fs::create_dir_all(script_path.parent().unwrap()).unwrap();

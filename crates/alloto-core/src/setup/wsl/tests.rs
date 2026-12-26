@@ -78,6 +78,7 @@ fn plan_for(
         key,
         endpoint: catalog.endpoint(),
         models: catalog.models(),
+        menu: None,
     };
     adapters::plan_with_record(context, &wire, existing)
 }
@@ -101,6 +102,7 @@ fn wire_for<'a>(key: &'a ApiKey, catalog: &'a Catalog) -> Wire<'a> {
         key,
         endpoint: catalog.endpoint(),
         models: catalog.models(),
+        menu: None,
     }
 }
 
@@ -1606,6 +1608,7 @@ fn planning_read_set_change_before_publish_writes_nothing() {
         key: &key,
         endpoint: catalog.endpoint(),
         models: catalog.models(),
+        menu: None,
     };
     let distro = f.world.distro("Ubuntu", true).expect("distro");
     let reads = crate::setup::paths::read_view::WorldReads::new(&f.world, &distro);

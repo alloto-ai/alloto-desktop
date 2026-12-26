@@ -2614,6 +2614,7 @@ mod tests {
             key,
             endpoint,
             models,
+            menu: None,
         }
     }
 

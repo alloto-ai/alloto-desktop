@@ -207,6 +207,20 @@ impl Catalog {
         }
     }
 
+    /// A list that came with no key, for a preview with made-up names. It
+    /// belongs to nobody, so nothing can be written with it.
+    pub fn unbound(models: Vec<Model>) -> Self {
+        Self {
+            metadata: vec![RowMetadata::default(); models.len()],
+            models,
+            claude: None,
+            codex: None,
+            endpoint: Endpoint::production(),
+            // A key's binding is a hash, which is never all zero.
+            binding: [0; 32],
+        }
+    }
+
     /// Build a catalog that also carries the gateway's optional transport
     /// metadata. `metadata` is aligned one-to-one with `models`.
     pub(crate) fn new_with_metadata(

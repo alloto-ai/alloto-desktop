@@ -516,6 +516,7 @@ mod tests {
                     model("claude-sample", Some("Claude Sample")),
                     model("gpt-sample", None),
                 ],
+                menu: None,
             },
         )
     }
@@ -759,6 +760,7 @@ mod tests {
                     model("claude-sample", Some("Claude Sample")),
                     model("gpt-sample", None),
                 ],
+                menu: None,
             },
         )
     }

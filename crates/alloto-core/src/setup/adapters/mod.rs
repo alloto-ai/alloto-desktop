@@ -43,6 +43,7 @@ use super::text::TextStyle;
 use super::types::{
     ApiKey, ClientId, Endpoint, ErrorCode, Issue, Model, NextAction, Scope, SetupMode,
 };
+use crate::models::ClaudeModel;
 
 /// Clients with an adapter in this batch.
 pub const IMPLEMENTED: [&str; 20] = [
@@ -72,6 +73,8 @@ pub struct Wire<'a> {
     pub key: &'a ApiKey,
     pub endpoint: &'a Endpoint,
     pub models: &'a [Model],
+    /// What the client's own model menu lists; `None` leaves it to the client.
+    pub menu: Option<&'a super::menu::Menu>,
 }
 
 impl Wire<'_> {
@@ -487,8 +490,8 @@ fn plan_in(
 ) -> Result<Plan, Issue> {
     validate_paths(context, &plan_potential_paths(context)?)?;
     match context.client.as_str() {
-        "claude-code" => claude_code(context, wire),
-        "codex" => codex(context, wire),
+        "claude-code" => claude_code(context, wire, existing),
+        "codex" => codex(context, wire, existing),
         "claude-desktop" => claude_desktop(context, wire),
         id if id == dsh_ids::CLIENT_ID => dsh::plan(context, wire),
         "opencode" => opencode::plan(context, wire),
@@ -573,7 +576,11 @@ pub(crate) fn lock_client_for_configure(
 pub(crate) fn potential_paths(context: &TargetContext) -> Vec<PathBuf> {
     match context.client.as_str() {
         "claude-code" => vec![claude_code_path(context)],
-        "codex" => vec![codex_config_path(context), codex_auth_path(context)],
+        "codex" => vec![
+            codex_config_path(context),
+            codex_auth_path(context),
+            codex_menu_path(context),
+        ],
         "claude-desktop" => vec![
             claude_desktop_profile_path(context),
             claude_desktop_list_path(context),
@@ -681,6 +688,7 @@ pub fn detect_configured(context: &TargetContext) -> bool {
                     Some(_) => None,
                 };
                 address == Some(&Endpoint::production().v1())
+                    && !codex_menu_broken(context, &document)
             }),
         "claude-desktop" => claude_desktop_address(context)
             .is_some_and(|url| url.trim_end_matches('/') == Endpoint::PRODUCTION),
@@ -749,7 +757,47 @@ fn claude_code_path(context: &TargetContext) -> PathBuf {
     claude_code_dir(context).join("settings.json")
 }
 
-fn claude_code(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
+/// Claude Code's own list of models. With `replaceBuiltInOptions` it is the
+/// whole menu, apart from the default row and the model a session already uses.
+const CLAUDE_CODE_MENU: &str = "modelPicker";
+
+fn claude_code_menu(rows: &[ClaudeModel]) -> serde_json::Value {
+    let options: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let mut option = json!({ "model": row.id });
+            if let Some(name) = &row.display_name {
+                option["label"] = json!(name);
+            }
+            if let Some(description) = &row.description {
+                option["description"] = json!(description);
+            }
+            option
+        })
+        .collect();
+    json!({ "options": options, "replaceBuiltInOptions": true })
+}
+
+/// The recorded state of one of this client's files, when `field` in it was
+/// written by Alloto.
+fn wrote_field<'a>(
+    existing: Option<&'a Record>,
+    path: &Path,
+    field: &str,
+) -> Option<(&'a super::store::FileRecord, &'a ManagedField)> {
+    let file = existing?
+        .files
+        .iter()
+        .find(|file| Path::new(&file.path) == path)?;
+    let field = file.managed.iter().find(|managed| managed.path == field)?;
+    Some((file, field))
+}
+
+fn claude_code(
+    context: &ReadContext<'_>,
+    wire: &Wire<'_>,
+    existing: Option<&Record>,
+) -> Result<Plan, Issue> {
     let path = claude_code_path(context);
     let (snapshot, mut doc) = context.jsonc_snapshot(&path)?;
     ensure_object(&mut doc, &["env"])?;
@@ -767,20 +815,48 @@ fn claude_code(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue
         doc.set(&["env", key], &json!(value))
             .map_err(|error| json_error(&path, error))?;
     }
-    let managed = vec![
+    let mut fields = vec![
         managed("env.ANTHROPIC_BASE_URL", base),
         managed("env.ANTHROPIC_AUTH_TOKEN", token),
         managed("env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1"),
         managed("env.ALLOTO_MANAGED", marker),
     ];
+    if let Some(rows) = wire.menu.and_then(|menu| menu.claude.as_deref()) {
+        let menu = claude_code_menu(rows);
+        doc.set(&[CLAUDE_CODE_MENU], &menu)
+            .map_err(|error| json_error(&path, error))?;
+        fields.push(managed(CLAUDE_CODE_MENU, &copilot::canonical_json(&menu)));
+    } else if let Some((file, field)) = wrote_field(existing, &path, CLAUDE_CODE_MENU)
+        && jsonc_value_hash(&doc, &[CLAUDE_CODE_MENU]).as_ref() == Some(&field.value_hash)
+    {
+        // Every model again. A menu the user had before Alloto comes back; one
+        // they changed since is theirs and stays.
+        let before = super::execute::recorded_baseline(file)
+            .ok()
+            .flatten()
+            .and_then(|bytes| Doc::parse(&decode_text(&bytes).ok()?).ok());
+        doc.put_back(&[CLAUDE_CODE_MENU], before.as_ref())
+            .map_err(|error| json_error(&path, error))?;
+    }
     Ok(Plan::default().write_snapshot(
         path,
         encode(&doc),
         true,
         &snapshot,
         ManagedFormat::Jsonc,
-        managed,
+        fields,
     ))
+}
+
+/// A managed value as it is hashed: text as it is, anything else as JSON with
+/// sorted names, so that a client may lay it out its own way.
+fn jsonc_value_hash(doc: &Doc, path: &[&str]) -> Option<String> {
+    if let Some(text) = doc.get_str(path) {
+        return Some(managed_value_hash(text));
+    }
+    let node = doc.get(path)?;
+    let value = serde_json::from_str(doc.source().get(node.start..node.end)?).ok()?;
+    Some(managed_value_hash(&copilot::canonical_json(&value)))
 }
 
 /// Alloto's own profile in Claude Desktop's list, in the shape the app gives
@@ -826,6 +902,27 @@ fn claude_desktop_address(context: &TargetContext) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The models Claude Desktop lists instead of asking the service. A tier's
+/// first model is the one the app uses for that tier.
+fn claude_desktop_menu(rows: &[ClaudeModel]) -> serde_json::Value {
+    let mut tiers = std::collections::HashSet::new();
+    rows.iter()
+        .map(|row| {
+            let mut entry = json!({ "name": row.id });
+            if let Some(name) = &row.display_name {
+                entry["labelOverride"] = json!(name);
+            }
+            if let Some(tier) = &row.family {
+                entry["anthropicFamilyTier"] = json!(tier);
+                if tiers.insert(tier) {
+                    entry["isFamilyDefault"] = json!(true);
+                }
+            }
+            entry
+        })
+        .collect()
+}
+
 /// Claude Desktop reads one profile, the one its list names. The app may rewrite
 /// that file in its own form, so the profile is Alloto's as a whole and is never
 /// merged. The key is not in it: see [`claude_key`].
@@ -858,6 +955,9 @@ fn claude_desktop(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issu
         (profile.as_object_mut(), claude_key::settings(context))
     {
         profile.extend(key);
+    }
+    if let Some(rows) = wire.menu.and_then(|menu| menu.claude.as_deref()) {
+        profile["inferenceModels"] = claude_desktop_menu(rows);
     }
     let mut profile = serde_json::to_vec_pretty(&profile)
         .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
@@ -996,6 +1096,45 @@ fn codex_auth_path(context: &TargetContext) -> PathBuf {
     codex_home(context).join("auth.json")
 }
 
+const CODEX_MENU: &str = "model_catalog_json";
+
+/// The model list Alloto writes for Codex; see [`super::codex_menu`].
+pub(super) fn codex_menu_path(context: &TargetContext) -> PathBuf {
+    codex_home(context).join(super::codex_menu::FILE)
+}
+
+/// That path the way Codex reads it: inside WSL it is a Linux path.
+fn codex_menu_value(context: &TargetContext) -> Option<String> {
+    let path = codex_menu_path(context).to_str()?.to_owned();
+    Some(if matches!(context.scope, Scope::Wsl { .. }) {
+        path.replace('\\', "/")
+    } else {
+        path
+    })
+}
+
+fn codex_menu_named(context: &TargetContext, document: &toml_edit::DocumentMut) -> bool {
+    codex_menu_value(context).is_some_and(|value| toml_str(document, CODEX_MENU) == Some(&value))
+}
+
+/// Codex is told to use Alloto's list and that file is gone or damaged. Codex
+/// does not start then; writing the client again repairs it.
+fn codex_menu_broken(context: &TargetContext, document: &toml_edit::DocumentMut) -> bool {
+    codex_menu_named(context, document)
+        && !super::fsops::read_optional(&codex_menu_path(context))
+            .ok()
+            .flatten()
+            .is_some_and(|bytes| super::codex_menu::valid(&bytes))
+}
+
+/// Whether Codex's settings name Alloto's list now.
+pub(super) fn codex_menu_in_use(context: &TargetContext) -> bool {
+    read_text(&codex_config_path(context))
+        .ok()
+        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+        .is_some_and(|document| codex_menu_named(context, &document))
+}
+
 /// The provider Alloto adds to Codex.
 ///
 /// Codex sends a provider's own token to that provider and nothing else, so the
@@ -1057,7 +1196,11 @@ fn codex_has_chatgpt_account(context: &ReadContext<'_>) -> Result<bool, Issue> {
     })
 }
 
-fn codex(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
+fn codex(
+    context: &ReadContext<'_>,
+    wire: &Wire<'_>,
+    existing: Option<&Record>,
+) -> Result<Plan, Issue> {
     let path = codex_config_path(context);
     let snapshot = context.snapshot(&path, "")?;
     let text = &snapshot.text;
@@ -1111,14 +1254,66 @@ fn codex(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
         .insert(CODEX_PROVIDER, toml_edit::Item::Table(provider));
     document["model_provider"] = toml_edit::value(CODEX_PROVIDER);
     document["model"] = toml_edit::value(model);
-
-    let bytes = snapshot.style.encode(&document.to_string());
-    let managed = vec![
+    let mut fields = vec![
         managed("model_provider", CODEX_PROVIDER),
         managed(CODEX_PROVIDER_TABLE, &base),
         managed("model", model),
     ];
-    Ok(Plan::default().write_snapshot(path, bytes, true, &snapshot, ManagedFormat::Toml, managed))
+
+    let mut plan = Plan::default();
+    let menu_path = codex_menu_path(context);
+    let before = context.read_captured(&menu_path)?;
+    let named = codex_menu_named(context, &document);
+    let menu = match (wire.menu.and_then(|menu| menu.codex.clone()), &before) {
+        (Some(menu), _) => Some(menu),
+        // The service's list could not be read now, so the last one stays.
+        (None, Some(file)) if named && super::codex_menu::valid(&file.bytes) => {
+            Some(file.bytes.clone())
+        }
+        (None, _) if named => {
+            return Err(Issue::new(
+                ErrorCode::Network,
+                "The model list for Codex could not be read; nothing was changed.",
+            ));
+        }
+        (None, _) => None,
+    };
+    if let (Some(menu), Some(value)) = (menu, codex_menu_value(context)) {
+        // While every model is shown, a list the user chose since stays theirs.
+        let theirs = !named
+            && !wire.menu.is_some_and(|menu| menu.only)
+            && document.contains_key(CODEX_MENU)
+            && wrote_field(existing, &path, CODEX_MENU).is_some();
+        if !theirs {
+            document[CODEX_MENU] = toml_edit::value(&value);
+            fields.push(managed(CODEX_MENU, &value));
+        }
+        // The list comes first: Codex must never be told of a missing file.
+        let snapshot = Snapshot {
+            hash: before
+                .as_ref()
+                .map(|file| super::fsops::hash_bytes(&file.bytes)),
+            identity: before.as_ref().and_then(|file| file.identity),
+            source: before.as_ref().and_then(|file| file.source.clone()),
+            raw: before.map(|file| file.bytes),
+            style: TextStyle {
+                bom: false,
+                newline: super::text::Newline::Lf,
+            },
+            text: String::new(),
+        };
+        plan = plan.write_snapshot(
+            menu_path,
+            menu,
+            true,
+            &snapshot,
+            ManagedFormat::Own,
+            vec![managed("url", &base)],
+        );
+    }
+
+    let bytes = snapshot.style.encode(&document.to_string());
+    Ok(plan.write_snapshot(path, bytes, true, &snapshot, ManagedFormat::Toml, fields))
 }
 
 /// What Codex's configuration selects now.
@@ -1461,7 +1656,7 @@ fn whole_file_changed() -> Issue {
 }
 
 /// The managed fields that go back to their original value; see
-/// [`restore_managed`].
+/// [`restore_managed`]. A menu the user changed is theirs, connected or not.
 fn fields_to_restore(
     managed: &[ManagedField],
     holds: impl Fn(&ManagedField) -> bool,
@@ -1469,7 +1664,10 @@ fn fields_to_restore(
     let connected = managed.first().is_some_and(&holds);
     managed
         .iter()
-        .filter(|field| connected || holds(field))
+        .filter(|field| {
+            let menu = [CLAUDE_CODE_MENU, CODEX_MENU].contains(&field.path.as_str());
+            holds(field) || (connected && !menu)
+        })
         .collect()
 }
 
@@ -1490,7 +1688,7 @@ fn restore_jsonc(
     let fields = fields_to_restore(managed, |field| {
         field_path(&field.path)
             .ok()
-            .and_then(|path| doc.get_str(&path).map(managed_value_hash))
+            .and_then(|path| jsonc_value_hash(&doc, &path))
             .is_some_and(|hash| hash == field.value_hash)
     });
     for field in fields {
@@ -1658,6 +1856,7 @@ mod tests {
             key: &key,
             endpoint: &endpoint,
             models: &models,
+            menu: None,
         };
         plan(&context, &wire)
     }
@@ -1702,6 +1901,7 @@ mod tests {
                 key: &key(),
                 endpoint: &Endpoint::production(),
                 models: &models,
+                menu: None,
             },
         )
     }
@@ -2143,6 +2343,7 @@ experimental_bearer_token = "sk-test-synthetic-0123456789"
             key: &key,
             endpoint: &endpoint,
             models: &models,
+            menu: None,
         };
         let plan = plan(&context, &wire).unwrap();
         assert_eq!(
@@ -2185,6 +2386,7 @@ experimental_bearer_token = "sk-test-synthetic-0123456789"
                 key: &key,
                 endpoint: &endpoint,
                 models: &models,
+                menu: None,
             },
         )
         .unwrap();
@@ -3034,6 +3236,7 @@ mod wsl_bridge_tests {
             key,
             endpoint: catalog.endpoint(),
             models: catalog.models(),
+            menu: None,
         }
     }
 

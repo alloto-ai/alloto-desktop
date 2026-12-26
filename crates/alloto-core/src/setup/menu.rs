@@ -214,6 +214,8 @@ pub(crate) struct Menu {
     /// Codex's model list file. `None`: the service's list could not be read,
     /// and Codex keeps the list it has.
     pub codex: Option<Vec<u8>>,
+    /// The user chose which models to show.
+    pub only: bool,
 }
 
 pub(crate) fn menu_for(
@@ -239,6 +241,7 @@ pub(crate) fn menu_for(
             models: catalog.models().to_vec(),
             claude,
             codex: None,
+            only,
         });
     }
     let (mut models, _) = chosen(catalog.models(), |model| choice.has(&model.id));
@@ -259,6 +262,7 @@ pub(crate) fn menu_for(
         models,
         claude: None,
         codex,
+        only,
     })
 }
 

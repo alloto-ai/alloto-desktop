@@ -486,6 +486,7 @@ mod tests {
             key,
             endpoint: catalog.endpoint(),
             models: catalog.models(),
+            menu: None,
         }
     }
 

@@ -1372,6 +1372,7 @@ mod tests {
                 key: &key,
                 endpoint: &endpoint,
                 models,
+                menu: None,
             },
         )
     }
@@ -1647,6 +1648,7 @@ mod tests {
             key: KEY_VALUE.get_or_init(|| ApiKey::parse(KEY).unwrap()),
             endpoint: ENDPOINT.get_or_init(Endpoint::production),
             models: MODELS.get_or_init(sample_models),
+            menu: None,
         }
     }
 
@@ -2398,6 +2400,7 @@ mod tests {
                 key: &key,
                 endpoint: &endpoint,
                 models,
+                menu: None,
             },
             existing,
         )
