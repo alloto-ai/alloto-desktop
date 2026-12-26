@@ -625,10 +625,7 @@ impl Copy {
     }
 
     pub fn cherry_studio_waiting_for_key(self) -> &'static str {
-        self.text(
-            "等待在 Cherry Studio 里填密钥",
-            "Waiting for key in Cherry Studio",
-        )
+        self.text("等待填密钥", "Waiting for key")
     }
 
     /// Adding Alloto a second time would mix the placeholder in with the key

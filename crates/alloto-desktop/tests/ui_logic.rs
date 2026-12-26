@@ -950,7 +950,7 @@ fn cherry_studio_opens_a_link_and_waits_for_the_key_there() {
     assert!(!session.can_undo(&cherry), "nothing was written");
     let snapshot = session.text_snapshot();
     for line in [
-        "Cherry Studio — 等待在 Cherry Studio 里填密钥 · 再打开一次",
+        "Cherry Studio — 等待填密钥 · 再打开一次",
         copy.cherry_studio_after_add(),
     ] {
         assert!(snapshot.iter().any(|value| value == line), "{snapshot:?}");

@@ -3978,7 +3978,7 @@ async fn cherry_studio_opens_its_link_and_only_claude_code_is_written(cx: &mut T
             assert!(!app.is_focus_mounted("btn-undo-cherry-studio"));
             assert!(snapshot_contains(
                 app.session(),
-                "Cherry Studio — 等待在 Cherry Studio 里填密钥 · 再打开一次"
+                "Cherry Studio — 等待填密钥 · 再打开一次"
             ));
         })
         .expect("window read");
@@ -4522,6 +4522,79 @@ impl CoreApi for ZedHarnessCore {
 
     fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
         Some(Arc::new(ZedHarnessValidator { port: self.port }))
+    }
+}
+
+/// A row that waits for a key carries a sentence, a state and two buttons. In
+/// the smallest window they must not squeeze the sentence into a column.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn rows_that_wait_for_a_key_stay_readable_in_the_smallest_window(cx: &mut TestAppContext) {
+    for language in [Language::Chinese, Language::English] {
+        for (client, parts) in [
+            (
+                "zed",
+                ["client-text-zed", "btn-copy-key-zed", "btn-undo-zed"],
+            ),
+            (
+                "cherry-studio",
+                [
+                    "client-text-cherry-studio",
+                    "btn-write-cherry-studio",
+                    "btn-copy-key-cherry-studio",
+                ],
+            ),
+        ] {
+            let (port, _, handle) = harness_loopback(vec![harness_response(
+                "200 OK",
+                r#"{"data":[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5"}]}"#,
+            )]);
+            let core: Box<dyn CoreApi> = if client == "zed" {
+                Box::new(ZedHarnessCore {
+                    inner: FakeCore::new(Scenario::EmptyMachine),
+                    port,
+                    configured: Rc::new(std::cell::Cell::new(true)),
+                })
+            } else {
+                Box::new(MixedSetupCore::new(
+                    port,
+                    harness_detection(&[client]),
+                    Rc::new(RefCell::new(Vec::new())),
+                ))
+            };
+            let mut session = UiSession::new(core, language)
+                .with_key_entry(Arc::new(SyntheticCredentials::session_only()));
+            session
+                .paste_key_text(HARNESS_ZED_KEY)
+                .expect("single-line test key");
+            let job = session.begin_key_test().expect("one explicit Test starts");
+            assert!(session.apply_key_test(job.execute()));
+            handle.join().expect("loopback server");
+            session.set_screen(Screen::Clients);
+            let window = cx.add_window(|_, _| AllotoApp::new(session));
+            resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+            draw(&window, cx);
+            settle(cx, &window);
+            if client == "cherry-studio" {
+                click(cx, &window, "btn-write-cherry-studio");
+                draw(&window, cx);
+                settle(cx, &window);
+            }
+
+            let [text, buttons @ ..] = parts;
+            let words = painted(cx, &window, text);
+            assert!(
+                words.size.width >= gpui::px(280.),
+                "{language:?} {text}: {words:?}"
+            );
+            for button in buttons {
+                assert_fully_visible(cx, &window, button);
+                assert!(
+                    !painted(cx, &window, button).intersects(&words),
+                    "{language:?} {button} covers the text"
+                );
+            }
+        }
     }
 }
 

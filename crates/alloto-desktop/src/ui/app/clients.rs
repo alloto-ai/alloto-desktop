@@ -159,13 +159,20 @@ impl AllotoApp {
             .row_detail(status, &target)
             .or_else(|| (!supported).then(|| (Tone::Quiet, copy.unsupported_heading().to_owned())));
 
+        // A row that waits for a key has the most to say and the most buttons.
+        // The buttons take a line of their own when both do not fit.
+        let waiting = session.key_pending(&target);
+        let text_id = format!("client-text-{key}");
+
         row(theme, index == 0, 68.)
+            .when(waiting, |this| this.flex_wrap())
             .debug_selector(move || row_id)
             .child(logo(target.client, session.is_codex_alone(&target), theme))
             .child(
                 div()
+                    .debug_selector(move || text_id)
                     .flex_1()
-                    .min_w(px(0.))
+                    .min_w(px(if waiting { 280. } else { 0. }))
                     .flex()
                     .flex_col()
                     .gap(px(1.))
@@ -193,8 +200,21 @@ impl AllotoApp {
                     })),
             )
             .when(supported, |this| {
-                this.children(self.row_state_chip(index, &target, &key, look))
-                    .children(self.row_actions(&target, &key, look, cx))
+                let chip = self.row_state_chip(index, &target, &key, look);
+                let actions = self.row_actions(&target, &key, look, cx);
+                if waiting {
+                    this.child(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .children(chip)
+                            .children(actions),
+                    )
+                } else {
+                    this.children(chip).children(actions)
+                }
             })
             .into_any_element()
     }
