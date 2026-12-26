@@ -15,10 +15,10 @@
 //! at a time; a result that belongs to an older request is released without
 //! being applied.
 //!
-//! After a successful save or load, the ordinary session runs exactly one
-//! read-only model-list check off the UI thread. That check has its own request
-//! id and key revision, so a late result for a replaced key is discarded and
-//! save status stays separate from validation status.
+//! A successful startup read and the Continue button use the same read-only
+//! model-list check off the UI thread. Each check has its own request id and
+//! key revision, so a late result for a replaced key is discarded. Explicit
+//! loads wait for Continue, and saves never trigger a second check.
 //!
 //! Replacing a key that a platform persists requires a successful explicit Test
 //! of the current draft revision. Test itself never writes. A failed Test, a
@@ -475,7 +475,12 @@ impl KeyEntry {
         self.in_flight.is_some()
     }
 
-    /// True while the explicit Test action's one model-list check is in flight.
+    pub(crate) fn reading_startup_key(&self) -> bool {
+        matches!(self.in_flight, Some(InFlight::Load { operation, .. })
+            if operation.kind() == RecoveryReadKind::WithoutPrompt)
+    }
+
+    /// True while a model-list check is in flight.
     pub fn is_validating(&self) -> bool {
         self.validation_in_flight
     }

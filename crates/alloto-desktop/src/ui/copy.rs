@@ -1393,6 +1393,20 @@ impl Copy {
         )
     }
 
+    pub fn saved_key_guidance(self, issue: &Issue) -> String {
+        match issue.code {
+            ErrorCode::Network => self.text(
+                "暂时连不上 Alloto。请检查网络或代理，然后在「连接」中重试。",
+                "Could not reach Alloto. Check your network or proxy, then retry under Connection.",
+            ).to_owned(),
+            ErrorCode::NoModels => self.text(
+                "这个 Key 没有可用的模型。请确认套餐，然后在「连接」中重试。",
+                "This key has no available models. Check your plan, then retry under Connection.",
+            ).to_owned(),
+            _ => self.key_problem(issue),
+        }
+    }
+
     /// A client stopped being writable before the write began.
     pub fn client_changed_guidance(self) -> &'static str {
         self.text(
