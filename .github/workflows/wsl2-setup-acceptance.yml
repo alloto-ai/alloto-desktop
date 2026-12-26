@@ -252,7 +252,7 @@ jobs:
             if ($env:PR_HEAD_SHA -cne $env:EXPECTED_SHA) {
               throw "FAIL: pull_request head SHA changed after the guard"
             }
-            $branch = (& git branch --show-current).Trim()
+            $branch = "$(& git branch --show-current)".Trim()
             if ($LASTEXITCODE -ne 0) {
               throw "FAIL: cannot determine whether the pull_request checkout is detached"
             }
@@ -353,11 +353,11 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           $ErrorActionPreference = "Stop"
-          $output = python -B scripts/wsl2-verification/wsl2_acceptance.py accept `
+          python -B scripts/wsl2-verification/wsl2_acceptance.py accept `
             --alloto-binary $env:ALLOTO_TEST_ENDPOINT_BINARY `
-            --runner-temp $env:RUNNER_TEMP 2>&1
+            --runner-temp $env:RUNNER_TEMP 2>&1 |
+            Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           $code = $LASTEXITCODE
-          $output | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if ($code -ne 0) { throw "WSL2 setup acceptance failed with $code" }
 
       - name: Verify the real hosted profile is unchanged
