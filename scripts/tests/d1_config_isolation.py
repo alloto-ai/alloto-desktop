@@ -130,6 +130,7 @@ POSIX_DOT_DIRS = (
     ".kilo",
     ".qoder",
     ".strix",
+    ".zcode",
 )
 
 POSIX_APP_SUPPORT_DIRS = (
@@ -158,6 +159,7 @@ WINDOWS_CLIENT_DIRS = (
     "hermes",
     "OpenHands Agent Canvas",
     "Qoder",
+    "ZCode",
 )
 
 

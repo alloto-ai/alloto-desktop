@@ -13,7 +13,9 @@
 //! variables. omp resolves `OMP_PROFILE` (which wins over `PI_PROFILE`, even
 //! when empty), `PI_CONFIG_DIR` (joined under the home folder the way its Node
 //! runtime does and required to stay there) and its default profile's
-//! `PI_CODING_AGENT_DIR` (an independent absolute override).
+//! `PI_CODING_AGENT_DIR` (an independent absolute override). ZCode reads only
+//! the bootstrap `~/.zcode/v2/setting.json` `dataBaseDir` setting and otherwise
+//! keeps `~/.zcode/v2/provider_config.json`; no environment variable moves it.
 //!
 //! WSL scopes are accepted as arguments but not resolved yet: setup returns a
 //! structured `unsupported_replace` error and never falls back to native.
@@ -69,6 +71,11 @@ const CLIENT_FILE_VARS: [(&str, &str, &str); 2] = [
     ),
 ];
 pub(crate) const KILO_XDG: &str = "kilo-xdg";
+
+/// The exact ZCode provider file, resolved from the bootstrap `setting.json`
+/// `dataBaseDir` when present. It is its own allowed root; a moved folder is
+/// never admitted as a whole.
+pub(crate) const ZCODE_PROVIDER_CONFIG_KEY: &str = "zcode-provider-config";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -129,7 +136,7 @@ impl TargetContext {
         let dirs = client_dirs_for(target.client.as_str(), native_home, platform, |name| {
             std::env::var_os(name)
         })?;
-        Ok(Self {
+        with_zcode_provider_path(Self {
             client: target.client.clone(),
             scope: target.scope.clone(),
             home,
@@ -159,7 +166,7 @@ impl TargetContext {
         if matches!(target.scope, Scope::Wsl { .. }) {
             return Err(unsupported_wsl());
         }
-        Ok(Self {
+        with_zcode_provider_path(Self {
             client: target.client.clone(),
             scope: target.scope.clone(),
             home: home.to_path_buf(),
@@ -168,6 +175,20 @@ impl TargetContext {
             dirs: BTreeMap::new(),
             hosted: true,
         })
+    }
+
+    /// ZCode's one exact provider config file, resolved from the bootstrap
+    /// `setting.json` `dataBaseDir` when present, otherwise the home folder.
+    pub(crate) fn zcode_provider_config_path(&self) -> PathBuf {
+        self.dirs
+            .get(ZCODE_PROVIDER_CONFIG_KEY)
+            .cloned()
+            .unwrap_or_else(|| {
+                self.home
+                    .join(".zcode")
+                    .join("v2")
+                    .join("provider_config.json")
+            })
     }
 
     pub fn key(&self) -> String {
@@ -274,6 +295,41 @@ impl TargetContext {
         }
         roots
     }
+}
+
+/// Attach ZCode's exact provider file to a freshly resolved context.
+///
+/// The bootstrap `~/.zcode/v2/setting.json` is validated as a link-free path
+/// inside the home before the adapter reads its supported `dataBaseDir`
+/// shape. Only the exact provider file becomes an allowed root, so a moved
+/// data folder never admits its siblings. Hosted contexts stay inside their
+/// synthetic home.
+pub(crate) fn with_zcode_provider_path(mut context: TargetContext) -> Result<TargetContext, Issue> {
+    if context.client.as_str() != super::adapters::zcode::CLIENT_ID {
+        return Ok(context);
+    }
+    let settings = super::adapters::zcode::bootstrap_settings_path(&context);
+    ensure_safe_path(std::slice::from_ref(&context.home), &settings)?;
+    let path = super::adapters::zcode::resolve_provider_path(&context);
+    let safe = path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        && !path.to_str().is_some_and(|text| text.contains('\0'));
+    if !safe {
+        return Err(Issue::new(
+            ErrorCode::UnsafePath,
+            "ZCode's provider configuration path is not a safe absolute file.",
+        ));
+    }
+    if context.hosted && !path.starts_with(&context.home) {
+        return Err(Issue::new(
+            ErrorCode::UnsafePath,
+            "ZCode's provider configuration must stay inside the hosted home directory.",
+        ));
+    }
+    context.dirs.insert(ZCODE_PROVIDER_CONFIG_KEY, path);
+    Ok(context)
 }
 
 #[cfg(windows)]

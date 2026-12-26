@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose、OpenHands、Zoo Code、Qoder 和 Strix，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose、OpenHands、Zoo Code、Qoder、Strix 和 ZCode，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -44,7 +44,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Strix | 点一下替换，可以撤销 |
 | Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy（实验性） | 点一下替换，可以撤销 |
 | Qwen Code、Copilot CLI、Antigravity（实验性）、Zed（实验性）、Kimi Code、Grok Build | 点一下替换，可以撤销；Zed 替换后要在 Zed 里填一次密钥 |
-| Hermes Agent、oh-my-pi、Goose | 点一下替换，可以撤销 |
+| Hermes Agent、oh-my-pi、Goose、ZCode | 点一下替换，可以撤销；ZCode 替换后在它的模型选择器里选 Alloto 的模型 |
 | Cursor、Cline、OpenHands、Zoo Code、Qoder | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
@@ -82,6 +82,7 @@ macOS 版已签名，并通过了 Apple 公证。
 - Zoo Code
 - Qoder
 - Strix
+- ZCode
 <!-- clients:end -->
 
 </details>
@@ -110,6 +111,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | oh-my-pi | `~/.omp/agent/models.yml`、`~/.omp/agent/config.yml`（已有 `models.yaml` 时写它）；基准目录 `<base>` 是 `PI_CONFIG_DIR` 拼在主目录下（相对写法也一样；没设时是 `~/.omp`）；命名配置档由 `OMP_PROFILE`（优先于 `PI_PROFILE`）指定，写 `<base>/profiles/<名字>/agent/`，忽略 `PI_CODING_AGENT_DIR`；默认配置可用独立的绝对路径 `PI_CODING_AGENT_DIR` | 在 `models.yml` 加一个名叫 alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；把 `config.yml` 的 `modelRoles.default` 改成 Alloto 的默认模型，其他角色不改 |
 | Goose | `~/.config/goose/custom_providers/alloto.json`、`~/.config/goose/config.yaml`；macOS 和 Linux 设了绝对路径的 `XDG_CONFIG_HOME` 时用 `<XDG_CONFIG_HOME>/goose`；Windows 是 `%APPDATA%\Block\goose\config\`；设了 `GOOSE_PATH_ROOT` 时用 `<GOOSE_PATH_ROOT>/config`，优先于 `XDG_CONFIG_HOME` | 在 `alloto.json` 写入名叫 Alloto 的模型服务，并在 `config.yaml` 里启用它、设为默认模型（已有 `providers` 或 `active_provider` 时用新写法，否则写旧的 `GOOSE_PROVIDER`、`GOOSE_MODEL`）；设了 `GOOSE_PROVIDER` 或 `GOOSE_MODEL` 环境变量时以它为准；命令行和桌面版共用 |
 | Strix | `~/.strix/cli-config.json` | 在 `env` 里写入服务地址、Key 和模型（`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`STRIX_LLM`），原来那家的地址和 Key 先拿掉 |
+| ZCode | `~/.zcode/v2/provider_config.json`；数据目录在 ZCode 设置里挪过（`dataBaseDir`）时跟着走 | 加一条名叫 Alloto 的服务商（`providerId` 为 `alloto`），带服务地址、Key 和套餐里的模型；不改默认模型，替换后在 ZCode 的模型选择器里选 Alloto 的模型；配置文件是严格的 JSON，其他设置和规则保持不变 |
 
 - 每次替换前都会先备份，其他设置保持不变。
 - 替换后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
@@ -152,6 +154,11 @@ macOS 版已签名，并通过了 Apple 公证。
 - OpenHands Agent Canvas 的模型配置由它的后台加密保存，没有可以直接写的文件，只提供手动步骤；旧的 OpenHands 命令行版已停止维护，不做。
 - Zoo Code 只提供手动步骤：密钥存在 VS Code 的加密存储里，自动导入设置的功能在 v3.104.0 已移除。Roo Code 已归档，不再列出和检测；已经装好的 Roo Code 和它的配置不会被动。
 - Qoder 只提供手动步骤：要先登录 Qoder，官方只对个人版开放自带密钥（Individual plan）；官方文档要求用 `/model` 里的向导配置，不要手动改 `settings.json`。向导里的选项以你账号实际显示的为准。
+- ZCode 不改默认模型，替换后在 ZCode 的模型选择器里选 Alloto 的模型。配置文件是严格的 JSON：`schemaVersion` 不是 1、字段格式不对或缺少必需的规则数组时不会改，会报冲突。
+- ZCode 替换或撤销时如果正在使用这个文件（`<文件>.lock` 被别的程序占着），等到超时也不会清理别人的锁，不会改动文件；请退出 ZCode 后再试。
+- 装了 ZCode 但数据目录还不存在（从没打开过）时，不会替它建目录；请先打开一次 ZCode，再点替换。
+- ZCode 的撤销只删除和替换时完全一样的那一条。之后在 ZCode 里改过地址、密钥或请求头，或者把数据目录挪到别处的，会报冲突并保留不动，请到 ZCode 里删除 Alloto；不会跨目录撤销。
+- ZCode 的替换目前只按 v4.0.0 的配置格式通过了夹具测试，还没有用真实 ZCode 命令行核对，登录后的界面核对也待人工完成。
 
 备份和上面说的 `claude-desktop` 都在 Alloto 文件夹里，里面有 Key，不要发给别人：
 

@@ -957,6 +957,10 @@ fn client_evidence(client_id: &str) -> ClientEvidence {
             &[],
         ),
         "strix" => (&[], &[], &["strix"], &[]),
+        // Native ZCode install evidence only: the macOS app bundle, the
+        // Windows uninstall label and the `zcode` command. ZCode's own data
+        // folder, auth files and runtime config are never inspected.
+        "zcode" => (&["ZCode"], &["ZCode.app"], &["zcode"], &[]),
         _ => (&[], &[], &[], &[]),
     };
     let packages: &'static [&'static str] = match client_id {
@@ -1001,6 +1005,7 @@ const COMMAND_NAMES: &[&str] = &[
     "qodercn",
     "qoderclicn",
     "strix",
+    "zcode",
 ];
 
 /// Files a client creates the first time it runs: folder below the home
@@ -1882,6 +1887,36 @@ mod tests {
         for client in ["openhands", "zoo-code", "qoder", "cursor"] {
             assert!(!is_installed(Platform::Windows, &roo, client), "{client}");
         }
+    }
+
+    #[test]
+    fn zcode_is_detected_from_its_app_bundle_command_and_windows_label_only() {
+        let apps = Fixture::default().apps(&["ZCode.app"]);
+        assert!(is_installed(Platform::MacOs, &apps, "zcode"));
+        assert!(!is_installed(Platform::Windows, &apps, "zcode"));
+        assert!(!is_installed(Platform::Linux, &apps, "zcode"));
+        let near_apps = Fixture::default().apps(&["ZCode Helper.app", "Codex.app"]);
+        assert!(!is_installed(Platform::MacOs, &near_apps, "zcode"));
+
+        let labels = Fixture::default().uninstall(&["ZCode"]);
+        assert!(is_installed(Platform::Windows, &labels, "zcode"));
+        assert!(!is_installed(Platform::MacOs, &labels, "zcode"));
+        assert!(!is_installed(Platform::Linux, &labels, "zcode"));
+        let near_labels = Fixture::default().uninstall(&["ZCode Updater", "ZCode Helper"]);
+        assert!(!is_installed(Platform::Windows, &near_labels, "zcode"));
+        // A same-named uninstall label is not command evidence.
+        assert!(!is_installed(Platform::Windows, &labels, "cursor"));
+
+        let commands = Fixture::default().commands(&["zcode", "ZCode.CMD"]);
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+            assert!(is_installed(platform, &commands, "zcode"), "{platform:?}");
+        }
+        let near_commands = Fixture::default().commands(&["zcode-helper", "zcode2"]);
+        assert!(!is_installed(Platform::MacOs, &near_commands, "zcode"));
+
+        let json = status_with(Platform::Windows, &labels).to_json().unwrap();
+        assert!(json.contains(r#""client_id":"zcode","scope":"native","installed":true"#));
+        assert!(!json.contains("ZCode"));
     }
 
     #[test]

@@ -1,0 +1,20 @@
+{
+    "schemaVersion": 1,
+    "config": {
+      "providerConfigRules": {
+        "providerRules": [
+        ]
+      },
+      "modelConfigRules": {
+        "providerModelRules": [],
+        "manualProviderModelRules": []
+      },
+      "defaultModelSelection": {
+        "providerId": "alloto",
+        "modelId": "claude-sample",
+        "options": {
+          "reasoningLevel": "disabled"
+        }
+      }
+    }
+}
