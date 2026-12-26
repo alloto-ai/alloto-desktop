@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "slice": 2,
-  "purpose": "Read-only, fixture-first metadata for the twenty-five Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
+  "purpose": "Read-only, fixture-first metadata for the twenty-six Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
   "safety": {
     "executes_client_binaries": false,
     "installs_packages": false,
@@ -1267,6 +1267,53 @@
       "install_reference": {
         "manager": "none",
         "reason": "GUI desktop app and CLI; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "strix",
+      "display_name": "Strix",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "strix"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.strix/cli-config.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "strix"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.strix\\cli-config.json"
+        ],
+        "wsl_config_candidates": [
+          "~/.strix/cli-config.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/strix-cli-config.json",
+        "note": "Synthetic Strix saved-settings sample; Strix reads it as strict JSON and saves it back in this layout."
+      },
+      "reload_expectation": {
+        "text": "Strix reads cli-config.json each time it starts.",
+        "source": "Strix v1.8.1 source (strix/config/loader.py)"
+      },
+      "interactive_gaps": [
+        "A real model request requires an Alloto key and is not exercised here.",
+        "No scan is started against any target here.",
+        "STRIX_LLM, LLM_API_KEY, OPENAI_API_KEY and the other connection variables in a shell replace the saved connection; not observed by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "Installed by the vendor's own installer; this slice does not install or launch it."
       }
     }
   ]

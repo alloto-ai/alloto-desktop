@@ -2257,6 +2257,7 @@ mod tests {
             "hermes-agent",
             "omp",
             "goose",
+            "strix",
         ] {
             assert_eq!(
                 core.setup_supported(&Target::native(native_client(client))),

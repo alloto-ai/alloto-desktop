@@ -703,7 +703,7 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
 }
 
 #[gpui::test]
-async fn an_empty_machine_still_names_all_twenty_five_clients(cx: &mut TestAppContext) {
+async fn an_empty_machine_still_names_all_twenty_six_clients(cx: &mut TestAppContext) {
     let session = preview_session(
         Scenario::EmptyMachine,
         Screen::Clients,
@@ -713,7 +713,7 @@ async fn an_empty_machine_still_names_all_twenty_five_clients(cx: &mut TestAppCo
     draw(&window, cx);
     window
         .update(cx, |app, _window, cx| {
-            assert_eq!(app.session().others_count(), 25);
+            assert_eq!(app.session().others_count(), 26);
             app.session_mut().toggle_others();
             cx.notify();
         })

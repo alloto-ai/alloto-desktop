@@ -14,7 +14,7 @@ pub struct ClientSpec {
 }
 
 /// The clients listed in the README.
-pub const CLIENTS: [ClientSpec; 25] = [
+pub const CLIENTS: [ClientSpec; 26] = [
     ClientSpec {
         id: "claude-code",
         display_name: "Claude Code",
@@ -115,6 +115,10 @@ pub const CLIENTS: [ClientSpec; 25] = [
         id: "qoder",
         display_name: "Qoder",
     },
+    ClientSpec {
+        id: "strix",
+        display_name: "Strix",
+    },
 ];
 
 #[cfg(test)]
@@ -153,7 +157,7 @@ mod tests {
     fn batch_three_clients_keep_hermes_order_and_append_omp_and_goose() {
         let ids: Vec<&str> = CLIENTS.iter().map(|client| client.id).collect();
         assert_eq!(
-            &ids[ids.len() - 5..ids.len() - 3],
+            &ids[ids.len() - 6..ids.len() - 4],
             ["omp", "goose"],
             "batch 3 sits before the appended batch 4 manual clients"
         );
@@ -182,13 +186,16 @@ mod tests {
             !ids.contains(&"roo-code"),
             "Roo Code is archived and removed"
         );
-        assert_eq!(ids.len(), 25);
-        assert_eq!(&ids[ids.len() - 3..], ["openhands", "zoo-code", "qoder"]);
-        let names: Vec<&str> = CLIENTS[CLIENTS.len() - 3..]
+        assert_eq!(ids.len(), 26);
+        assert_eq!(
+            &ids[ids.len() - 4..],
+            ["openhands", "zoo-code", "qoder", "strix"]
+        );
+        let names: Vec<&str> = CLIENTS[CLIENTS.len() - 4..]
             .iter()
             .map(|client| client.display_name)
             .collect();
-        assert_eq!(names, ["OpenHands", "Zoo Code", "Qoder"]);
+        assert_eq!(names, ["OpenHands", "Zoo Code", "Qoder", "Strix"]);
         let mut unique = ids.clone();
         unique.sort_unstable();
         unique.dedup();

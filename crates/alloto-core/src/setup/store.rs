@@ -107,13 +107,13 @@ impl ManagedField {
 }
 
 /// The exact managed-field rule shared by the executor's pre-mutation guard
-/// and `Record` validation: at most eight distinct, well-formed fields for any
+/// and `Record` validation: at most sixteen distinct, well-formed fields for any
 /// format that records them, and none at all for `None`.
 pub(crate) fn managed_fields_valid(format: ManagedFormat, managed: &[ManagedField]) -> bool {
     if format == ManagedFormat::None {
         return managed.is_empty();
     }
-    if managed.is_empty() || managed.len() > 8 {
+    if managed.is_empty() || managed.len() > 16 {
         return false;
     }
     let mut paths = std::collections::HashSet::new();
@@ -3846,7 +3846,7 @@ mod validation_tests {
     }
 
     #[test]
-    fn configure_record_requires_at_most_eight_well_formed_managed_fields() {
+    fn configure_record_requires_at_most_sixteen_well_formed_managed_fields() {
         let temp = test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
@@ -3861,14 +3861,14 @@ mod validation_tests {
             path: format!("field{index}"),
             value_hash: managed_value_hash("value"),
         };
-        record.files[0].managed = (0..8).map(field).collect();
+        record.files[0].managed = (0..16).map(field).collect();
         store.validate_record(&context, &record).unwrap();
 
-        record.files[0].managed.push(field(8));
+        record.files[0].managed.push(field(16));
         assert_eq!(
             store.validate_record(&context, &record).unwrap_err().code,
             ErrorCode::RecoveryRequired,
-            "a ninth managed field is refused"
+            "a seventeenth managed field is refused"
         );
         record.files[0].managed.pop();
 

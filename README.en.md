@@ -4,7 +4,7 @@ English | [简体中文](README.md)
 
 Puts your Alloto API key into Claude Code, Claude Desktop, the ChatGPT app / Codex, DeepSeek Harness,
 OpenCode, Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build,
-Hermes Agent, oh-my-pi, Goose, OpenHands, Zoo Code and Qoder, so you don't edit their settings by hand. For macOS and Windows.
+Hermes Agent, oh-my-pi, Goose, OpenHands, Zoo Code, Qoder and Strix, so you don't edit their settings by hand. For macOS and Windows.
 
 ## Download
 
@@ -44,7 +44,7 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 
 | Client | How it is set up |
 | --- | --- |
-| Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness, OpenCode | Written for you, with Undo |
+| Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness, OpenCode, Strix | Written for you, with Undo |
 | Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy (experimental) | Written for you, with Undo |
 | Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build (experimental) | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
 | Hermes Agent, oh-my-pi, Goose (experimental) | Written for you, with Undo |
@@ -80,6 +80,7 @@ Clients inside WSL are not supported yet.
 | Hermes Agent | `~/.hermes/config.yaml` and `.env` beside it; `%LOCALAPPDATA%\hermes` on Windows; `HERMES_HOME` when set: a leading `~` or `~/` (`~\` on Windows), `$HOME`, `${HOME}`, `%USERPROFILE%` or `%HOME%` expand to your current home folder only, and the result must be an absolute path | Writes `ALLOTO_API_KEY` in `.env`, adds a model provider named alloto in `config.yaml` and makes one model the default. Any `base_url`, `api_key` or `context_length` under `model` left for the previous provider is saved and removed, then put back on Undo. `custom_providers` and profiles under `profiles/` are left alone |
 | oh-my-pi | `~/.omp/agent/models.yml` and `~/.omp/agent/config.yml` (`models.yaml` when it already exists); the base folder `<base>` is `PI_CONFIG_DIR` joined under your home (relative spellings too; `~/.omp` when unset); a named profile is set by `OMP_PROFILE` (which wins over `PI_PROFILE`) and writes to `<base>/profiles/<name>/agent/`, ignoring `PI_CODING_AGENT_DIR`; the default profile can use an independent absolute `PI_CODING_AGENT_DIR` | Adds a model provider named alloto in `models.yml` with the service address, your key and the models in your plan; sets `modelRoles.default` in `config.yml` to Alloto's default model and leaves other roles alone |
 | Goose | `~/.config/goose/custom_providers/alloto.json` and `~/.config/goose/config.yaml`; `<XDG_CONFIG_HOME>/goose` on macOS and Linux when `XDG_CONFIG_HOME` is set to an absolute path; `%APPDATA%\Block\goose\config\` on Windows; `<GOOSE_PATH_ROOT>/config` when `GOOSE_PATH_ROOT` is set, taking priority over `XDG_CONFIG_HOME` | Writes a model provider named Alloto in `alloto.json`, and enables it and makes one model the default in `config.yaml` (uses the new layout when `providers` or `active_provider` is already present, otherwise the older `GOOSE_PROVIDER` and `GOOSE_MODEL` keys). If `GOOSE_PROVIDER` or `GOOSE_MODEL` is set in your environment, it takes precedence. The command line and desktop app share this configuration |
+| Strix | `~/.strix/cli-config.json` | Writes the service address, your key and a model (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `STRIX_LLM`) under `env`, and takes out the address and key of the previous provider |
 
 - Every write makes a backup first. Your other settings stay as they are.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
@@ -146,6 +147,12 @@ Clients inside WSL are not supported yet.
   `providers` or `active_provider` is already present, setup uses the new layout; when neither is present, it uses the
   older `GOOSE_PROVIDER` and `GOOSE_MODEL` keys, never both. If `GOOSE_PROVIDER` or `GOOSE_MODEL` is set in your
   environment, it takes precedence. The command line and desktop app share this configuration.
+- Strix takes one model, so setup writes the first one in your plan; set it up again when the models in your plan change.
+  If your terminal sets variables such as `STRIX_LLM`, `LLM_API_KEY`, `LLM_API_BASE`, `OPENAI_API_KEY` or
+  `OPENAI_BASE_URL`, Strix uses them instead of the connection saved in the file.
+- The sub-agent models, extra headers and extra body fields saved for the previous provider, and a deduplication or
+  approval model without an address of its own, cannot work with Alloto. Setup takes them out, the main model takes over,
+  and Undo puts them back. Strix does not read a file with comments, so such a file is left alone.
 - OpenHands Agent Canvas stores LLM profiles encrypted in its backend and has no file that can be written safely, so
   setup only shows manual steps. The older OpenHands command-line app is no longer maintained and is not supported.
 - Zoo Code is manual steps only: its key stays in VS Code Secret Storage, and the automatic settings import was removed

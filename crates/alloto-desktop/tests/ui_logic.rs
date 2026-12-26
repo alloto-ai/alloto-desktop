@@ -560,6 +560,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.replaced_hint(ClientId::from_static("copilot-cli")),
         copy.replaced_hint(ClientId::from_static("grok-build")),
         copy.replaced_hint(ClientId::from_static("goose")),
+        copy.replaced_hint(ClientId::from_static("strix")),
         copy.by_hand(),
         copy.unsupported_heading(),
         copy.backup_note(),
@@ -855,14 +856,14 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
         ["cursor", "cline", "openhands", "zoo-code", "qoder"]
     );
     assert_eq!(session.unsupported_clients().len(), 1);
-    assert_eq!(session.uninstalled_count(), 14);
-    assert_eq!(session.others_count(), 15);
+    assert_eq!(session.uninstalled_count(), 15);
+    assert_eq!(session.others_count(), 16);
 
     let closed = session.text_snapshot();
     assert!(
         closed
             .iter()
-            .any(|line| line == "另外 1 个暂不支持，14 个没有检测到")
+            .any(|line| line == "另外 1 个暂不支持，15 个没有检测到")
     );
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
@@ -967,7 +968,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         .submit_key()
         .expect("empty machine still has models");
     assert!(session.installed_clients().is_empty());
-    assert_eq!(session.uninstalled_count(), 25);
+    assert_eq!(session.uninstalled_count(), 26);
     assert!(
         write_all(&mut session).is_none(),
         "no installed target selected"
@@ -1001,6 +1002,7 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         "OpenHands",
         "Zoo Code",
         "Qoder",
+        "Strix",
     ] {
         assert!(
             expanded.iter().any(|line| line == client),
@@ -5863,7 +5865,7 @@ fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
         "the omitted client is not invented as an uninstalled row"
     );
     assert_eq!(session.installed_clients().len(), 2);
-    assert_eq!(session.uninstalled_count(), 22);
+    assert_eq!(session.uninstalled_count(), 23);
     assert!(
         session
             .state
@@ -7732,6 +7734,7 @@ impl BatchTwoCore {
             "hermes-agent" => Some("~/.hermes/config.yaml"),
             "omp" => Some("~/.omp/agent/models.yml"),
             "goose" => Some("~/.config/goose/config.yaml"),
+            "strix" => Some("~/.strix/cli-config.json"),
             _ => None,
         }
     }

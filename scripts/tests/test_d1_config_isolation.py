@@ -163,6 +163,7 @@ class ProtectedTreeTests(unittest.TestCase):
                 self.assertIn(name, isolation.WINDOWS_CLIENT_DIRS)
             self.assertNotIn("roo", isolation.POSIX_DOT_DIRS)
             self.assertIn(".qoder", isolation.POSIX_DOT_DIRS)
+            self.assertIn(".strix", isolation.POSIX_DOT_DIRS)
 
     def test_relative_configured_root_fails_closed(self):
         with tempfile.TemporaryDirectory() as raw:

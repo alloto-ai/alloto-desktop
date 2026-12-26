@@ -61,6 +61,7 @@ pub const LOGO_GOOSE: &str = "logos/goose.svg";
 pub const LOGO_OPENHANDS: &str = "logos/openhands.svg";
 pub const LOGO_ZOO_CODE: &str = "logos/zoocode.svg";
 pub const LOGO_QODER: &str = "logos/qoder.svg";
+pub const LOGO_STRIX: &str = "logos/strix.svg";
 /// The blue whale, tinted with its brand color by `widgets::client_mark`.
 pub const LOGO_DSH: &str = "logos/dsh.svg";
 
@@ -107,6 +108,7 @@ const LOGOS: &[&str] = &[
     LOGO_OPENHANDS,
     LOGO_ZOO_CODE,
     LOGO_QODER,
+    LOGO_STRIX,
     LOGO_DSH,
 ];
 const BRAND: &[&str] = &[BRAND_RING, BRAND_SAIL, BRAND_SAIL_SMALL];
@@ -146,6 +148,7 @@ pub fn logo_path(client_id: &str) -> Option<&'static str> {
         "openhands" => Some(LOGO_OPENHANDS),
         "zoo-code" => Some(LOGO_ZOO_CODE),
         "qoder" => Some(LOGO_QODER),
+        "strix" => Some(LOGO_STRIX),
         "deepseek-harness" => Some(LOGO_DSH),
         _ => None,
     }
@@ -195,6 +198,7 @@ impl AssetSource for UiAssets {
             LOGO_OPENHANDS => include_bytes!("../../assets/logos/openhands.svg"),
             LOGO_ZOO_CODE => include_bytes!("../../assets/logos/zoocode.svg"),
             LOGO_QODER => include_bytes!("../../assets/logos/qoder.svg"),
+            LOGO_STRIX => include_bytes!("../../assets/logos/strix.svg"),
             LOGO_DSH => include_bytes!("../../assets/logos/dsh.svg"),
             BRAND_RING => include_bytes!("../../assets/brand/ring.svg"),
             BRAND_SAIL => include_bytes!("../../assets/brand/sail.svg"),
@@ -335,6 +339,7 @@ mod tests {
             ("openhands", "OpenHands"),
             ("zoo-code", "Zoo Code"),
             ("qoder", "Qoder"),
+            ("strix", "Strix"),
         ] {
             let path = logo_path(id).unwrap_or_else(|| panic!("{id} has a mark"));
             assert!(LOGOS.contains(&path), "{id}");
