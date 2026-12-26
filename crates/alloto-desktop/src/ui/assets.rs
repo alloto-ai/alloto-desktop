@@ -374,6 +374,35 @@ mod tests {
         assert!(text.contains("fill=\"currentColor\""));
     }
 
+    /// An SVG is drawn as wide as its box with its own proportions, so a tall
+    /// canvas makes a mark larger than the others and lets it leave the box.
+    #[test]
+    fn every_mark_has_a_square_canvas() {
+        for path in LOGOS {
+            let bytes = UiAssets.load(path).unwrap().unwrap();
+            let text = std::str::from_utf8(&bytes).expect("svg is UTF-8");
+            let canvas = text.split("viewBox=\"").nth(1).expect("a viewBox");
+            let numbers: Vec<f32> = canvas[..canvas.find('"').unwrap()]
+                .split_whitespace()
+                .map(|number| number.parse().expect("a number"))
+                .collect();
+            assert_eq!(numbers[2], numbers[3], "{path} is not square");
+        }
+    }
+
+    /// Marks are drawn in one color from their opacity alone. The block inside
+    /// the OpenCode frame is a lighter shade, so it has to be see-through or
+    /// it runs into the frame; eyes have to be holes.
+    #[test]
+    fn marks_with_several_shades_stay_readable_in_one_color() {
+        let text = |path| {
+            let bytes = UiAssets.load(path).unwrap().unwrap();
+            String::from_utf8(bytes.into_owned()).expect("svg is UTF-8")
+        };
+        assert!(text(LOGO_OPENCODE).contains("fill-opacity=\".25\""));
+        assert!(!text(LOGO_OPENCLAW).contains("<circle"));
+    }
+
     #[test]
     fn unknown_assets_are_not_silently_faked() {
         assert!(UiAssets.load("icons/missing.svg").unwrap().is_none());
