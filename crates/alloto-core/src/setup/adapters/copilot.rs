@@ -42,8 +42,8 @@ use super::super::store::managed_value_hash;
 use super::super::text::TextStyle;
 use super::super::types::{Endpoint, ErrorCode, Issue, Model};
 use super::{
-    Doc, ManagedField, ManagedFormat, Plan, Snapshot, TargetContext, Wire, encode,
-    load_jsonc_snapshot, load_snapshot, managed,
+    Doc, ManagedField, ManagedFormat, Plan, ReadContext, Snapshot, TargetContext, Wire, encode,
+    managed,
 };
 
 const PROVIDERS_FILE: &str = "providers.json";
@@ -1110,8 +1110,8 @@ impl<'a> StrictParser<'a> {
 // Planning
 // ---------------------------------------------------------------------------
 
-fn load_providers_snapshot(path: &Path) -> Result<Snapshot, Issue> {
-    load_snapshot(path, "").map_err(|issue| {
+fn load_providers_snapshot(context: &ReadContext<'_>, path: &Path) -> Result<Snapshot, Issue> {
+    context.snapshot(path, "").map_err(|issue| {
         if issue.code == ErrorCode::InvalidConfig {
             providers_conflict(
                 path,
@@ -1123,8 +1123,8 @@ fn load_providers_snapshot(path: &Path) -> Result<Snapshot, Issue> {
     })
 }
 
-fn load_settings(path: &Path) -> Result<(Snapshot, Doc), Issue> {
-    load_jsonc_snapshot(path).map_err(|issue| {
+fn load_settings(context: &ReadContext<'_>, path: &Path) -> Result<(Snapshot, Doc), Issue> {
+    context.jsonc_snapshot(path).map_err(|issue| {
         if issue.code == ErrorCode::InvalidConfig {
             let mut mapped = conflict(
                 path,
@@ -1155,12 +1155,12 @@ fn invalid_provider_reason(path: &Path, reason: &str, current: bool) -> Issue {
     issue
 }
 
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     let primary = wire.primary_model()?;
     let providers_file = providers_path(context);
     let settings_file = settings_path(context);
 
-    let providers_snapshot = load_providers_snapshot(&providers_file)?;
+    let providers_snapshot = load_providers_snapshot(context, &providers_file)?;
     let blank = providers_snapshot.text.trim().is_empty();
     let base_text = if blank {
         "{}"
@@ -1299,7 +1299,7 @@ pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Iss
         .style
         .encode(&ensure_trailing_newline(&document.source));
 
-    let (settings_snapshot, mut settings_document) = load_settings(&settings_file)?;
+    let (settings_snapshot, mut settings_document) = load_settings(context, &settings_file)?;
     if settings_document.member_names().is_none() {
         return Err(conflict(
             &settings_file,
@@ -1984,7 +1984,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,

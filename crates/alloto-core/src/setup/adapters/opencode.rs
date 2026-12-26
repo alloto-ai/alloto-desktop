@@ -13,9 +13,9 @@ use serde_json::{Map, Value, json};
 
 use super::super::jsonc::Kind;
 use super::{
-    Doc, ErrorCode, Issue, ManagedField, ManagedFormat, Plan, TargetContext, Wire, decode_text,
-    encode, ensure_object, json_error, jsonc_parse_issue, load_jsonc, load_jsonc_snapshot, managed,
-    managed_value_hash, read_jsonc,
+    Doc, ErrorCode, Issue, ManagedField, ManagedFormat, Plan, ReadContext, TargetContext, Wire,
+    decode_text, encode, ensure_object, json_error, jsonc_parse_issue, managed, managed_value_hash,
+    read_jsonc,
 };
 
 const PROVIDER: &str = "alloto";
@@ -63,13 +63,13 @@ pub(super) fn address(context: &TargetContext) -> Option<String> {
     document.get_str(&ADDRESS).map(str::to_owned)
 }
 
-fn check(path: &Path) -> Result<(), Issue> {
-    check_named(path, "OpenCode")
+fn check(context: &ReadContext<'_>, path: &Path) -> Result<(), Issue> {
+    check_named(context, path, "OpenCode")
 }
 
 /// Refuse a configuration in which Alloto's provider would have no effect.
-fn check_named(path: &Path, product: &str) -> Result<(), Issue> {
-    let document = load_jsonc(path)?;
+fn check_named(context: &ReadContext<'_>, path: &Path, product: &str) -> Result<(), Issue> {
+    let (_, document) = context.jsonc_snapshot(path)?;
     let names_alloto = |list: &str| {
         document.array_items(&[list]).map(|items| {
             items
@@ -121,8 +121,8 @@ const PROVIDER_LISTS: [&str; 2] = ["enabled_providers", "disabled_providers"];
 
 /// Kilo Code's configuration in the file Alloto writes. A list it cannot read
 /// could hide Alloto, so it is refused like one that does.
-fn check_kilo(path: &Path) -> Result<(), Issue> {
-    let document = load_jsonc(path)?;
+fn check_kilo(context: &ReadContext<'_>, path: &Path) -> Result<(), Issue> {
+    let (_, document) = context.jsonc_snapshot(path)?;
     let conflict = |message: String| {
         Issue::new(ErrorCode::Conflict, message).at_path(path.display().to_string())
     };
@@ -184,26 +184,69 @@ pub(super) fn kilo_address(context: &TargetContext) -> Option<String> {
         .find_map(|path| read_jsonc(&path).ok()?.get_str(&ADDRESS).map(str::to_owned))
 }
 
+/// The file an OpenCode plan writes, chosen through the operation's read view:
+/// the one that has Alloto already, or else the one the user has. It matches
+/// [`path`] for a native target, but a read that cannot be proven is an error
+/// and never treated as an absent file.
+fn plan_path(context: &ReadContext<'_>) -> Result<PathBuf, Issue> {
+    let [first, second] = paths(context);
+    let has_alloto = |path: &Path| -> Result<bool, Issue> {
+        let Some(bytes) = context.read_optional(path)? else {
+            return Ok(false);
+        };
+        let bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
+        let body = if bom { &bytes[3..] } else { &bytes[..] };
+        let Ok(text) = String::from_utf8(body.to_vec()) else {
+            return Ok(false);
+        };
+        if text.trim().is_empty() {
+            return Ok(false);
+        }
+        let text = if bom { format!("\u{feff}{text}") } else { text };
+        let Ok(document) = Doc::parse(&text) else {
+            return Ok(false);
+        };
+        Ok(document.get(&ENTRY).is_some())
+    };
+    let only_second = !context.exists(&first)? && context.exists(&second)?;
+    if !has_alloto(&first)? && (has_alloto(&second)? || only_second) {
+        Ok(second)
+    } else {
+        Ok(first)
+    }
+}
+
+/// The file a Kilo Code plan writes, chosen through the read view: the one the
+/// user has, `kilo.jsonc` first. It matches [`kilo_path`] for a native target.
+fn plan_kilo_path(context: &ReadContext<'_>) -> Result<PathBuf, Issue> {
+    let [jsonc, json] = kilo_paths(context);
+    if !context.exists(&jsonc)? && context.exists(&json)? {
+        Ok(json)
+    } else {
+        Ok(jsonc)
+    }
+}
+
 /// A configuration in the home folder's project-level locations is merged over
 /// the global one. If it picks a model, defines Alloto's provider, or limits
 /// providers so Alloto is left out, Alloto's settings would have no effect
 /// there.
-fn kilo_check_higher_priority(context: &TargetContext) -> Result<(), Issue> {
+fn kilo_check_higher_priority(context: &ReadContext<'_>) -> Result<(), Issue> {
     let targets = kilo_paths(context);
     for folder in KILO_HIGHER_DIRS {
         for name in KILO_HIGHER_FILES {
             let path = context.home.join(folder).join(name);
-            if targets.contains(&path) || !path.exists() {
+            if targets.contains(&path) || !context.exists(&path)? {
                 continue;
             }
             let conflict = |message: &str| {
                 Issue::new(ErrorCode::Conflict, message).at_path(path.display().to_string())
             };
-            let document = load_jsonc(&path).map_err(|_| {
-                conflict(
+            let Ok((_, document)) = context.jsonc_snapshot(&path) else {
+                return Err(conflict(
                     "A higher-priority Kilo Code configuration could not be read, so Alloto cannot tell whether it overrides this one; nothing was changed.",
-                )
-            })?;
+                ));
+            };
             let root_is_object = document
                 .get(&[])
                 .is_some_and(|node| matches!(node.kind, Kind::Object(_)));
@@ -245,14 +288,15 @@ fn kilo_check_higher_priority(context: &TargetContext) -> Result<(), Issue> {
     Ok(())
 }
 
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     for path in paths(context) {
-        check(&path)?;
+        check(context, &path)?;
     }
-    provider_plan(path(context), wire)
+    let target = plan_path(context)?;
+    provider_plan(context, target, wire)
 }
 
-pub(super) fn kilo_plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn kilo_plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     let targets = kilo_paths(context);
     let global = context
         .dirs
@@ -264,19 +308,27 @@ pub(super) fn kilo_plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan
     for name in KILO_FILES {
         let path = global.join(name);
         if !targets.contains(&path) {
-            super::super::paths::ensure_safe_path(std::slice::from_ref(&global), &path)?;
-            check_kilo(&path)?;
+            if context.wsl() {
+                // A WSL plan path is checked structurally only; the verified
+                // proof owns the real filesystem checks. The XDG override is
+                // not an allowed WSL root, so an unexpected layer fails closed.
+                super::super::paths::read_view::check_plan_path(&context.allowed_roots(), &path)?;
+            } else {
+                super::super::paths::ensure_safe_path(std::slice::from_ref(&global), &path)?;
+            }
+            check_kilo(context, &path)?;
         }
     }
     for path in targets {
-        check_kilo(&path)?;
+        check_kilo(context, &path)?;
     }
     kilo_check_higher_priority(context)?;
-    provider_plan(kilo_path(context), wire)
+    let target = plan_kilo_path(context)?;
+    provider_plan(context, target, wire)
 }
 
-fn provider_plan(path: PathBuf, wire: &Wire<'_>) -> Result<Plan, Issue> {
-    let (snapshot, mut document) = load_jsonc_snapshot(&path)?;
+fn provider_plan(context: &ReadContext<'_>, path: PathBuf, wire: &Wire<'_>) -> Result<Plan, Issue> {
+    let (snapshot, mut document) = context.jsonc_snapshot(&path)?;
     let base = wire.openai_base();
     let model = format!("{PROVIDER}/{}", wire.primary_model()?);
     ensure_object(&mut document, &ENTRY[..1])?;
@@ -455,7 +507,7 @@ mod tests {
             name: name.map(str::to_owned),
         };
         plan(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &ApiKey::parse(KEY).unwrap(),
                 endpoint: &Endpoint::production(),
@@ -698,7 +750,7 @@ mod tests {
             name: name.map(str::to_owned),
         };
         kilo_plan(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &ApiKey::parse(KEY).unwrap(),
                 endpoint: &Endpoint::production(),

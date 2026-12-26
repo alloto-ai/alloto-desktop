@@ -51,8 +51,8 @@ use super::super::store::{
 use super::super::text::TextStyle;
 use super::super::types::Endpoint;
 use super::{
-    ErrorCode, Issue, Plan, PlannedWrite, TargetContext, Wire, decode_text_without_bom,
-    line_from_span, load_snapshot, read_text,
+    ErrorCode, Issue, Plan, PlannedWrite, ReadContext, TargetContext, Wire,
+    decode_text_without_bom, line_from_span, read_text,
 };
 
 /// Alloto's provider for Chat Completions and every other model.
@@ -655,7 +655,7 @@ fn validated_catalog<'a>(wire: &'a Wire<'_>) -> Result<&'a str, Issue> {
 
 /// Plan one Kimi Code config write over a fresh file.
 #[allow(dead_code)]
-pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
+pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, Issue> {
     plan_with_record(context, wire, None)
 }
 
@@ -664,13 +664,13 @@ fn existing_file<'a>(existing: Option<&'a Record>, path: &Path) -> Option<&'a Fi
 }
 
 pub(super) fn plan_with_record(
-    context: &TargetContext,
+    context: &ReadContext<'_>,
     wire: &Wire<'_>,
     existing: Option<&Record>,
 ) -> Result<Plan, Issue> {
     let primary = validated_catalog(wire)?.to_owned();
     let file = path(context);
-    let snapshot = load_snapshot(&file, "").map_err(|issue| {
+    let snapshot = context.snapshot(&file, "").map_err(|issue| {
         if issue.code == ErrorCode::InvalidConfig {
             conflict(
                 Some(&file),
@@ -1408,7 +1408,7 @@ mod tests {
         let key = ApiKey::parse(key).unwrap();
         let endpoint = Endpoint::production();
         plan_with_record(
-            context,
+            &ReadContext::native(context),
             &Wire {
                 key: &key,
                 endpoint: &endpoint,

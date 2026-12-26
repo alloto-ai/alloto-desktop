@@ -221,7 +221,12 @@ fn print_help() {
          --probe-hold-seconds N   Exit after N seconds (default {DEFAULT_PROBE_HOLD_SECONDS}).\n\
          --help                   Show this help.\n\
          \n\
-         WSL2 inventory is unsupported_or_unverified in this install-only build."
+         On Windows, status lists command-line clients inside running WSL2 distributions from a\n\
+         bounded check (cold invocations wait for it) and shows last-seen rows for stopped ones;\n\
+         a stopped distribution is never started by status or rescan. WSL2 Replace/Undo only\n\
+         acts on the named client + distribution row, and the explicit configure/undo --wsl CLI\n\
+         entry may start that named registered distribution; WSL2 setup remains a local candidate\n\
+         until the separate windows-2025 acceptance has actually passed."
     );
     #[cfg(feature = "test-endpoint")]
     println!(
