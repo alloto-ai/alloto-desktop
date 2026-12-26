@@ -154,7 +154,7 @@ impl AllotoApp {
         let session = &self.session;
         let key = target_key(&target);
         let row_id = format!("client-row-{key}");
-        let supported = session.is_setup_supported(&target);
+        let supported = session.is_offered(&target);
         let detail = session
             .row_detail(status, &target)
             .or_else(|| (!supported).then(|| (Tone::Quiet, copy.unsupported_heading().to_owned())));
@@ -343,7 +343,7 @@ impl AllotoApp {
         let idle = self.writing.is_none();
         let write = self.session.write_label(target).map(|label| {
             let id = format!("btn-write-{key}");
-            let button = if label == ButtonLabel::Replace {
+            let button = if matches!(label, ButtonLabel::Replace | ButtonLabel::Add) {
                 Button::primary(id, look.label(label))
             } else {
                 Button::outline(id, look.label(label))
@@ -356,9 +356,9 @@ impl AllotoApp {
                 move |this, window, cx| this.start_write(target.clone(), window, cx),
             )
         });
-        let copy_key = self.session.can_copy_zed_key(target).then(|| {
-            let id = format!("btn-copy-zed-key-{key}");
-            let copied = self.copied_zed.as_ref() == Some(target);
+        let copy_key = self.session.can_copy_key(target).then(|| {
+            let id = format!("btn-copy-key-{key}");
+            let copied = self.copied_key.as_ref() == Some(target);
             let (label, mark) = if copied {
                 (ButtonLabel::Copied, assets::ICON_CHECK)
             } else {
@@ -371,7 +371,7 @@ impl AllotoApp {
                     .enabled(idle),
                 look,
                 cx,
-                move |this, _, cx| this.copy_zed_key(target.clone(), cx),
+                move |this, _, cx| this.copy_key(target.clone(), cx),
             )
         });
         let undo = self.session.can_undo(target).then(|| {
@@ -391,26 +391,27 @@ impl AllotoApp {
         write.into_iter().chain(copy_key).chain(undo).collect()
     }
 
-    /// Copy the verified key for a pending native Zed row. Only this explicit
-    /// click writes the clipboard; the row stays waiting afterwards.
-    fn copy_zed_key(&mut self, target: Target, cx: &mut Context<Self>) {
-        let copied = self.session.copy_zed_key(&target, |value| {
+    /// Copy the verified key for a row that waits for it in another app. Only
+    /// this explicit click writes the clipboard; the row stays waiting
+    /// afterwards.
+    fn copy_key(&mut self, target: Target, cx: &mut Context<Self>) {
+        let copied = self.session.copy_key(&target, |value| {
             cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
         });
         if !copied {
             cx.notify();
             return;
         }
-        self.copied_zed = Some(target);
-        self.zed_copies += 1;
-        let copy = self.zed_copies;
+        self.copied_key = Some(target);
+        self.key_copies += 1;
+        let copy = self.key_copies;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(motion::COPIED_MS))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.zed_copies == copy {
-                    this.copied_zed = None;
+                if this.key_copies == copy {
+                    this.copied_key = None;
                     cx.notify();
                 }
             });
@@ -578,6 +579,13 @@ impl AllotoApp {
         cx: &mut Context<Self>,
     ) {
         if self.writing.is_some() {
+            return;
+        }
+        if self.session.opens_link(&target) {
+            if let Some(link) = self.session.open_import(&target) {
+                cx.open_url(link);
+            }
+            cx.notify();
             return;
         }
         self.writing = Some(target);

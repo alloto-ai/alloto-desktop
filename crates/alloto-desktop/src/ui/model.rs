@@ -21,6 +21,7 @@ use super::credentials::{
     CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
     KeyEditError, KeyEntry, KeyEntryStatus, KeyValidationJob, KeyValidationOutcome,
 };
+use super::import_link::import_link;
 use super::preferences::{LoadedPreferences, PreferenceApi, PreferenceError, SettingsChanges};
 
 /// Stable registry id of DeepSeek Harness.
@@ -1055,28 +1056,28 @@ impl UiSession {
         None
     }
 
-    /// Whether this row is a native Zed row still waiting for its key inside
-    /// Zed. Copying the key or reopening the app does not end this state.
-    pub fn zed_key_pending(&self, target: &Target) -> bool {
-        target.client.as_str() == "zed"
-            && target.scope.is_native()
+    /// Whether this row waits for the user to paste the key inside Zed or
+    /// Cherry Studio. Copying the key or reopening the app does not end this
+    /// state.
+    pub fn key_pending(&self, target: &Target) -> bool {
+        (is_native_zed(target) || self.opens_link(target))
             && self.row_state(target) == RowState::NeedsConfirmation
     }
 
-    /// Whether an explicit Copy key click could hand the current verified key
-    /// to Zed right now. Only a real, non-demo validated key with matching
+    /// Whether an explicit Copy key click could hand over the current verified
+    /// key right now. Only a real, non-demo validated key with matching
     /// evidence qualifies.
-    pub fn can_copy_zed_key(&self, target: &Target) -> bool {
-        !self.state.simulated && self.zed_key_pending(target) && self.verified_handoff().is_some()
+    pub fn can_copy_key(&self, target: &Target) -> bool {
+        !self.state.simulated && self.key_pending(target) && self.verified_handoff().is_some()
     }
 
-    /// Hand the current key to the caller's clipboard sink for a pending native
-    /// Zed row. This is only reachable from an explicit Copy key click for a
+    /// Hand the current key to the caller's clipboard sink for a row that waits
+    /// for it. This is only reachable from an explicit Copy key click for a
     /// real validated key; it never logs, persists, or returns the secret, and
     /// it leaves the row waiting because copying does not prove the key was
-    /// pasted in Zed.
-    pub fn copy_zed_key(&self, target: &Target, write: impl FnOnce(&str)) -> bool {
-        if !self.can_copy_zed_key(target) {
+    /// pasted in the other app.
+    pub fn copy_key(&self, target: &Target, write: impl FnOnce(&str)) -> bool {
+        if !self.can_copy_key(target) {
             return false;
         }
         let Some((key, _catalog)) = self.verified_handoff() else {
@@ -1850,6 +1851,21 @@ impl UiSession {
             && self.core.setup_supported(target)
     }
 
+    /// Whether this row adds Alloto by opening a link in the client. Alloto
+    /// writes no file for it, so the write policy above does not apply.
+    pub fn opens_link(&self, target: &Target) -> bool {
+        target.scope.is_native()
+            && import_link(target.client).is_some()
+            && self
+                .status_for(target.client)
+                .is_some_and(|status| status.installed && status.scopes.contains(&target.scope))
+    }
+
+    /// Whether this row has a button that sets the client up.
+    pub fn is_offered(&self, target: &Target) -> bool {
+        self.opens_link(target) || self.is_setup_supported(target)
+    }
+
     /// Whether any installed row has a WSL2 scope to explain.
     pub fn has_wsl_scopes(&self) -> bool {
         self.installed_clients().iter().any(|status| {
@@ -1888,12 +1904,21 @@ impl UiSession {
         })
     }
 
+    /// Whether any place of this client is offered.
+    fn client_is_offered(&self, client: ClientId) -> bool {
+        self.opens_link(&Target::native(client)) || self.client_has_setup_supported(client)
+    }
+
     /// The method badge for a client row after the live write capability is
-    /// applied. Cursor and Cline keep their manual-steps label; every other row
-    /// says "not supported yet" unless one of its scopes can be written.
+    /// applied. Cursor and Cline keep their manual-steps label and a client
+    /// that takes a link asks for confirmation; every other row says "not
+    /// supported yet" unless one of its scopes can be written.
     pub fn client_method(&self, status: &ClientStatus) -> ConfigureMethod {
         if status.method == ConfigureMethod::Steps {
             return ConfigureMethod::Steps;
+        }
+        if self.opens_link(&Target::native(status.client)) {
+            return ConfigureMethod::Confirm;
         }
         if self.client_has_setup_supported(status.client) {
             if status.method == ConfigureMethod::Unsupported {
@@ -1916,6 +1941,9 @@ impl UiSession {
             client: status.client,
             scope: scope.clone(),
         };
+        if self.opens_link(&target) {
+            return ConfigureMethod::Confirm;
+        }
         if self.is_setup_supported(&target) {
             if status.method == ConfigureMethod::Unsupported {
                 super::contract::configure_method(status.client)
@@ -1945,10 +1973,10 @@ impl UiSession {
             .collect()
     }
 
-    /// Installed clients Alloto writes for the user.
+    /// Installed clients with a button that sets them up.
     pub fn writable_clients(&self) -> Vec<&ClientStatus> {
         let mut clients = self.installed_clients();
-        clients.retain(|status| self.client_has_setup_supported(status.client));
+        clients.retain(|status| self.client_is_offered(status.client));
         clients
     }
 
@@ -1972,8 +2000,7 @@ impl UiSession {
     pub fn unsupported_clients(&self) -> Vec<&ClientStatus> {
         let mut clients = self.installed_clients();
         clients.retain(|status| {
-            status.method != ConfigureMethod::Steps
-                && !self.client_has_setup_supported(status.client)
+            status.method != ConfigureMethod::Steps && !self.client_is_offered(status.client)
         });
         clients
     }
@@ -2067,9 +2094,9 @@ impl UiSession {
         })
     }
 
-    /// Whether a write to this client may start now.
+    /// Whether this row's button may be used now.
     pub fn can_write(&self, target: &Target) -> bool {
-        self.connected() && self.is_setup_supported(target) && !self.antigravity_undo_first(target)
+        self.connected() && self.is_offered(target) && !self.antigravity_undo_first(target)
     }
 
     /// Whether this run gave the client an earlier key or model list.
@@ -2085,6 +2112,12 @@ impl UiSession {
     /// models in use. What an earlier run wrote may be older, so it can be
     /// written again.
     pub fn write_label(&self, target: &Target) -> Option<ButtonLabel> {
+        if self.opens_link(target) {
+            return Some(match self.row_state(target) {
+                RowState::NotWritten => ButtonLabel::Add,
+                _ => ButtonLabel::OpenAgain,
+            });
+        }
         match self.row_state(target) {
             RowState::NotWritten => Some(ButtonLabel::Replace),
             RowState::Failed if self.antigravity_undo_first(target) => None,
@@ -2214,6 +2247,32 @@ impl UiSession {
         self.record_write(report, dsh_default);
         self.state.notice = None;
         true
+    }
+
+    /// The link to open for a client that adds Alloto that way, and note that
+    /// the rest happens in that client. A preview has nothing to open.
+    pub fn open_import(&mut self, target: &Target) -> Option<&'static str> {
+        if !self.can_write(target) || !self.opens_link(target) {
+            return None;
+        }
+        let link = import_link(target.client)?;
+        let mut report = self.state.results.take().unwrap_or_else(|| Report {
+            outcomes: Vec::new(),
+            issue: None,
+            ..self.state.status.clone()
+        });
+        report.outcomes.retain(|outcome| outcome.target != *target);
+        report.outcomes.push(TargetOutcome {
+            target: target.clone(),
+            status: OutcomeStatus::AwaitingConfirmation,
+            issue: None,
+            backup: None,
+            note: None,
+            can_undo: false,
+        });
+        self.state.results = Some(report);
+        self.state.notice = None;
+        (!self.state.simulated).then_some(link)
     }
 
     /// Merge one write's outcomes into the rows and read the files again, so
@@ -3409,7 +3468,7 @@ impl UiSession {
                     scope: scope.clone(),
                 };
                 let name = self.target_label(&target);
-                if self.is_setup_supported(&target) {
+                if self.is_offered(&target) {
                     let state = copy
                         .row_state_for(target.client, self.row_state(&target))
                         .into_iter();
@@ -3528,6 +3587,8 @@ impl UiSession {
             (RowState::NeedsConfirmation, _) => {
                 let text = if is_native_zed(target) {
                     copy.zed_paste_guidance()
+                } else if self.opens_link(target) {
+                    copy.cherry_studio_after_add()
                 } else {
                     copy.confirm_in_client()
                 };
@@ -3546,6 +3607,9 @@ impl UiSession {
                     && state == RowState::NotWritten
                 {
                     return Some((Tone::Warn, copy.antigravity_before_replace().to_owned()));
+                }
+                if self.opens_link(target) {
+                    return Some((Tone::Warn, copy.cherry_studio_before_add().to_owned()));
                 }
                 if target.client.as_str() == DSH_CLIENT_ID && target.scope.is_native() {
                     return Some((
@@ -3589,7 +3653,12 @@ impl UiSession {
     pub fn clients_notes(&self) -> Vec<String> {
         let copy = self.copy();
         let mut notes = Vec::new();
-        if !self.writable_clients().is_empty() {
+        // A client added from a link has no file to back up.
+        if self
+            .writable_clients()
+            .iter()
+            .any(|status| self.client_has_setup_supported(status.client))
+        {
             notes.push(copy.backup_note().to_owned());
         }
         if self

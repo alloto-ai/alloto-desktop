@@ -157,8 +157,8 @@ pub struct AllotoApp {
     copied: Option<ManualField>,
     copies: usize,
     /// The Zed row whose Copy key button says so at the moment.
-    copied_zed: Option<Target>,
-    zed_copies: usize,
+    copied_key: Option<Target>,
+    key_copies: usize,
     refreshes: usize,
     /// Natural height of the disclosed client names.
     others_height: Rc<Cell<Pixels>>,
@@ -195,8 +195,8 @@ impl AllotoApp {
             following_chats: false,
             copied: None,
             copies: 0,
-            copied_zed: None,
-            zed_copies: 0,
+            copied_key: None,
+            key_copies: 0,
             refreshes: 0,
             others_height: Rc::new(Cell::new(px(0.))),
             startup_key_load_started: false,

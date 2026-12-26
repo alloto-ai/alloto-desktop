@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose、OpenHands、Zoo Code、Qoder 和 Strix，不用自己改配置文件。支持 macOS 和 Windows。
+把你的 Alloto API Key 写进 Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy、Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose、OpenHands、Zoo Code、Qoder、Strix 和 Cherry Studio，不用自己改配置文件。支持 macOS 和 Windows。
 
 ## 下载
 
@@ -46,7 +46,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | Qwen Code、Copilot CLI、Antigravity（实验性）、Zed（实验性）、Kimi Code、Grok Build | 点一下替换，可以撤销；Zed 替换后要在 Zed 里填一次密钥 |
 | Hermes Agent、oh-my-pi、Goose | 点一下替换，可以撤销 |
 | Cursor、Cline、OpenHands、Zoo Code、Qoder | 按程序里的步骤手动填写 |
-| 其他 | 暂不支持，只显示有没有安装 |
+| Cherry Studio | 点「添加」会打开它自己的导入窗口；在那里确认，再把密钥填进去 |
 
 标为实验性的客户端还在和真实客户端逐项核对，替换和撤销的方式不变。真客户端核对是在 macOS 上做的，Windows 只跑过夹具测试。
 
@@ -149,6 +149,9 @@ macOS 版已签名，并通过了 Apple 公证。
   这类环境变量时，Strix 会改用它们，不用文件里存的连接。
 - Strix 原来那家的子 Agent 模型、附加请求头和请求体，以及没有单独设地址的去重模型和审批模型，换到 Alloto 后都用不了，替换时会一起拿掉，由主模型来做，撤销时放回。
   Strix 不认带注释的配置文件，这样的文件不会改。
+- Cherry Studio 的设置在它自己的数据库里，Alloto 不改它的文件，也没有「撤销」。点「添加」后，Cherry Studio 会让你确认一个名叫 Alloto 的模型服务，
+  地址已经填好，密钥那一栏是占位文字 `REPLACE-WITH-YOUR-ALLOTO-KEY`：你的密钥不会放进链接。确认后点「复制密钥」，在 Cherry Studio 里换掉占位文字。
+  已经加过 Alloto 的不用再加，再加一次会把占位文字也存进它的密钥里。不想用了，在 Cherry Studio 里删掉这个模型服务。
 - OpenHands Agent Canvas 的模型配置由它的后台加密保存，没有可以直接写的文件，只提供手动步骤；旧的 OpenHands 命令行版已停止维护，不做。
 - Zoo Code 只提供手动步骤：密钥存在 VS Code 的加密存储里，自动导入设置的功能在 v3.104.0 已移除。Roo Code 已归档，不再列出和检测；已经装好的 Roo Code 和它的配置不会被动。
 - Qoder 只提供手动步骤：要先登录 Qoder，官方只对个人版开放自带密钥（Individual plan）；官方文档要求用 `/model` 里的向导配置，不要手动改 `settings.json`。向导里的选项以你账号实际显示的为准。

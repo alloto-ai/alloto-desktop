@@ -60,6 +60,7 @@ use super::contract::{
     configure_method,
 };
 use super::copy::{Language, detect_system_language};
+use super::import_link::import_link;
 use super::model::UiSession;
 
 /// Where the ordinary model check may go.
@@ -390,7 +391,7 @@ fn status_method(
     supported: impl Fn(&Target) -> bool,
 ) -> ConfigureMethod {
     let method = configure_method(client);
-    if method == ConfigureMethod::Steps {
+    if method == ConfigureMethod::Steps || import_link(client).is_some() {
         return method;
     }
     if setup_active
@@ -1790,7 +1791,11 @@ mod tests {
         assert_eq!(method("kilo-code"), method("claude-code"));
         assert_eq!(method("cursor"), ConfigureMethod::Steps);
         assert_eq!(method("cline"), ConfigureMethod::Steps);
-        assert_eq!(method("cherry-studio"), ConfigureMethod::Unsupported);
+        assert_eq!(
+            method("cherry-studio"),
+            ConfigureMethod::Confirm,
+            "a link needs no write support"
+        );
     }
 
     #[test]

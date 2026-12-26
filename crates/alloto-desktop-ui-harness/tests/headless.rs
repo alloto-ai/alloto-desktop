@@ -773,29 +773,28 @@ async fn each_result_is_shown_in_its_own_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn unsupported_preview_client_stays_inert(cx: &mut TestAppContext) {
+async fn the_preview_shows_the_cherry_studio_steps_without_opening_it(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    window
-        .update(cx, |app, _window, cx| {
-            app.session_mut().toggle_others();
-            cx.notify();
-        })
-        .expect("window update/read");
+    tab_to(cx, &window, "btn-write-cherry-studio");
+    press(cx, &window, "enter");
     draw(&window, cx);
-    settle(cx, &window);
-    click(cx, &window, "other-client-cherry-studio");
-    draw(&window, cx);
-
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Clients);
-            assert!(app.session().state.results.is_none());
-            assert!(app.focus_handle_for("btn-write-cherry-studio").is_none());
+            let session = app.session();
+            assert_eq!(session.state.screen, Screen::Clients);
+            let copy = session.copy();
+            assert!(snapshot_contains(
+                session,
+                copy.cherry_studio_waiting_for_key()
+            ));
+            assert!(snapshot_contains(session, copy.cherry_studio_after_add()));
+            assert!(!app.is_focus_mounted("btn-copy-key-cherry-studio"));
         })
         .expect("window update/read");
+    assert_eq!(cx.opened_url(), None);
 }
 
 #[gpui::test]
@@ -895,20 +894,14 @@ async fn tab_reaches_the_button_of_every_supported_client(cx: &mut TestAppContex
         "codex",
         "opencode",
         "kilo-code",
+        "cherry-studio",
     ] {
         tab_to(cx, &window, &format!("btn-write-{client}"));
     }
     window
         .read_with(cx, |app, _| {
             // Clients this build does not write are listed but are no targets.
-            for client in [
-                "cherry-studio",
-                "cursor",
-                "cline",
-                "openhands",
-                "zoo-code",
-                "qoder",
-            ] {
+            for client in ["cursor", "cline", "openhands", "zoo-code", "qoder"] {
                 assert!(
                     app.focus_handle_for(&format!("btn-write-{client}"))
                         .is_none(),
@@ -3928,9 +3921,7 @@ fn drain_background(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn mixed_claude_code_and_cherry_studio_mouse_and_keyboard_only_route_claude(
-    cx: &mut TestAppContext,
-) {
+async fn cherry_studio_opens_its_link_and_only_claude_code_is_written(cx: &mut TestAppContext) {
     let (port, count, handle) = harness_loopback(vec![harness_response(
         "200 OK",
         r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
@@ -3959,24 +3950,41 @@ async fn mixed_claude_code_and_cherry_studio_mouse_and_keyboard_only_route_claud
     window
         .read_with(cx, |app, _| {
             assert!(app.is_focus_mounted("btn-write-claude-code"));
-            assert!(app.focus_handle_for("btn-write-cherry-studio").is_none());
+            assert!(app.is_focus_mounted("btn-write-cherry-studio"));
             assert!(snapshot_contains(app.session(), "Claude Code — 替换"));
-            assert!(snapshot_contains(app.session(), "1 个暂不支持"));
+            assert!(snapshot_contains(app.session(), "Cherry Studio — 添加"));
+            assert!(!snapshot_contains(app.session(), "暂不支持"));
         })
         .expect("window read");
+    assert_eq!(cx.opened_url(), None, "drawing the row opens nothing");
 
-    // Cherry Studio is named in the disclosure and stays inert there.
-    click(cx, &window, "btn-other-clients");
+    // Add hands the link to the system and leaves the key to an explicit click.
+    let sentinel = "clipboard sentinel before copying the key";
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
+    let clipboard = |cx: &mut TestAppContext| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("clipboard text")
+    };
+    click(cx, &window, "btn-write-cherry-studio");
     draw(&window, cx);
     settle(cx, &window);
-    click(cx, &window, "other-client-cherry-studio");
-    draw(&window, cx);
+    let link = cx.opened_url().expect("the import link");
+    assert!(link.starts_with("cherrystudio://providers/api-keys?v=1&data="));
+    assert!(!link.contains(HARNESS_LOOPBACK_KEY));
+    assert_eq!(clipboard(cx), sentinel);
     window
         .read_with(cx, |app, _| {
-            assert!(app.session().state.results.is_none());
-            assert!(app.focus_handle_for("btn-write-cherry-studio").is_none());
+            assert!(!app.is_focus_mounted("btn-undo-cherry-studio"));
+            assert!(snapshot_contains(
+                app.session(),
+                "Cherry Studio — 等待在 Cherry Studio 里填密钥 · 再打开一次"
+            ));
         })
         .expect("window read");
+    click(cx, &window, "btn-copy-key-cherry-studio");
+    assert_eq!(clipboard(cx), HARNESS_LOOPBACK_KEY);
+    assert!(configured.borrow().is_empty(), "nothing was written");
 
     // The same mixed list reaches a successful Claude Code write boundary.
     draw(&window, cx);
@@ -3987,9 +3995,11 @@ async fn mixed_claude_code_and_cherry_studio_mouse_and_keyboard_only_route_claud
         .read_with(cx, |app, _| {
             let report = app.session().state.results.as_ref().expect("results");
             assert_eq!(
-                report.outcome_for(&Target::native(cherry_studio)),
-                None,
-                "the unsupported target is never routed"
+                report
+                    .outcome_for(&Target::native(cherry_studio))
+                    .map(|row| row.status),
+                Some(OutcomeStatus::AwaitingConfirmation),
+                "another client's write leaves the row as it was"
             );
             assert_eq!(
                 report.outcome_for(&claude_target).map(|row| row.status),
@@ -4337,17 +4347,17 @@ async fn the_other_clients_open_and_close_completely(cx: &mut TestAppContext) {
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
     settle(cx, &window);
-    assert!(!has_debug_bounds(cx, &window, "other-client-cherry-studio"));
+    assert!(!has_debug_bounds(cx, &window, "other-client-workbuddy"));
 
     click(cx, &window, "btn-other-clients");
     draw(&window, cx);
     settle(cx, &window);
-    assert!(has_debug_bounds(cx, &window, "other-client-cherry-studio"));
+    assert!(has_debug_bounds(cx, &window, "other-client-workbuddy"));
 
     click(cx, &window, "btn-other-clients");
     draw(&window, cx);
     settle(cx, &window);
-    assert!(!has_debug_bounds(cx, &window, "other-client-cherry-studio"));
+    assert!(!has_debug_bounds(cx, &window, "other-client-workbuddy"));
 }
 
 /// The pointer fills the disclosure's row. The card does not cut that fill to
@@ -4553,8 +4563,8 @@ async fn zed_row_waits_for_key_and_only_copy_key_click_writes_the_clipboard(
                 session.row_state(&zed),
                 ui::model::RowState::NeedsConfirmation
             );
-            assert!(session.can_copy_zed_key(&zed));
-            assert!(app.is_focus_mounted("btn-copy-zed-key-zed"));
+            assert!(session.can_copy_key(&zed));
+            assert!(app.is_focus_mounted("btn-copy-key-zed"));
             assert!(app.is_focus_mounted("btn-undo-zed"));
             let snapshot = session.text_snapshot();
             assert!(
@@ -4599,7 +4609,7 @@ async fn zed_row_waits_for_key_and_only_copy_key_click_writes_the_clipboard(
             .expect("test window is open");
         press(cx, &window, "enter");
     };
-    activate(cx, "btn-copy-zed-key-zed");
+    activate(cx, "btn-copy-key-zed");
     assert_eq!(
         cx.read_from_clipboard()
             .and_then(|item| item.text())
@@ -4616,7 +4626,7 @@ async fn zed_row_waits_for_key_and_only_copy_key_click_writes_the_clipboard(
                 ui::model::RowState::NeedsConfirmation,
                 "copying does not prove the key was pasted"
             );
-            assert!(session.can_copy_zed_key(&zed));
+            assert!(session.can_copy_key(&zed));
             assert!(session.key_for_copy().is_none());
             let snapshot = session.text_snapshot();
             assert!(
@@ -4642,8 +4652,8 @@ async fn zed_row_waits_for_key_and_only_copy_key_click_writes_the_clipboard(
         .read_with(cx, |app, _| {
             let session = app.session();
             assert_eq!(session.row_state(&zed), ui::model::RowState::NotWritten);
-            assert!(!session.can_copy_zed_key(&zed));
-            assert!(!app.is_focus_mounted("btn-copy-zed-key-zed"));
+            assert!(!session.can_copy_key(&zed));
+            assert!(!app.is_focus_mounted("btn-copy-key-zed"));
             let snapshot = session.text_snapshot();
             assert!(
                 snapshot
