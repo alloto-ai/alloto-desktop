@@ -497,9 +497,11 @@ fn the_codex_list_lands_beside_its_settings_and_goes_with_undo() {
             existing = Some(record);
             assert_eq!(read("alloto-models.json"), menu.codex, "linked: {linked}");
             let config = String::from_utf8(read("config.toml").unwrap()).unwrap();
-            // The test world shows Linux files at a folder of its own.
-            let shown = context.home.join(".codex/alloto-models.json");
-            let named = format!("model_catalog_json = \"{}\"", shown.display());
+            // The test world shows Linux files at a folder of its own, which on
+            // Windows is spelled with backslashes; Codex is told slashes.
+            let shown = context.home.join(".codex").join("alloto-models.json");
+            let shown = shown.to_str().unwrap().replace('\\', "/");
+            let named = format!("model_catalog_json = \"{shown}\"");
             assert!(config.contains(&named), "{config}");
         }
         undo(&f.world, &context, &f.state, UndoPolicy::AllowMerge).expect("undo");
