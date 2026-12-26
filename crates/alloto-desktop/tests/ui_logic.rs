@@ -5823,7 +5823,8 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_a_button() {
 
     let mut expected_targets = vec![Target::native(claude), Target::native(kilo_code)];
     if wsl_supported {
-        expected_targets.push(wsl_target);
+        // The WSL scope follows its client's native row.
+        expected_targets.insert(1, wsl_target);
     }
     assert_eq!(
         writable_targets(&session),

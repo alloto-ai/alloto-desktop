@@ -2462,15 +2462,17 @@ mod fixture_policy_tests {
         assert!(scope_from_registry(&[missing_version], Path::new(RUNNER)).is_err());
     }
 
+    /// The canonical scratch path as the runner spells it: without the
+    /// verbatim prefix that Windows adds.
+    fn canonical_runner(scratch: &tempfile::TempDir) -> PathBuf {
+        let path = scratch.path().canonicalize().expect("canonical runner");
+        let text = path.to_string_lossy();
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    }
+
     fn layout_scope(runner: &Path) -> (FixtureScope, PathBuf) {
         let workspace = runner.join("alloto-wsl2-work-Ab12cd");
-        std::fs::create_dir(&workspace).expect("create fixture workspace");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700))
-                .expect("owner-only workspace");
-        }
+        super::super::fsops::ensure_private_dirs(&workspace).expect("owner-only fixture workspace");
         let distro = workspace.join("distro");
         std::fs::create_dir(&distro).expect("create fixture distro dir");
         let scope = FixtureScope {
@@ -2485,7 +2487,7 @@ mod fixture_policy_tests {
     #[test]
     fn workspace_proof_requires_the_private_canonical_fixture_layout() {
         let temp = tempfile::tempdir().expect("scratch");
-        let runner = temp.path().canonicalize().expect("canonical runner");
+        let runner = canonical_runner(&temp);
         let (scope, workspace) = layout_scope(&runner);
         prove_workspace(&scope, &runner).expect("complete private fixture proves");
 
@@ -2503,7 +2505,7 @@ mod fixture_policy_tests {
 
         // A workspace outside the proven runner temp is refused.
         let elsewhere = tempfile::tempdir().expect("other scratch");
-        let other_runner = elsewhere.path().canonicalize().expect("canonical");
+        let other_runner = canonical_runner(&elsewhere);
         assert!(prove_workspace(&scope, &other_runner).is_err());
     }
 
@@ -2513,7 +2515,7 @@ mod fixture_policy_tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let temp = tempfile::tempdir().expect("scratch");
-        let runner = temp.path().canonicalize().expect("canonical runner");
+        let runner = canonical_runner(&temp);
         let (scope, workspace) = layout_scope(&runner);
 
         // A group/other-writable workspace is not the private fixture root.

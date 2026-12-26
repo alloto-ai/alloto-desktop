@@ -1760,23 +1760,28 @@ fn goose_wsl_preserves_user_siblings_and_refuses_conflicting_or_unsafe_ones() {
     );
     assert_eq!(f.world.read_file("Ubuntu", &goose_provider_logical()), None);
 
-    // An unsafe provider name refuses while preserving the user's file.
-    let f = fixture();
-    let unsafe_name = format!("{}/bad:name.json", goose_dir_logical());
-    f.world
-        .write_file("Ubuntu", &unsafe_name, b"{\"name\":\"other\"}", 0o600);
-    let context = wsl_context(&f.world, "Ubuntu", "goose", &f.state);
-    assert_eq!(
-        plan_with_view_reads(&f.world, &context, &k, &c, None)
-            .expect_err("unsafe sibling name")
-            .code,
-        ErrorCode::UnsafePath
-    );
-    assert_eq!(
-        f.world.read_file("Ubuntu", &unsafe_name),
-        Some(b"{\"name\":\"other\"}".to_vec())
-    );
-    assert_eq!(f.world.read_file("Ubuntu", &goose_provider_logical()), None);
+    // An unsafe provider name refuses while preserving the user's file. The
+    // synthetic distro lives on the host filesystem, and Windows cannot store
+    // this name there.
+    #[cfg(unix)]
+    {
+        let f = fixture();
+        let unsafe_name = format!("{}/bad:name.json", goose_dir_logical());
+        f.world
+            .write_file("Ubuntu", &unsafe_name, b"{\"name\":\"other\"}", 0o600);
+        let context = wsl_context(&f.world, "Ubuntu", "goose", &f.state);
+        assert_eq!(
+            plan_with_view_reads(&f.world, &context, &k, &c, None)
+                .expect_err("unsafe sibling name")
+                .code,
+            ErrorCode::UnsafePath
+        );
+        assert_eq!(
+            f.world.read_file("Ubuntu", &unsafe_name),
+            Some(b"{\"name\":\"other\"}".to_vec())
+        );
+        assert_eq!(f.world.read_file("Ubuntu", &goose_provider_logical()), None);
+    }
 
     // A provider folder reached through a recorded link is refused, never
     // enumerated as if it were the real folder.
