@@ -868,16 +868,22 @@ pub(crate) trait WslWorld {
         expected: &WslStat,
     ) -> Result<(), Issue>;
 
-    /// A retained user original may only be deleted under one protection
-    /// that covers both the content comparison and deletion.
+    /// Remove the user original a publish displaced, only while it is still
+    /// the recorded object with the recorded bytes. This does not lock out a
+    /// program inside the distribution that already holds the old file open:
+    /// a write it makes between the check and the removal is lost, as it is
+    /// with any editor that saves by renaming over a file.
     fn remove_retained(
         &self,
-        _distro: &WslDistro,
+        distro: &WslDistro,
         location: &WslLocation,
-        _expected: &WslStat,
-        _hash: ContentHash,
+        expected: &WslStat,
+        hash: ContentHash,
     ) -> Result<(), Issue> {
-        Err(retained_cleanup_unproven(location))
+        if super::fsops::hash_bytes(&self.read(distro, location, expected)?) != hash {
+            return Err(retained_changed(location));
+        }
+        self.remove_if_match(distro, location, expected)
     }
 
     /// Tighten a published file to owner-only (`chmod go-rwx` through WSL for
@@ -968,10 +974,10 @@ pub(crate) trait WslWorld {
     }
 }
 
-pub(super) fn retained_cleanup_unproven(location: &WslLocation) -> Issue {
+pub(super) fn retained_changed(location: &WslLocation) -> Issue {
     Issue::new(
         ErrorCode::RecoveryRequired,
-        "Cannot exclude writers while checking and deleting the retained WSL original. It was kept; this target is pending recovery.",
+        "The retained WSL original changed after publication; it was kept untouched and the target is pending recovery.",
     )
     .at_path(location.physical.clone())
 }

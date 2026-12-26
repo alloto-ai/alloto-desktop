@@ -52,6 +52,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(windows)]
 mod private_win32;
 
+#[cfg_attr(not(windows), allow(dead_code))] // only Windows reaches WSL2
 mod wsl;
 pub(crate) use wsl::{
     ANTIGRAVITY_ADMIN_SETTINGS_PATH, AntigravityGatewayEnvPresence, GROK_SYSTEM_REQUIREMENTS_PATH,

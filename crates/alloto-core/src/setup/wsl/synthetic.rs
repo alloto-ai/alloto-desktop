@@ -59,8 +59,6 @@ pub(crate) struct SyntheticFaults {
     pub fail_next_remove: bool,
     /// Simulate an already-open writer just before the next removal.
     pub mutate_before_remove: Option<Vec<u8>>,
-    /// The share has no protection that excludes direct guest writes.
-    pub refuse_retained_share_cleanup: bool,
 }
 
 struct SyntheticDistro {
@@ -236,10 +234,6 @@ impl SyntheticWorld {
 
     pub(crate) fn mutate_next_remove(&self, bytes: &[u8]) {
         self.faults.borrow_mut().mutate_before_remove = Some(bytes.to_vec());
-    }
-
-    pub(crate) fn refuse_retained_share_cleanup(&self) {
-        self.faults.borrow_mut().refuse_retained_share_cleanup = true;
     }
 
     pub(crate) fn mutate_next_rename(&self, bytes: &[u8]) {
@@ -1419,17 +1413,12 @@ impl WslWorld for SyntheticWorld {
         expected: &WslStat,
         hash: fsops::ContentHash,
     ) -> Result<(), Issue> {
-        if location.backend == WslBackendKind::WslShare
-            && self.faults.borrow().refuse_retained_share_cleanup
-        {
-            return Err(super::retained_cleanup_unproven(location));
-        }
-        // Inject the simulated writer before the fixture's protected region.
+        // Inject the simulated writer before the content check.
         if let Some(bytes) = self.faults.borrow_mut().mutate_before_remove.take() {
             self.write_physical_in_place(&location.physical, &bytes);
         }
         if fsops::hash_bytes(&self.read(distro, location, expected)?) != hash {
-            return Err(Issue::code(ErrorCode::RecoveryRequired));
+            return Err(super::retained_changed(location));
         }
         self.remove_if_match(distro, location, expected)
     }

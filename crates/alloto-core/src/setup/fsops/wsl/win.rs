@@ -12,7 +12,8 @@
 //! Share operations are path-based plus Linux `ls` verification around each
 //! operation, with the owner-only/write-safe parent proof and the exact inode
 //! identity compared immediately before and after. This is not a lock on guest
-//! writes: deleting a retained original through the share is unsupported.
+//! writes: a displaced original is removed after its identity and bytes are
+//! checked, and a write made in between through an older handle is lost.
 //! Windows drive targets use the existing native pinned-parent DACL proofs.
 
 use std::collections::BTreeMap;
@@ -874,12 +875,14 @@ impl WorldState {
         expected: &WslStat,
         hash: super::super::ContentHash,
     ) -> Result<(), Issue> {
-        // The UNC redirector's share mode is not a Linux inode write lock;
-        // it cannot exclude a direct guest fd or writable mmap on ext4.
+        // A share mode is not a Linux write lock, so the share path checks the
+        // bytes and then removes the exact object. A Windows drive file can be
+        // held against writers for both steps.
         if location.backend == WslBackendKind::WslShare {
-            return Err(super::super::super::wsl::retained_cleanup_unproven(
-                location,
-            ));
+            if super::super::hash_bytes(&self.read(distro, location, expected)?) != hash {
+                return Err(super::super::super::wsl::retained_changed(location));
+            }
+            return self.remove_if_match(distro, location, expected);
         }
         self.verify_identity(distro)?;
         if !expected.valid() || expected.mode != 0o600 {

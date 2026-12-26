@@ -50,22 +50,15 @@ macOS 版已签名，并通过了 Apple 公证。
 
 标为实验性的客户端还在和真实客户端逐项核对，替换和撤销的方式不变。真客户端核对是在 macOS 上做的，Windows 只跑过夹具测试。
 
-Windows 上也会列出 WSL2 发行版里的命令行客户端（Claude Code、Codex、OpenCode、Kilo Code、
-OpenClaw、CodeBuddy、pi、Qwen Code、Copilot CLI、Antigravity 的 `agy`、Kimi Code、Grok Build、
-Hermes Agent、oh-my-pi、Goose）。桌面应用、VS Code 扩展和只提供手动步骤的客户端不在
-WSL 范围内。
+### WSL2
 
-- 正在运行的发行版会直接检测并列出装了的命令行客户端，第一次打开不需要先有缓存。已经停着的
-  发行版不会被检测或刷新启动：只显示上次看到的内容，并标明「发行版没有运行」；没有上次记录的
-  发行版不显示它的行。
-- 每个「客户端 + 发行版」是单独的一行，替换和撤销只改这一行，和本机那一行互不影响。只有在停着
-  的发行版那一行点「替换」或「撤销」，或用命令行指定 `--wsl` 时，才可能启动该发行版。
-- 发行版里的配置按默认 Linux 路径写（例如 `~/.claude/settings.json`、`~/.codex/config.toml`）。
-  在发行版里给客户端设的目录环境变量（如 `CODEX_HOME`）不会被读取，仍按默认目录写。
-- 密钥只从标准输入读取，不出现在 `wsl.exe` 的参数里，也不写进日志、报告或诊断信息。备份在
-  Alloto 的私有目录里，可能含密钥，不要发给别人。
-- WSL2 的替换和撤销入口已接好，但仍需在 Windows 上完成端到端验收；在 `windows-2025` 验收真正
-  跑通之前，这部分只算本地候选，不代表已经验收通过。
+在 Windows 上，WSL2 发行版里装的命令行客户端也会列出来，同样点一下替换、可以撤销：Claude Code、Codex、OpenCode、Kilo Code、OpenClaw、CodeBuddy、pi、Qwen Code、Copilot CLI、Antigravity 的 `agy`、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose。桌面应用、VS Code 扩展和只提供手动步骤的客户端不在范围内。
+
+- 每个「客户端 + 发行版」单独一行，和本机那一行互不影响。
+- 检测和刷新不会把停着的发行版启动起来，只显示上次看到的内容；只有你在那一行点「替换」或「撤销」时才会启动它。
+- 配置写到发行版里的默认位置，比如 `~/.claude/settings.json`。在发行版里另外设的目录变量（如 `CODEX_HOME`）读不到，仍写默认位置。
+- 替换的那一瞬间，如果发行版里有程序正在改同一个配置文件，那次改动可能会丢。替换前最好先退出客户端。
+- 真客户端核对只做过 Claude Code 和 Codex，其余只跑过夹具测试。
 
 <details>
 <summary>会检测的全部客户端</summary>

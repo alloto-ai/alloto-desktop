@@ -2939,31 +2939,31 @@ fn cleanup_preserves_a_retained_original_edited_at_delete() {
 }
 
 #[test]
-fn unsupported_share_cleanup_leaves_original_and_journal_pending_on_retry() {
+fn replace_and_undo_on_a_share_finish_without_leftovers_or_pending_recovery() {
     let f = fixture();
     let original = b"{\"env\":{\"OLD\":\"1\"}}\n";
     f.world
         .write_file("Ubuntu", &claude_logical(), original, 0o600);
     let context = wsl_context(&f.world, "Ubuntu", "claude-code", &f.state);
+    let folder = f.world.view_path("Ubuntu", &format!("{HOME}/.claude"));
     let key = key();
-    f.world.refuse_retained_share_cleanup();
-    let error = configure(&f.world, &context, &f.state, &key, &catalog(&key), None)
-        .expect_err("unsupported cleanup must not report success");
-    assert_eq!(error.code, ErrorCode::RecoveryRequired);
     let store = Store::new(&f.state);
-    let displaced = pending_displaced_physical(&store, 0);
-    let published = f.world.read_file("Ubuntu", &claude_logical()).unwrap();
-    assert_ne!(published, original);
-    let _lock = SetupLock::acquire(&f.state, Vec::<PathBuf>::new()).unwrap();
-    let retry = super::recover_pending_world(&context, &store, &f.world)
-        .expect_err("an explicit retry cannot establish writer exclusion");
-    assert_eq!(retry.code, ErrorCode::RecoveryRequired);
-    assert_eq!(store.pending_records().unwrap().len(), 1);
-    assert_eq!(f.world.read_physical(&displaced), Some(original.to_vec()));
+
+    configure(&f.world, &context, &f.state, &key, &catalog(&key), None).expect("replace");
+    assert_ne!(
+        f.world.read_file("Ubuntu", &claude_logical()),
+        Some(original.to_vec())
+    );
+    assert!(store.pending_records().unwrap().is_empty());
+    assert!(alloto_leftovers(&folder).is_empty());
+
+    undo(&f.world, &context, &f.state, UndoPolicy::AllowMerge).expect("undo");
     assert_eq!(
         f.world.read_file("Ubuntu", &claude_logical()),
-        Some(published)
+        Some(original.to_vec())
     );
+    assert!(store.pending_records().unwrap().is_empty());
+    assert!(alloto_leftovers(&folder).is_empty());
 }
 
 #[test]

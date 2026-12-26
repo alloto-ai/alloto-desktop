@@ -63,11 +63,9 @@ DISTRO` 在读取标准输入里的 Key 或联网之前，先校验给的客户�
 GUID；只对这一个「客户端 + 发行版」目标操作，不会改成操作本机目标。WSL 替换/撤销只在
 Windows 上可用，只有这类显式操作（以及窗口里对那一行点「替换」或「撤销」）才可能启动指定
 的已注册、已停止发行版；状态读取永远不会启动它。测试用 `test-endpoint` 构建在 Windows 上
-走共享守卫校验过的 `HostedRoot`，不接受用环境变量放宽发行版/注册校验。WSL 的界面和命令行
-入口已接好，但核心在 Windows 上的实际写入通路尚未接通时，`configure --wsl` / `undo --wsl`
-仍返回 `unsupported_replace`，这只是本地候选；必须在 GitHub 托管的 `windows-2025` 上实际跑
-过 `.github/workflows/wsl2-setup-acceptance.yml` 的端到端验收并写明结果，才能说 WSL 替换和
-撤销验收通过，在那之前不要写成已通过。出错时保留同一外层结构并带 `error`，进程退出码为 1。
+走共享守卫校验过的 `HostedRoot`，不接受用环境变量放宽发行版/注册校验。端到端验收在
+`.github/workflows/wsl2-setup-acceptance.yml`：在 GitHub 托管的 `windows-2025` 上用真的
+WSL2、Claude Code 和 Codex 跑替换、请求和撤销。改了 WSL 的读写或检测，要重新跑一次。出错时保留同一外层结构并带 `error`，进程退出码为 1。
 
 WSL2 范围只包括命令行工具：Claude Code、Codex、OpenCode、Kilo Code、OpenClaw、CodeBuddy、
 pi、Qwen Code、Copilot CLI、Antigravity 的 `agy`、Kimi Code、Grok Build、Hermes Agent、

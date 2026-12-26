@@ -28,6 +28,7 @@ use super::adapters::dsh_ids::CLIENT_ID;
 use super::types::{ClientId, ErrorCode, Issue, Scope, Target};
 
 pub(crate) mod read_view;
+#[cfg_attr(not(windows), allow(dead_code))] // only Windows reaches WSL2
 pub(crate) mod wsl_paths;
 
 /// The client-owned directory environment variable, if the client documents

@@ -27,6 +27,7 @@ mod paths;
 mod store;
 mod text;
 mod types;
+#[cfg_attr(not(windows), allow(dead_code))] // only Windows reaches WSL2
 mod wsl;
 mod yaml;
 
