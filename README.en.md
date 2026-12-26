@@ -4,7 +4,7 @@ English | [简体中文](README.md)
 
 Puts your Alloto API key into Claude Code, Claude Desktop, the ChatGPT app / Codex, DeepSeek Harness,
 OpenCode, Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy, Qwen Code, Copilot CLI, Antigravity, Zed, Kimi Code, Grok Build,
-Hermes Agent, oh-my-pi, Goose, OpenHands, Zoo Code, Qoder, Strix and ZCode, so you don't edit their settings by hand. For macOS and Windows.
+Hermes Agent, oh-my-pi, Goose, OpenHands, Zoo Code, Qoder, Strix, ZCode and Cherry Studio, so you don't edit their settings by hand. For macOS and Windows.
 
 ## Download
 
@@ -49,9 +49,7 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 | Qwen Code, Copilot CLI, Antigravity (experimental), Zed (experimental), Kimi Code, Grok Build | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
 | Hermes Agent, oh-my-pi, Goose, ZCode | Written for you, with Undo; after ZCode is set up, pick an Alloto model in its model picker |
 | Cursor, Cline, OpenHands, Zoo Code, Qoder | By hand, following the steps in the app |
-| Others | Not supported yet; the app only shows whether they are installed |
-
-Others: Cherry Studio.
+| Cherry Studio | "Add" opens Cherry Studio's own import window; confirm there, then enter your key |
 
 Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way. Real-client checks were done on macOS; Windows only ran fixture tests.
 
@@ -162,6 +160,12 @@ On Windows, command-line clients installed inside WSL2 distributions are listed 
 - The sub-agent models, extra headers and extra body fields saved for the previous provider, and a deduplication or
   approval model without an address of its own, cannot work with Alloto. Setup takes them out, the main model takes over,
   and Undo puts them back. Strix does not read a file with comments, so such a file is left alone.
+- Cherry Studio keeps its settings in its own database. Alloto changes none of its files, so there is no Undo. "Add" makes
+  Cherry Studio ask you to confirm a provider named Alloto. The address is filled in, and the key field holds the
+  placeholder `REPLACE-WITH-YOUR-ALLOTO-KEY`: your key is never put in the link. After you confirm, click "Copy key" and
+  replace the placeholder in Cherry Studio, then choose "Sync models" there and add the ones you want. If Alloto is already
+  there, don't add it again, because that stores the placeholder next to your key. To stop using it, delete the provider in
+  Cherry Studio.
 - OpenHands Agent Canvas stores LLM profiles encrypted in its backend and has no file that can be written safely, so
   setup only shows manual steps. The older OpenHands command-line app is no longer maintained and is not supported.
 - Zoo Code is manual steps only: its key stays in VS Code Secret Storage, and the automatic settings import was removed

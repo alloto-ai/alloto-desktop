@@ -853,23 +853,21 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
             "claude-desktop",
             "codex",
             "opencode",
-            "kilo-code"
+            "kilo-code",
+            "cherry-studio"
         ]
     );
     assert_eq!(
         ids(session.manual_clients()),
         ["cursor", "cline", "openhands", "zoo-code", "qoder"]
     );
-    assert_eq!(session.unsupported_clients().len(), 1);
+    assert_eq!(session.unsupported_clients().len(), 0);
     assert_eq!(session.uninstalled_count(), 16);
-    assert_eq!(session.others_count(), 17);
+    assert_eq!(session.others_count(), 16);
 
     let closed = session.text_snapshot();
-    assert!(
-        closed
-            .iter()
-            .any(|line| line == "另外 1 个暂不支持，16 个没有检测到")
-    );
+    assert!(closed.iter().any(|line| line == "另外 16 个没有检测到"));
+    assert!(closed.iter().any(|line| line == "Cherry Studio — 添加"));
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
     for name in ["OpenHands", "Zoo Code", "Qoder"] {
@@ -885,7 +883,6 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
     session.toggle_others();
     let open = session.text_snapshot();
     for name in [
-        "Cherry Studio",
         "WorkBuddy",
         "DeepSeek Harness",
         "pi",
@@ -907,7 +904,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 }
 
 #[test]
-fn batch_four_manual_clients_are_steps_unrouted_and_cherry_stays_unsupported() {
+fn batch_four_manual_clients_are_steps_and_cherry_studio_is_never_written() {
     let (session, _) = session_with_key(Scenario::Full);
     let method = |id: &'static str| {
         let status = session
@@ -928,11 +925,108 @@ fn batch_four_manual_clients_are_steps_unrouted_and_cherry_stays_unsupported() {
             "{id} keeps the three manual steps"
         );
     }
-    assert_eq!(
-        method("cherry-studio"),
-        ConfigureMethod::Unsupported,
-        "Cherry Studio keeps its existing unsupported row"
+    let cherry = Target::native(ClientId::from_static("cherry-studio"));
+    assert_eq!(method("cherry-studio"), ConfigureMethod::Confirm);
+    assert!(
+        !session.is_setup_supported(&cherry),
+        "it takes a link, so no write route may accept it"
     );
+}
+
+#[test]
+fn cherry_studio_opens_a_link_and_waits_for_the_key_there() {
+    let (mut session, _changed) = batch_two_session(&["cherry-studio"], &[], ZED_CATALOG);
+    let cherry = Target::native(ClientId::from_static("cherry-studio"));
+    let copy = session.copy();
+
+    assert_eq!(session.row_state(&cherry), RowState::NotWritten);
+    assert_eq!(session.write_label(&cherry), Some(ButtonLabel::Add));
+    assert!(session.can_write(&cherry));
+    assert!(!session.can_copy_key(&cherry));
+    assert_eq!(
+        row_text(&session, &cherry).as_deref(),
+        Some(copy.cherry_studio_before_add())
+    );
+
+    let link = session.open_import(&cherry).expect("the link to open");
+    assert_eq!(Some(link), ui::import_link::import_link(cherry.client));
+    assert!(!link.contains(ZED_SAMPLE_KEY));
+    assert_eq!(session.row_state(&cherry), RowState::NeedsConfirmation);
+    assert_eq!(session.write_label(&cherry), Some(ButtonLabel::OpenAgain));
+    assert!(!session.can_undo(&cherry), "nothing was written");
+    let snapshot = session.text_snapshot();
+    for line in [
+        "Cherry Studio — 等待填密钥 · 再打开一次",
+        copy.cherry_studio_after_add(),
+    ] {
+        assert!(snapshot.iter().any(|value| value == line), "{snapshot:?}");
+    }
+
+    let mut copied = ClipboardStandIn::default();
+    assert!(session.copy_key(&cherry, |value| copied.write(value)));
+    assert_eq!(copied.entries, vec![ZED_SAMPLE_KEY.to_owned()]);
+    session.rescan();
+    assert_eq!(session.row_state(&cherry), RowState::NeedsConfirmation);
+    assert!(session.open_import(&cherry).is_some());
+}
+
+#[test]
+fn cherry_studio_link_needs_a_connection_an_install_and_a_real_session() {
+    let cherry = Target::native(ClientId::from_static("cherry-studio"));
+
+    let (core, _changed) = BatchTwoCore::new(&["cherry-studio"], &[], None);
+    let mut unconnected = UiSession::new(Box::new(core), Language::Chinese);
+    assert!(!unconnected.can_write(&cherry));
+    assert_eq!(unconnected.open_import(&cherry), None);
+    assert!(unconnected.state.results.is_none());
+
+    let (mut absent, _changed) = batch_two_session(&["zed"], &[], ZED_CATALOG);
+    assert!(!absent.opens_link(&cherry));
+    assert_eq!(absent.open_import(&cherry), None);
+    assert!(!absent.opens_link(&Target::native(ClientId::from_static("zed"))));
+
+    let (mut elsewhere, _changed) = batch_two_session(&["cherry-studio"], &[], ZED_CATALOG);
+    assert_eq!(
+        elsewhere.open_import(&Target::wsl(cherry.client, "Ubuntu")),
+        None
+    );
+
+    // The preview shows the same row but has nothing to open.
+    let (mut preview, _) = session_with_key(Scenario::Full);
+    preview.mark_preview(true);
+    assert_eq!(preview.open_import(&cherry), None);
+    assert_eq!(preview.row_state(&cherry), RowState::NeedsConfirmation);
+    assert!(!preview.can_copy_key(&cherry));
+}
+
+#[test]
+fn the_backup_note_is_only_shown_for_files_alloto_writes() {
+    struct LinkOnly(BatchTwoCore);
+    impl CoreApi for LinkOnly {
+        fn status(&self) -> Report {
+            self.0.status()
+        }
+        fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+            self.0.fetch_models(key)
+        }
+        fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+            self.0.configure(key, catalog, targets)
+        }
+        fn undo(&mut self, selection: Selection) -> Report {
+            self.0.undo(selection)
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.0.capabilities()
+        }
+    }
+    let (core, _changed) = BatchTwoCore::new(&["cherry-studio"], &[], None);
+    let session = UiSession::new(Box::new(LinkOnly(core)), Language::Chinese);
+    assert_eq!(session.writable_clients().len(), 1);
+    let note = session.copy().backup_note();
+    assert!(!session.clients_notes().iter().any(|line| line == note));
+
+    let (session, _) = session_with_key(Scenario::Full);
+    assert!(session.clients_notes().iter().any(|line| line == note));
 }
 
 #[test]
@@ -7901,13 +7995,13 @@ fn zed_write_waits_for_key_inside_zed_and_undo_reminds_to_remove_it_there() {
 
     assert_eq!(session.row_state(&zed), RowState::NotWritten);
     assert_eq!(session.write_label(&zed), Some(ButtonLabel::Replace));
-    assert!(!session.can_copy_zed_key(&zed));
+    assert!(!session.can_copy_key(&zed));
 
     session.write_target(&zed).expect("zed is written");
     assert_eq!(session.row_state(&zed), RowState::NeedsConfirmation);
     assert_eq!(session.write_label(&zed), None);
     assert!(session.can_undo(&zed), "the core proved can_undo");
-    assert!(session.can_copy_zed_key(&zed));
+    assert!(session.can_copy_key(&zed));
     assert_eq!(
         row_text(&session, &zed).as_deref(),
         Some(copy.zed_paste_guidance())
@@ -7935,7 +8029,7 @@ fn zed_write_waits_for_key_inside_zed_and_undo_reminds_to_remove_it_there() {
 
     // An explicit Copy key click hands the verified key to the callback only.
     let mut copied = ClipboardStandIn::default();
-    assert!(session.copy_zed_key(&zed, |value| copied.write(value)));
+    assert!(session.copy_key(&zed, |value| copied.write(value)));
     assert_eq!(copied.entries, vec![ZED_SAMPLE_KEY.to_owned()]);
     assert_eq!(session.row_state(&zed), RowState::NeedsConfirmation);
     assert_eq!(
@@ -7957,16 +8051,16 @@ fn zed_write_waits_for_key_inside_zed_and_undo_reminds_to_remove_it_there() {
         row_text(&session, &zed).as_deref(),
         Some(copy.zed_paste_guidance())
     );
-    assert!(session.can_copy_zed_key(&zed));
+    assert!(session.can_copy_key(&zed));
 
     // Undo restores settings.json and reminds the user to remove Zed's key.
     session.undo_target(zed.clone());
     assert_eq!(session.row_state(&zed), RowState::NotWritten);
     assert_eq!(session.write_label(&zed), Some(ButtonLabel::Replace));
     assert!(!session.can_undo(&zed));
-    assert!(!session.can_copy_zed_key(&zed));
+    assert!(!session.can_copy_key(&zed));
     let mut untouched = ClipboardStandIn::default();
-    assert!(!session.copy_zed_key(&zed, |value| untouched.write(value)));
+    assert!(!session.copy_key(&zed, |value| untouched.write(value)));
     assert!(untouched.entries.is_empty());
     assert_eq!(
         row_text(&session, &zed).as_deref(),
@@ -7996,7 +8090,7 @@ fn reopened_zed_stays_waiting_and_undo_needs_a_real_backup() {
         Some(copy.zed_paste_guidance())
     );
     assert!(session.can_undo(&zed), "the listed backup proves undo");
-    assert!(session.can_copy_zed_key(&zed));
+    assert!(session.can_copy_key(&zed));
     let snapshot = session.text_snapshot();
     assert!(
         snapshot
@@ -8061,22 +8155,22 @@ fn zed_copy_key_refuses_non_zed_wsl_demo_and_unverified_evidence() {
 
     // Not pending yet.
     let mut sink = ClipboardStandIn::default();
-    assert!(!session.copy_zed_key(&zed, |value| sink.write(value)));
+    assert!(!session.copy_key(&zed, |value| sink.write(value)));
     assert!(sink.entries.is_empty());
 
     // Non-Zed and WSL rows never qualify.
-    assert!(!session.can_copy_zed_key(&antigravity));
-    assert!(!session.copy_zed_key(&antigravity, |value| sink.write(value)));
-    assert!(!session.can_copy_zed_key(&zed_wsl));
-    assert!(!session.copy_zed_key(&zed_wsl, |value| sink.write(value)));
+    assert!(!session.can_copy_key(&antigravity));
+    assert!(!session.copy_key(&antigravity, |value| sink.write(value)));
+    assert!(!session.can_copy_key(&zed_wsl));
+    assert!(!session.copy_key(&zed_wsl, |value| sink.write(value)));
     assert!(sink.entries.is_empty());
 
     // Make Zed pending by writing it, then withdraw evidence by changing key.
     session.write_target(&zed).expect("zed is written");
-    assert!(session.can_copy_zed_key(&zed));
+    assert!(session.can_copy_key(&zed));
     session.change_key();
-    assert!(!session.can_copy_zed_key(&zed));
-    assert!(!session.copy_zed_key(&zed, |value| sink.write(value)));
+    assert!(!session.can_copy_key(&zed));
+    assert!(!session.copy_key(&zed, |value| sink.write(value)));
     assert!(sink.entries.is_empty());
     assert!(session.key_for_copy().is_none());
 
@@ -8088,8 +8182,8 @@ fn zed_copy_key_refuses_non_zed_wsl_demo_and_unverified_evidence() {
     preview.submit_key().expect("preview key validates");
     preview.set_screen(Screen::Clients);
     assert_eq!(preview.row_state(&zed), RowState::NeedsConfirmation);
-    assert!(!preview.can_copy_zed_key(&zed));
-    assert!(!preview.copy_zed_key(&zed, |value| sink.write(value)));
+    assert!(!preview.can_copy_key(&zed));
+    assert!(!preview.copy_key(&zed, |value| sink.write(value)));
     assert!(sink.entries.is_empty());
 }
 
@@ -8105,7 +8199,7 @@ fn zed_rescan_drops_the_pending_row_when_the_config_is_gone() {
     session.rescan();
     assert_eq!(session.row_state(&zed), RowState::NotWritten);
     assert!(!session.can_undo(&zed));
-    assert!(!session.can_copy_zed_key(&zed));
+    assert!(!session.can_copy_key(&zed));
 }
 
 #[test]

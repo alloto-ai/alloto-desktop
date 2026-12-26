@@ -140,6 +140,8 @@ button_labels! {
     Rescan => "Scan again", "重新检测";
     Retry => "Retry", "重试";
     Replace => "Set up", "替换";
+    Add => "Add", "添加";
+    OpenAgain => "Open again", "再打开一次";
     ReplaceAgain => "Set up again", "重新替换";
     Undo => "Undo", "撤销";
     UndoAll => "Undo all", "全部撤销";
@@ -610,13 +612,38 @@ impl Copy {
         }
     }
 
-    /// The pill in a client row. Zed has its own waiting state because the key
-    /// is pasted inside Zed rather than written by Alloto.
+    /// The pill in a client row. Zed and Cherry Studio have their own waiting
+    /// state because the key is pasted there rather than written by Alloto.
     pub fn row_state_for(self, client: ClientId, state: RowState) -> Option<&'static str> {
-        if client.as_str() == "zed" && state == RowState::NeedsConfirmation {
-            return Some(self.zed_waiting_for_key());
+        match (client.as_str(), state) {
+            ("zed", RowState::NeedsConfirmation) => Some(self.zed_waiting_for_key()),
+            ("cherry-studio", RowState::NeedsConfirmation) => {
+                Some(self.cherry_studio_waiting_for_key())
+            }
+            _ => self.row_state(state),
         }
-        self.row_state(state)
+    }
+
+    pub fn cherry_studio_waiting_for_key(self) -> &'static str {
+        self.text("等待填密钥", "Waiting for key")
+    }
+
+    /// Adding Alloto a second time would mix the placeholder in with the key
+    /// that is already there, so the line says when not to.
+    pub fn cherry_studio_before_add(self) -> &'static str {
+        self.text(
+            "点“添加”后在 Cherry Studio 里确认。它里面已经有 Alloto 的，不用再添加，直接在那里换密钥。",
+            "Choose Add, then confirm in Cherry Studio. If it already lists Alloto, change the key there instead.",
+        )
+    }
+
+    /// Cherry Studio got a placeholder instead of a key. The names of its
+    /// controls are the ones it shows.
+    pub fn cherry_studio_after_add(self) -> &'static str {
+        self.text(
+            "确认添加后，把“API 密钥”里的占位文字换成你的密钥，再点“同步模型”，把要用的模型加进去。不想用了，在 Cherry Studio 里删掉 Alloto。",
+            "After adding it, replace the placeholder under API Key with your key, then choose Sync models and add the ones you want. To remove it, delete Alloto in Cherry Studio.",
+        )
     }
 
     /// Zed keeps the key in its own keychain. The row stays in this state
@@ -2136,7 +2163,7 @@ mod tests {
     }
 
     #[test]
-    fn zed_has_its_own_pending_copy_and_undo_text() {
+    fn clients_that_take_the_key_themselves_have_their_own_pending_copy() {
         for language in [Language::Chinese, Language::English] {
             let copy = Copy::for_platform(language, CopyPlatform::MacOs);
             let zed = client("zed");
@@ -2146,7 +2173,11 @@ mod tests {
             );
             assert_eq!(
                 copy.row_state_for(client("cherry-studio"), RowState::NeedsConfirmation),
-                copy.row_state(RowState::NeedsConfirmation)
+                Some(copy.cherry_studio_waiting_for_key())
+            );
+            assert_ne!(
+                copy.cherry_studio_before_add(),
+                copy.cherry_studio_after_add()
             );
             assert_eq!(
                 copy.row_state_for(zed, RowState::Written),

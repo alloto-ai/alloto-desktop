@@ -111,6 +111,7 @@ pub enum ConfigureMethod {
 pub fn configure_method(client: ClientId) -> ConfigureMethod {
     match client.as_str() {
         "claude-desktop" => ConfigureMethod::AutomaticRestart,
+        // Cherry Studio is added from a link it asks about; Zed waits for its key.
         "cherry-studio" | "zed" => ConfigureMethod::Confirm,
         "cursor" | "cline" | "openhands" | "zoo-code" | "qoder" => ConfigureMethod::Steps,
         _ => ConfigureMethod::Automatic,
