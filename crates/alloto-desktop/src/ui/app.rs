@@ -869,7 +869,7 @@ impl AllotoApp {
             Page::Gate => self.gate(look, window, cx),
             Page::Connection => self.connection_page(look, cx),
             Page::Clients => self.clients_page(look, cx),
-            Page::Steps => self.steps_page(look, cx),
+            Page::Steps => self.steps_page(look, window, cx),
             Page::Settings => self.settings_page(look, cx),
         };
         let content = arriving(

@@ -43,12 +43,12 @@ macOS 版已签名，并通过了 Apple 公证。
 | --- | --- |
 | Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Strix | 点一下替换，可以撤销 |
 | Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy（实验性） | 点一下替换，可以撤销 |
-| Qwen Code、Copilot CLI、Antigravity、Zed、Kimi Code、Grok Build（实验性） | 点一下替换，可以撤销；Zed 替换后要在 Zed 里填一次密钥 |
-| Hermes Agent、oh-my-pi、Goose（实验性） | 点一下替换，可以撤销 |
+| Qwen Code、Copilot CLI、Antigravity（实验性）、Zed（实验性）、Kimi Code、Grok Build | 点一下替换，可以撤销；Zed 替换后要在 Zed 里填一次密钥 |
+| Hermes Agent、oh-my-pi、Goose | 点一下替换，可以撤销 |
 | Cursor、Cline、OpenHands、Zoo Code、Qoder | 按程序里的步骤手动填写 |
 | 其他 | 暂不支持，只显示有没有安装 |
 
-标为实验性的客户端还在和真实客户端逐项核对，替换和撤销的方式不变。
+标为实验性的客户端还在和真实客户端逐项核对，替换和撤销的方式不变。真客户端核对是在 macOS 上做的，Windows 只跑过夹具测试。
 
 暂不支持 WSL 里的客户端。
 

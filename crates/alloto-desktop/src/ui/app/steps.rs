@@ -3,11 +3,63 @@
 use super::widgets::*;
 use super::*;
 
+/// Horizontal padding inside each manual-step tab, so every pair of labels
+/// gets the same visible gap regardless of how long each name is.
+const TAB_PADDING: f32 = 5.;
+const CONTENT_PADDING: f32 = 32.;
+const HEADER_GAP: f32 = 8.;
+const BACK_BUTTON: f32 = 30.;
+const BACK_PULL: f32 = 8.;
+const TAB_CONTROL_PADDING: f32 = 4.;
+const STEP_TABS: [(&str, &str, &str); 5] = [
+    ("cursor", "Cursor", "cursor"),
+    ("cline", "Cline", "cline"),
+    ("openhands", "OpenHands", "openhands"),
+    ("zoo-code", "Zoo Code", "zoo-code"),
+    ("qoder", "Qoder", "qoder"),
+];
+
 impl AllotoApp {
-    pub(super) fn steps_page(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn steps_page(
+        &self,
+        look: Look,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Look { copy, theme } = look;
         let client = self.session.steps_client();
         let config = self.session.manual_config();
+        let tab_widths: Vec<f32> = STEP_TABS
+            .iter()
+            .map(|(_, label, _)| {
+                text_width(window, label, 12., WEIGHT_REGULAR).ceil() + 2. * TAB_PADDING
+            })
+            .collect();
+        let segments_width = TAB_CONTROL_PADDING + tab_widths.iter().sum::<f32>();
+        let viewport_width: f32 = window.viewport_size().width.into();
+        let content_width = (viewport_width - SIDEBAR_WIDTH - 2. * CONTENT_PADDING).max(0.);
+        let fixed_header = (BACK_BUTTON - BACK_PULL) + 2. * HEADER_GAP + segments_width;
+        let available_title = (content_width - fixed_header).max(0.);
+        // Keep the title consistent across the five tabs: show the client
+        // names only when the longest one fits, otherwise just the page name.
+        let widest_title = STEP_TABS
+            .iter()
+            .map(|(_, _, id)| {
+                text_width(
+                    window,
+                    &copy.manual_title(ClientId::from_static(id)),
+                    22.,
+                    WEIGHT_SEMIBOLD,
+                )
+            })
+            .fold(0.0, f32::max);
+        let client_fits = widest_title + 1. <= available_title;
+        let title = copy.manual_heading(client, client_fits);
+        let title_selector = if client_fits {
+            "steps-title-specific"
+        } else {
+            "steps-title-generic"
+        };
         let steps: Vec<Div> = copy
             .manual_steps(client)
             .into_iter()
@@ -51,8 +103,8 @@ impl AllotoApp {
         page_column()
             .child(
                 page_header("")
-                    .gap(px(8.))
-                    .child(div().ml(px(-8.)).child(self.icon_button(
+                    .gap(px(HEADER_GAP))
+                    .child(div().ml(px(-BACK_PULL)).child(self.icon_button(
                         "btn-back-to-clients",
                         ButtonLabel::Back,
                         icon(assets::ICON_ARROW_LEFT, 18., color(theme.muted)).into_any_element(),
@@ -60,18 +112,16 @@ impl AllotoApp {
                         cx,
                         |this, _, cx| this.leave_steps(cx),
                     )))
-                    .child(page_title(copy.manual_title(client)).flex_1())
-                    .child(self.segments(
+                    .child(
+                        page_title(title)
+                            .debug_selector(move || title_selector.to_owned())
+                            .flex_1(),
+                    )
+                    .child(self.segments_sized(
                         "steps",
-                        &[
-                            ("cursor", "Cursor", "cursor"),
-                            ("cline", "Cline", "cline"),
-                            ("openhands", "OpenHands", "openhands"),
-                            ("zoo-code", "Zoo Code", "zoo-code"),
-                            ("qoder", "Qoder", "qoder"),
-                        ],
+                        &STEP_TABS,
+                        &tab_widths,
                         Some(client.as_str()),
-                        64.,
                         look,
                         cx,
                         |this, client, _| {

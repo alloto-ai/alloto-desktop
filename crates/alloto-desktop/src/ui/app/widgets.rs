@@ -499,22 +499,44 @@ impl AllotoApp {
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, T, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
+        let widths = vec![width; items.len()];
+        self.segments_sized(id, items, &widths, selected, look, cx, action)
+    }
+
+    /// A segmented control whose parts may have different widths, such as
+    /// labels that each get the same horizontal padding. The thumb moves to
+    /// and takes the size of the selected part.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn segments_sized<T: std::marker::Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        items: &[(&'static str, &'static str, T)],
+        widths: &[f32],
+        selected: Option<T>,
+        look: Look,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, T, &mut Context<Self>) + Clone + 'static,
+    ) -> AnyElement {
         let theme = look.theme;
+        debug_assert_eq!(items.len(), widths.len());
         let at = items
             .iter()
             .position(|(_, _, value)| Some(*value) == selected);
+        let thumb_width = at.map_or(0., |at| widths[at]);
+        let thumb_left = at.map_or(2., |at| 2. + widths[..at].iter().sum::<f32>());
         let mut control = div()
             .flex_none()
             .flex()
             .p(px(2.))
             .rounded(px(8.))
             .bg(color(theme.active_bg))
-            .children(at.map(|at| {
+            .children(at.map(|_| {
                 div()
+                    .debug_selector(move || format!("{id}-thumb"))
                     .absolute()
                     .top(px(2.))
                     .h(px(26.))
-                    .w(px(width))
+                    .w(px(thumb_width))
                     .rounded(px(6.))
                     .bg(color(theme.thumb))
                     .when(!theme.dark, |this| {
@@ -522,11 +544,11 @@ impl AllotoApp {
                     })
                     .with_spring(
                         named(format!("{id}-thumb")),
-                        spring(px(2. + at as f32 * width)),
+                        spring(px(thumb_left)),
                         |this, left| this.left(left),
                     )
             }));
-        for &(name, label, value) in items {
+        for (&(name, label, value), width) in items.iter().zip(widths.iter().copied()) {
             let active = Some(value) == selected;
             let action = action.clone();
             control = control.child(
@@ -750,6 +772,26 @@ pub(super) fn page_title(title: impl Into<SharedString>) -> Div {
         .line_height(px(28.))
         .font_weight(WEIGHT_SEMIBOLD)
         .child(title.into())
+}
+
+/// The width a single line of text takes in the app's sans font, so a row can
+/// give each label the same padding and drop a title only when it will not fit.
+pub(super) fn text_width(window: &Window, text: &str, size: f32, weight: gpui::FontWeight) -> f32 {
+    let mut font = sans();
+    font.weight = weight;
+    let run = gpui::TextRun {
+        len: text.len(),
+        font,
+        color: gpui::transparent_black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .layout_line(text, px(size), &[run], None)
+        .width
+        .into()
 }
 
 /// The heading of a card that lists `count` things.
