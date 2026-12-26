@@ -16,6 +16,7 @@
 
 mod adapters;
 mod codex_chats;
+mod codex_menu;
 mod dsh_restore;
 mod execute;
 mod fsops;
@@ -23,6 +24,7 @@ mod fsops;
 pub mod hosted;
 mod jsonc;
 mod lock;
+mod menu;
 mod paths;
 mod store;
 mod text;
@@ -40,6 +42,7 @@ pub use execute::{
 };
 #[cfg(feature = "test-endpoint")]
 pub use execute::{configure_hosted, undo_hosted};
+pub use menu::{ClientMenu, ModelChoice, client_menu, listed_models};
 pub use paths::Platform;
 pub use types::{
     ApiKey, BackupInventory, BackupRef, Catalog, ClientId, EligibleBackup, ErrorCode, Issue,

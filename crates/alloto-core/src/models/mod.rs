@@ -9,9 +9,12 @@
 //!
 //! * The production endpoint is the immutable `https://api.alloto.ai` literal.
 //!   There is no environment, proxy, or arbitrary-URL override.
-//! * Exactly one `GET /v1/models` is made per call. Redirects are disabled,
-//!   ambient proxies are ignored, retries are not attempted, and only a 2xx
-//!   response with a JSON model array is accepted.
+//! * `fetch_models` makes exactly one `GET /v1/models` per call. Redirects are
+//!   disabled, ambient proxies are ignored, retries are not attempted, and only
+//!   a 2xx response with a JSON model array is accepted.
+//! * `with_client_lists` adds what the service lists for Claude's own clients
+//!   and for Codex: two more reads of the same address, one with Claude's
+//!   version header and one with Codex's version parameter.
 //! * Hyper parses HTTP/1.1 with tracing compiled out. Total HTTP input is
 //!   capped at 2 MiB per connection, including response framing and trailers.
 //!   The response head and trailers each have a 64 KiB limit, and response
@@ -46,13 +49,13 @@ mod http;
 mod inference;
 mod types;
 
-pub use http::fetch_models;
 #[cfg(any(test, feature = "test-endpoint"))]
 pub use http::fetch_models_at;
+pub use http::{fetch_models, with_client_lists};
 pub use inference::{
     INFERENCE_MODELS_LIMIT, InferenceModels, InferenceModelsUpdate, eligible_inference_model_ids,
     inference_models_match, plan_inference_models,
 };
 #[cfg(test)]
 pub(crate) use types::RowMetadata;
-pub use types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, MAX_KEY_BYTES, Model};
+pub use types::{ApiKey, Catalog, ClaudeModel, Endpoint, ErrorCode, Issue, MAX_KEY_BYTES, Model};
