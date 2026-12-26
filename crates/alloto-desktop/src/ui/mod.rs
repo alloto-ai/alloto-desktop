@@ -6,12 +6,10 @@
 //! data lives only in `mock.rs`, which is used by the explicitly marked preview
 //! example and the tests.
 //!
-//! The ordinary Key screen can explicitly save or load the Alloto key through
-//! the platform credential module (`credentials`), on the background executor
-//! and only after a user action. After that action it makes exactly one
-//! read-only model-list request to validate the key. No other screen persists a
-//! key, performs network I/O, writes a user configuration, or starts a client
-//! application.
+//! When remembering is enabled, the ordinary window tries one non-interactive
+//! credential read. A recovered key opens Clients while the same read-only
+//! model check used by Continue runs in the background. Client setup still
+//! requires successful validation and an explicit user action.
 
 // The preview example intentionally exposes the whole slice while exercising
 // only a subset of it. The production entry point and the tests use the rest.

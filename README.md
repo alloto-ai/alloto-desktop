@@ -29,9 +29,11 @@ macOS 版已签名，并通过了 Apple 公证。
 
 ## 使用
 
-1. 打开 Alloto，粘贴 API Key，点「继续」。还没有 Key 的话，去[控制台](https://alloto.ai/zh/console/keys)新建一个。
+1. 首次打开 Alloto，粘贴 API Key，点「继续」。还没有 Key 的话，去[控制台](https://alloto.ai/zh/console/keys)新建一个。
 2. 程序会列出电脑上的客户端。想让哪个用 Alloto，就点它右边的「替换」。
 3. 重新打开客户端，就会用上 Alloto。桌面端要完全退出再打开。
+
+下次打开时，如果能自动读取保存的 Key，Alloto 会直接进入「客户端」页，在后台验证 Key。验证通过后就可以替换客户端配置。
 
 想换回原来的配置，点「撤销」。
 

@@ -34,9 +34,9 @@ use zeroize::Zeroizing;
 
 use super::assets;
 use super::clipboard;
-use super::contract::{ClientId, ClientStatus, Scope, Target};
+use super::contract::{ClientId, ClientStatus, ErrorCode, Scope, Target};
 use super::copy::{ButtonLabel, Copy, Language, LanguageSetting};
-use super::credentials::CredentialJob;
+use super::credentials::{CredentialJob, KeyEntryStatus, KeyValidationJob};
 use super::menu::{
     self, CloseWindow, FocusNext, FocusPrevious, MinimizeWindow, OpenSettings, Paste,
 };
@@ -69,6 +69,12 @@ const KEY_PASTE_SUPPORTED: bool = cfg!(any(test, target_os = "macos", target_os 
 /// How often to look whether Codex has closed the chats that had to wait.
 const CHATS_INTERVAL: Duration = Duration::from_secs(5);
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyCheck {
+    Startup,
+    Continue,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -437,13 +443,23 @@ impl AllotoApp {
     /// The detached task may finish after the window closes. Process exit can
     /// leave the save unconfirmed.
     fn run_key_job(&mut self, job: CredentialJob, cx: &mut Context<Self>) {
+        let startup = self.session.reading_startup_key();
         let task = cx.background_spawn(async move { job.execute().await });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                // A save or load result says nothing about the key itself, and
-                // it never starts network I/O; only Continue does.
-                this.session.apply_key_outcome(outcome);
+                if this.session.apply_key_outcome(outcome)
+                    && startup
+                    && this.session.key_entry_status() == Some(&KeyEntryStatus::Loaded)
+                    && let Some(check) = this.session.begin_key_test()
+                {
+                    // Show the inventory immediately. Setup still requires the
+                    // catalog returned by this exact key's background check.
+                    if this.session.state.screen == Screen::Key {
+                        this.session.set_screen(Screen::Clients);
+                    }
+                    this.run_key_check(check, KeyCheck::Startup, cx);
+                }
                 cx.notify();
             });
         })
@@ -468,11 +484,27 @@ impl AllotoApp {
         let Some(job) = self.session.begin_key_continue() else {
             return;
         };
+        self.run_key_check(job, KeyCheck::Continue, cx);
+        cx.notify();
+    }
+
+    fn run_key_check(&mut self, job: KeyValidationJob, source: KeyCheck, cx: &mut Context<Self>) {
         let task = cx.background_spawn(async move { job.execute() });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.session.apply_key_test(outcome);
+                if !this.session.apply_key_test(outcome) {
+                    return;
+                }
+                if source == KeyCheck::Startup
+                    && this.session.state.screen == Screen::Clients
+                    && let KeyState::Invalid(issue) = &this.session.state.key_state
+                    && issue.code == ErrorCode::InvalidKey
+                {
+                    // Only a rejected key needs replacement. A connection
+                    // failure leaves the inventory and undo actions available.
+                    this.session.set_screen(Screen::Key);
+                }
                 if let Some(job) = this.session.take_key_continue_save_job() {
                     this.run_key_job(job, cx);
                 }
@@ -480,7 +512,6 @@ impl AllotoApp {
             });
         })
         .detach();
-        cx.notify();
     }
 
     /// Read the model list again through the same background transport that
@@ -649,9 +680,7 @@ impl AllotoApp {
         cx.notify();
     }
 
-    /// Attempt the one non-interactive saved-key read after the first frame.
-    /// The session refuses this unless the loaded remember-key preference is
-    /// on; a denial or required interaction is shown and never retried here.
+    /// Start the single non-interactive read before choosing the first page.
     fn start_startup_key_load(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.session.begin_startup_key_load() {
             self.run_key_job(job, cx);
@@ -1079,10 +1108,7 @@ impl AllotoApp {
                             spring(connected),
                             move |dot, on| dot.bg(mix(theme.muted, theme.success, on.0)),
                         ))
-                        .child(hint(
-                            copy.connection_status(connected, self.session.model_count()),
-                            theme,
-                        )),
+                        .child(hint(self.session.connection_status(), theme)),
                 ),
         )
         .into_any_element()
@@ -1232,16 +1258,21 @@ impl Render for AllotoApp {
                 self.fixed_appearance.unwrap_or_else(|| window.appearance()),
             ),
         };
-        if window.focused(cx).is_none() {
-            // The first thing to do is to enter a key, so its field is ready
-            // for typing without a click. Other screens start at the root.
-            let first =
-                if self.session.state.screen == Screen::Key && self.session.key_entry_can_input() {
-                    self.focus_for("key-input-field", cx)
-                } else {
-                    self.root_focus(cx)
-                };
-            window.focus(&first, cx);
+        // Only the local read decides which page to mount. Never flash the
+        // key form or focus its field while a saved key is being restored.
+        if self.session.state.screen == Screen::Key && self.session.reading_startup_key() {
+            return div()
+                .size_full()
+                .bg(color(look.theme.app_bg))
+                .into_any_element();
+        }
+        if self.page() == Page::Gate
+            && self.session.key_entry_can_input()
+            && (self.last_page.get() != Some(Page::Gate) || window.focused(cx).is_none())
+        {
+            self.focus_for("key-input-field", cx).focus(window, cx);
+        } else if window.focused(cx).is_none() {
+            self.root_focus(cx).focus(window, cx);
         }
         let root = self.shell(look, window, cx);
         self.restore_focus_if_unmounted(window, cx);
