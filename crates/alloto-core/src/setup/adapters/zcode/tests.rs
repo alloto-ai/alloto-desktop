@@ -47,6 +47,7 @@ fn plan_with(context: &TargetContext, key: &str) -> Result<Plan, Issue> {
             key: &key,
             endpoint: &endpoint,
             models: &models,
+            menu: None,
         },
     )
 }
@@ -337,6 +338,7 @@ fn owned_replaces_in_place_with_the_official_key_order() {
             key: &key,
             endpoint: &endpoint,
             models: &models,
+            menu: None,
         },
         Some(&record),
     )

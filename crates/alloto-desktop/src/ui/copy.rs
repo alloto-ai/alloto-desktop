@@ -21,7 +21,7 @@ use alloto_credentials::{CredentialError, KeyIssue};
 
 use super::contract::{ClientId, ErrorCode, Issue, Scope, Target};
 use super::credentials::KeyEntryStatus;
-use super::model::{ManualCopyUnavailable, ManualField, RowState, Screen, Tone};
+use super::model::{ManualCopyUnavailable, ManualField, ModelKind, RowState, Screen, Tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
@@ -158,6 +158,13 @@ button_labels! {
     DownloadUpdate => "Download update", "下载更新";
     UpdateLater => "Later", "稍后";
     RestartToUpdate => "Restart to update", "重启以更新";
+    Save => "Save", "保存";
+    Discard => "Discard", "放弃";
+    SelectAll => "Select all", "全选";
+    SelectNone => "Clear", "全不选";
+    SelectNew => "Select them", "全部勾上";
+    IgnoreNew => "Ignore", "忽略";
+    UpdateMenus => "Update menus", "更新菜单";
 }
 
 impl ButtonLabel {
@@ -227,6 +234,7 @@ impl Copy {
         match screen {
             Screen::Key => self.text("连接", "Connection"),
             Screen::Clients => self.text("客户端", "Clients"),
+            Screen::Models => self.text("模型", "Models"),
             Screen::Steps => self.text("手动配置", "Manual setup"),
             Screen::Settings => self.text("设置", "Settings"),
         }
@@ -483,6 +491,238 @@ impl Copy {
 
     pub fn models_heading(self) -> &'static str {
         self.text("可用模型", "Models")
+    }
+
+    // ---- models ----------------------------------------------------------
+
+    pub fn models_need_key(self) -> &'static str {
+        self.text(
+            "先在「连接」里填好 API Key，再选模型。",
+            "Add your API key under Connection first.",
+        )
+    }
+
+    pub fn menu_mode_heading(self) -> &'static str {
+        self.text("菜单里显示", "Show in menus")
+    }
+
+    pub fn menu_mode_all(self) -> &'static str {
+        self.text("全部模型", "All models")
+    }
+
+    pub fn menu_mode_only(self) -> &'static str {
+        self.text("只显示选中的", "Only selected")
+    }
+
+    pub fn menu_mode_note(self, only: bool) -> &'static str {
+        if only {
+            self.text(
+                "新上架的模型不会自动出现，会在这里提示。",
+                "New models do not appear automatically. You will see them here first.",
+            )
+        } else {
+            self.text(
+                "新上架的模型会自动出现。",
+                "New models appear automatically.",
+            )
+        }
+    }
+
+    pub fn models_find(self) -> &'static str {
+        self.text("找模型", "Find a model")
+    }
+
+    pub fn models_not_found(self) -> &'static str {
+        self.text("没有找到", "No match")
+    }
+
+    pub fn models_picked(self, count: usize) -> String {
+        match self.language {
+            _ if count == 0 => self.text("至少选一个", "Select at least one").to_owned(),
+            Language::Chinese => format!("已选 {count}"),
+            Language::English => format!("{count} selected"),
+        }
+    }
+
+    pub fn model_kind(self, kind: ModelKind) -> &'static str {
+        match kind {
+            ModelKind::Claude => "Claude",
+            ModelKind::Gpt => "GPT",
+            ModelKind::DeepSeek => "DeepSeek",
+            ModelKind::Other => self.text("其他", "Other"),
+        }
+    }
+
+    pub fn model_new(self) -> &'static str {
+        self.text("新", "New")
+    }
+
+    pub fn models_new(self, count: usize) -> String {
+        match self.language {
+            Language::Chinese => format!("有 {count} 个新模型，还没放进菜单。"),
+            Language::English if count == 1 => "1 new model is not in your menus yet.".to_owned(),
+            Language::English => format!("{count} new models are not in your menus yet."),
+        }
+    }
+
+    /// Selected models that are no longer offered; `left` are.
+    pub fn models_gone(self, gone: usize, left: usize) -> String {
+        match (self.language, left) {
+            (Language::Chinese, 0) => {
+                "选中的模型都下架了，各客户端先显示全部。重新选一下。".to_owned()
+            }
+            (Language::English, 0) => {
+                "None of the models you selected is available any more, so clients show all of them. Select again."
+                    .to_owned()
+            }
+            (Language::Chinese, _) => {
+                format!("选中的模型里有 {gone} 个已下架，客户端的菜单里可能还有。")
+            }
+            (Language::English, _) if gone == 1 => {
+                "1 model you selected is no longer available, but menus may still list it."
+                    .to_owned()
+            }
+            (Language::English, _) => format!(
+                "{gone} models you selected are no longer available, but menus may still list them."
+            ),
+        }
+    }
+
+    pub fn models_not_saved(self) -> &'static str {
+        self.text(
+            "没能保存，各客户端的菜单没有改动。检查磁盘空间和文件权限后再试。",
+            "This could not be saved, and no menu was changed. Check disk space and file permissions, then try again.",
+        )
+    }
+
+    /// Saved while no client uses Alloto.
+    pub fn models_saved(self) -> &'static str {
+        self.text(
+            "已保存。以后替换客户端时，按这份选择写入。",
+            "Saved. Clients you set up later use this selection.",
+        )
+    }
+
+    pub fn menus_updated(self, done: usize, failed: usize) -> String {
+        let clients = |count: usize| {
+            if count == 1 {
+                "1 client".to_owned()
+            } else {
+                format!("{count} clients")
+            }
+        };
+        match (self.language, done, failed) {
+            (Language::Chinese, _, 0) => format!("已更新 {done} 个客户端。"),
+            (Language::English, _, 0) => format!("{} updated.", clients(done)),
+            (Language::Chinese, 0, _) => format!("{failed} 个客户端没更新。"),
+            (Language::English, 0, _) => format!("{} not updated.", clients(failed)),
+            (Language::Chinese, ..) => {
+                format!("已更新 {done} 个客户端，{failed} 个没更新。")
+            }
+            (Language::English, ..) => {
+                format!("{} updated, {failed} not updated.", clients(done))
+            }
+        }
+    }
+
+    pub fn menus_heading(self) -> &'static str {
+        self.text("各客户端的菜单", "Client menus")
+    }
+
+    pub fn menus_empty(self) -> &'static str {
+        self.text("还没有客户端用 Alloto。", "No client uses Alloto yet.")
+    }
+
+    pub fn menu_count(self, count: usize, claude: bool) -> String {
+        match (self.language, claude) {
+            (Language::Chinese, false) => format!("{count} 个"),
+            (Language::Chinese, true) => format!("{count} 个 Claude 模型"),
+            (Language::English, false) if count == 1 => "1 model".to_owned(),
+            (Language::English, false) => format!("{count} models"),
+            (Language::English, true) if count == 1 => "1 Claude model".to_owned(),
+            (Language::English, true) => format!("{count} Claude models"),
+        }
+    }
+
+    pub fn menu_default(self, model: &str) -> String {
+        match self.language {
+            Language::Chinese => format!("默认 {model}"),
+            Language::English => format!("default {model}"),
+        }
+    }
+
+    /// Nothing that is selected fits this client.
+    pub fn menu_everything(self, claude: bool) -> &'static str {
+        if claude {
+            self.text(
+                "没选 Claude 模型，仍显示全部",
+                "No Claude model selected, showing all",
+            )
+        } else {
+            self.text(
+                "没选它能用的模型，仍显示全部",
+                "No selected model works here, showing all",
+            )
+        }
+    }
+
+    pub fn menu_no_claude(self) -> &'static str {
+        self.text("套餐里没有 Claude 模型", "No Claude model in your plan")
+    }
+
+    pub fn menu_in_effect(self) -> &'static str {
+        self.text("已生效", "in effect")
+    }
+
+    pub fn menu_after_restart(self) -> &'static str {
+        self.text("重启后生效", "restart to apply")
+    }
+
+    /// The client has a step of its own left, which its row on the Clients page
+    /// explains.
+    pub fn menu_waits(self) -> &'static str {
+        self.text("到「客户端」页完成", "finish under Clients")
+    }
+
+    pub fn menu_asleep(self) -> &'static str {
+        self.text(
+            "没更新。重试会启动这个发行版",
+            "Not updated. Retry starts this distribution",
+        )
+    }
+
+    /// The short reason beside Retry. The Clients page has the long one.
+    pub fn menu_not_updated(self, issue: Option<&Issue>) -> String {
+        let reason = match issue.map(|issue| issue.code) {
+            Some(ErrorCode::FileBusy) => Some(("配置文件正被占用", "file in use")),
+            Some(ErrorCode::PermissionDenied) => Some(("没有权限改配置文件", "no permission")),
+            Some(ErrorCode::InvalidConfig) => {
+                Some(("配置文件格式有误", "its settings file is malformed"))
+            }
+            Some(ErrorCode::Conflict) => Some(("和现有配置冲突", "conflicting settings")),
+            Some(ErrorCode::Network) => Some(("没读到它的模型列表", "its model list was not read")),
+            Some(ErrorCode::NoModels) => Some(("没有它能用的模型", "no model it can use")),
+            _ => None,
+        };
+        match (self.language, reason) {
+            (Language::Chinese, Some((reason, _))) => format!("没更新，{reason}"),
+            (Language::Chinese, None) => "没更新，原因见「客户端」页".to_owned(),
+            (Language::English, Some((_, reason))) => format!("Not updated: {reason}"),
+            (Language::English, None) => "Not updated: see Clients".to_owned(),
+        }
+    }
+
+    pub fn models_notes(self) -> [&'static str; 2] {
+        [
+            self.text(
+                "只影响菜单。没选中的模型还能用，在客户端里直接填名字就行。",
+                "This changes menus only. A model you leave out still works when you type its name in the client.",
+            ),
+            self.text(
+                "以后再替换别的客户端，也按这份选择写入。手动配置的客户端不受影响。",
+                "Clients you set up later use this selection too. Clients you configure by hand are not affected.",
+            ),
+        ]
     }
 
     // ---- preview scenarios -----------------------------------------------
@@ -849,6 +1089,14 @@ impl Copy {
         self.text(
             "Key 或模型更新过，重新替换一次才会用上。",
             "The key or the models changed. Set it up again to use them.",
+        )
+    }
+
+    /// Codex names Alloto's model list and the file is unusable.
+    pub fn codex_list_lost(self) -> &'static str {
+        self.text(
+            "模型列表文件丢了或坏了，Codex 现在打不开。点「替换」修好。",
+            "Its model list is missing or damaged, so Codex does not start. Set it up to repair it.",
         )
     }
 

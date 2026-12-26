@@ -1819,7 +1819,10 @@ pub(crate) fn undo_world(
         return Err(recovery());
     }
     let mut published = 0usize;
-    for index in 0..undo_record.files.len() {
+    // As in the native undo: a file that goes away goes last.
+    let mut order: Vec<usize> = (0..undo_record.files.len()).collect();
+    order.sort_by_key(|index| undo_record.files[*index].after_hash.is_none());
+    for index in order {
         match publish_file(world, &distro, &mut undo_record, index) {
             Ok(()) => published += 1,
             Err(issue) => {

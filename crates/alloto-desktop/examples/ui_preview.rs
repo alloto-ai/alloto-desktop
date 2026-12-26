@@ -108,7 +108,7 @@ fn print_help() {
     println!(
         "Alloto Desktop D2 UI trial (fake data only)\n\
          \n\
-         Usage: ui_preview [--screen key|clients|steps|settings]\n\
+         Usage: ui_preview [--screen key|clients|models|steps|settings]\n\
          \x20                 [--lang system|en|zh]\n\
          \x20                 [--scenario full|empty|offline|invalid-key|no-models|partial-failure|request-failed|action-request-failed]\n\
          \x20                 [--appearance system|light|dark]\n\

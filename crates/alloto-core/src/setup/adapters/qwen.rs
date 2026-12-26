@@ -1594,6 +1594,7 @@ mod tests {
                 key: &key,
                 endpoint: &endpoint,
                 models,
+                menu: None,
             },
         )
     }
@@ -1616,6 +1617,7 @@ mod tests {
                 key: &key,
                 endpoint: &endpoint,
                 models,
+                menu: None,
             },
             existing,
         )

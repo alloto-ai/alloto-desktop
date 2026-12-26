@@ -463,7 +463,7 @@ fn model_text(model: &Model, protocol: Protocol, indent: &str) -> String {
 
 /// Serialize a value with sorted object keys so ownership checks do not
 /// depend on JSON formatting or key order.
-fn canonical_json(value: &Value) -> String {
+pub(super) fn canonical_json(value: &Value) -> String {
     match value {
         Value::Null => "null".to_owned(),
         Value::Bool(flag) => flag.to_string(),
@@ -1989,6 +1989,7 @@ mod tests {
                 key: &key,
                 endpoint: &endpoint,
                 models,
+                menu: None,
             },
         )
     }

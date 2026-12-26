@@ -1670,6 +1670,7 @@ mod tests {
                 key: &key,
                 endpoint: &Endpoint::production(),
                 models,
+                menu: None,
             },
             None,
         )

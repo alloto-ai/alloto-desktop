@@ -25,7 +25,7 @@ use ui::contract::{
     Selection, Target, TargetOutcome,
 };
 use ui::copy::{ButtonLabel, Copy, Language};
-use ui::model::{RowState, Tone, UiSession};
+use ui::model::{RowState, Screen, Tone, UiSession};
 
 fn claude_code() -> ClientId {
     ClientId::from_static("claude-code")
@@ -92,6 +92,7 @@ fn wsl_status() -> Report {
                 ],
                 configured: false,
                 config_path: Some("~/.claude/settings.json".to_owned()),
+                menu_broken: false,
                 command_line_only: false,
                 last_known_scopes: vec![Scope::wsl("Ubuntu-22.04"), Scope::wsl("Ubuntu-24.04")],
                 wsl_not_running_scopes: vec![
@@ -106,6 +107,7 @@ fn wsl_status() -> Report {
                 scopes: vec![Scope::wsl("Debian"), Scope::wsl("Ubuntu-22.04")],
                 configured: false,
                 config_path: None,
+                menu_broken: false,
                 command_line_only: false,
                 // Debian is stopped; Ubuntu-22.04 is only cached evidence (its
                 // running state is not claimed by a passive read).
@@ -119,6 +121,7 @@ fn wsl_status() -> Report {
                 scopes: vec![Scope::Native],
                 configured: false,
                 config_path: Some("~/.codex/config.toml".to_owned()),
+                menu_broken: false,
                 command_line_only: true,
                 last_known_scopes: Vec::new(),
                 wsl_not_running_scopes: Vec::new(),
@@ -130,6 +133,7 @@ fn wsl_status() -> Report {
                 scopes: vec![Scope::Native],
                 configured: false,
                 config_path: None,
+                menu_broken: false,
                 command_line_only: false,
                 last_known_scopes: Vec::new(),
                 wsl_not_running_scopes: Vec::new(),
@@ -197,7 +201,12 @@ impl CoreApi for WslSurfaceCore {
                     display_name: "Test Model".to_owned(),
                 }],
             },
-            shared_catalog: None,
+            shared_catalog: Some(alloto_core::models::Catalog::unbound(vec![
+                alloto_core::models::Model {
+                    id: "claude-test".to_owned(),
+                    name: None,
+                },
+            ])),
             endpoint: None,
         })
     }
@@ -295,6 +304,11 @@ impl CoreApi for WslSurfaceCore {
             .events
             .push("sync-earlier-chats".to_owned());
         Ok(Default::default())
+    }
+
+    fn save_model_choice(&mut self, _: &alloto_core::setup::ModelChoice) -> Result<(), Issue> {
+        self.log.borrow_mut().events.push("save".to_owned());
+        Ok(())
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -780,4 +794,47 @@ fn a_wsl_failure_stays_on_the_named_row_without_a_native_fallback() {
     assert_eq!(tone, Tone::Bad);
     assert!(!text.contains("上次看到的内容"));
     assert!(!text.contains("last seen"));
+}
+
+#[test]
+fn saving_models_never_starts_a_distribution_and_its_retry_does() {
+    let (mut session, log) = session(Language::Chinese, None);
+    for target in [native_claude(), ubuntu()] {
+        session.write_target(&target).expect("both rows are set up");
+    }
+    session.set_screen(Screen::Models);
+    session.set_models_only(true);
+    log.borrow_mut().events.clear();
+
+    let writes = session.save_models();
+    assert_eq!(writes, [native_claude()]);
+    for target in &writes {
+        session.write_target(target).expect("the write is routed");
+    }
+    let row = |session: &UiSession, target: &Target| {
+        let rows = session.menu_rows();
+        rows.into_iter().find(|row| row.target == *target)
+    };
+    let stopped = row(&session, &ubuntu()).expect("the stopped row stays listed");
+    assert!(stopped.retry);
+    assert_eq!(stopped.text, "没更新。重试会启动这个发行版");
+    assert_eq!(
+        session.menus_result(),
+        Some((Tone::Warn, "已更新 1 个客户端，1 个没更新。".to_owned()))
+    );
+    let routes = |log: &Rc<RefCell<WslLog>>| {
+        let events = log.borrow().events.clone();
+        let wanted = |event: &String| event != "status" && event != "sync-earlier-chats";
+        events.into_iter().filter(wanted).collect::<Vec<_>>()
+    };
+    assert_eq!(routes(&log), ["save", "configure:claude-code@native"]);
+
+    session
+        .write_target(&ubuntu())
+        .expect("the retry is routed");
+    assert_eq!(
+        routes(&log).last().map(String::as_str),
+        Some("configure:claude-code@wsl:Ubuntu-22.04")
+    );
+    assert!(!row(&session, &ubuntu()).expect("row").retry);
 }

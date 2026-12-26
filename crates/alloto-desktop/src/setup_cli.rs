@@ -265,14 +265,16 @@ impl SetupBackend for LiveSetup {
     }
 
     fn fetch_models(&self, key: &setup::ApiKey) -> Result<setup::Catalog, Issue> {
-        match &self.route {
+        let catalog = match &self.route {
             #[cfg(not(feature = "test-endpoint"))]
             ModelRoute::Production => setup::fetch_models(key),
             #[cfg(feature = "test-endpoint")]
             ModelRoute::Loopback(endpoint) => {
                 models::fetch_models_at(key, endpoint).map_err(setup_issue)
             }
-        }
+        }?;
+        // Some clients get a list of their own; without it they keep working.
+        Ok(models::with_client_lists(key, catalog))
     }
 
     fn configure(

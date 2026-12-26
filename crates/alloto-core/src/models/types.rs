@@ -155,6 +155,28 @@ pub(crate) struct RowMetadata {
     pub(crate) display_name: Option<String>,
 }
 
+/// One row of the list the service gives Claude's own clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeModel {
+    /// The id Claude sends, for example `claude-opus-5-6[Eco]`.
+    pub id: String,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    /// The tier Claude files the model under, such as `opus`.
+    pub family: Option<String>,
+}
+
+impl ClaudeModel {
+    /// The same model's id everywhere else. Only Claude's list writes `[Eco]`,
+    /// because Claude looks a model up without a trailing `[...]`.
+    pub fn plain_id(&self) -> String {
+        match self.id.strip_suffix("[Eco]") {
+            Some(base) => format!("{base}-eco"),
+            None => self.id.clone(),
+        }
+    }
+}
+
 /// The validated model list. Construction is private so a caller cannot
 /// fabricate a catalog for a different key or endpoint.
 #[derive(Clone)]
@@ -162,6 +184,10 @@ pub struct Catalog {
     models: Vec<Model>,
     /// Optional gateway metadata for each model, in the same order as `models`.
     metadata: Vec<RowMetadata>,
+    /// What the service lists for Claude's own clients. `None`: not read.
+    claude: Option<Vec<ClaudeModel>>,
+    /// What the service lists for Codex, in Codex's own format. `None`: not read.
+    codex: Option<Vec<serde_json::Value>>,
     endpoint: Endpoint,
     binding: [u8; 32],
 }
@@ -174,8 +200,24 @@ impl Catalog {
         Self {
             models,
             metadata,
+            claude: None,
+            codex: None,
             endpoint,
             binding: key.binding(),
+        }
+    }
+
+    /// A list that came with no key, for a preview with made-up names. It
+    /// belongs to nobody, so nothing can be written with it.
+    pub fn unbound(models: Vec<Model>) -> Self {
+        Self {
+            metadata: vec![RowMetadata::default(); models.len()],
+            models,
+            claude: None,
+            codex: None,
+            endpoint: Endpoint::production(),
+            // A key's binding is a hash, which is never all zero.
+            binding: [0; 32],
         }
     }
 
@@ -193,8 +235,30 @@ impl Catalog {
         catalog
     }
 
+    pub(crate) fn with_client_lists(
+        mut self,
+        claude: Option<Vec<ClaudeModel>>,
+        codex: Option<Vec<serde_json::Value>>,
+    ) -> Self {
+        self.claude = claude;
+        self.codex = codex;
+        self
+    }
+
     pub fn models(&self) -> &[Model] {
         &self.models
+    }
+
+    /// What Claude's own clients list, or `None` when it could not be read.
+    /// Some of these names work only in those clients.
+    pub fn claude_models(&self) -> Option<&[ClaudeModel]> {
+        self.claude.as_deref()
+    }
+
+    /// Codex's own entries for this key's GPT models, exactly as the service
+    /// sent them, or `None` when they could not be read.
+    pub(crate) fn codex_entries(&self) -> Option<&[serde_json::Value]> {
+        self.codex.as_deref()
     }
 
     /// The optional gateway metadata aligned with each model in [`Self::models`].

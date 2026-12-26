@@ -5,7 +5,10 @@
 //! state machine and the frozen D1 call shape.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
+
+use alloto_core::setup::ModelChoice;
 
 use super::contract::{
     ApiKey, Backup, BackupRef, Capabilities, Catalog, ChatSync, ClientId, ClientStatus,
@@ -131,6 +134,33 @@ pub fn fake_catalog() -> Catalog {
     }
 }
 
+/// A catalog of models that have nothing but a name.
+pub fn catalog_of(ids: &[&str]) -> Catalog {
+    Catalog {
+        models: ids
+            .iter()
+            .map(|id| Model {
+                id: (*id).to_owned(),
+                display_name: (*id).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+/// The same models as the menus of the clients are worked out from.
+pub fn unbound(catalog: &Catalog) -> alloto_core::models::Catalog {
+    alloto_core::models::Catalog::unbound(
+        catalog
+            .models
+            .iter()
+            .map(|model| alloto_core::models::Model {
+                id: model.id.clone(),
+                name: Some(model.display_name.clone()),
+            })
+            .collect(),
+    )
+}
+
 /// The D1 plan's method per client. The real status report will provide this;
 /// the fake uses the same shared table so the preview cannot invent a method.
 pub fn expected_method(client: ClientId) -> ConfigureMethod {
@@ -181,6 +211,7 @@ pub fn fake_status(scenario: Scenario) -> Report {
                 "opencode" => Some("~/.config/opencode/opencode.jsonc".to_owned()),
                 _ => None,
             },
+            menu_broken: false,
             command_line_only: false,
             last_known_scopes: Vec::new(),
             wsl_not_running_scopes: Vec::new(),
@@ -211,7 +242,14 @@ pub struct FakeCore {
     chats: Option<EarlierChats>,
     /// How many of the chats Codex has open, which nothing can change.
     open_chats: Rc<Cell<usize>>,
+    /// The stored choice of models, and whether storing one works.
+    choice: Rc<RefCell<ModelChoice>>,
+    choice_fails: bool,
+    /// Clients whose next writes fail, until the entry is taken away.
+    failures: Failures,
 }
+
+type Failures = Rc<RefCell<BTreeMap<&'static str, ErrorCode>>>;
 
 impl FakeCore {
     pub fn new(scenario: Scenario) -> Self {
@@ -227,7 +265,31 @@ impl FakeCore {
             status_issue: None,
             chats: None,
             open_chats: Rc::default(),
+            choice: Rc::default(),
+            choice_fails: false,
+            failures: Rc::default(),
         }
+    }
+
+    pub fn with_failures(mut self, failures: Failures) -> Self {
+        self.failures = failures;
+        self
+    }
+
+    pub fn with_catalog(mut self, catalog: Catalog) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// The choice of models as another part of Alloto may also change it.
+    pub fn with_model_choice(mut self, choice: Rc<RefCell<ModelChoice>>) -> Self {
+        self.choice = choice;
+        self
+    }
+
+    pub fn with_unwritable_choice(mut self) -> Self {
+        self.choice_fails = true;
+        self
     }
 
     /// Codex chats from before Alloto, some of them open until the test says
@@ -298,7 +360,7 @@ impl CoreApi for FakeCore {
                 } else {
                     Ok(KeyValidation {
                         catalog: self.catalog.clone(),
-                        shared_catalog: None,
+                        shared_catalog: Some(unbound(&self.catalog)),
                         endpoint: None,
                     })
                 }
@@ -354,7 +416,11 @@ impl CoreApi for FakeCore {
                                 .with_file("~/Library/Application Support/Code/User/globalStorage/kilo.kilo-code/settings.json", Some(12)),
                         )
                     }
-                    _ => None,
+                    _ => self
+                        .failures
+                        .borrow()
+                        .get(target.client.as_str())
+                        .map(|code| Issue::new(*code)),
                 };
 
                 if let Some(issue) = failure {
@@ -458,6 +524,18 @@ impl CoreApi for FakeCore {
             return false;
         }
         super::ordinary::setup_target_supported(target)
+    }
+
+    fn model_choice(&self) -> ModelChoice {
+        self.choice.borrow().clone()
+    }
+
+    fn save_model_choice(&mut self, choice: &ModelChoice) -> Result<(), Issue> {
+        if self.choice_fails {
+            return Err(Issue::new(ErrorCode::PermissionDenied));
+        }
+        *self.choice.borrow_mut() = choice.clone();
+        Ok(())
     }
 
     fn capabilities(&self) -> Capabilities {

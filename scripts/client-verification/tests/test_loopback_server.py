@@ -184,6 +184,14 @@ class RouteTests(unittest.TestCase):
             },
         )
 
+    def test_the_codex_list_is_served_only_when_a_lane_asks_for_it(self) -> None:
+        server = start_server(self)
+        path = "/v1/models?client_version=999.0.0"
+        self.assertIn("data", json.loads(request(server, "GET", path)[2]))
+        server.serves_codex_list = True
+        self.assertEqual(json.loads(request(server, "GET", path)[2]), {"models": []})
+        self.assertIn("data", json.loads(request(server, "GET", "/v1/models")[2]))
+
     def test_messages_route_streams_a_minimal_anthropic_shape(self) -> None:
         server = start_server(self)
         status, headers, payload = request(

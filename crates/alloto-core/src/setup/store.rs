@@ -2268,6 +2268,7 @@ pub(crate) fn rollback_record(record: &Record, credential: Option<&Path>) -> Res
             record
                 .files
                 .iter()
+                .rev()
                 .filter(|f| !is_credential_for(f, credential)),
         )
     {

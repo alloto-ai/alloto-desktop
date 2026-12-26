@@ -29,7 +29,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model, RowMetadata};
+use super::types::{ApiKey, Catalog, ClaudeModel, Endpoint, ErrorCode, Issue, Model, RowMetadata};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -41,6 +41,44 @@ const MAX_HTTP_INPUT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum response data, excluding HTTP framing.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// One read of the model list: which view of it, and how much may come back.
+#[derive(Clone, Copy)]
+struct Ask {
+    query: &'static str,
+    /// Claude's own clients send this header, and get their own list for it.
+    claude: bool,
+    timeout: Duration,
+    input_limit: u64,
+    body_limit: usize,
+}
+
+const PLAIN: Ask = Ask {
+    query: "",
+    claude: false,
+    timeout: REQUEST_TIMEOUT,
+    input_limit: MAX_HTTP_INPUT_BYTES,
+    body_limit: MAX_RESPONSE_BYTES,
+};
+
+/// Asked for right after [`PLAIN`] was answered, so a slow answer is given up
+/// on sooner.
+const CLAUDE: Ask = Ask {
+    query: "?limit=1000",
+    claude: true,
+    timeout: Duration::from_secs(10),
+    ..PLAIN
+};
+
+/// Codex's list carries each model's full instructions, about 66 KB a model.
+/// The version only selects the newest list the service has.
+const CODEX: Ask = Ask {
+    query: "?client_version=999.0.0",
+    claude: false,
+    timeout: Duration::from_secs(10),
+    input_limit: 9 * 1024 * 1024,
+    body_limit: 8 * 1024 * 1024,
+};
 
 /// Fetch the model list for `key` from the fixed production endpoint.
 pub fn fetch_models(key: &ApiKey) -> Result<Catalog, Issue> {
@@ -59,18 +97,104 @@ fn fetch_models_at_endpoint(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog
     fetch_with_input_limit(key, endpoint, MAX_HTTP_INPUT_BYTES)
 }
 
+/// Read what the service lists for Claude's own clients and for Codex, and
+/// attach both to a catalog that was just fetched with `key`. Two more reads.
+/// A list that cannot be read stays absent; the catalog itself is unaffected.
+pub fn with_client_lists(key: &ApiKey, catalog: Catalog) -> Catalog {
+    if !catalog.belongs_to(key) {
+        return catalog;
+    }
+    let endpoint = catalog.endpoint().clone();
+    let read = |ask: Ask| {
+        let body = request_body(key, &endpoint, ask).ok()?;
+        let value: Value = serde_json::from_slice(&body).ok()?;
+        (!mentions(&value, key.expose())).then_some(value)
+    };
+    let (claude, codex) = std::thread::scope(|scope| {
+        let spawn = |ask| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || read(ask))
+                .ok()
+        };
+        let (claude, codex) = (spawn(CLAUDE), spawn(CODEX));
+        let join = |thread: Option<std::thread::ScopedJoinHandle<'_, Option<Value>>>| {
+            thread.and_then(|thread| thread.join().ok()).flatten()
+        };
+        (join(claude), join(codex))
+    });
+    catalog.with_client_lists(
+        claude.as_ref().and_then(claude_rows),
+        codex.and_then(codex_rows),
+    )
+}
+
+/// Whether any key or text in `value` contains the submitted key.
+fn mentions(value: &Value, secret: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(secret),
+        Value::Array(items) => items.iter().any(|item| mentions(item, secret)),
+        Value::Object(members) => members
+            .iter()
+            .any(|(name, item)| name.contains(secret) || mentions(item, secret)),
+        _ => false,
+    }
+}
+
+/// An id that can be shown and written into a client's settings.
+fn usable_id(id: &str) -> Option<&str> {
+    let id = id.trim();
+    (!id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)).then_some(id)
+}
+
+fn claude_rows(value: &Value) -> Option<Vec<ClaudeModel>> {
+    let mut seen = HashSet::new();
+    let rows = value.get("data")?.as_array()?.iter().filter_map(|row| {
+        let text = |name: &str| {
+            row.get(name)
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty() && !text.chars().any(char::is_control))
+                .map(str::to_owned)
+        };
+        let id = usable_id(row.get("id")?.as_str()?)?;
+        // The service without a list of its own for Claude sends every model.
+        (id.starts_with("claude-") && seen.insert(id.to_owned())).then(|| ClaudeModel {
+            id: id.to_owned(),
+            display_name: text("display_name"),
+            description: text("description"),
+            family: text("anthropic_family_tier"),
+        })
+    });
+    Some(rows.collect())
+}
+
+fn codex_rows(value: Value) -> Option<Vec<Value>> {
+    let Value::Object(mut members) = value else {
+        return None;
+    };
+    let Some(Value::Array(rows)) = members.remove("models") else {
+        return None;
+    };
+    rows.iter()
+        .all(|row| row.get("slug").and_then(Value::as_str).is_some())
+        .then_some(rows)
+}
+
 fn fetch_with_input_limit(key: &ApiKey, endpoint: &Endpoint, limit: u64) -> Result<Catalog, Issue> {
+    let ask = Ask {
+        input_limit: limit,
+        ..PLAIN
+    };
     // Keep this blocking API callable even from within an existing Tokio runtime.
     let body = if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
-                .spawn_scoped(scope, || request_body(key, endpoint, limit))
+                .spawn_scoped(scope, || request_body(key, endpoint, ask))
                 .map_err(|_| unreachable())?
                 .join()
                 .map_err(|_| unreachable())?
         })?
     } else {
-        request_body(key, endpoint, limit)?
+        request_body(key, endpoint, ask)?
     };
     let parsed = parse_models(std::str::from_utf8(&body).map_err(|_| read_failed())?);
     drop(body); // The raw response may itself contain the submitted key.
@@ -110,18 +234,14 @@ fn split_parsed(parsed: Vec<ParsedModel>) -> (Vec<Model>, Vec<RowMetadata>) {
     (models, metadata)
 }
 
-fn request_body(
-    key: &ApiKey,
-    endpoint: &Endpoint,
-    limit: u64,
-) -> Result<Zeroizing<Vec<u8>>, Issue> {
+fn request_body(key: &ApiKey, endpoint: &Endpoint, ask: Ask) -> Result<Zeroizing<Vec<u8>>, Issue> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()
         .map_err(|_| unreachable())?;
     let result = runtime.block_on(async {
-        tokio::time::timeout(REQUEST_TIMEOUT, connect_and_request(key, endpoint, limit))
+        tokio::time::timeout(ask.timeout, connect_and_request(key, endpoint, ask))
             .await
             .map_err(|_| unreachable())?
     });
@@ -133,7 +253,7 @@ fn request_body(
 async fn connect_and_request(
     key: &ApiKey,
     endpoint: &Endpoint,
-    limit: u64,
+    ask: Ask,
 ) -> Result<Zeroizing<Vec<u8>>, Issue> {
     let uri: Uri = endpoint.models_url().parse().map_err(|_| unreachable())?;
     let authority = uri.authority().ok_or_else(unreachable)?;
@@ -144,17 +264,21 @@ async fn connect_and_request(
     let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
     let mut authorization = HeaderValue::from_str(&bearer).map_err(|_| unreachable())?;
     authorization.set_sensitive(true);
-    let request = Request::get(uri.path())
+    let mut request = Request::get(format!("{}{}", uri.path(), ask.query))
         .header(HOST, authority.as_str())
         .header(AUTHORIZATION, authorization)
         .header(ACCEPT, "application/json")
-        .header(CONNECTION, "close")
+        .header(CONNECTION, "close");
+    if ask.claude {
+        request = request.header("anthropic-version", "2023-06-01");
+    }
+    let request = request
         .body(Empty::<Bytes>::new())
         .map_err(|_| unreachable())?;
 
     if !endpoint.is_https() {
         #[cfg(any(test, feature = "test-endpoint"))]
-        return send_request(socket, request, limit).await;
+        return send_request(socket, request, ask).await;
         #[cfg(not(any(test, feature = "test-endpoint")))]
         return Err(unreachable());
     }
@@ -176,7 +300,7 @@ async fn connect_and_request(
         .connect(server, socket)
         .await
         .map_err(|_| unreachable())?;
-    send_request(stream, request, limit).await
+    send_request(stream, request, ask).await
 }
 
 /// Tokio enforces the byte limit; turn exhaustion into a read error instead
@@ -199,10 +323,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for BoundedInput<R> {
 async fn send_request<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: T,
     request: Request<Empty<Bytes>>,
-    limit: u64,
+    ask: Ask,
 ) -> Result<Zeroizing<Vec<u8>>, Issue> {
     let (read, write) = tokio::io::split(stream);
-    let io = TokioIo::new(tokio::io::join(BoundedInput(read.take(limit)), write));
+    let io = TokioIo::new(tokio::io::join(
+        BoundedInput(read.take(ask.input_limit)),
+        write,
+    ));
     let (mut sender, connection) = http1::Builder::new()
         .max_header_size(MAX_RESPONSE_HEADER_BYTES)
         .handshake(io)
@@ -222,7 +349,7 @@ async fn send_request<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut bytes = Zeroizing::new(Vec::new());
     while let Some(frame) = body.frame().await {
         if let Ok(data) = frame.map_err(|_| read_failed())?.into_data() {
-            if data.len() > MAX_RESPONSE_BYTES - bytes.len() {
+            if data.len() > ask.body_limit - bytes.len() {
                 return Err(payload_too_large());
             }
             bytes.extend_from_slice(&data);
@@ -360,11 +487,9 @@ fn parse_models(body: &str) -> Result<Vec<ParsedModel>, Issue> {
                 .map(str::to_owned);
             (id.to_owned(), name, display_name, behaves_as)
         };
-        let id = id.trim();
-        if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        let Some(id) = usable_id(&id).map(str::to_owned) else {
             continue;
-        }
-        let id = id.to_owned();
+        };
         if !seen.insert(id.clone()) {
             continue;
         }
@@ -554,6 +679,119 @@ mod loopback_tests {
     fn fetch(port: u16) -> Result<Catalog, Issue> {
         let key = ApiKey::parse("sk-test").unwrap();
         fetch_models_at(&key, &Endpoint::test_loopback(port).unwrap())
+    }
+
+    /// Answer the plain list, Claude's list and Codex's list, each once, by
+    /// what the request looks like. An empty body is a refused request.
+    fn serve_client_lists(
+        claude: &'static str,
+        codex: &'static str,
+    ) -> (u16, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let head = read_request_head(&mut stream).to_ascii_lowercase();
+                let body = if head.contains("client_version=") {
+                    codex
+                } else if head.contains("anthropic-version: 2023-06-01") {
+                    claude
+                } else {
+                    r#"{"data":[{"id":"claude-opus-5-6-eco"},{"id":"gpt-6"}]}"#
+                };
+                if body.is_empty() {
+                    stream
+                        .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(&response_with_body(body.as_bytes()))
+                        .unwrap();
+                }
+                heads.push(head);
+            }
+            heads.sort();
+            heads
+        });
+        (port, handle)
+    }
+
+    fn fetch_all(claude: &'static str, codex: &'static str) -> (Catalog, Vec<String>) {
+        let (port, server) = serve_client_lists(claude, codex);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = with_client_lists(&key, fetch(port).unwrap());
+        (catalog, server.join().unwrap())
+    }
+
+    const CLAUDE_LIST: &str = r#"{"data":[
+        {"id":"claude-opus-5-6[Eco]","display_name":"Opus 5.6 [Eco]","description":"Opus 5.6 Eco","anthropic_family_tier":"opus"},
+        {"id":"claude-opus-5-6[Eco]"},{"id":"gpt-6"},{"id":"claude-bad\u0007"},{"name":"no id"}]}"#;
+    const CODEX_LIST: &str = r#"{"models":[{"slug":"gpt-6","priority":1}]}"#;
+
+    #[test]
+    fn reads_the_list_each_kind_of_client_gets() {
+        let (catalog, heads) = fetch_all(CLAUDE_LIST, CODEX_LIST);
+        assert_eq!(catalog.models().len(), 2);
+        let claude = catalog.claude_models().unwrap();
+        assert_eq!(claude.len(), 1);
+        assert_eq!(claude[0].id, "claude-opus-5-6[Eco]");
+        assert_eq!(claude[0].plain_id(), "claude-opus-5-6-eco");
+        assert_eq!(claude[0].display_name.as_deref(), Some("Opus 5.6 [Eco]"));
+        assert_eq!(claude[0].family.as_deref(), Some("opus"));
+        assert_eq!(
+            catalog.codex_entries().unwrap(),
+            [json!({ "slug": "gpt-6", "priority": 1 })]
+        );
+        // One request for each list, and only Claude's carries Claude's header.
+        assert!(heads[0].starts_with("get /v1/models http/1.1"), "{heads:?}");
+        assert!(heads[1].starts_with("get /v1/models?client_version="));
+        assert!(heads[2].starts_with("get /v1/models?limit=1000"));
+        for (head, claude) in heads.iter().zip([false, false, true]) {
+            assert!(head.contains("authorization: bearer sk-test"));
+            assert_eq!(head.contains("anthropic-version"), claude, "{head}");
+        }
+    }
+
+    #[test]
+    fn a_client_list_that_cannot_be_used_leaves_the_rest_alone() {
+        let (catalog, _) = fetch_all("", CODEX_LIST);
+        assert!(catalog.claude_models().is_none());
+        assert_eq!(catalog.codex_entries().unwrap().len(), 1);
+
+        for codex in [
+            "",
+            "not json",
+            r#"{"data":[{"id":"gpt-6"}]}"#,
+            r#"{"models":[{"slug":"gpt-6"},{"id":"no slug"}]}"#,
+            // An answer that repeats the key is never written into a file.
+            r#"{"models":[{"slug":"gpt-6","description":"for sk-test"}]}"#,
+            r#"{"models":[{"slug":"gpt-6","sk-test":1}]}"#,
+        ] {
+            let (catalog, _) = fetch_all(CLAUDE_LIST, codex);
+            assert!(catalog.codex_entries().is_none(), "{codex}");
+            assert_eq!(catalog.claude_models().unwrap().len(), 1);
+            assert_eq!(catalog.models().len(), 2);
+        }
+
+        // A key without GPT models gets an empty list, which is an answer.
+        let (catalog, _) = fetch_all(CLAUDE_LIST, r#"{"models":[]}"#);
+        assert_eq!(catalog.codex_entries(), Some(&[][..]));
+    }
+
+    #[test]
+    fn a_catalog_of_another_key_is_not_extended() {
+        let catalog = Catalog::new(
+            vec![Model {
+                id: "gpt-6".to_owned(),
+                name: None,
+            }],
+            Endpoint::test_loopback(9).unwrap(),
+            &ApiKey::parse("sk-other").unwrap(),
+        );
+        let catalog = with_client_lists(&ApiKey::parse("sk-test").unwrap(), catalog);
+        assert!(catalog.claude_models().is_none() && catalog.codex_entries().is_none());
     }
 
     #[test]

@@ -853,35 +853,55 @@ pub(super) fn notice_bar(
     selector: &'static str,
     look: Look,
 ) -> AnyElement {
+    notice_with(tone, text, selector, look, Vec::new())
+}
+
+/// A notice with buttons at its end.
+pub(super) fn notice_with(
+    tone: Tone,
+    text: impl Into<SharedString>,
+    selector: &'static str,
+    look: Look,
+    actions: Vec<AnyElement>,
+) -> AnyElement {
     let text = text.into();
-    let path = match tone {
-        Tone::Quiet => assets::ICON_INFO,
-        Tone::Good => assets::ICON_CHECK_CIRCLE,
-        Tone::Warn => assets::ICON_WARNING,
-        Tone::Bad => assets::ICON_X_CIRCLE,
+    let plain = actions.is_empty();
+    let (path, ink) = match tone {
+        // News one can act on stands out from a plain remark.
+        Tone::Quiet if !plain => (assets::ICON_INFO, look.theme.accent_text),
+        Tone::Quiet => (assets::ICON_INFO, look.tone(tone)),
+        Tone::Good => (assets::ICON_CHECK_CIRCLE, look.tone(tone)),
+        Tone::Warn => (assets::ICON_WARNING, look.tone(tone)),
+        Tone::Bad => (assets::ICON_X_CIRCLE, look.tone(tone)),
     };
     enter(
         div()
             .debug_selector(move || selector.to_owned())
             .flex()
-            .items_start()
             .gap(px(9.))
             .rounded(px(10.))
             .border_1()
             .border_color(color(look.theme.line))
             .bg(color(look.theme.card))
-            .px(px(16.))
-            .py(px(11.))
+            .pl(px(16.))
+            .map(|this| {
+                if plain {
+                    this.items_start().pr(px(16.)).py(px(11.))
+                } else {
+                    this.items_center().pr(px(10.)).py(px(6.))
+                }
+            })
             .text_size(px(13.))
             .line_height(px(20.))
             .text_color(color(look.theme.soft))
             .child(
                 div()
                     .flex_none()
-                    .pt(px(2.))
-                    .child(icon(path, 16., color(look.tone(tone)))),
+                    .when(plain, |this| this.pt(px(2.)))
+                    .child(icon(path, 16., color(ink))),
             )
-            .child(div().flex_1().min_w(px(0.)).child(text.clone())),
+            .child(div().flex_1().min_w(px(0.)).child(text.clone()))
+            .children(actions),
         format!("{selector}: {text}"),
         motion::PAGE_MS,
         motion::PAGE_RISE,
@@ -916,9 +936,25 @@ pub(super) fn client_mark(client: ClientId, size: f32, theme: Theme) -> Option<g
 /// A client's mark in a tile, or two letters for a client without one. Codex
 /// has the ChatGPT mark, and its own in color where it is `codex_alone`.
 pub(super) fn logo(client: ClientId, codex_alone: bool, theme: Theme) -> AnyElement {
-    let mark = match client_mark(client, 17., theme) {
+    logo_tile(client, codex_alone, 32., 8., 17., theme)
+}
+
+/// [`logo`] for the narrow list of menus.
+pub(super) fn small_logo(client: ClientId, codex_alone: bool, theme: Theme) -> AnyElement {
+    logo_tile(client, codex_alone, 28., 7., 16., theme)
+}
+
+fn logo_tile(
+    client: ClientId,
+    codex_alone: bool,
+    tile: f32,
+    radius: f32,
+    mark: f32,
+    theme: Theme,
+) -> AnyElement {
+    let mark = match client_mark(client, mark, theme) {
         _ if codex_alone => img(assets::LOGO_CODEX)
-            .size(px(18.))
+            .size(px(mark + 1.))
             .flex_none()
             .into_any_element(),
         Some(mark) => mark.into_any_element(),
@@ -930,12 +966,12 @@ pub(super) fn logo(client: ClientId, codex_alone: bool, theme: Theme) -> AnyElem
             .into_any_element(),
     };
     div()
-        .size(px(32.))
+        .size(px(tile))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.))
+        .rounded(px(radius))
         .border_1()
         .border_color(color(theme.line))
         .bg(color(theme.app_bg))

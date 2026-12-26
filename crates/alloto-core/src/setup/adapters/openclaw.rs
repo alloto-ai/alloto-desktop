@@ -609,6 +609,7 @@ mod tests {
                     model("claude-sample", Some("Claude Sample")),
                     model("gpt-sample", None),
                 ],
+                menu: None,
             },
         )
     }
@@ -1072,6 +1073,7 @@ mod tests {
                 key: &key,
                 endpoint: &endpoint,
                 models: &[],
+                menu: None,
             },
         )
         .unwrap_err();

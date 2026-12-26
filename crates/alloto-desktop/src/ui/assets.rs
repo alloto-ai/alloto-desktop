@@ -21,6 +21,8 @@ pub const BRAND_SAIL: &str = "brand/sail.svg";
 pub const BRAND_SAIL_SMALL: &str = "brand/sail-small.svg";
 
 pub const ICON_CLIENTS: &str = "icons/clients.svg";
+pub const ICON_MODELS: &str = "icons/models.svg";
+pub const ICON_FIND: &str = "icons/find.svg";
 pub const ICON_SETTINGS: &str = "icons/settings.svg";
 pub const ICON_KEY: &str = "icons/key.svg";
 pub const ICON_LOCK: &str = "icons/lock.svg";
@@ -68,6 +70,8 @@ pub const LOGO_DSH: &str = "logos/dsh.svg";
 
 const ICONS: &[&str] = &[
     ICON_CLIENTS,
+    ICON_MODELS,
+    ICON_FIND,
     ICON_SETTINGS,
     ICON_KEY,
     ICON_LOCK,
@@ -163,6 +167,8 @@ impl AssetSource for UiAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let bytes: &'static [u8] = match path {
             ICON_CLIENTS => include_bytes!("../../assets/icons/clients.svg"),
+            ICON_MODELS => include_bytes!("../../assets/icons/models.svg"),
+            ICON_FIND => include_bytes!("../../assets/icons/find.svg"),
             ICON_SETTINGS => include_bytes!("../../assets/icons/settings.svg"),
             ICON_KEY => include_bytes!("../../assets/icons/key.svg"),
             ICON_LOCK => include_bytes!("../../assets/icons/lock.svg"),

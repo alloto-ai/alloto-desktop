@@ -215,6 +215,46 @@ pub fn sync_codex_chats(
     super::codex_chats::sync(&context)
 }
 
+/// Which models the user wants in their clients' menus.
+pub fn model_choice() -> super::ModelChoice {
+    codex_context().map_or_else(
+        |_| super::ModelChoice::default(),
+        |context| super::menu::load(&context.state_root),
+    )
+}
+
+/// Keep the choice. Clients follow it the next time they are written.
+pub fn save_model_choice(choice: &super::ModelChoice) -> Result<(), Issue> {
+    super::menu::save(&codex_context()?.state_root, choice)
+}
+
+/// Bring the list Alloto wrote for Codex up to date with the service, and
+/// repair it when it is gone or damaged. Nothing else is touched, and nothing
+/// at all unless Codex's settings name that list. Returns whether it changed.
+pub fn refresh_codex_menu(catalog: &Catalog) -> Result<bool, Issue> {
+    refresh_codex_menu_at(&codex_context()?, catalog)
+}
+
+fn refresh_codex_menu_at(context: &TargetContext, catalog: &Catalog) -> Result<bool, Issue> {
+    let choice = super::menu::load(&context.state_root);
+    let Some(menu) = super::menu::menu_for("codex", catalog, &choice)?.codex else {
+        return Ok(false);
+    };
+    let path = adapters::codex_menu_path(context);
+    super::paths::ensure_safe_path(&context.allowed_roots(), &path)?;
+    let _lock =
+        super::lock::SetupLock::acquire(&context.state_root, adapters::potential_paths(context))?;
+    if !adapters::codex_menu_in_use(context) {
+        return Ok(false);
+    }
+    let now = fsops::read_optional(&path)?;
+    if now.as_deref() == Some(menu.as_slice()) {
+        return Ok(false);
+    }
+    fsops::replace_locked_state(&path, &menu, now.as_deref().map(fsops::hash_bytes))?;
+    Ok(true)
+}
+
 fn codex_context() -> Result<TargetContext, Issue> {
     if !SETUP_WRITES_AVAILABLE || !mutations_supported() {
         return Err(Issue::code(ErrorCode::UnsupportedReplace));
@@ -268,6 +308,9 @@ pub struct ClientFile {
     pub path: String,
     /// Whether the client already uses Alloto's address, whoever wrote it.
     pub points_at_alloto: bool,
+    /// Codex is told to read Alloto's model list and that file is gone or
+    /// damaged, so Codex does not start. Writing the client again repairs it.
+    pub menu_broken: bool,
 }
 
 /// Read one supported target's configuration file. Nothing is written and no
@@ -290,6 +333,7 @@ fn client_file_in(context: &TargetContext) -> Option<ClientFile> {
             |inside| format!("{home}{separator}{}", inside.display()),
         ),
         points_at_alloto: adapters::detect_configured(context) && !signed_in_since(context),
+        menu_broken: context.client.as_str() == "codex" && adapters::codex_menu_lost(context),
     })
 }
 
@@ -646,10 +690,16 @@ fn wsl_configure_one(key: &ApiKey, catalog: &Catalog, target: &Target, route: &W
         Ok(record) => record,
         Err(issue) => return error(issue),
     };
+    let choice = super::menu::load(&route.state_root);
+    let menu = match super::menu::menu_for(target.client.as_str(), catalog, &choice) {
+        Ok(menu) => menu,
+        Err(issue) => return error(issue),
+    };
     let wire = Wire {
         key,
         endpoint: catalog.endpoint(),
-        models: catalog.models(),
+        models: &menu.models,
+        menu: Some(&menu),
     };
     let reads = WorldReads::new(&world, &distro);
     let recorded = super::wsl::RecordingReads::new(&reads);
@@ -739,10 +789,18 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
         return Row::new(&context.client, &context.scope, RowState::Error)
             .with_error(super::wsl::unavailable());
     }
+    let choice = super::menu::load(&context.state_root);
+    let menu = match super::menu::menu_for(context.client.as_str(), catalog, &choice) {
+        Ok(menu) => menu,
+        Err(issue) => {
+            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+        }
+    };
     let wire = Wire {
         key,
         endpoint: catalog.endpoint(),
-        models: catalog.models(),
+        models: &menu.models,
+        menu: Some(&menu),
     };
     // Answer a layout conflict before the first lock folder, state entry or
     // transaction is created.
@@ -3155,12 +3213,26 @@ fn undo_record_inner(
     }
 }
 
+/// The order an undo changes files in. A file that goes away goes last: until
+/// then another file may name it, and Codex does not start when the list its
+/// settings name is missing.
+fn undo_steps(files: &[FileRecord], restores: Vec<Restore>) -> Vec<(usize, &FileRecord, Restore)> {
+    let mut steps: Vec<_> = files
+        .iter()
+        .zip(restores)
+        .enumerate()
+        .map(|(index, (file, restore))| (index, file, restore))
+        .collect();
+    steps.sort_by_key(|(_, _, restore)| matches!(restore, Restore::Absent));
+    steps
+}
+
 fn commit_undo_transaction(
     undo_record: &Record,
     restores: Vec<Restore>,
     staged: &[Option<fsops::StagedFile>],
 ) -> Result<(), Issue> {
-    for (index, (file, restore)) in undo_record.files.iter().zip(restores).enumerate() {
+    for (index, file, restore) in undo_steps(&undo_record.files, restores) {
         fsops::verify_parent_chain(&file.parents)?;
         let restore_mode = match &restore {
             // An exact return uses the original proven mode. A later edit was
@@ -3297,6 +3369,9 @@ pub(crate) fn test_context(
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod dsh_tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod menu_tests;
 
 #[cfg(test)]
 mod zcode_tests;
@@ -3488,6 +3563,7 @@ mod tests {
             key,
             endpoint: catalog.endpoint(),
             models: catalog.models(),
+            menu: None,
         }
     }
 
@@ -7064,6 +7140,7 @@ mod tests {
                 key: &key,
                 endpoint: catalog.endpoint(),
                 models: catalog.models(),
+                menu: None,
             };
 
             let mut bytes_tampered = adapters::plan_with_record(&context, &wire, None).unwrap();

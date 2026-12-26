@@ -95,13 +95,25 @@ macOS 版已签名，并通过了 Apple 公证。
 
 </details>
 
+## 选择菜单里的模型
+
+在「模型」页可以决定各个客户端的模型菜单里出现哪些模型。默认显示套餐里的全部模型；换成「只显示选中的」、勾好再保存，
+所有用着 Alloto 的客户端会一起更新。
+
+- 只影响菜单。没选中的模型还能用，在客户端里直接填名字就行。
+- Claude Code 和 Claude 桌面端只列选中的 Claude 模型，一个 Claude 模型都没选时仍显示全部。其他客户端列出选中的全部模型，
+  Codex 里也能选 GPT 以外的模型。
+- 换成「只显示选中的」以后，新上架的模型不会自动出现，会在「模型」页提示。
+- Claude 桌面端、Codex 等客户端要重启后才生效。
+- 用手动步骤配置的客户端不受影响。没在运行的 WSL2 发行版不会因为保存而启动，要在它那一行点「重试」。
+
 ## 会改哪些文件
 
 | 客户端 | 文件 | 改动 |
 | --- | --- | --- |
-| Claude Code | `~/.claude/settings.json` | 在 `env` 里写入服务地址和 Key，并打开从 Alloto 读取模型列表的开关 |
-| Claude 桌面端 | 配置文件夹里的 `configLibrary`，Alloto 文件夹里的 `claude-desktop` | 加一条名叫 Alloto 的连接并选中它；Key 放在 `claude-desktop` 的小脚本里，由 Claude 自己来取 |
-| ChatGPT 客户端 / Codex | `~/.codex/config.toml` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型 |
+| Claude Code | `~/.claude/settings.json` | 在 `env` 里写入服务地址和 Key，并打开从 Alloto 读取模型列表的开关；只显示选中的模型时，再写一份菜单（`modelPicker`） |
+| Claude 桌面端 | 配置文件夹里的 `configLibrary`，Alloto 文件夹里的 `claude-desktop` | 加一条名叫 Alloto 的连接并选中它；Key 放在 `claude-desktop` 的小脚本里，由 Claude 自己来取；只显示选中的模型时，再写上模型列表（`inferenceModels`） |
+| ChatGPT 客户端 / Codex | `~/.codex/config.toml`、同一文件夹里的 `alloto-models.json` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型。`alloto-models.json` 是 Codex 的模型菜单，撤销时删掉 |
 | DeepSeek Harness | `~/.dsh/.credentials.yaml`、`~/.dsh/profiles/web/cordis.patch.yml`、`~/.dsh/profiles/desktop/cordis.patch.yml` | 写入 Key，加一个名叫 Alloto 的模型服务，并把新会话的默认模型设为 Alloto；网页版和桌面版都生效 |
 | OpenCode | `~/.config/opencode/opencode.jsonc`（只有 `opencode.json` 时改它） | 加一个名叫 Alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；再把默认模型改成 Alloto 的 |
 | Kilo Code | `~/.config/kilo/kilo.jsonc`（只有 `kilo.json` 时改它）；设了 `KILO_CONFIG_DIR` 时写那里 | 加一个名叫 alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；再把默认模型改成 Alloto 的 |
@@ -134,6 +146,8 @@ macOS 版已签名，并通过了 Apple 公证。
   要接着聊得重新替换。
 - 想让旧会话也用 Alloto，勾选 Codex 下面的「旧会话也改用 Alloto」。聊天内容不动，撤销时放回原来的服务；正开着的会话等
   ChatGPT 客户端退出后再改。很长的会话里，早先被 Codex 压缩掉的部分带不过来，模型会忘记。
+- 不要单独删 `alloto-models.json`：`config.toml` 指着它，文件没了 Codex 会打不开。误删时打开 Alloto，在 Codex 那一行点「替换」就能修好。
+  你原来设的 `model_catalog_json` 会先换成 Alloto 的，撤销时放回；替换后你又改成别的，程序就不再动它。
 - Codex 选中的配置档（profile）自己指定了模型或服务时，程序不会改它，会告诉你原因。
 - DeepSeek Harness 的配置默认在 `~/.dsh`；设了 `DSH_HOME` 时用那个文件夹。替换后不用重启，新会话就会用 Alloto。
   替换时会把当时的模型列表写进去，新会话默认用 DeepSeek V4.1 Flash；套餐里没有这个模型时用列表里的第一个。

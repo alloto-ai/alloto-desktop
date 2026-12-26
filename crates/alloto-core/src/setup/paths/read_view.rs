@@ -440,10 +440,13 @@ impl AdapterReads for WorldReads<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::setup::ModelChoice;
     use crate::setup::adapters::{self, Wire};
     use crate::setup::execute::test_tempdir;
+    use crate::setup::menu::menu_for;
     use crate::setup::paths::Platform;
     use crate::setup::types::{ApiKey, Catalog, ClientId, Endpoint, Model, Target};
+    use crate::setup::wsl::context_for;
     use crate::setup::wsl::synthetic::SyntheticWorld;
     use std::collections::BTreeMap;
 
@@ -486,6 +489,7 @@ mod tests {
             key,
             endpoint: catalog.endpoint(),
             models: catalog.models(),
+            menu: None,
         }
     }
 
@@ -526,6 +530,33 @@ mod tests {
         fn list_files(&self, _dir: &Path) -> Result<Option<Vec<PathBuf>>, Issue> {
             Ok(None)
         }
+    }
+
+    /// Codex runs inside the distribution, so its settings must not name the
+    /// list by the path Windows sees.
+    #[test]
+    fn codex_in_a_distribution_is_told_a_linux_path() {
+        let (temp, world) = fixture();
+        let target = Target::new(
+            ClientId::parse("codex").unwrap(),
+            Scope::wsl("Ubuntu").unwrap(),
+        );
+        let distro = world.distro("Ubuntu", true).unwrap();
+        let context = context_for(&target, &distro, temp.path()).unwrap();
+        let key = key();
+        let catalog = catalog(&key).with_client_lists(None, Some(Vec::new()));
+        let menu = menu_for("codex", &catalog, &ModelChoice::All).unwrap();
+        let wire = Wire {
+            menu: Some(&menu),
+            ..wire(&key, &catalog)
+        };
+        let plan = adapters::plan_with_view(&context, &wire, None, &AbsentReads).unwrap();
+        let named = format!("model_catalog_json = \"{HOME}/.codex/alloto-models.json\"");
+        assert!(
+            plan.writes
+                .iter()
+                .any(|write| String::from_utf8_lossy(&write.bytes).contains(&named))
+        );
     }
 
     #[test]
