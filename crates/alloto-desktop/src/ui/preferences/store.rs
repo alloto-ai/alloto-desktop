@@ -1196,50 +1196,19 @@ impl Drop for TemporaryGuard {
 }
 
 #[cfg(all(test, target_os = "macos"))]
+mod test_tree;
+
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
+    use super::test_tree::TempTree;
     use super::*;
     use std::sync::mpsc;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    struct TempTree {
-        root: PathBuf,
-    }
-
-    impl TempTree {
-        fn new() -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos();
-            let root = std::env::temp_dir()
-                .canonicalize()
-                .expect("canonical temp path")
-                .join(format!(
-                    "alloto-preferences-store-unit-{}-{nanos}-{}",
-                    std::process::id(),
-                    COUNTER.fetch_add(1, Ordering::Relaxed)
-                ));
-            fs::create_dir_all(&root).expect("create unit temporary tree");
-            Self { root }
-        }
-
-        fn file(&self) -> PathBuf {
-            self.root.join("data").join("preferences.conf")
-        }
-    }
-
-    impl Drop for TempTree {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
+    use std::time::Duration;
 
     #[test]
     fn concurrent_field_updates_keep_both_writers_changes() {
         let tree = TempTree::new();
-        let path = tree.file();
-        fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+        let path = tree.existing_file();
         fs::write(
             &path,
             "version = 1\nselected_model = old\ntarget_scope = native\nkeep_me = true\n",
@@ -1332,8 +1301,8 @@ mod tests {
     #[test]
     fn rename_failure_keeps_the_previous_record_and_removes_the_temporary() {
         let tree = TempTree::new();
-        let parent = tree.root.clone();
-        let path = parent.join("preferences.conf");
+        let path = tree.existing_file();
+        let parent = path.parent().expect("parent").to_owned();
         fs::write(&path, "version = 1\n").expect("write previous record");
 
         let error = write_atomic_with(
@@ -1365,8 +1334,8 @@ mod tests {
     #[test]
     fn directory_sync_failure_after_rename_is_uncertain_not_success() {
         let tree = TempTree::new();
-        let parent = tree.root.clone();
-        let path = parent.join("preferences.conf");
+        let path = tree.existing_file();
+        let parent = path.parent().expect("parent").to_owned();
         fs::write(&path, "version = 1\n").expect("write previous record");
 
         let error = write_atomic_with(
