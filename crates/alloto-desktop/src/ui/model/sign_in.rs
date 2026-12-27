@@ -180,9 +180,8 @@ impl UiSession {
 
     /// The page the browser shows for this sign-in, once there is one.
     pub fn sign_in_address(&self) -> Option<&str> {
-        Some(self.sign_in.address.as_str())
-            .filter(|_| self.sign_in_stage() == SignInStage::Waiting)
-            .filter(|address| !address.is_empty())
+        let address = self.sign_in.address.as_str();
+        (self.sign_in_stage() == SignInStage::Waiting && !address.is_empty()).then_some(address)
     }
 
     /// Take the key the browser sign-in brought, and store it at once where

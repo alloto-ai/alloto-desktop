@@ -29,13 +29,17 @@ macOS 版已签名，并通过了 Apple 公证。
 
 ## 使用
 
-1. 首次打开 Alloto，粘贴 API Key，点「继续」。还没有 Key 的话，去[我的账户](https://alloto.ai/zh/console/keys)新建一个。
-2. 程序会列出电脑上的客户端。想让哪个用 Alloto，就点它右边的「替换」。
-3. 重新打开客户端，就会用上 Alloto。桌面端要完全退出再打开。
+1. 首次打开 Alloto，点「用浏览器登录」。浏览器会打开 Alloto 网站，登录后点「允许」，就会自动回到这里。
+2. 程序会列出电脑上的软件。想让哪个用 Alloto，就点它右边的「启用」。
+3. Claude 或 ChatGPT 开着时，程序会先问你，再帮你重新打开它。其他软件要自己重新打开。
 
-下次打开时，如果能自动读取保存的 Key，Alloto 会直接进入「客户端」页，在后台验证 Key。验证通过后就可以替换客户端配置。
+下次打开时会自动连接，不用再登录。
 
-想换回原来的配置，点「撤销」。
+想换回原来的配置，点「换回原来的」。「设置」里可以一次全部换回，也可以退出登录。
+
+不想用浏览器登录时，点「我有密钥，手动粘贴」。密钥在[我的账户](https://alloto.ai/zh/console/keys)里新建。
+
+登录时，密钥只从 Alloto 的服务直接发给这台电脑上的程序，不经过浏览器地址。程序为此在本机临时打开一个只有这台电脑能访问的端口，登录完就关掉。
 
 连接后，左下角会自动显示当前账户可见的订阅额度、已用比例和当地重置时间。窗口较小时，点摘要或「我的账户」旁的「额度」查看详情。用完后仍可查看，没有订阅额度时自动隐藏。
 
@@ -45,23 +49,23 @@ macOS 版已签名，并通过了 Apple 公证。
 
 | 客户端 | 怎么配置 |
 | --- | --- |
-| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Strix | 点一下替换，可以撤销 |
-| Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy（实验性） | 点一下替换，可以撤销 |
-| Qwen Code、Copilot CLI、Antigravity（实验性）、Zed（实验性）、Kimi Code、Grok Build | 点一下替换，可以撤销；Zed 替换后要在 Zed 里填一次密钥 |
-| Hermes Agent、oh-my-pi、Goose、ZCode | 点一下替换，可以撤销；ZCode 替换后在它的模型选择器里选 Alloto 的模型 |
+| Claude Code、Claude 桌面端、ChatGPT 客户端 / Codex、DeepSeek Harness、OpenCode、Strix | 点一下启用，可以换回原来的 |
+| Kilo Code、pi、OpenClaw、CodeBuddy、WorkBuddy（实验性） | 点一下启用，可以换回原来的 |
+| Qwen Code、Copilot CLI、Antigravity（实验性）、Zed（实验性）、Kimi Code、Grok Build | 点一下启用，可以换回原来的；Zed 启用后要在 Zed 里填一次密钥 |
+| Hermes Agent、oh-my-pi、Goose、ZCode | 点一下启用，可以换回原来的；ZCode 启用后在它的模型选择器里选 Alloto 的模型 |
 | Cursor、Cline、OpenHands、Zoo Code、Qoder | 按程序里的步骤手动填写 |
-| Cherry Studio 2.2.12 | 完全退出后点「替换」，再打开选择 Alloto 模型。支持撤销 |
+| Cherry Studio 2.2.12 | 完全退出后点「启用」，再打开选择 Alloto 模型。可以换回原来的 |
 
-标为实验性的客户端还在和真实客户端逐项核对，替换和撤销的方式不变。真客户端核对是在 macOS 上做的，Windows 只跑过夹具测试。
+标为实验性的客户端还在和真实客户端逐项核对，启用和换回的方式不变。真客户端核对是在 macOS 上做的，Windows 只跑过夹具测试。
 
 ### WSL2
 
-在 Windows 上，WSL2 发行版里装的命令行客户端也会列出来，同样点一下替换、可以撤销：Claude Code、Codex、OpenCode、Kilo Code、OpenClaw、CodeBuddy、pi、Qwen Code、Copilot CLI、Antigravity 的 `agy`、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose。桌面应用、VS Code 扩展和只提供手动步骤的客户端不在范围内。
+在 Windows 上，WSL2 发行版里装的命令行客户端也会列出来，同样点一下启用、可以换回原来的：Claude Code、Codex、OpenCode、Kilo Code、OpenClaw、CodeBuddy、pi、Qwen Code、Copilot CLI、Antigravity 的 `agy`、Kimi Code、Grok Build、Hermes Agent、oh-my-pi、Goose。桌面应用、VS Code 扩展和只提供手动步骤的客户端不在范围内。
 
 - 每个「客户端 + 发行版」单独一行，和本机那一行互不影响。
-- 检测和刷新不会把停着的发行版启动起来，只显示上次看到的内容；只有你在那一行点「替换」或「撤销」时才会启动它。
+- 检测和刷新不会把停着的发行版启动起来，只显示上次看到的内容；只有你在那一行点「启用」或「换回原来的」时才会启动它。
 - 配置写到发行版里的默认位置，比如 `~/.claude/settings.json`。在发行版里另外设的目录变量（如 `CODEX_HOME`）读不到，仍写默认位置。
-- 替换的那一瞬间，如果发行版里有程序正在改同一个配置文件，那次改动可能会丢。替换前最好先退出客户端。
+- 启用的那一瞬间，如果发行版里有程序正在改同一个配置文件，那次改动可能会丢。启用前最好先退出客户端。
 - 真客户端核对只做过 Claude Code 和 Codex，其余只跑过夹具测试。
 
 <details>
@@ -118,7 +122,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | --- | --- | --- |
 | Claude Code | `~/.claude/settings.json` | 在 `env` 里写入服务地址和 Key，并打开从 Alloto 读取模型列表的开关；只显示选中的模型时，再写一份菜单（`modelPicker`） |
 | Claude 桌面端 | 配置文件夹里的 `configLibrary`，Alloto 文件夹里的 `claude-desktop` | 加一条名叫 Alloto 的连接并选中它；Key 放在 `claude-desktop` 的小脚本里，由 Claude 自己来取；只显示选中的模型时，再写上模型列表（`inferenceModels`） |
-| ChatGPT 客户端 / Codex | `~/.codex/config.toml`、同一文件夹里的 `alloto-models.json` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型。`alloto-models.json` 是 Codex 的模型菜单，撤销时删掉 |
+| ChatGPT 客户端 / Codex | `~/.codex/config.toml`、同一文件夹里的 `alloto-models.json` | 加一个名叫 Alloto 的模型服务并选中它，里面有服务地址和 Key；再选一个模型。`alloto-models.json` 是 Codex 的模型菜单，换回时删掉 |
 | DeepSeek Harness | `~/.dsh/.credentials.yaml`、`~/.dsh/profiles/web/cordis.patch.yml`、`~/.dsh/profiles/desktop/cordis.patch.yml` | 写入 Key，加一个名叫 Alloto 的模型服务，并把新会话的默认模型设为 Alloto；网页版和桌面版都生效 |
 | OpenCode | `~/.config/opencode/opencode.jsonc`（只有 `opencode.json` 时改它） | 加一个名叫 Alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；再把默认模型改成 Alloto 的 |
 | Kilo Code | `~/.config/kilo/kilo.jsonc`（只有 `kilo.json` 时改它）；设了 `KILO_CONFIG_DIR` 时写那里 | 加一个名叫 alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；再把默认模型改成 Alloto 的 |
@@ -129,69 +133,69 @@ macOS 版已签名，并通过了 Apple 公证。
 | Qwen Code | `~/.qwen/settings.json`；设了 `QWEN_HOME` 时用那个文件夹 | 把 Key 写进 `env.ALLOTO_API_KEY`，按协议把套餐里的模型加到 `modelProviders` 并设为默认；进程环境变量里设了 `ALLOTO_API_KEY` 时以它为准 |
 | Copilot CLI | `~/.copilot/providers.json`、`~/.copilot/settings.json`；设了 `COPILOT_HOME` 时用那个文件夹，设了 `COPILOT_PROVIDERS_CONFIG` 时写那个文件 | 加 `alloto`、`alloto-gpt`、`alloto-claude` 三个服务商和套餐里的模型并设为默认；改完要重启；用 `COPILOT_PROVIDER_*` 环境变量接了别家时，写好这个文件后那些变量不再生效 |
 | Antigravity | `~/.gemini/config/config.json`；装了 2.29 及更早的桌面版时也写 `~/.antigravity/settings.json` | 打开 Alloto 网关并设为默认模型，桌面版和 agy 一起切过去；开了网关不能同时使用 Google 登录；管理员下发的 `admin_settings.json` 优先，有它时不会改；设了 `AGY_LLM_GATEWAY_*` 环境变量时以它为准 |
-| Zed | `~/.config/zed/settings.json`（Linux 设了 `XDG_CONFIG_HOME` 时跟着走）；Windows 是 `%APPDATA%\Zed\settings.json` | 加一个名叫 Alloto 的模型服务并设为默认；密钥不写进文件，存在系统钥匙串里，替换后要在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴一次；撤销只改回 `settings.json`，存下的密钥要在 Zed 里自己删 |
-| Kimi Code | `~/.kimi-code/config.toml`；设了 `KIMI_CODE_HOME` 时用那个文件夹 | 按协议加名叫 `alloto`、`alloto-gpt`、`alloto-claude` 的服务商和套餐里的模型并设为默认；撤销时如果你自己的条目还在引用 Alloto 的服务商，会报冲突，不会改动 |
+| Zed | `~/.config/zed/settings.json`（Linux 设了 `XDG_CONFIG_HOME` 时跟着走）；Windows 是 `%APPDATA%\Zed\settings.json` | 加一个名叫 Alloto 的模型服务并设为默认；密钥不写进文件，存在系统钥匙串里，启用后要在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴一次；换回只改回 `settings.json`，存下的密钥要在 Zed 里自己删 |
+| Kimi Code | `~/.kimi-code/config.toml`；设了 `KIMI_CODE_HOME` 时用那个文件夹 | 按协议加名叫 `alloto`、`alloto-gpt`、`alloto-claude` 的服务商和套餐里的模型并设为默认；换回时如果你自己的条目还在引用 Alloto 的服务商，会报冲突，不会改动 |
 | Grok Build | `~/.grok/config.toml`；设了 `GROK_HOME` 时用那个文件夹 | 给套餐里的每个模型写一条配置并设为默认，每条都带 Key；登录 xAI 后它的活动设置可能改掉默认模型，设了 `GROK_DEFAULT_MODEL` 环境变量时以它为准；企业的 `requirements.toml` 限制了可选模型且不含 Alloto 时不会改，会报冲突 |
-| Hermes Agent | `~/.hermes/config.yaml` 和同目录的 `.env`；Windows 是 `%LOCALAPPDATA%\hermes`；设了 `HERMES_HOME` 时，开头的 `~` 或 `~/`（Windows 上 `~\` 也算）、`$HOME`、`${HOME}`、`%USERPROFILE%`、`%HOME%` 只展开为当前用户的主目录，结果必须是绝对路径 | 在 `.env` 写入 `ALLOTO_API_KEY`，在 `config.yaml` 加一个名叫 alloto 的模型服务并设为默认；`model` 下原来给上一家用的 `base_url`、`api_key`、`context_length` 会先记下来再移除，撤销时放回；不改 `custom_providers`，也不写 `profiles/` 里的配置档 |
+| Hermes Agent | `~/.hermes/config.yaml` 和同目录的 `.env`；Windows 是 `%LOCALAPPDATA%\hermes`；设了 `HERMES_HOME` 时，开头的 `~` 或 `~/`（Windows 上 `~\` 也算）、`$HOME`、`${HOME}`、`%USERPROFILE%`、`%HOME%` 只展开为当前用户的主目录，结果必须是绝对路径 | 在 `.env` 写入 `ALLOTO_API_KEY`，在 `config.yaml` 加一个名叫 alloto 的模型服务并设为默认；`model` 下原来给上一家用的 `base_url`、`api_key`、`context_length` 会先记下来再移除，换回时放回；不改 `custom_providers`，也不写 `profiles/` 里的配置档 |
 | oh-my-pi | `~/.omp/agent/models.yml`、`~/.omp/agent/config.yml`（已有 `models.yaml` 时写它）；基准目录 `<base>` 是 `PI_CONFIG_DIR` 拼在主目录下（相对写法也一样；没设时是 `~/.omp`）；命名配置档由 `OMP_PROFILE`（优先于 `PI_PROFILE`）指定，写 `<base>/profiles/<名字>/agent/`，忽略 `PI_CODING_AGENT_DIR`；默认配置可用独立的绝对路径 `PI_CODING_AGENT_DIR` | 在 `models.yml` 加一个名叫 alloto 的模型服务，里面有服务地址、Key 和套餐里的模型；把 `config.yml` 的 `modelRoles.default` 改成 Alloto 的默认模型，其他角色不改 |
 | Goose | `~/.config/goose/custom_providers/alloto.json`、`~/.config/goose/config.yaml`；macOS 和 Linux 设了绝对路径的 `XDG_CONFIG_HOME` 时用 `<XDG_CONFIG_HOME>/goose`；Windows 是 `%APPDATA%\Block\goose\config\`；设了 `GOOSE_PATH_ROOT` 时用 `<GOOSE_PATH_ROOT>/config`，优先于 `XDG_CONFIG_HOME` | 在 `alloto.json` 写入名叫 Alloto 的模型服务，并在 `config.yaml` 里启用它、设为默认模型（已有 `providers` 或 `active_provider` 时用新写法，否则写旧的 `GOOSE_PROVIDER`、`GOOSE_MODEL`）；设了 `GOOSE_PROVIDER` 或 `GOOSE_MODEL` 环境变量时以它为准；命令行和桌面版共用 |
 | Strix | `~/.strix/cli-config.json` | 在 `env` 里写入服务地址、Key 和模型（`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`STRIX_LLM`），原来那家的地址和 Key 先拿掉 |
-| ZCode | `~/.zcode/v2/provider_config.json`；数据目录在 ZCode 设置里挪过（`dataBaseDir`）时跟着走 | 加一条名叫 Alloto 的服务商（`providerId` 为 `alloto`），带服务地址、Key 和套餐里的模型；不改默认模型，替换后在 ZCode 的模型选择器里选 Alloto 的模型；配置文件是严格的 JSON，其他设置和规则保持不变 |
+| ZCode | `~/.zcode/v2/provider_config.json`；数据目录在 ZCode 设置里挪过（`dataBaseDir`）时跟着走 | 加一条名叫 Alloto 的服务商（`providerId` 为 `alloto`），带服务地址、Key 和套餐里的模型；不改默认模型，启用后在 ZCode 的模型选择器里选 Alloto 的模型；配置文件是严格的 JSON，其他设置和规则保持不变 |
 | Cherry Studio | macOS 的 `~/Library/Application Support/CherryStudio/Data/cherrystudio.sqlite`，Windows 的 `%APPDATA%\CherryStudio\Data\cherrystudio.sqlite` | 写入 Alloto 服务商、密钥和模型，保留其他服务商和聊天记录 |
 
-- 普通配置文件在替换前会备份。Cherry Studio 使用数据库事务，Alloto 只保存校验信息和重建旧占位符所需的标识、启用状态与时间戳，不复制数据库。
-- 替换后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
+- 普通配置文件在启用前会备份。Cherry Studio 使用数据库事务，Alloto 只保存校验信息和重建旧占位符所需的标识、启用状态与时间戳，不复制数据库。
+- 启用后你又改过别的设置，或者重新登录过，换回时都会保留，只取走 Alloto 写的内容。
 - Claude 桌面端的配置文件夹：macOS 是 `~/Library/Application Support/Claude-3p`，Windows 是 `%LOCALAPPDATA%\Claude-3p`。
-  它只能用 Claude 模型，套餐里没有 Claude 模型时不会替换。
+  它只能用 Claude 模型，套餐里没有 Claude 模型时不会启用。
 - Claude 桌面端大约每两分钟运行一次这个小脚本。套餐里的模型变了，菜单会自己更新，不用重启。Alloto 不用开着，删掉 Alloto 也能用；
-  但撤销前不要删 `claude-desktop` 文件夹，否则 Claude 拿不到 Key。Claude Code 在每次新开窗口时读取最新的模型。
+  但换回前不要删 `claude-desktop` 文件夹，否则 Claude 拿不到 Key。Claude Code 在每次新开窗口时读取最新的模型。
 - Claude 桌面端切换后，看不到原来账号下的会话。要接着用，在它的 Settings → Import & export 里导入一份；
   原来的会话不会删，切回原来的登录还在。
 - ChatGPT 客户端里的 Codex 和 Codex 命令行共用一份设置，会一起改用 Alloto。ChatGPT 的登录和聊天不受影响，登录信息也不会发给 Alloto。
-- Codex 的会话一直用它创建时的服务：替换后新开的会话用 Alloto，旧会话仍用原来的服务。撤销后，用 Alloto 聊的会话还能看，
-  要接着聊得重新替换。
-- 想让旧会话也用 Alloto，勾选 Codex 下面的「旧会话也改用 Alloto」。聊天内容不动，撤销时放回原来的服务；正开着的会话等
+- Codex 的会话一直用它创建时的服务：启用后新开的会话用 Alloto，旧会话仍用原来的服务。换回后，用 Alloto 聊的会话还能看，
+  要接着聊得重新启用。
+- 想让旧会话也用 Alloto，勾选 Codex 下面的「以前的 Codex 会话也改用 Alloto」。聊天内容不动，换回时放回原来的服务；正开着的会话等
   ChatGPT 客户端退出后再改。很长的会话里，早先被 Codex 压缩掉的部分带不过来，模型会忘记。
-- 不要单独删 `alloto-models.json`：`config.toml` 指着它，文件没了 Codex 会打不开。误删时打开 Alloto，在 Codex 那一行点「替换」就能修好。
-  你原来设的 `model_catalog_json` 会先换成 Alloto 的，撤销时放回；替换后你又改成别的，程序就不再动它。
+- 不要单独删 `alloto-models.json`：`config.toml` 指着它，文件没了 Codex 会打不开。误删时打开 Alloto，在 Codex 那一行点「启用」就能修好。
+  你原来设的 `model_catalog_json` 会先换成 Alloto 的，换回时放回；启用后你又改成别的，程序就不再动它。
 - Codex 选中的配置档（profile）自己指定了模型或服务时，程序不会改它，会告诉你原因。
-- DeepSeek Harness 的配置默认在 `~/.dsh`；设了 `DSH_HOME` 时用那个文件夹。替换后不用重启，新会话就会用 Alloto。
-  替换时会把当时的模型列表写进去，新会话默认用 DeepSeek V4.1 Flash；套餐里没有这个模型时用列表里的第一个。
-  其他模型在模型选择器里选；以后套餐里新增模型，要重新替换一次。
-  如果你已经为 Alloto 模型设置了图片等输入类型，替换时会按模型 ID 保留这些设置，网页版和桌面版各自保留。
+- DeepSeek Harness 的配置默认在 `~/.dsh`；设了 `DSH_HOME` 时用那个文件夹。启用后不用重启，新会话就会用 Alloto。
+  启用时会把当时的模型列表写进去，新会话默认用 DeepSeek V4.1 Flash；套餐里没有这个模型时用列表里的第一个。
+  其他模型在模型选择器里选；以后套餐里新增模型，要重新启用一次。
+  如果你已经为 Alloto 模型设置了图片等输入类型，启用时会按模型 ID 保留这些设置，网页版和桌面版各自保留。
 - DeepSeek Harness 原来的 DeepSeek 密钥和登录不变，随时可以在模型选择器里切回去。
-- OpenCode 新开的会话默认用 Alloto，旧会话仍用原来的模型，可以在模型菜单里换。模型列表是替换时写进去的，套餐里的模型变了要重新替换一次。
+- OpenCode 新开的会话默认用 Alloto，旧会话仍用原来的模型，可以在模型菜单里换。模型列表是启用时写进去的，套餐里的模型变了要重新启用一次。
   你给某个 agent 单独指定的模型、项目文件夹里的 OpenCode 配置都不会改。
 - Kilo Code 命令行版要重启后才生效。命令行、VS Code、JetBrains 和桌面版共用这一份配置；主目录的 `.kilo/`、`.kilocode/` 或 `KILO_CONFIG_DIR` 里已经有别的模型设置时，程序不会改，会告诉你原因。
-- pi 的模型列表和默认模型都是替换时写进去的，套餐里的模型变了要重新替换一次。`auth.json` 和原来的登录不会改。
+- pi 的模型列表和默认模型都是启用时写进去的，套餐里的模型变了要重新启用一次。`auth.json` 和原来的登录不会改。
 - OpenClaw 正在运行的 Gateway 会自动重读。配置文件里的注释、尾逗号和其他设置都会保留；解析不了的写法不会改。
 - CodeBuddy 的模型列表改了会自动重读。文件里有注释时不会改，项目文件夹里的 `.codebuddy/models.json` 也不会动。默认模型只对命令行版有效，桌面版请在模型菜单里选 Alloto 的模型。
 - WorkBuddy 的模型列表改了会自动重读。在 WorkBuddy 的模型菜单里选 Alloto 的模型；国内版和国际版装了哪个就写哪个。
-- Qwen Code 要重新打开后生效。进程环境变量里设了 `ALLOTO_API_KEY` 时以它为准。模型列表和默认模型是替换时写进去的，套餐里的模型变了要重新替换一次；文件里已有顶层 `providers` 时不会改。
+- Qwen Code 要重新打开后生效。进程环境变量里设了 `ALLOTO_API_KEY` 时以它为准。模型列表和默认模型是启用时写进去的，套餐里的模型变了要重新启用一次；文件里已有顶层 `providers` 时不会改。
 - Copilot CLI 改完要重启。用 `COPILOT_PROVIDER_*` 环境变量接了别家时，写好这个文件后那些变量不再生效。VS Code 里的 Copilot 不读这份文件，不会改它。
-- Antigravity 替换后会打开 Alloto 网关，不能同时使用 Google 登录，桌面版和 agy 会一起切过去。管理员下发的 `admin_settings.json` 优先，有它时不会改；设了 `AGY_LLM_GATEWAY_*` 环境变量时以它为准。
-- Zed 的密钥不写进配置文件，而是存在系统钥匙串里：替换后点「复制密钥」，在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴一次。撤销只改回 `settings.json`，Zed 里存下的密钥要在 Zed 里自己删。
-- Kimi Code 的配置一次写完。撤销时如果配置里还有你自己的条目在引用 Alloto 的服务商，会报冲突，不会改动。
+- Antigravity 启用后会打开 Alloto 网关，不能同时使用 Google 登录，桌面版和 agy 会一起切过去。管理员下发的 `admin_settings.json` 优先，有它时不会改；设了 `AGY_LLM_GATEWAY_*` 环境变量时以它为准。
+- Zed 的密钥不写进配置文件，而是存在系统钥匙串里：启用后点「复制密钥」，在 Zed 的 Settings（设置）→ AI → LLM Providers（模型服务商）→ Alloto 里粘贴一次。换回只改回 `settings.json`，Zed 里存下的密钥要在 Zed 里自己删。
+- Kimi Code 的配置一次写完。换回时如果配置里还有你自己的条目在引用 Alloto 的服务商，会报冲突，不会改动。
 - Grok Build 给每个模型都写上 Key；登录 xAI 后，它自己的活动设置可能改掉默认模型；设了 `GROK_DEFAULT_MODEL` 环境变量时以它为准。企业的 `requirements.toml` 限制了可选模型、不含 Alloto 时报冲突，不会改动。
-- Hermes Agent 只写默认配置，不改 `profiles/` 下的配置档，也不改用户已有的 `custom_providers`。`model` 下原来给上一家用的 `base_url`、`api_key`、`context_length` 撤销时会放回；旧版把 `model` 写成字符串的也能恢复。`HERMES_HOME` 为空时等同没设；相对路径、带 `..` 路径段的值、开头 `~` 的其他写法，以及上面没列出或没写完整的变量都会拒绝，不会退回去写默认目录。
-- oh-my-pi 的模型列表和默认模型是替换时写进去的，套餐里的模型变了要重新替换一次；`modelRoles` 里的其他角色不改，但其他角色若指向 Alloto 已不再提供的模型，替换或撤销会报冲突，不会改动。
+- Hermes Agent 只写默认配置，不改 `profiles/` 下的配置档，也不改用户已有的 `custom_providers`。`model` 下原来给上一家用的 `base_url`、`api_key`、`context_length` 换回时会放回；旧版把 `model` 写成字符串的也能恢复。`HERMES_HOME` 为空时等同没设；相对路径、带 `..` 路径段的值、开头 `~` 的其他写法，以及上面没列出或没写完整的变量都会拒绝，不会退回去写默认目录。
+- oh-my-pi 的模型列表和默认模型是启用时写进去的，套餐里的模型变了要重新启用一次；`modelRoles` 里的其他角色不改，但其他角色若指向 Alloto 已不再提供的模型，启用或换回会报冲突，不会改动。
 - Goose 的密钥写在 `custom_providers/alloto.json` 里，不放进系统钥匙串。`config.yaml` 里已有 `providers` 或 `active_provider` 时用新写法，两个都没有时用旧的 `GOOSE_PROVIDER`、`GOOSE_MODEL`，两种写法不混用。设了 `GOOSE_PROVIDER` 或 `GOOSE_MODEL` 环境变量时以它为准。命令行和桌面版共用这份配置。
-- Strix 只能设一个模型，写的是套餐里的第一个；套餐里的模型变了要重新替换一次。终端里设了 `STRIX_LLM`、`LLM_API_KEY`、`LLM_API_BASE`、`OPENAI_API_KEY`、`OPENAI_BASE_URL`
+- Strix 只能设一个模型，写的是套餐里的第一个；套餐里的模型变了要重新启用一次。终端里设了 `STRIX_LLM`、`LLM_API_KEY`、`LLM_API_BASE`、`OPENAI_API_KEY`、`OPENAI_BASE_URL`
   这类环境变量时，Strix 会改用它们，不用文件里存的连接。
-- Strix 原来那家的子 Agent 模型、附加请求头和请求体，以及没有单独设地址的去重模型和审批模型，换到 Alloto 后都用不了，替换时会一起拿掉，由主模型来做，撤销时放回。
+- Strix 原来那家的子 Agent 模型、附加请求头和请求体，以及没有单独设地址的去重模型和审批模型，换到 Alloto 后都用不了，启用时会一起拿掉，由主模型来做，换回时放回。
   Strix 不认带注释的配置文件，这样的文件不会改。
-- Cherry Studio 仅支持 2.2.12 的默认安装和数据目录。先启动一次，再从菜单或托盘完全退出。点「替换」即可配置或换 Key，重新打开后选择 Alloto 模型。更换模型列表后再点一次「替换」。
+- Cherry Studio 仅支持 2.2.12 的默认安装和数据目录。先启动一次，再从菜单或托盘完全退出。点「启用」即可配置或换 Key，重新打开后选择 Alloto 模型。更换模型列表后再点一次「启用」。
   Cherry Studio 会将 Key 明文保存在本地数据库中，同一账户的其他进程和备份程序可能读到。Alloto 不通过链接或剪贴板传递 Key。
-  手动保存的已有 Key、手动修改过的 Alloto 配置和未知的数据库格式会阻止写入。只有未改动的受管配置或可识别的旧版占位符允许替换。
-  撤销前也要完全退出。撤销会移除写入的 Key。没有引用时删除新增服务商或恢复旧占位符，有聊天或设置引用时停用服务商并保留所需模型。若撤销记录损坏、权限不安全或配置被外部修改，Alloto 会停止操作，请在 Cherry Studio 中检查密钥。撤销不会吊销 Key，也不会清除已有备份。
+  手动保存的已有 Key、手动修改过的 Alloto 配置和未知的数据库格式会阻止写入。只有未改动的受管配置或可识别的旧版占位符允许启用。
+  换回前也要完全退出。换回会移除写入的 Key。没有引用时删除新增服务商或恢复旧占位符，有聊天或设置引用时停用服务商并保留所需模型。若恢复记录损坏、权限不安全或配置被外部修改，Alloto 会停止操作，请在 Cherry Studio 中检查密钥。换回不会吊销 Key，也不会清除已有备份。
 - OpenHands Agent Canvas 的模型配置由它的后台加密保存，没有可以直接写的文件，只提供手动步骤；旧的 OpenHands 命令行版已停止维护，不做。
 - Zoo Code 只提供手动步骤：密钥存在 VS Code 的加密存储里，自动导入设置的功能在 v3.104.0 已移除。Roo Code 已归档，不再列出和检测；已经装好的 Roo Code 和它的配置不会被动。
 - Qoder 只提供手动步骤：要先登录 Qoder，官方只对个人版开放自带密钥（Individual plan）；官方文档要求用 `/model` 里的向导配置，不要手动改 `settings.json`。向导里的选项以你账号实际显示的为准。
-- ZCode 不改默认模型，替换后在 ZCode 的模型选择器里选 Alloto 的模型。配置文件是严格的 JSON：`schemaVersion` 不是 1、字段格式不对或缺少必需的规则数组时不会改，会报冲突。
-- ZCode 替换或撤销时如果正在使用这个文件（`<文件>.lock` 被别的程序占着），等到超时也不会清理别人的锁，不会改动文件；请退出 ZCode 后再试。
-- 装了 ZCode 但数据目录还不存在（从没打开过）时，不会替它建目录；请先打开一次 ZCode，再点替换。
-- ZCode 的撤销只删除和替换时完全一样的那一条。之后在 ZCode 里改过地址、密钥或请求头，或者把数据目录挪到别处的，会报冲突并保留不动，请到 ZCode 里删除 Alloto；不会跨目录撤销。
-- ZCode 的替换和撤销已用 v4.0.0 的真实命令行在 macOS 上核对过；登录后的界面还待人工核对。
+- ZCode 不改默认模型，启用后在 ZCode 的模型选择器里选 Alloto 的模型。配置文件是严格的 JSON：`schemaVersion` 不是 1、字段格式不对或缺少必需的规则数组时不会改，会报冲突。
+- ZCode 启用或换回时如果正在使用这个文件（`<文件>.lock` 被别的程序占着），等到超时也不会清理别人的锁，不会改动文件；请退出 ZCode 后再试。
+- 装了 ZCode 但数据目录还不存在（从没打开过）时，不会替它建目录；请先打开一次 ZCode，再点启用。
+- ZCode 的换回只删除和启用时完全一样的那一条。之后在 ZCode 里改过地址、密钥或请求头，或者把数据目录挪到别处的，会报冲突并保留不动，请到 ZCode 里删除 Alloto；不会跨目录换回。
+- ZCode 的启用和换回已用 v4.0.0 的真实命令行在 macOS 上核对过；登录后的界面还待人工核对。
 
 备份和上面说的 `claude-desktop` 都在 Alloto 文件夹里，里面有 Key，不要发给别人：
 
@@ -200,15 +204,15 @@ macOS 版已签名，并通过了 Apple 公证。
 
 ## Key 存在哪里
 
-- 勾选「在这台电脑上记住」时，Key 存在 macOS 钥匙串或 Windows 凭据管理器里。不勾选就只在这次运行中使用。
+- 用浏览器登录后，或手动粘贴时勾选了「在这台电脑上记住」，Key 存在 macOS 钥匙串或 Windows 凭据管理器里。不勾选就只在这次运行中使用。「退出登录」会删掉它；用浏览器登录得到的 Key 会同时作废。
 - Windows 上，用同一个 Windows 账户运行的其他程序也可能读到它。
-- 替换后，Key 也会以明文出现在上面列出的文件里，客户端要靠它连接 Alloto。请妥善保护这些文件及其备份。
+- 启用后，Key 也会以明文出现在上面列出的文件里，客户端要靠它连接 Alloto。请妥善保护这些文件及其备份。
 
 ## 更新和卸载
 
 程序会在后台下载新版本，左下角显示「新版本已就绪」后，点「重启以更新」。也可以从上面的下载地址手动安装。
 
-卸载前，先在「客户端」里把替换过的都撤销，再在「连接」里删除保存的 Key。只删除程序，不会换回客户端原来的配置。
+卸载前，先在「设置」里点「退出登录」：启用过的软件会换回原来的配置，这台电脑也不再保存密钥。只删除程序，不会换回客户端原来的配置。
 
 ## 反馈
 

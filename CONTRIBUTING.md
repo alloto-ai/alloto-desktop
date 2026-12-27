@@ -61,7 +61,7 @@ WSL2 发行版时不运行 `wsl.exe`。
 显式指定范围的 `configure --client ID --wsl DISTRO --key-stdin` 和 `undo --client ID --wsl
 DISTRO` 在读取标准输入里的 Key 或联网之前，先校验给的客户端、`wsl:` 范围和注册表里的注册
 GUID；只对这一个「客户端 + 发行版」目标操作，不会改成操作本机目标。WSL 替换/撤销只在
-Windows 上可用，只有这类显式操作（以及窗口里对那一行点「替换」或「撤销」）才可能启动指定
+Windows 上可用，只有这类显式操作（以及窗口里对那一行点「启用」或「换回原来的」）才可能启动指定
 的已注册、已停止发行版；状态读取永远不会启动它。测试用 `test-endpoint` 构建在 Windows 上
 走共享守卫校验过的 `HostedRoot`，不接受用环境变量放宽发行版/注册校验。端到端验收在
 `.github/workflows/wsl2-setup-acceptance.yml`：在 GitHub 托管的 `windows-2025` 上用真的
