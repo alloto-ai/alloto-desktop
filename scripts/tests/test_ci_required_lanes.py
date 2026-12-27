@@ -1,9 +1,4 @@
-"""Static, inert check of the required-lane routing in the CI workflow.
-
-Reads workflow text only; runs no job, dispatching, signing or release step.
-The required merge gate must be the Intel macOS lane, while the macos-15 and
-xcode-27 ARM lanes stay real but daily-only and non-required.
-"""
+"""Verify the merge gate and independent scheduled desktop checks."""
 
 from __future__ import annotations
 
@@ -48,13 +43,42 @@ class RequiredLaneRoutingTests(unittest.TestCase):
         )
         self.assertIn("  cancel-in-progress: true\n", body)
 
-    def test_intel_lane_runs_the_suites(self) -> None:
+    def test_product_candidates_request_full_suites_on_three_macs(self) -> None:
+        gate = job_block(self.ci, "ci-gate")
+        for key, os, name in (
+            ("queue-macos-15", "macos-15", "queue (macos-15)"),
+            ("screenshots-macos-15-intel", "macos-15-intel", "screenshots (macos-15-intel)"),
+            ("screenshots-macos-26-intel", "macos-26-intel", "screenshots (macos-26-intel)"),
+        ):
+            lane = job_block(self.ci, key)
+            self.assertIn(f"      - {key}\n", gate)
+            self.assertIn(f"    name: {name}\n", lane)
+            self.assertIn("needs.changes.outputs.product == 'true'", lane)
+            self.assertIn("uses: ./.github/workflows/desktop-probe.yml", lane)
+            self.assertIn(f"      os: {os}\n", lane)
+            self.assertIn("native_platform_tests: true", lane)
+            if os == "macos-26-intel":
+                self.assertIn("screenshot: false", lane)
+                self.assertIn("macos_suites: ${{ github.event_name == 'push' }}", lane)
+            else:
+                self.assertNotIn("screenshot: false", lane)
+                self.assertIn("macos_suites: true", lane)
+            self.assertNotIn("continue-on-error", lane)
+        self.assertIn("github.event_name == 'push'", job_block(self.ci, "queue-macos-15"))
+        self.assertIn("always() &&", gate)
+        self.assertIn("actions: read", gate)
+        self.assertIn("checks: read", gate)
+        self.assertNotIn(": write", gate)
+        self.assertIn("scripts/ci_macos.py |", job_block(self.ci, "changes"))
+        self.assertIn("test_ci_*.py", job_block(self.ci, "actionlint"))
+
+    def test_strict_intel_checks_outside_queue(self) -> None:
         intel = job_block(self.ci, "screenshots-macos-15-intel")
         self.assertIn("os: macos-15-intel", intel)
         self.assertIn("macos_suites: true", intel)
         self.assertIn("github.event_name != 'pull_request'", intel)
 
-    def test_arm_lanes_are_daily_only_and_not_required(self) -> None:
+    def test_daily_arm_jobs_do_not_feed_the_queue(self) -> None:
         gate = job_block(self.ci, "ci-gate")
         self.assertIn("      - screenshots-macos-15-intel\n", gate)
         self.assertNotIn("      - screenshots-macos-15\n", gate)
@@ -66,15 +90,13 @@ class RequiredLaneRoutingTests(unittest.TestCase):
             self.assertNotIn("macos_suites: true", lane)
             self.assertNotIn("github.event_name != 'pull_request'", lane)
 
-    def test_gate_requires_intel_suites_and_evidence(self) -> None:
+    def test_manual_and_scheduled_runs_still_require_intel_evidence(self) -> None:
         gate = job_block(self.ci, "ci-gate")
         for output in ("ui-harness", "hosted-writes", "artifact-url"):
             self.assertIn(f"needs.screenshots-macos-15-intel.outputs.{output}", gate)
         self.assertNotIn("needs.screenshots-macos-15.outputs", gate)
         self.assertNotIn("needs.screenshots-xcode-27.outputs", gate)
-        self.assertIn(
-            'check_desktop macos-15-intel "$macos_expected" "$MACOS_15_INTEL_URL"', gate
-        )
+        self.assertIn('check_desktop macos-15-intel "$macos_expected" "$MACOS_15_INTEL_URL"', gate)
         self.assertNotIn("check_desktop macos-15 ", gate)
         self.assertNotIn("check_desktop xcode-27", gate)
         self.assertIn("actual_count", gate)
@@ -88,6 +110,17 @@ class RequiredLaneRoutingTests(unittest.TestCase):
         self.assertIn("startsWith(github.ref, 'refs/heads/mergespan/queue/')", full)
         required = tomllib.loads(MERGE_SPAN.read_text(encoding="utf-8"))["required_checks"]
         self.assertEqual(required, ["ci-full"])
+
+    def test_native_window_follows_capture_on_queue_only(self) -> None:
+        self.assertIn(
+            "      - name: Type, paste and quit in the real macOS window\n"
+            "        if: inputs.macos_suites && (inputs.screenshot || github.event_name != 'push')\n",
+            self.probe,
+        )
+        self.assertIn(
+            "      - name: Run the 31 config-write cases\n        if: inputs.macos_suites\n",
+            self.probe,
+        )
 
     def test_probe_keeps_suite_input_opt_in(self) -> None:
         self.assertIn("      macos_suites:\n", self.probe)

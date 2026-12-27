@@ -13,11 +13,8 @@
 # macos-26-intel and windows-11-arm, where the hosted desktop never produced a
 # valid capture; every other check stays strict there.
 #
-# `macos_suites` (default false) adds the two suites that run once, on the
-# required `macos-15-intel` lane: the headless UI harness and the 31 config-write
-# cases. They share this machine because hosted macOS runners are the scarce
-# resource. The config-write steps come last: they redirect HOME for the rest of
-# the job.
+# `macos_suites` adds the headless UI harness and 31 config-write cases to
+# every queue Mac. Config writes redirect HOME, so they must always run last.
 #
 # `xcode-27` is the exact standard public hosted label for macOS 27 ARM64 (it
 # does not begin with `macos-`). Replace it with `macos-27` once GitHub provides
@@ -56,7 +53,7 @@ on:
         type: boolean
         default: false
       macos_suites:
-        description: Also run the headless UI harness and the 31 config-write cases (required macos-15-intel lane).
+        description: Also run the headless UI harness and the 31 config-write cases.
         required: false
         type: boolean
         default: false
@@ -96,7 +93,7 @@ on:
         type: boolean
         default: false
       macos_suites:
-        description: Also run the headless UI harness and the 31 config-write cases (required macos-15-intel lane).
+        description: Also run the headless UI harness and the 31 config-write cases.
         required: false
         type: boolean
         default: false
@@ -487,8 +484,11 @@ jobs:
       # The harness above replaces the platform. This opens the real window and
       # sends it real key events, because a missing menu bar or a clipboard
       # shape that only real macOS produces is invisible to the harness.
+      # On queue pushes use the same working desktops as capture and locale
+      # checks. The 26 Intel VM cannot reliably drive a real GPUI window.
+      # Keep standalone diagnostic dispatches available on every image.
       - name: Type, paste and quit in the real macOS window
-        if: inputs.macos_suites
+        if: inputs.macos_suites && (inputs.screenshot || github.event_name != 'push')
         shell: bash
         run: |
           printf %s alloto-ci-clipboard-text | pbcopy
@@ -532,8 +532,7 @@ jobs:
       # printed.
       #
       # Windows is intentionally not added yet: eight of the 31 cases are
-      # Unix-only, so a Windows job would only compile and run 23. macOS 15
-      # Intel is the complete suite and the required run for this standard.
+      # Unix-only, so a Windows job would only compile and run 23.
       - name: Verify the hosted runner and isolate every synthetic root
         id: isolate-writes
         if: inputs.macos_suites
@@ -802,7 +801,7 @@ jobs:
 
           summary="$work/summary.md"
           {
-            echo "### Hosted config-write suite (macos-15-intel)"
+            echo "### Hosted config-write suite ($RUNNER_OS $RUNNER_ARCH)"
             echo ""
             echo "Runner markers required: \`GITHUB_ACTIONS=true\`, \`RUNNER_ENVIRONMENT=github-hosted\`."
             echo ""

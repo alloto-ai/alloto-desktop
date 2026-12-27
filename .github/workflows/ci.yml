@@ -1,21 +1,14 @@
 # Pull-request and MergeSpan queue-candidate CI.
 #
-# Hosted macOS runners are the scarce resource (five at a time for the whole
-# organization), so the merge-blocking matrix runs on the Intel image:
-#
-#   * product code: Linux and three Windows jobs on the pull request; the same
-#     plus two macOS jobs on the queue candidate;
-#   * only scripts, packaging or other workflows (the exact list is in
-#     `changes`): Linux jobs only, on both;
-#   * the daily scheduled run always runs everything, including the two
-#     non-required ARM coverage lanes; a manual run runs the required matrix.
+# Queue candidates request both macOS 15 architectures and macOS 26 Intel.
+# At least one must pass. Only a confirmed failure to acquire a hosted runner
+# is excused. An assigned runner that fails, times out or is cancelled blocks.
+# Pull requests still run Linux and Windows, with Linux alone for exempt paths.
+# Daily and manual runs keep the strict Intel checks and the daily ARM coverage.
 #
 # Three statuses matter:
 #   * `ci-gate`   is the fail-closed aggregate. It works out from the event and
-#                 the resolved scope which jobs must have succeeded and which
-#                 must have been skipped, and fails on anything else. The three
-#                 required images with a working desktop must also have uploaded
-#                 a validated screenshot.
+#                 the resolved scope which jobs and artifacts are required.
 #   * `ci`        is required by main's ruleset on the pull request. It mirrors
 #                 `ci-gate`.
 #   * `ci-full`   is required by the MergeSpan queue (.github/mergespan.toml). It
@@ -25,21 +18,16 @@
 #                 always builds and verifies a candidate.
 #
 # Jobs:
-#   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
+#   * The desktop jobs call the reusable desktop-probe workflow
 #     once per exact hosted image. Each call runs the full platform gate on that
 #     image: fmt, clippy with -D warnings, nextest, the updater crate tests, the
 #     explicitly opted-in hosted-only native proxy/OS-trust harness, the
 #     embedded OS-minimum check of the actual executable, and (except on
 #     macos-26-intel and windows-11-arm) a real-window screenshot that the PNG
 #     validator accepts before it is uploaded.
-#   * `screenshots-macos-15-intel` is the required macOS lane. It also runs the
-#     headless UI harness and the 31 config-write cases (the Round 5 isolation
-#     standard). `ci-gate` requires both outcomes by name, so dropping them from
-#     the call fails the gate.
-#   * `screenshots-macos-15` and `screenshots-xcode-27` remain real ARM lanes,
-#     but only for the daily scheduled run on main. Neither is in
-#     `ci-gate.needs`, so no pull request or MergeSpan candidate waits for, or
-#     claims, an ARM result.
+#   * Each queue Mac runs the headless UI harness and 31 config-write cases.
+#     macOS 15 also supplies a validated screenshot on either architecture.
+#   * The two scheduled ARM jobs remain independent of the gate.
 #   * `cli-setup-smoke` is an optional, manual-only diagnostic job. It runs the
 #     real compiled `alloto-desktop --features test-endpoint` setup CLI against
 #     the #74 loopback fixture on its own hosted macOS 15 ARM64 runner. It is
@@ -47,7 +35,7 @@
 #     post-hash checks as the config-write cases, but prepares its own canonical
 #     launch root and hashes its own runner.
 #
-# The workflow uses pull_request (never pull_request_target), contents: read,
+# The workflow uses pull_request (never pull_request_target), read-only permissions,
 # no secrets and hosted runners only. Fork pull requests are not filtered out
 # here; GitHub's "Approve and run workflows" gate decides whether they execute.
 #
@@ -180,8 +168,8 @@ jobs:
           # True only for files that no desktop job builds, runs or reads.
           exempt() {
             case "$1" in
-              # Run by desktop-probe.yml.
-              scripts/check-macos-minimum.sh | \
+              # Run by ci-gate or desktop-probe.yml.
+              scripts/ci_macos.py | scripts/check-macos-minimum.sh | \
                 scripts/check-windows-manifest.ps1 | \
                 scripts/windows-manifest-lib.ps1) return 1 ;;
               # Read by crates/alloto-core/tests/setup_adapter_fixtures.rs.
@@ -235,6 +223,8 @@ jobs:
           node --test scripts/i18n/*.test.mjs
           node scripts/i18n/cli.mjs check
           node scripts/sync-locales.mjs --check
+      - name: Test desktop CI routing and the macOS gate
+        run: python3 -m unittest discover -s scripts/tests -p 'test_ci_*.py' -v
       - name: Lint workflows
         run: >-
           docker run --rm -v "$PWD:/repo" --workdir /repo
@@ -273,18 +263,20 @@ jobs:
       - name: Check README client names against the code registry
         run: cargo test --locked -p alloto-core --test readme_clients
 
-  # Exactly one reusable call per hosted image. Keeping them as seven explicitly
-  # named jobs (instead of one matrix) lets ci-gate require each required job
-  # result and each required non-empty artifact URL independently. Each call
-  # performs the full platform gate and the capture, so nothing builds twice in
-  # two separate jobs.
-  #
-  # The five required macOS/Windows lanes run on every non-pull-request event
-  # (queue candidate, daily schedule, manual run) and skip pull requests. The two
-  # ARM lanes below are daily-only coverage and are not required.
-  #
-  # Daily-only non-required ARM64 lane. It is deliberately absent from
-  # `ci-gate.needs`, so its result can neither block nor satisfy a merge.
+  # The queue and daily ARM calls are mutually exclusive. Keep daily coverage
+  # outside ci-gate.needs so it cannot block the scheduled Intel aggregate.
+  queue-macos-15:
+    name: queue (macos-15)
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && github.event_name == 'push'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: macos-15
+      native_platform_tests: true
+      macos_suites: true
+
   screenshots-macos-15:
     name: screenshots (macos-15)
     needs: changes
@@ -299,11 +291,7 @@ jobs:
       os: macos-15
       native_platform_tests: true
 
-  # Required macOS lane. The headless UI harness and the 31 config-write cases
-  # (the Round 5 isolation standard) run here: their guards need only
-  # GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted, which this hosted
-  # Intel image provides, and the required screenshot already proves a real
-  # window on it. `ci-gate` requires both suite outcomes by name.
+  # Also supplies both suites on strict manual and scheduled runs.
   screenshots-macos-15-intel:
     name: screenshots (macos-15-intel)
     needs: changes
@@ -356,6 +344,7 @@ jobs:
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: macos-26-intel
+      macos_suites: ${{ github.event_name == 'push' }}
       screenshot: false
       native_platform_tests: true
 
@@ -1156,6 +1145,7 @@ jobs:
       - changes
       - actionlint
       - readme-parity
+      - queue-macos-15
       - screenshots-macos-15-intel
       - screenshots-windows-2022
       - screenshots-macos-26-intel
@@ -1171,12 +1161,23 @@ jobs:
        github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-22.04
     timeout-minutes: 10
-    permissions: {}
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     steps:
+      - name: Check out the candidate gate
+        if: github.event_name == 'push' && needs.changes.outputs.product == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci_macos.py
+          sparse-checkout-cone-mode: false
       - name: Fail closed on every upstream result and artifact
         shell: bash
         env:
           NEEDS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
           EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           README_SCOPE: ${{ needs.changes.outputs.readme }}
@@ -1194,6 +1195,7 @@ jobs:
             changes
             actionlint
             readme-parity
+            queue-macos-15
             screenshots-macos-15-intel
             screenshots-windows-2022
             screenshots-macos-26-intel
@@ -1267,7 +1269,7 @@ jobs:
           {
             echo "### Desktop matrix"
             echo ""
-            echo "Event \`$EVENT_NAME\`, product change: $PRODUCT_SCOPE. The required Intel macOS lane and the Windows lanes run on queue candidates, scheduled and manual runs; macos-15 and xcode-27 are daily-only lanes and are not checked here."
+            echo "Event \`$EVENT_NAME\`, product change: $PRODUCT_SCOPE."
             echo ""
             echo "| Hosted image | Platform checks | Screenshot |"
             echo "| --- | --- | --- |"
@@ -1298,25 +1300,25 @@ jobs:
             echo "| $image | $result | $cell |" >>"$summary"
           }
 
-          check_desktop macos-15-intel "$macos_expected" "$MACOS_15_INTEL_URL"
-          check_desktop macos-26-intel "$macos_expected"
+          if [ "$EVENT_NAME" = push ] && [ "$macos_expected" = success ]; then
+            # needs waits for all three calls. Never accept an in-progress peer.
+            python3 scripts/ci_macos.py >>"$summary"
+          else
+            if [ "$(result_of queue-macos-15)" != skipped ]; then
+              echo "::error::unexpected queue ARM job outside a product candidate"
+              exit 1
+            fi
+            check_desktop macos-15-intel "$macos_expected" "$MACOS_15_INTEL_URL"
+            check_desktop macos-26-intel "$macos_expected"
+            if [ "$macos_expected" = success ] &&
+              { [ "$UI_HARNESS" != success ] || [ "$HOSTED_WRITES" != success ]; }; then
+              echo "::error::macos-15-intel did not pass both the UI harness and config writes"
+              exit 1
+            fi
+          fi
           check_desktop windows-2022 "$windows_expected" "$WINDOWS_2022_URL"
           check_desktop windows-2025 "$windows_expected" "$WINDOWS_2025_URL"
           check_desktop windows-11-arm "$windows_expected"
-
-          # Both suites run inside the required macos-15-intel job. Require them
-          # by name, so the job cannot pass without them.
-          echo "ui-harness=${UI_HARNESS:-<empty>} hosted-writes=${HOSTED_WRITES:-<empty>}"
-          if [ "$macos_expected" = "success" ]; then
-            if [ "$UI_HARNESS" != "success" ] || [ "$HOSTED_WRITES" != "success" ]; then
-              echo "::error::macos-15-intel did not pass both the UI harness ('$UI_HARNESS') and the config-write cases ('$HOSTED_WRITES')"
-              exit 1
-            fi
-            {
-              echo ""
-              echo "The headless UI harness and the 31 config-write cases passed on macos-15-intel."
-            } >>"$summary"
-          fi
 
           cat "$summary" >>"$GITHUB_STEP_SUMMARY"
 

@@ -82,7 +82,7 @@ focused control; that a press on a control never moves the window; that pages
 move into place unless reduced motion is on; and that all five manual-setup
 switch tabs fit the smallest window and switch in place.
 
-GitHub Actions runs this harness in the required `macos-15-intel` desktop job
+GitHub Actions runs this harness on each assigned macOS runner
 (`macos_suites` in `.github/workflows/desktop-probe.yml`) on merge-queue
 candidates.
 
