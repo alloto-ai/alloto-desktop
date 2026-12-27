@@ -2,7 +2,7 @@ use super::*;
 use crate::models::{ApiKey, Endpoint, Model};
 
 const BASE: &str = r#"{"openai-chat-completions":{"baseUrl":"http://127.0.0.1:47812/v1"}}"#;
-const OLD: &str = r#"[{"id":"test-id","key":"REPLACE-WITH-YOUR-ALLOTO-KEY","isEnabled":true}]"#;
+const OLD: &str = r#"[{"id":"28a0f105-1406-4e32-b080-dd9f076f3dd3","key":"REPLACE-WITH-YOUR-ALLOTO-KEY","isEnabled":true}]"#;
 
 // Minimal in-memory relations, not a substitute for the versioned schema
 // fingerprint. These tests never open a user's files or start Cherry.
@@ -94,6 +94,11 @@ fn strict_placeholder_round_trip_rejects_keys_and_unknown_fields() {
     assert_eq!(snapshot(&db).unwrap(), before);
     for malformed in [
         OLD.replace(PLACEHOLDER, "manual-key"),
+        OLD.replace(
+            "28a0f105-1406-4e32-b080-dd9f076f3dd3",
+            "sk-synthetic-private",
+        ),
+        OLD.replace("28a0f105", "28A0F105"),
         OLD.replace("true", "false"),
         OLD.replace("true", r#"true,"extra":42"#),
         format!("[{0},{0}]", &OLD[1..OLD.len() - 1]),
@@ -160,19 +165,23 @@ fn receipt_recognizes_both_commit_outcomes_but_refuses_manual_changes() {
         phase: Phase::Active,
         hash: snapshot(&db).unwrap(),
     };
-    let receipt = Receipt {
+    let mut receipt = Receipt {
         database: ObjectIdentity {
             device: 1,
             inode: 2,
         },
         original: None,
-        from,
+        from: Some(from),
         to,
     };
-    assert!(receipt.phase(&receipt.from.hash).unwrap() == Phase::Original);
+    let previous = receipt.from.as_ref().unwrap().hash.clone();
+    assert!(receipt.phase(&previous).unwrap() == Phase::Original);
     assert!(receipt.phase(&receipt.to.hash).unwrap() == Phase::Active);
-    let text = serde_json::to_string(&receipt).unwrap();
-    assert!(!text.contains("synthetic-example"));
+    receipt.from = None;
+    let bytes = receipt.encode().unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-example"));
+    let receipt = Receipt::decode(&bytes).unwrap();
+    assert!(receipt.phase(&previous).is_err());
     for edit in [
         "UPDATE user_model SET name='other' WHERE provider_id='alloto'",
         "UPDATE user_provider SET api_keys='manual-key' WHERE provider_id='alloto'",
@@ -222,4 +231,134 @@ fn valid_fractional_order_even_across_base62_boundaries() {
     ] {
         assert_eq!(model_order(n).unwrap(), expected);
     }
+}
+
+#[test]
+fn escaped_preferences_survive_refresh_and_undo() {
+    let db = fixture();
+    write(&db, "synthetic-first", &["org/first", "second", "unused"]).unwrap();
+    db.execute(
+        "INSERT INTO preference VALUES (?)",
+        [r#"{"model":"alloto::org\/first","\u0061lloto::second":true}"#],
+    )
+    .unwrap();
+    write(&db, "synthetic-next", &["other"]).unwrap();
+    assert!(restore(&db, None).unwrap() == Phase::Disabled);
+    assert_eq!(stored(&db), "[]");
+    assert_eq!(ids(&db).unwrap().len(), 2);
+}
+
+#[test]
+fn added_logo_keeps_its_provider_but_not_the_key() {
+    let db = fixture();
+    write(&db, "synthetic-first", &["first"]).unwrap();
+    db.execute("INSERT INTO provider_logo_file_ref VALUES ('alloto')", [])
+        .unwrap();
+    assert!(restore(&db, None).unwrap() == Phase::Disabled);
+    assert_eq!(stored(&db), "[]");
+    assert!(ids(&db).unwrap().is_empty());
+    assert!(
+        db.prepare("SELECT 1 FROM provider_logo_file_ref WHERE source_id='alloto'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_non_boolean_original_cannot_be_restored_exactly() {
+    let db = fixture();
+    placeholder(&db);
+    db.execute(
+        "UPDATE user_provider SET is_enabled=2 WHERE provider_id='alloto'",
+        [],
+    )
+    .unwrap();
+    assert!(original(&db, BASE).is_err());
+}
+
+#[test]
+fn only_pending_rotation_recognizes_the_previous_active_key() {
+    let db = fixture();
+    placeholder(&db);
+    let original = original(&db, BASE).unwrap();
+    write(&db, "synthetic-old", &["first"]).unwrap();
+    let prior = snapshot(&db).unwrap();
+    write(&db, "synthetic-new", &["first"]).unwrap();
+    let mut receipt = Receipt {
+        database: ObjectIdentity {
+            device: 1,
+            inode: 2,
+        },
+        original,
+        from: Some(State {
+            phase: Phase::Active,
+            hash: prior.clone(),
+        }),
+        to: State {
+            phase: Phase::Active,
+            hash: snapshot(&db).unwrap(),
+        },
+    };
+    let mut restored = Receipt::decode(&receipt.encode().unwrap()).unwrap();
+    assert!(restored.phase(&prior).unwrap() == Phase::Active);
+    restored.from = None;
+    assert!(restored.phase(&prior).is_err());
+    let bytes = restored.encode().unwrap();
+    let plain = String::from_utf8_lossy(&bytes);
+    for forbidden in ["synthetic-old", "synthetic-new", PLACEHOLDER, "api_keys"] {
+        assert!(!plain.contains(forbidden));
+    }
+    // Losing the original would make undo delete a provider it did not create.
+    let mut damaged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    damaged[0]["original"] = serde_json::Value::Null;
+    assert!(Receipt::decode(&serde_json::to_vec(&damaged).unwrap()).is_err());
+    assert!(Receipt::decode(&bytes[..bytes.len() - 1]).is_err());
+    receipt.original.as_mut().unwrap().id = "sk-synthetic".into();
+    assert!(Receipt::decode(&receipt.encode().unwrap()).is_err());
+    receipt.to.phase = Phase::Disabled;
+    assert!(receipt.active());
+    receipt.from = None;
+    assert!(!receipt.active());
+}
+
+#[test]
+fn split_preference_fields_and_plain_values_are_respected() {
+    let db = fixture();
+    write(&db, "synthetic-new", &["first", "second", "third"]).unwrap();
+    db.execute_batch(r#"INSERT INTO preference VALUES ('{"providerId":"alloto","modelId":"first"}'), ('alloto::second'), ('plain text'), ('{"providerId":"other","modelId":"third"}')"#).unwrap();
+    assert!(restore(&db, None).unwrap() == Phase::Disabled);
+    let ids = ids(&db).unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(!ids.iter().any(|id| id == "alloto::third"));
+    assert_eq!(stored(&db), "[]");
+}
+
+#[test]
+fn cleanup_failure_does_not_claim_the_database_is_unchanged() {
+    let err = finish(fixture(), Err(conflict())).unwrap_err();
+    assert_eq!(err.reason, Some(IssueReason::CherryCommitted));
+    assert_eq!(err.code, ErrorCode::RecoveryRequired);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "writes files; runs only with proven OS-level isolation"]
+fn reject_public_or_aliased_undo_receipts() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let temp = super::super::execute::isolated_mutation_test_tempdir();
+    let dir = temp.path().join("private");
+    fsops::ensure_private_dirs(&dir).unwrap();
+    let path = dir.join(RECEIPT);
+    fsops::replace_locked_state(&path, b"private", None).unwrap();
+    assert_eq!(
+        fsops::read_private_receipt(&path).unwrap().unwrap(),
+        b"private"
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(fsops::read_private_receipt(&path).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&path, dir.join("alias")).unwrap();
+    assert!(fsops::read_private_receipt(&path).is_err());
 }

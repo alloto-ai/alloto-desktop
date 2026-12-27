@@ -4023,6 +4023,30 @@ impl PrivateJournal {
     }
 }
 
+/// A row receipt can authorize deletes. Check both the pinned state
+/// directory and the exact descriptor whose bytes are being trusted.
+pub(super) fn read_private_receipt(path: &Path) -> Result<Option<Vec<u8>>, Issue> {
+    const LIMIT: u64 = 4096;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Issue::io(path, &e)),
+        Ok(meta) if !meta.is_file() || meta.len() > LIMIT => return Err(retention_refused(path)),
+        Ok(_) => (),
+    }
+    let parent = PinnedParent::open(path.parent().ok_or_else(|| retention_refused(path))?)?;
+    parent.verify_private()?;
+    let name = path.file_name().ok_or_else(|| retention_refused(path))?;
+    let read = parent
+        .read_captured(name)?
+        .ok_or_else(|| retention_refused(path))?;
+    let meta = read.file.metadata().map_err(|e| Issue::io(path, &e))?;
+    verify_private_stage(path, &read.file, &meta)?;
+    if read.bytes.len() as u64 > LIMIT {
+        return Err(retention_refused(path));
+    }
+    Ok(Some(read.bytes))
+}
+
 pub fn read_private(path: &Path) -> Result<Vec<u8>, Issue> {
     read_optional(path)?
         .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()))

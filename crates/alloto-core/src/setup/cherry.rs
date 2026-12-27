@@ -54,6 +54,13 @@ fn conflict() -> Issue {
     ).with_reason(IssueReason::CherryConflict)
 }
 
+fn committed() -> Issue {
+    Issue::new(
+        ErrorCode::RecoveryRequired,
+        "The database was updated, but cleanup could not be confirmed. Check the key in Cherry Studio before retrying.",
+    ).with_reason(IssueReason::CherryCommitted)
+}
+
 fn sql(e: rusqlite::Error) -> Issue {
     use rusqlite::ErrorCode::*;
     match e.sqlite_error_code() {
@@ -78,6 +85,7 @@ enum Phase {
     Disabled,
 }
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct State {
     hash: String,
     phase: Phase,
@@ -85,7 +93,7 @@ struct State {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Placeholder {
-    keys: String,
+    id: String,
     enabled: bool,
     updated: i64,
 }
@@ -97,34 +105,62 @@ struct Placeholder {
 struct Receipt {
     database: ObjectIdentity,
     original: Option<Placeholder>,
-    from: State,
+    from: Option<State>,
     to: State,
 }
 impl Receipt {
     fn phase(&self, hash: &str) -> Result<Phase, Issue> {
         if hash == self.to.hash {
             Ok(self.to.phase)
-        } else if hash == self.from.hash {
-            Ok(self.from.phase)
+        } else if let Some(before) = &self.from
+            && hash == before.hash
+        {
+            Ok(before.phase)
         } else {
             Err(conflict())
         }
     }
+
+    fn active(&self) -> bool {
+        self.to.phase == Phase::Active
+            || self.from.as_ref().is_some_and(|s| s.phase == Phase::Active)
+    }
+
+    // Detect damaged receipts, including a missing original placeholder.
+    // This checksum is not authentication. The file and parent must be private.
+    fn encode(&self) -> Result<Vec<u8>, Issue> {
+        let payload = serde_json::to_vec(self).map_err(|_| conflict())?;
+        let checksum = fsops::hash_bytes(&payload).hex();
+        serde_json::to_vec(&(self, checksum)).map_err(|_| conflict())
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, Issue> {
+        let (receipt, _): (Self, String) = serde_json::from_slice(bytes).map_err(|_| conflict())?;
+        if receipt.encode()? != bytes {
+            return Err(conflict());
+        }
+        if let Some(old) = &receipt.original {
+            legacy_keys(&old.id)?;
+        }
+        Ok(receipt)
+    }
 }
 
 fn read_receipt(root: &Path) -> Result<Option<(Receipt, fsops::ContentHash)>, Issue> {
-    let Some(bytes) = fsops::read_optional(&root.join(RECEIPT))? else {
+    let Some(bytes) = fsops::read_private_receipt(&root.join(RECEIPT))? else {
         return Ok(None);
     };
-    let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|_| conflict())?;
-    if let Some(old) = &receipt.original {
-        check_placeholder(&old.keys)?;
-    }
+    let receipt = Receipt::decode(&bytes)?;
     Ok(Some((receipt, fsops::hash_bytes(&bytes))))
 }
 
 pub(super) fn tracked(root: &Path) -> bool {
-    std::fs::symlink_metadata(root.join(RECEIPT)).is_ok()
+    // A damaged record must surface as an error during group undo.
+    match read_receipt(root) {
+        Ok(Some((receipt, _))) => receipt.active(),
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 pub(super) fn configured(ctx: &TargetContext) -> bool {
@@ -141,7 +177,7 @@ pub(super) fn configured(ctx: &TargetContext) -> bool {
     // With Cherry running use the last saved state. Every mutation checks
     // the actual fingerprint under the exclusive lock.
     if sidecars(&path, None).is_err() {
-        return r.to.phase == Phase::Active;
+        return r.active();
     }
     let Some(name) = path.to_str() else {
         return false;
@@ -272,27 +308,31 @@ fn snapshot(db: &Connection) -> Result<String, Issue> {
     Ok(fsops::ContentHash(h.finalize().into()).hex())
 }
 
-fn check_placeholder(text: &str) -> Result<(), Issue> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
-    struct Entry<'a> {
-        id: &'a str,
-        key: &'a str,
-        is_enabled: bool,
-    }
-    let [key]: [Entry; 1] = serde_json::from_str(text).map_err(|_| conflict())?;
-    if key.key != PLACEHOLDER
-        || !key.is_enabled
-        || key.id.is_empty()
-        || key.id.len() > 64
-        || !key
-            .id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+// Cherry 2.2.12 creates exactly this entry on legacy import. Reconstruct
+// it from a canonical UUID rather than copying arbitrary API key JSON.
+fn legacy_keys(id: &str) -> Result<String, Issue> {
+    let uuid = uuid::Uuid::try_parse(id).map_err(|_| conflict())?;
+    if uuid.get_version_num() != 4
+        || uuid.get_variant() != uuid::Variant::RFC4122
+        || uuid.to_string() != id
     {
         return Err(conflict());
     }
-    Ok(())
+    Ok(format!(
+        r#"[{{"id":"{id}","key":"{PLACEHOLDER}","isEnabled":true}}]"#
+    ))
+}
+
+fn placeholder_id(text: &str) -> Result<String, Issue> {
+    #[derive(Deserialize)]
+    struct Entry<'a> {
+        id: &'a str,
+    }
+    let [key]: [Entry; 1] = serde_json::from_str(text).map_err(|_| conflict())?;
+    if legacy_keys(key.id)? != text {
+        return Err(conflict());
+    }
+    Ok(key.id.to_owned())
 }
 
 fn original(db: &Connection, endpoint: &str) -> Result<Option<Placeholder>, Issue> {
@@ -310,7 +350,7 @@ fn original(db: &Connection, endpoint: &str) -> Result<Option<Placeholder>, Issu
     let row = db
         .query_row(
             "SELECT name='Alloto' AND preset_provider_id IS NULL AND logo_key IS NULL
-            AND auth_config IS NULL AND provider_settings IS NULL AND default_chat_endpoint=?,
+            AND auth_config IS NULL AND provider_settings IS NULL AND default_chat_endpoint=? AND is_enabled IN (0,1),
             endpoint_configs,api_keys,is_enabled,updated_at
          FROM user_provider WHERE provider_id='alloto'",
             [ENDPOINT],
@@ -332,15 +372,37 @@ fn original(db: &Connection, endpoint: &str) -> Result<Option<Placeholder>, Issu
     if !plain || config != endpoint {
         return Err(conflict());
     }
-    check_placeholder(&keys)?;
     Ok(Some(Placeholder {
-        keys: keys.to_string(),
+        id: placeholder_id(&keys)?,
         enabled,
         updated,
     }))
 }
 
+// Preferences may store a qualified ID as JSON text, an object key,
+// or separate provider and model IDs. Decode escapes before comparing.
+fn preference_uses(db: &Connection, id: &str) -> Result<bool, Issue> {
+    db.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM preference AS p
+            WHERE p.value = ?1 OR (?1 != 'alloto' AND instr(p.value, ?1)>0)
+            UNION ALL
+            SELECT 1 FROM preference AS p, json_tree(CASE WHEN json_valid(p.value) THEN p.value END) AS j
+            WHERE j.atom = ?1 OR j.key = ?1
+               OR ((j.atom = ?2 OR j.key = ?2) AND EXISTS (
+                   SELECT 1 FROM json_tree(p.value) AS provider
+                   WHERE provider.atom = 'alloto' OR provider.key = 'alloto'
+               ))
+        )",
+        params![id, id.strip_prefix("alloto::")],
+        |r| r.get(0),
+    ).map_err(sql)
+}
+
 fn linked(db: &Connection, id: &str) -> Result<bool, Issue> {
+    if preference_uses(db, id)? {
+        return Ok(true);
+    }
     db.query_row(
         "SELECT EXISTS (
         SELECT 1 FROM assistant WHERE model_id=?1 UNION ALL
@@ -348,8 +410,7 @@ fn linked(db: &Connection, id: &str) -> Result<bool, Issue> {
         SELECT 1 FROM agent WHERE model=?1 OR small_model=?1 OR plan_model=?1 UNION ALL
         SELECT 1 FROM agent_session WHERE model=?1 UNION ALL
         SELECT 1 FROM agent_session_message WHERE model_id=?1 UNION ALL
-        SELECT 1 FROM knowledge_base WHERE embedding_model_id=?1 OR rerank_model_id=?1 UNION ALL
-        SELECT 1 FROM preference WHERE instr(value,?1)>0
+        SELECT 1 FROM knowledge_base WHERE embedding_model_id=?1 OR rerank_model_id=?1
     )",
         [id],
         |r| r.get(0),
@@ -463,7 +524,12 @@ fn install(db: &Connection, wire: &Wire<'_>, endpoint: &str) -> Result<(), Issue
 }
 
 fn restore(db: &Connection, old: Option<&Placeholder>) -> Result<Phase, Issue> {
-    let mut keep = false;
+    let mut keep = db
+        .prepare("SELECT 1 FROM provider_logo_file_ref WHERE source_id='alloto'")
+        .map_err(sql)?
+        .exists([])
+        .map_err(sql)?
+        || preference_uses(db, "alloto")?;
     for id in ids(db)? {
         if linked(db, &id)? {
             keep = true;
@@ -487,7 +553,7 @@ fn restore(db: &Connection, old: Option<&Placeholder>) -> Result<Phase, Issue> {
         change(
             db,
             "UPDATE user_provider SET api_keys=?,is_enabled=?,updated_at=? WHERE provider_id='alloto'",
-            params![old.keys, old.enabled, old.updated],
+            params![legacy_keys(&old.id)?, old.enabled, old.updated],
         )?;
     } else {
         change(
@@ -518,8 +584,6 @@ fn apply(
     if !path.is_file() {
         return Err(layout());
     }
-    sidecars(&path, Some(&profile))?;
-    fsops::verify_profile_database(&profile, &path)?;
     let parents = fsops::capture_parent_chain(&path)?;
     let identity = fsops::object_identity(&path)?;
     let verify_target = || {
@@ -529,6 +593,9 @@ fn apply(
         }
         Ok(())
     };
+    sidecars(&path, Some(&profile))?;
+    fsops::verify_profile_database(&profile, &path)?;
+    verify_target()?;
     let mut db = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -575,40 +642,48 @@ fn apply(
         restore(&tx, original_entry.as_ref())?
     };
     integrity(&tx)?;
-    let receipt = Receipt {
+    let mut receipt = Receipt {
         database: identity,
         original: original_entry,
-        from: State { hash, phase },
+        from: Some(State { hash, phase }),
         to: State {
             hash: snapshot(&tx)?,
             phase: new,
         },
     };
-    let json = serde_json::to_vec(&receipt).map_err(|_| conflict())?;
+    let pending = receipt.encode()?;
     Store::for_context(ctx).ensure_dirs()?;
     platform::check(ctx)?;
     verify_target()?;
-    fsops::replace_locked_state(&ctx.state_root.join(RECEIPT), &json, previous)?;
+    let marker = ctx.state_root.join(RECEIPT);
+    fsops::replace_locked_state(&marker, &pending, previous)?;
     verify_target()?;
     tx.commit().map_err(sql)?;
-    let checkpoint: i64 = db
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-        .map_err(sql)?;
-    if checkpoint != 0 {
-        return Err(busy());
-    }
-    db.close().map_err(|(_, e)| sql(e))?;
-    // Once the original state is back no persistent ownership is needed.
-    // A cleanup failure is harmless: the receipt also recognizes that state.
-    if new == Phase::Original {
-        let marker = ctx.state_root.join(RECEIPT);
-        if let Ok(id) = fsops::object_identity(&marker)
-            && fsops::file_hash(&marker).ok().flatten() == Some(fsops::hash_bytes(&json))
-        {
-            let _ = fsops::remove_object_if_matches(&marker, id);
-        }
+    // A completed rotation must never authorize deleting a user's later
+    // restoration of the old rows. Retain both hashes only across a crash.
+    receipt.from = None;
+    let settled = receipt.encode().map_err(|_| committed())?;
+    let finalized =
+        fsops::replace_locked_state(&marker, &settled, Some(fsops::hash_bytes(&pending)));
+    finish(db, finalized)?;
+    // A failed cleanup can only leave a settled, inactive receipt.
+    if new == Phase::Original
+        && let Ok(id) = fsops::object_identity(&marker)
+        && fsops::file_hash(&marker).ok().flatten() == Some(fsops::hash_bytes(&settled))
+    {
+        let _ = fsops::remove_object_if_matches(&marker, id);
     }
     Ok(true)
+}
+
+fn finish(db: Connection, finalized: Result<(), Issue>) -> Result<(), Issue> {
+    let checkpoint: i64 = db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .map_err(|_| committed())?;
+    if checkpoint != 0 || finalized.is_err() {
+        return Err(committed());
+    }
+    db.close().map_err(|_| committed())
 }
 
 pub(super) fn run(ctx: &TargetContext, lock: &mut SetupLock, wire: Option<&Wire<'_>>) -> Row {

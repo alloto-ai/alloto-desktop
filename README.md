@@ -139,7 +139,7 @@ macOS 版已签名，并通过了 Apple 公证。
 | ZCode | `~/.zcode/v2/provider_config.json`；数据目录在 ZCode 设置里挪过（`dataBaseDir`）时跟着走 | 加一条名叫 Alloto 的服务商（`providerId` 为 `alloto`），带服务地址、Key 和套餐里的模型；不改默认模型，替换后在 ZCode 的模型选择器里选 Alloto 的模型；配置文件是严格的 JSON，其他设置和规则保持不变 |
 | Cherry Studio | macOS 的 `~/Library/Application Support/CherryStudio/Data/cherrystudio.sqlite`，Windows 的 `%APPDATA%\CherryStudio\Data\cherrystudio.sqlite` | 写入 Alloto 服务商、密钥和模型，保留其他服务商和聊天记录 |
 
-- 普通配置文件在替换前会备份。Cherry Studio 使用数据库事务，Alloto 只保存校验信息和可还原的旧占位符，不复制数据库。
+- 普通配置文件在替换前会备份。Cherry Studio 使用数据库事务，Alloto 只保存校验信息和重建旧占位符所需的标识、启用状态与时间戳，不复制数据库。
 - 替换后你又改过别的设置，或者重新登录过，撤销时都会保留，只取走 Alloto 写的内容。
 - Claude 桌面端的配置文件夹：macOS 是 `~/Library/Application Support/Claude-3p`，Windows 是 `%LOCALAPPDATA%\Claude-3p`。
   它只能用 Claude 模型，套餐里没有 Claude 模型时不会替换。
@@ -183,7 +183,7 @@ macOS 版已签名，并通过了 Apple 公证。
 - Cherry Studio 仅支持 2.2.12 的默认安装和数据目录。先启动一次，再从菜单或托盘完全退出。点「替换」即可配置或换 Key，重新打开后选择 Alloto 模型。更换模型列表后再点一次「替换」。
   Cherry Studio 会将 Key 明文保存在本地数据库中，同一账户的其他进程和备份程序可能读到。Alloto 不通过链接或剪贴板传递 Key。
   手动保存的已有 Key、手动修改过的 Alloto 配置和未知的数据库格式会阻止写入。只有未改动的受管配置或可识别的旧版占位符允许替换。
-  撤销前也要完全退出。撤销会移除写入的 Key。没有引用时删除新增服务商或恢复旧占位符，有聊天或设置引用时停用服务商并保留所需模型。撤销不会吊销 Key，也不会清除已有备份。
+  撤销前也要完全退出。撤销会移除写入的 Key。没有引用时删除新增服务商或恢复旧占位符，有聊天或设置引用时停用服务商并保留所需模型。若撤销记录损坏、权限不安全或配置被外部修改，Alloto 会停止操作，请在 Cherry Studio 中检查密钥。撤销不会吊销 Key，也不会清除已有备份。
 - OpenHands Agent Canvas 的模型配置由它的后台加密保存，没有可以直接写的文件，只提供手动步骤；旧的 OpenHands 命令行版已停止维护，不做。
 - Zoo Code 只提供手动步骤：密钥存在 VS Code 的加密存储里，自动导入设置的功能在 v3.104.0 已移除。Roo Code 已归档，不再列出和检测；已经装好的 Roo Code 和它的配置不会被动。
 - Qoder 只提供手动步骤：要先登录 Qoder，官方只对个人版开放自带密钥（Individual plan）；官方文档要求用 `/model` 里的向导配置，不要手动改 `settings.json`。向导里的选项以你账号实际显示的为准。

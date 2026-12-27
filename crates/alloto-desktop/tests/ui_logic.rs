@@ -1007,6 +1007,11 @@ fn cherry_studio_failure_explains_what_to_check_without_exposing_private_details
             "2.2.12",
         ),
         (ErrorCode::Conflict, IssueReason::CherryConflict, "服务商"),
+        (
+            ErrorCode::RecoveryRequired,
+            IssueReason::CherryCommitted,
+            "数据库已更新",
+        ),
     ] {
         let mut issue = Issue::new(code).with_detail("sensitive-fixture");
         issue.reason = Some(reason);
