@@ -619,44 +619,6 @@ impl AllotoApp {
         }
         control.into_any_element()
     }
-
-    /// The small line button that opens a page of the website.
-    pub(super) fn web_link(
-        &self,
-        id: &'static str,
-        label: ButtonLabel,
-        path: &'static str,
-        look: Look,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = look.theme;
-        let url = website_url(look.copy.language, path);
-        self.tap(id, cx)
-            .surface(
-                theme,
-                6.,
-                Some(theme.active_bg),
-                cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)),
-            )
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4.))
-            .h(px(24.))
-            .px(px(6.))
-            .mr(px(-6.))
-            .text_size(px(13.))
-            .text_color(color(theme.muted))
-            .child(look.label(label))
-            .child(icon(assets::ICON_EXTERNAL, 13., color(theme.muted)))
-            .into_any_element()
-    }
-}
-
-/// A page of alloto.ai in the app's language. English lives at the root.
-pub(super) fn website_url(language: Language, path: &str) -> String {
-    let prefix = language.web_prefix();
-    format!("https://alloto.ai{prefix}/{path}")
 }
 
 /// The box of a check mark; `key` also names it for tests.

@@ -823,7 +823,7 @@ fn saving_models_never_starts_a_distribution_and_its_retry_does() {
     assert_eq!(stopped.text, "没更新。重试会启动这个发行版");
     assert_eq!(
         session.menus_result(),
-        Some((Tone::Warn, "已更新 1 个客户端，1 个没更新。".to_owned()))
+        Some((Tone::Warn, "已更新 1 个软件，1 个没更新。".to_owned()))
     );
     let routes = |log: &Rc<RefCell<WslLog>>| {
         let events = log.borrow().events.clone();

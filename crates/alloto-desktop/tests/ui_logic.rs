@@ -563,7 +563,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         strings.push(copy.language_setting_label(setting).to_owned());
     }
     for value in [
-        copy.connect_title(),
+        copy.welcome_title(),
         copy.key_label(),
         copy.key_placeholder(),
         copy.remember_label(),
@@ -608,9 +608,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.replaced_hint(ClientId::from_static("zcode")),
         copy.by_hand(),
         copy.unsupported_heading(),
-        copy.backup_note(),
         copy.claude_desktop_note(),
-        copy.codex_note(),
         copy.not_connected_guidance(),
         copy.configure_unavailable_guidance(),
         copy.undo_unavailable_guidance(),
@@ -638,7 +636,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.settings_preferences_unavailable(),
         copy.settings_preferences_failed(),
         copy.network_guidance(),
-        copy.clients_empty(),
+        copy.empty_text(),
         copy.clients_no_detection(),
         copy.clients_partial(),
         copy.wsl_note(true),
@@ -782,7 +780,7 @@ fn inventory_copy_never_promises_a_complete_list() {
     for language in [Language::Chinese, Language::English] {
         let copy = Copy::new(language);
         for text in [
-            copy.clients_empty().to_owned(),
+            copy.empty_note().to_owned(),
             copy.clients_no_detection().to_owned(),
             copy.clients_partial().to_owned(),
             copy.others_summary(4, 5),
@@ -857,7 +855,7 @@ fn known_errors_are_chinese_only_and_always_have_a_next_step() {
 }
 
 #[test]
-fn each_app_with_an_account_of_its_own_gets_one_note() {
+fn claude_desktop_gets_one_note_about_its_account() {
     let (mut session, _) = session_with_key(Scenario::Full);
     let copy = session.copy();
     let count = |session: &UiSession, note: &str| {
@@ -867,15 +865,12 @@ fn each_app_with_an_account_of_its_own_gets_one_note() {
             .filter(|line| line.as_str() == note)
             .count()
     };
-    for note in [copy.claude_desktop_note(), copy.codex_note()] {
-        assert_eq!(count(&session, note), 1, "{note}");
-    }
+    let note = copy.claude_desktop_note();
+    assert_eq!(count(&session, note), 1);
     write_all(&mut session).expect("configuration report");
-    for note in [copy.claude_desktop_note(), copy.codex_note()] {
-        assert_eq!(count(&session, note), 1, "it stays after the write: {note}");
-    }
+    assert_eq!(count(&session, note), 1, "it stays after the write");
     session.set_screen(Screen::Settings);
-    assert_eq!(count(&session, copy.codex_note()), 0);
+    assert_eq!(count(&session, note), 0);
 }
 
 #[test]
@@ -908,8 +903,8 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 
     let closed = session.text_snapshot();
     assert!(closed.iter().any(|line| line == "另外 16 个没有检测到"));
-    assert!(closed.iter().any(|line| line == "Cherry Studio — 替换"));
-    assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
+    assert!(closed.iter().any(|line| line == "Cherry Studio — 启用"));
+    assert!(closed.iter().any(|line| line == "Claude Code — 启用"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
     for name in ["OpenHands", "Zoo Code", "Qoder"] {
         assert!(
@@ -1069,42 +1064,28 @@ fn cherry_studio_needs_a_connection_and_an_installed_native_target() {
 }
 
 #[test]
-fn the_backup_note_is_only_shown_for_files_alloto_writes() {
-    let (core, _changed) = BatchTwoCore::new(&["cherry-studio"], &[], None);
-    let session = UiSession::new(Box::new(core), Language::Chinese);
-    let note = session.copy().backup_note();
-    assert!(!session.clients_notes().iter().any(|line| line == note));
-
-    let (session, _) = session_with_key(Scenario::Full);
-    assert!(session.clients_notes().iter().any(|line| line == note));
-}
-
-#[test]
 fn empty_machine_start_state_explains_the_next_step_everywhere() {
     let core = FakeCore::new(Scenario::EmptyMachine);
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
     let copy = session.copy();
 
     let key = session.text_snapshot();
-    assert!(key.iter().any(|line| line == copy.connect_title()));
-    assert!(key.iter().any(|line| line == copy.key_label()));
+    for line in copy.paste_steps().into_iter().flatten() {
+        assert!(key.iter().any(|text| text == line), "{line}");
+    }
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
     assert!(
         clients
             .iter()
-            .any(|line| { line == copy.clients_empty() || line == copy.clients_no_detection() })
-    );
-    assert!(
-        !clients.iter().any(|line| line == copy.backup_note()),
-        "nothing can be written, so nothing is said about backups"
+            .any(|line| { line == copy.empty_text() || line == copy.clients_no_detection() })
     );
 
     session.set_screen(Screen::Steps);
     let steps = session.text_snapshot();
     assert!(
-        steps.iter().any(|line| line.contains("填好 API Key")),
+        steps.iter().any(|line| line.contains("请先登录")),
         "{steps:?}"
     );
 
@@ -2527,7 +2508,7 @@ fn ordinary_settings_sync_needs_a_loaded_key_and_update_stays_disabled() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("填好 API Key"))
+            .is_some_and(|notice| notice.contains("先登录"))
     );
 
     session.check_for_updates();
@@ -2829,7 +2810,7 @@ fn manual_copy_fails_closed_without_a_validated_endpoint() {
 fn preview_is_fixed_to_the_demo_token_only() {
     let key_screen = preview_session(Scenario::Full, Screen::Key, LanguageSetting::Chinese);
     let key_text = key_screen.text_snapshot();
-    assert!(key_text.iter().any(|line| line.contains("API Key")));
+    assert!(key_text.iter().any(|line| line.contains("密钥")));
     assert!(
         !key_text
             .iter()
@@ -3342,8 +3323,11 @@ fn codex_without_the_chatgpt_app_goes_by_its_own_name() {
         assert_eq!(session.target_label(&codex), name);
         assert_eq!(session.is_codex_alone(&codex), alone);
         assert!(session.is_codex_alone(&Target::wsl(codex.client, "Ubuntu")));
-        let note = session.copy().codex_note().to_owned();
-        assert_eq!(!session.clients_notes().contains(&note), alone);
+        let status = &session.state.status.clients[0];
+        let (_, about) = session.row_detail(status, &codex).expect("a line below");
+        let copy = session.copy();
+        assert_eq!(about, copy.client_about(codex.client, alone));
+        assert_eq!(about.contains("普通聊天不变"), !alone);
     }
 }
 
@@ -3527,12 +3511,12 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
 
     let lines = session.text_snapshot();
     for line in [
-        "Claude Code — 已替换",
-        "Claude 桌面端 — 已替换",
-        "ChatGPT 客户端 / Codex — 已替换",
-        "OpenCode — 已替换",
-        "Kilo Code — 已替换",
-        "Cherry Studio — 已替换",
+        "Claude Code — 正在用 Alloto",
+        "Claude 桌面端 — 正在用 Alloto",
+        "ChatGPT 客户端 / Codex — 正在用 Alloto",
+        "OpenCode — 正在用 Alloto",
+        "Kilo Code — 正在用 Alloto",
+        "Cherry Studio — 正在用 Alloto",
     ] {
         assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }
@@ -3640,7 +3624,7 @@ fn request_level_failure_adds_no_result_rows() {
 
     let snapshot = session.text_snapshot();
     assert!(snapshot.iter().any(|line| line.contains("没有权限")));
-    assert!(!snapshot.iter().any(|line| line.contains("已替换")));
+    assert!(!snapshot.iter().any(|line| line.contains("正在用 Alloto")));
 }
 
 #[test]
@@ -3662,7 +3646,7 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
-    assert!(!clients.iter().any(|line| line.contains("已替换")));
+    assert!(!clients.iter().any(|line| line.contains("正在用 Alloto")));
 
     session.set_screen(Screen::Settings);
     let settings = session.text_snapshot();
@@ -4652,7 +4636,7 @@ fn continue_auto_save_failure_advances_with_localized_redacted_warning() {
     for (language, expected) in [
         (
             Language::Chinese,
-            "这个 Key 没有存下来，下次打开时需要重新输入。",
+            "这个密钥没有存下来，下次打开时需要重新输入。",
         ),
         (
             Language::English,
@@ -5815,7 +5799,7 @@ fn ordinary_client_list_says_nothing_was_found_not_that_it_is_missing() {
     assert!(
         clients
             .iter()
-            .any(|line| line == session.copy().clients_empty()),
+            .any(|line| line == session.copy().empty_text()),
         "{clients:?}"
     );
     assert!(
@@ -5993,13 +5977,13 @@ fn synthetic_wsl_and_manual_clients_keep_their_own_labels_without_a_button() {
 
     let snapshot = session.text_snapshot();
     let wsl_label = if wsl_supported {
-        "Claude Code · WSL · Ubuntu-22.04 — 替换"
+        "Claude Code · WSL · Ubuntu-22.04 — 启用"
     } else {
         "Claude Code · WSL · Ubuntu-22.04 — 暂不支持"
     };
     for line in [
-        "Claude Code — 替换",
-        "Kilo Code — 替换",
+        "Claude Code — 启用",
+        "Kilo Code — 启用",
         wsl_label,
         "Cursor — 需要手动填写",
         "Cline — 需要手动填写",
@@ -6752,7 +6736,7 @@ fn ordinary_test_failures_keep_no_model_address_or_copy_ability() {
         (
             LoopbackReply::Respond(response_bytes("401 Unauthorized", "")),
             ErrorCode::InvalidKey,
-            "这个 Key 无效",
+            "这个密钥无效",
         ),
         (LoopbackReply::Close, ErrorCode::Network, "连不上 Alloto"),
         (
@@ -7453,7 +7437,7 @@ fn compiled_copy_platform_matches_the_target() {
 #[test]
 fn windows_storage_copy_is_the_exact_approved_copy_where_a_key_is_in_use() {
     let english = "Your key is stored in Windows Credential Manager and loads automatically next time. Other programs running under this Windows account may be able to read it.";
-    let chinese = "Key 存在 Windows 凭据管理器里，下次打开会自动载入。用这个 Windows 账户运行的其他程序也可能读到。";
+    let chinese = "密钥存在 Windows 凭据管理器里，下次打开会自动载入。用这个 Windows 账户运行的其他程序也可能读到。";
     for (language, note) in [(Language::English, english), (Language::Chinese, chinese)] {
         let copy = Copy::for_platform(language, CopyPlatform::Windows);
         assert_eq!(copy.windows_key_storage_note(), note);
@@ -7674,9 +7658,9 @@ fn dsh_session(catalog_ids: &[&str]) -> (UiSession, Target) {
 }
 
 #[test]
-fn dsh_row_shows_its_profiles_path_before_setup_in_both_languages() {
+fn dsh_row_says_what_it_is_for_before_setup_in_both_languages() {
     let (mut session, dsh) = dsh_session(&[DSH_PREFERRED_MODEL]);
-    let short = Copy::for_platform(Language::Chinese, CopyPlatform::current()).dsh_profiles_path();
+    let about = "在终端里写代码";
     assert_eq!(dsh.client.display_name(), "DeepSeek Harness");
     assert!(
         session
@@ -7686,10 +7670,10 @@ fn dsh_row_shows_its_profiles_path_before_setup_in_both_languages() {
     );
     assert_eq!(session.row_state(&dsh), RowState::NotWritten);
     assert_eq!(session.write_label(&dsh), Some(ButtonLabel::Replace));
-    assert_eq!(row_text(&session, &dsh).as_deref(), Some(short));
+    assert_eq!(row_text(&session, &dsh).as_deref(), Some(about));
 
     let chinese = session.text_snapshot();
-    for line in ["DeepSeek Harness — 替换", short] {
+    for line in ["DeepSeek Harness — 启用", about] {
         assert!(
             chinese.iter().any(|value| value == line),
             "{line}: {chinese:?}"
@@ -7697,12 +7681,15 @@ fn dsh_row_shows_its_profiles_path_before_setup_in_both_languages() {
     }
 
     session.set_language_setting(LanguageSetting::English);
-    assert_eq!(row_text(&session, &dsh).as_deref(), Some(short));
+    assert_eq!(
+        row_text(&session, &dsh).as_deref(),
+        Some("Writes code in the terminal")
+    );
     let english = session.text_snapshot();
     assert!(
         english
             .iter()
-            .any(|line| line == "DeepSeek Harness — Set up"),
+            .any(|line| line == "DeepSeek Harness — Turn on"),
         "{english:?}"
     );
 
@@ -7724,7 +7711,7 @@ fn dsh_setup_names_the_preferred_model_when_the_plan_has_it() {
         format!("新会话默认用 {DSH_PREFERRED_MODEL}（Alloto），其他模型在模型选择器里选。");
     assert_eq!(row_text(&session, &dsh).as_deref(), Some(expected.as_str()));
     let snapshot = session.text_snapshot();
-    for line in ["DeepSeek Harness — 已替换", expected.as_str()] {
+    for line in ["DeepSeek Harness — 正在用 Alloto", expected.as_str()] {
         assert!(
             snapshot.iter().any(|value| value == line),
             "{line}: {snapshot:?}"
@@ -7745,7 +7732,7 @@ fn dsh_setup_names_the_preferred_model_when_the_plan_has_it() {
         session
             .text_snapshot()
             .iter()
-            .any(|line| line == "DeepSeek Harness — Written")
+            .any(|line| line == "DeepSeek Harness — Using Alloto")
     );
 }
 
@@ -7784,12 +7771,12 @@ fn dsh_undo_takes_back_the_row_and_its_default_model() {
         !session
             .text_snapshot()
             .iter()
-            .any(|line| line == "DeepSeek Harness — 已替换")
+            .any(|line| line == "DeepSeek Harness — 正在用 Alloto")
     );
 }
 
 #[test]
-fn dsh_row_uses_the_resolved_profiles_path_when_the_core_reports_one() {
+fn the_settings_name_the_resolved_dsh_profiles_when_the_core_reports_one() {
     let dsh = Target::native(ClientId::from_static(DSH_CLIENT_ID));
     let short = Copy::for_platform(Language::Chinese, CopyPlatform::current()).dsh_profiles_path();
     for (config_path, expected) in [
@@ -7805,14 +7792,14 @@ fn dsh_row_uses_the_resolved_profiles_path_when_the_core_reports_one() {
         (Some("~/.dsh"), short),
         (None, short),
     ] {
-        let mut session = UiSession::new(
+        let session = UiSession::new(
             Box::new(DshCore::with_config_path(config_path)),
             Language::Chinese,
         );
-        session.set_screen(Screen::Clients);
-        assert_eq!(
-            row_text(&session, &dsh).as_deref(),
-            Some(expected),
+        assert!(
+            session
+                .config_files()
+                .contains(&(session.target_label(&dsh), expected.to_owned())),
             "{config_path:?}"
         );
     }
@@ -7846,7 +7833,7 @@ fn reopened_dsh_row_never_claims_a_model_from_a_fresh_catalog() {
         session
             .text_snapshot()
             .iter()
-            .any(|line| line == "DeepSeek Harness — 已替换")
+            .any(|line| line == "DeepSeek Harness — 正在用 Alloto")
     );
 
     session.use_demo_token().expect("preview key validates");
@@ -8112,7 +8099,7 @@ fn zed_write_waits_for_key_inside_zed_and_undo_reminds_to_remove_it_there() {
             .any(|line| line == copy.zed_paste_guidance()),
         "{snapshot:?}"
     );
-    assert!(!snapshot.iter().any(|line| line == "Zed — 已替换"));
+    assert!(!snapshot.iter().any(|line| line == "Zed — 正在用 Alloto"));
     assert!(
         snapshot
             .iter()
@@ -8189,7 +8176,11 @@ fn reopened_zed_stays_waiting_and_undo_needs_a_real_backup() {
             .iter()
             .any(|line| line.starts_with("Zed — 等待在 Zed 里填密钥"))
     );
-    assert!(!snapshot.iter().any(|line| line.contains("Zed — 已替换")));
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains("Zed — 正在用 Alloto"))
+    );
 
     // Without a real backup for this target, the reopened row stays pending
     // but offers no Undo.
@@ -8315,7 +8306,7 @@ fn antigravity_warning_is_visible_before_replace_and_conflicts_are_specific() {
     assert!(warning.contains("admin_settings.json"));
     assert!(warning.contains("AGY_LLM_GATEWAY_*"));
     let snapshot = session.text_snapshot();
-    assert!(snapshot.iter().any(|line| line == "Antigravity — 替换"));
+    assert!(snapshot.iter().any(|line| line == "Antigravity — 启用"));
     assert!(snapshot.iter().any(|line| line == warning));
 
     for (id, expected) in [
@@ -8636,11 +8627,15 @@ fn antigravity_upgrade_exposes_only_the_proven_undo_and_localizes_the_repair() {
     assert!(session.write_target(&target).is_none());
     let zh = row_text(&session, &target).unwrap();
     assert!(
-        zh.contains("旧版") && zh.contains("先点“撤销”") && !zh.contains("admin_settings.json")
+        zh.contains("旧版")
+            && zh.contains("先点「换回原来的」")
+            && !zh.contains("admin_settings.json")
     );
     session.set_language_setting(LanguageSetting::English);
     let en = row_text(&session, &target).unwrap();
-    assert!(en.contains("older") && en.contains("Undo first") && !en.contains("administrator"));
+    assert!(
+        en.contains("older") && en.contains("Switch back first") && !en.contains("administrator")
+    );
 
     let verified = session.state.results.clone();
     // Neither a configured file nor a previously listed backup grants a
@@ -8882,7 +8877,7 @@ fn a_smaller_choice_is_stored_and_reaches_every_client_that_uses_alloto() {
         session.menus_result(),
         Some((
             Tone::Good,
-            "已更新 4 个客户端。Claude 桌面端的旧会话如果用的是没选中的模型，请重选一次，不然会用菜单里的第一个。".to_owned()
+            "已更新 4 个软件。Claude 桌面端的旧会话如果用的是没选中的模型，请重选一次，不然会用菜单里的第一个。".to_owned()
         ))
     );
     assert_eq!(
@@ -8948,7 +8943,7 @@ fn a_client_that_cannot_be_written_keeps_its_reason_and_can_be_retried() {
     assert_eq!(save(&mut session).len(), 4, "the others are written anyway");
     assert_eq!(
         session.menus_result(),
-        Some((Tone::Warn, "已更新 3 个客户端，1 个没更新。".to_owned()))
+        Some((Tone::Warn, "已更新 3 个软件，1 个没更新。".to_owned()))
     );
     let row = session.menu_rows().remove(2);
     assert_eq!(row.text, "没更新，配置文件正被占用");
@@ -8964,7 +8959,7 @@ fn a_client_that_cannot_be_written_keeps_its_reason_and_can_be_retried() {
     session.write_target(&native("codex"));
     assert_eq!(
         session.menus_result(),
-        Some((Tone::Good, "已更新 4 个客户端。".to_owned()))
+        Some((Tone::Good, "已更新 4 个软件。".to_owned()))
     );
     assert!(!session.menu_rows()[2].retry);
     session.set_screen(Screen::Clients);
@@ -9116,7 +9111,7 @@ fn a_choice_saved_before_any_client_uses_alloto_waits_for_the_first_one() {
     session.set_screen(Screen::Models);
     assert!(!session.models_available());
     assert!(session.save_models().is_empty());
-    assert!(snapshot_contains(&session, "Add your API key"));
+    assert!(snapshot_contains(&session, "Sign in first"));
 
     session.set_test_key_input("sk-test-key");
     session.submit_key().expect("key validates");
@@ -9130,7 +9125,7 @@ fn a_choice_saved_before_any_client_uses_alloto_waits_for_the_first_one() {
         session.menus_result(),
         Some((
             Tone::Good,
-            "Saved. Clients you set up later use this selection.".to_owned()
+            "Saved. Apps you turn on later use this selection.".to_owned()
         ))
     );
 }
@@ -9145,7 +9140,7 @@ fn an_undone_client_leaves_the_list_of_menus() {
     assert_eq!(clients, ["claude-desktop", "claude-code", "opencode"]);
     assert_eq!(
         session.menus_result(),
-        Some((Tone::Good, "已更新 3 个客户端。".to_owned()))
+        Some((Tone::Good, "已更新 3 个软件。".to_owned()))
     );
 }
 
@@ -9331,7 +9326,7 @@ impl CoreApi for LostListCore {
 
 #[test]
 fn a_codex_that_lost_its_list_says_so_and_is_repaired_by_a_press_or_by_itself() {
-    let reason = "模型列表文件丢了或坏了，Codex 现在打不开。点「替换」修好。";
+    let reason = "模型列表文件丢了或坏了，Codex 现在打不开。点「启用」修好。";
     let codex = native("codex");
     let detail = |session: &UiSession| {
         let status = session.status_for(codex.client).expect("codex status");

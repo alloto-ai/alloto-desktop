@@ -5,15 +5,18 @@
 //! state machine and the frozen D1 call shape.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use alloto_core::setup::ModelChoice;
 
 use super::contract::{
-    ApiKey, Backup, BackupRef, Capabilities, Catalog, ChatSync, ClientId, ClientStatus,
-    ConfigureMethod, CoreApi, EarlierChats, ErrorCode, InstallDetection, Issue, KeyValidation,
-    Model, NetworkState, OutcomeStatus, Report, Scope, Selection, Target, TargetOutcome,
+    Account, ApiKey, AppControl, Backup, BackupRef, Capabilities, Catalog, ChatSync, ClientId,
+    ClientStatus, ConfigureMethod, CoreApi, DesktopApp, EarlierChats, ErrorCode, InstallDetection,
+    Issue, KeyValidation, Model, NetworkState, OutcomeStatus, Report, Scope, Selection, SignInApi,
+    SignInAttempt, SignInProblem, SignedIn, Target, TargetOutcome,
 };
 use super::copy::{LanguageSetting, detect_system_language};
 use super::model::{Screen, UiSession};
@@ -640,6 +643,131 @@ impl CoreApi for FakeCore {
             issue: None,
             install_detection: self.status.install_detection,
         }
+    }
+}
+
+/// A website and a service that answer a sign-in as the test says.
+#[derive(Default)]
+pub struct FakeSignIn {
+    /// What the browser brings back; nothing when signing in cannot start.
+    pub answers: Mutex<VecDeque<Result<(&'static str, &'static str), SignInProblem>>>,
+    /// What the account can pay for, one answer for each time it is asked.
+    /// The last one stays.
+    pub accounts: Mutex<VecDeque<Result<Account, SignInProblem>>>,
+    pub signed_out: Mutex<Vec<String>>,
+    pub sign_out_fails: AtomicBool,
+}
+
+impl FakeSignIn {
+    pub fn new(
+        answers: impl IntoIterator<Item = Result<(&'static str, &'static str), SignInProblem>>,
+        accounts: impl IntoIterator<Item = Result<Account, SignInProblem>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.into_iter().collect()),
+            accounts: Mutex::new(accounts.into_iter().collect()),
+            ..Self::default()
+        })
+    }
+}
+
+struct FakeAttempt(Result<(&'static str, &'static str), SignInProblem>);
+
+impl SignInAttempt for FakeAttempt {
+    fn query(&self) -> String {
+        "challenge=fake&state=fake&port=50000".to_owned()
+    }
+
+    fn finish(self: Box<Self>, _: &str, _: &AtomicBool) -> Result<SignedIn, SignInProblem> {
+        self.0.map(|(key, email)| SignedIn {
+            key: key.to_owned().into(),
+            email: email.to_owned(),
+        })
+    }
+}
+
+impl SignInApi for FakeSignIn {
+    fn start(&self) -> Result<Box<dyn SignInAttempt>, SignInProblem> {
+        let answer = self.answers.lock().expect("fake answers").pop_front();
+        Ok(Box::new(FakeAttempt(answer.ok_or(SignInProblem::Offline)?)))
+    }
+
+    fn account(&self, _: &ApiKey, _: bool) -> Result<Account, SignInProblem> {
+        let mut accounts = self.accounts.lock().expect("fake accounts");
+        let answer = accounts.front().copied().unwrap_or(Ok(Account::Ready));
+        if accounts.len() > 1 {
+            accounts.pop_front();
+        }
+        answer
+    }
+
+    fn sign_out(&self, key: &ApiKey) -> Result<(), SignInProblem> {
+        if self
+            .sign_out_fails
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(SignInProblem::Offline);
+        }
+        self.signed_out
+            .lock()
+            .expect("fake sign-outs")
+            .push(key.expose().to_owned());
+        Ok(())
+    }
+}
+
+/// Programs that are open, and what was asked of them.
+#[derive(Default)]
+pub struct FakeApps {
+    pub running: Mutex<Vec<DesktopApp>>,
+    /// They ignore being asked to quit.
+    pub stubborn: AtomicBool,
+    pub log: Mutex<Vec<String>>,
+}
+
+impl FakeApps {
+    pub fn running(apps: &[DesktopApp]) -> Arc<Self> {
+        Arc::new(Self {
+            running: Mutex::new(apps.to_vec()),
+            ..Self::default()
+        })
+    }
+
+    pub fn close(&self, app: DesktopApp) {
+        self.running
+            .lock()
+            .expect("fake apps")
+            .retain(|open| *open != app);
+    }
+
+    pub fn log(&self) -> Vec<String> {
+        self.log.lock().expect("fake log").clone()
+    }
+
+    fn note(&self, what: &str, app: DesktopApp) {
+        let mut log = self.log.lock().expect("fake log");
+        log.push(format!("{what} {}", app.name()));
+    }
+}
+
+impl AppControl for FakeApps {
+    fn is_running(&self, app: DesktopApp) -> bool {
+        self.running.lock().expect("fake apps").contains(&app)
+    }
+
+    fn quit(&self, app: DesktopApp) -> bool {
+        self.note("quit", app);
+        if self.stubborn.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        self.close(app);
+        true
+    }
+
+    fn open(&self, app: DesktopApp) -> bool {
+        self.note("open", app);
+        self.running.lock().expect("fake apps").push(app);
+        true
     }
 }
 

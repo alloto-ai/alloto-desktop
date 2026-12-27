@@ -93,7 +93,10 @@ pub fn fetch_models_at(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Iss
     fetch_models_at_endpoint(key, endpoint)
 }
 
-fn fetch_models_at_endpoint(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Issue> {
+pub(crate) fn fetch_models_at_endpoint(
+    key: &ApiKey,
+    endpoint: &Endpoint,
+) -> Result<Catalog, Issue> {
     fetch_with_input_limit(key, endpoint, MAX_HTTP_INPUT_BYTES)
 }
 

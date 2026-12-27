@@ -1,11 +1,24 @@
-//! The window before there is a verified key: one card that asks for it.
+//! The window before there is a verified key: signing in, waiting for the
+//! browser, an account without a plan, and pasting a key by hand.
 
+use super::super::model::SignInStage;
 use super::widgets::*;
 use super::*;
+
+/// The width of what a person reads and presses here.
+const COLUMN: f32 = 340.;
 
 impl AllotoApp {
     pub(super) fn gate(&self, look: Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = look.theme;
+        let stage = self.session.sign_in_stage();
+        let content = if stage == SignInStage::Manual {
+            self.paste_page(look, window, cx)
+        } else {
+            self.sign_in_page(stage, look, cx)
+        };
+        // Programs that use Alloto can be switched back without signing in.
+        let settings = !self.session.targets_set_up().is_empty() || !self.session.can_sign_in();
         div()
             .id("gate")
             .size_full()
@@ -24,13 +37,10 @@ impl AllotoApp {
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(22.))
                             .px(px(24.))
-                            // Keeps the card below the controls in the corner.
+                            // Keeps the content below the controls in the corner.
                             .py(px(56.))
-                            .child(brand_mark(60., theme))
-                            .child(self.gate_card(look, window, cx))
-                            .child(self.key_storage_hint(look)),
+                            .child(content),
                     ),
             )
             .child(
@@ -42,15 +52,26 @@ impl AllotoApp {
                     .items_center()
                     .gap(px(8.))
                     .children(self.update_button(look, cx))
-                    .child(
-                        self.button(
-                            Button::quiet("nav-settings", look.copy.screen_title(Screen::Settings))
+                    .when(settings, |this| {
+                        this.child(
+                            self.button(
+                                Button::quiet(
+                                    "nav-settings",
+                                    look.copy.screen_title(Screen::Settings),
+                                )
                                 .icon(assets::ICON_SETTINGS),
-                            look,
-                            cx,
-                            |this, _, cx| this.open_screen(Screen::Settings, cx),
-                        ),
-                    )
+                                look,
+                                cx,
+                                |this, _, cx| this.open_screen(Screen::Settings, cx),
+                            ),
+                        )
+                    })
+                    .child(self.button(
+                        Button::quiet("btn-help", look.label(ButtonLabel::Help)),
+                        look,
+                        cx,
+                        |this, _, cx| this.open_support(None, cx),
+                    ))
                     .child(self.language_picker(look, true, cx)),
             )
             .when(self.demo_badge, |this| {
@@ -65,7 +86,160 @@ impl AllotoApp {
             .into_any_element()
     }
 
-    fn gate_card(&self, look: Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// One thing to read and one thing to do.
+    fn sign_in_page(&self, stage: SignInStage, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let Look { copy, theme } = look;
+        let session = &self.session;
+        let (title, text) = session.sign_in_text();
+        let notice = session
+            .sign_in_notice()
+            .map(|notice| (Tone::Bad, copy.sign_in_notice(notice).to_owned()))
+            .or_else(|| {
+                session
+                    .key_message()
+                    .filter(|(tone, _)| stage == SignInStage::Welcome && *tone == Tone::Bad)
+            });
+        let actions = match stage {
+            SignInStage::Welcome => self.welcome_actions(look, cx),
+            SignInStage::Waiting => self.waiting_actions(look, cx),
+            SignInStage::NoPlan => self.no_plan_actions(look, cx),
+            SignInStage::Preparing | SignInStage::Manual => Vec::new(),
+        };
+        let waits = matches!(stage, SignInStage::Waiting | SignInStage::Preparing);
+        div()
+            .debug_selector(move || format!("sign-in-{stage:?}"))
+            .w_full()
+            .max_w(px(460.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(24.))
+            .child(brand_mark(48., theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_center()
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .line_height(px(30.))
+                            .font_weight(WEIGHT_SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(div().text_color(color(theme.muted)).child(text)),
+            )
+            .children(waits.then(|| spinner(22., color(theme.accent_text))))
+            .children(notice.map(|(tone, text)| {
+                div().w_full().max_w(px(COLUMN)).child(notice_bar(
+                    tone,
+                    text,
+                    "sign-in-notice",
+                    look,
+                ))
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(COLUMN))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.))
+                    .children(actions),
+            )
+            .into_any_element()
+    }
+
+    fn welcome_actions(&self, look: Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        // The system may still be taking out the last key.
+        let ready = !self.session.key_entry_is_pending();
+        vec![
+            self.button(
+                Button::primary("btn-sign-in", look.label(ButtonLabel::SignIn))
+                    .wide()
+                    .enabled(ready),
+                look,
+                cx,
+                |this, _, cx| this.start_sign_in(cx),
+            ),
+            hint(look.copy.welcome_note(), look.theme)
+                .text_center()
+                .into_any_element(),
+            self.button(
+                Button::quiet("btn-enter-key", look.label(ButtonLabel::EnterKey)).enabled(ready),
+                look,
+                cx,
+                |this, _, cx| {
+                    this.session.enter_key_by_hand();
+                    cx.notify();
+                },
+            ),
+        ]
+    }
+
+    fn waiting_actions(&self, look: Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        vec![
+            self.button(
+                Button::quiet("btn-open-again", look.label(ButtonLabel::OpenAgain))
+                    .enabled(self.session.sign_in_address().is_some()),
+                look,
+                cx,
+                |this, _, cx| this.open_sign_in_page(cx),
+            ),
+            self.button(
+                Button::quiet("btn-cancel-sign-in", look.label(ButtonLabel::Cancel)),
+                look,
+                cx,
+                |this, _, cx| {
+                    this.session.show_welcome(None);
+                    cx.notify();
+                },
+            ),
+        ]
+    }
+
+    fn no_plan_actions(&self, look: Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let asking = self.session.asking_about_plan();
+        vec![
+            self.button(
+                Button::primary("btn-choose-plan", look.label(ButtonLabel::ChoosePlan))
+                    .icon_after(assets::ICON_EXTERNAL)
+                    .wide(),
+                look,
+                cx,
+                |this, _, cx| this.open_plans(cx),
+            ),
+            hint(look.copy.no_plan_note(), look.theme)
+                .text_center()
+                .into_any_element(),
+            self.button(
+                Button::outline("btn-bought", look.label(ButtonLabel::Bought)).busy(asking),
+                look,
+                cx,
+                |this, _, cx| {
+                    this.session.ask_about_plan();
+                    this.check_account(false, cx);
+                    cx.notify();
+                },
+            ),
+            self.button(
+                Button::quiet("btn-other-account", look.label(ButtonLabel::OtherAccount)),
+                look,
+                cx,
+                |this, _, cx| this.sign_out(cx),
+            ),
+        ]
+    }
+
+    pub(super) fn open_plans(&self, cx: &mut Context<Self>) {
+        cx.open_url(&website_page(self.session.copy().language, "pricing"));
+    }
+
+    /// Getting a key from the website and pasting it, one step above the other.
+    fn paste_page(&self, look: Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Look { copy, theme } = look;
         let busy = self.connecting();
         let ready = if self.session.key_entry_enabled() {
@@ -79,41 +253,68 @@ impl AllotoApp {
             let notice = self.session.settings_notice()?;
             Some((Tone::Quiet, notice.to_owned()))
         });
+        let [create, paste] = copy.paste_steps();
+        let step = |number: &'static str, [title, text]: [&'static str; 2]| {
+            div()
+                .flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(24.))
+                        .rounded_full()
+                        .bg(color(theme.track))
+                        .text_size(px(13.))
+                        .font_weight(WEIGHT_SEMIBOLD)
+                        .child(number),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(div().font_weight(WEIGHT_SEMIBOLD).child(title))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(px(20.))
+                                .text_color(color(theme.muted))
+                                .child(text),
+                        ),
+                )
+        };
 
-        card(theme)
-            .w(px(400.))
-            .max_w_full()
-            .p(px(28.))
-            .gap(px(18.))
+        let steps = card(theme)
+            .w_full()
+            .p(px(24.))
+            .gap(px(20.))
             .child(
-                div()
-                    .text_size(px(20.))
-                    .line_height(px(28.))
-                    .font_weight(WEIGHT_SEMIBOLD)
-                    .text_center()
-                    .child(copy.connect_title()),
+                step("1", create).child(
+                    self.button(
+                        Button::outline("btn-create-key", look.label(ButtonLabel::CreateKey))
+                            .icon_after(assets::ICON_EXTERNAL),
+                        look,
+                        cx,
+                        |this, _, cx| {
+                            cx.open_url(&website_page(
+                                this.session.copy().language,
+                                "console/keys",
+                            ));
+                        },
+                    ),
+                ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(13.))
-                            .text_color(color(theme.soft))
-                            .child(copy.key_label())
-                            .child(self.web_link(
-                                "btn-create-key",
-                                ButtonLabel::CreateKey,
-                                "console/keys",
-                                look,
-                                cx,
-                            )),
-                    )
+                    .gap(px(12.))
+                    .child(step("2", paste))
                     .child(self.key_field(look, window, cx))
                     .children(message.map(|(tone, text)| key_message_line(tone, text, look)))
                     .when(self.session.key_entry_can_load(), |this| {
@@ -158,7 +359,28 @@ impl AllotoApp {
                     cx,
                     |this, window, cx| this.continue_from_gate(window, cx),
                 ),
-            )
+            );
+        div()
+            .w_full()
+            .max_w(px(440.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(18.))
+            .child(brand_mark(40., theme))
+            .child(steps)
+            .child(self.key_storage_hint(look))
+            .when(self.session.can_sign_in(), |this| {
+                this.child(self.button(
+                    Button::quiet("btn-use-browser", look.label(ButtonLabel::UseBrowser)),
+                    look,
+                    cx,
+                    |this, _, cx| {
+                        this.session.show_welcome(None);
+                        cx.notify();
+                    },
+                ))
+            })
             .into_any_element()
     }
 

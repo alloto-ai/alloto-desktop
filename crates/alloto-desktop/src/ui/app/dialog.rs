@@ -1,0 +1,314 @@
+//! The question before a program closes, and what happens after the answer.
+
+use super::super::contract::DesktopApp;
+use super::super::model::Change;
+use super::widgets::*;
+use super::*;
+
+/// How often to look whether the person has quit a program.
+const QUIT_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Asking,
+    /// The programs were asked to quit.
+    Closing,
+    /// This one stayed; the person has to quit it.
+    Waiting(DesktopApp),
+}
+
+pub(super) struct Dialog {
+    round: usize,
+    change: Change,
+    /// The programs that were open when the question came up.
+    apps: Vec<DesktopApp>,
+    stage: Stage,
+}
+
+impl AllotoApp {
+    /// Make a change, after asking where a program has to close for it.
+    pub(super) fn request(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() || self.writing.is_some() {
+            return;
+        }
+        if !self.session.asks_before(&change) {
+            match change {
+                Change::Enable(target) => self.start_write(target, window, cx),
+                change => self.make_change(&change, cx),
+            }
+            return;
+        }
+        self.dialogs += 1;
+        self.dialog = Some(Dialog {
+            round: self.dialogs,
+            apps: self.session.apps_to_close(&change),
+            change,
+            stage: Stage::Asking,
+        });
+        // The answer is one Return away, and Escape takes it back.
+        self.focus_for("dialog-confirm", cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn make_change(&mut self, change: &Change, cx: &mut Context<Self>) {
+        match change {
+            Change::Enable(target) => {
+                let _ = self.session.write_target(target);
+            }
+            Change::Restore(target) => self.session.undo_target(target.clone()),
+            Change::Reopen(_) => {}
+            Change::RestoreAll => self.session.undo_all(),
+            Change::SignOut => {
+                if !self.session.targets_set_up().is_empty() {
+                    self.session.undo_all();
+                }
+            }
+        }
+        self.session.settle_apps();
+        match change {
+            Change::Enable(target) => self.session.note_done(target),
+            Change::SignOut => self.sign_out(cx),
+            _ => {}
+        }
+        self.follow_earlier_chats(cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialog.take_if(|dialog| dialog.stage != Stage::Closing) else {
+            return;
+        };
+        if dialog.stage != Stage::Asking {
+            // Some may have quit before the one that stayed.
+            self.open_apps(dialog.apps, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_apps(&self, apps: Vec<DesktopApp>, cx: &mut Context<Self>) {
+        let Some(control) = self.session.app_control() else {
+            return;
+        };
+        cx.background_spawn(async move {
+            for app in apps {
+                if !control.is_running(app) {
+                    control.open(app);
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn open_app(&self, app: DesktopApp, cx: &mut Context<Self>) {
+        let Some(control) = self.session.app_control() else {
+            return;
+        };
+        cx.background_spawn(async move { control.open(app) })
+            .detach();
+    }
+
+    fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self
+            .dialog
+            .as_mut()
+            .filter(|dialog| dialog.stage == Stage::Asking)
+        else {
+            return;
+        };
+        dialog.stage = Stage::Closing;
+        let (round, apps) = (dialog.round, dialog.apps.clone());
+        cx.notify();
+        let Some(control) = self.session.app_control().filter(|_| !apps.is_empty()) else {
+            self.finish_dialog(round, cx);
+            return;
+        };
+        let (closing, asked) = (control.clone(), apps.clone());
+        let task = cx.background_spawn(async move {
+            asked
+                .into_iter()
+                .filter(|app| !closing.quit(*app))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            for app in task.await {
+                // Asked once; from here on the person does it.
+                loop {
+                    let Ok(true) = this.update(cx, |this, cx| {
+                        let Some(dialog) = this.dialog.as_mut().filter(|d| d.round == round) else {
+                            return false;
+                        };
+                        dialog.stage = Stage::Waiting(app);
+                        cx.notify();
+                        true
+                    }) else {
+                        return;
+                    };
+                    if !control.is_running(app) {
+                        break;
+                    }
+                    cx.background_executor().timer(QUIT_INTERVAL).await;
+                }
+            }
+            let _ = this.update(cx, |this, cx| this.finish_dialog(round, cx));
+        })
+        .detach();
+    }
+
+    /// Every program is closed: change its settings and open it again.
+    fn finish_dialog(&mut self, round: usize, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialog.take_if(|dialog| dialog.round == round) else {
+            return;
+        };
+        self.make_change(&dialog.change, cx);
+        self.open_apps(dialog.apps, cx);
+        cx.notify();
+    }
+
+    pub(super) fn dialog(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Look { copy, theme } = look;
+        let dialog = self.dialog.as_ref()?;
+        let waiting = match dialog.stage {
+            Stage::Waiting(app) => Some(app),
+            _ => None,
+        };
+        let closing = dialog.stage == Stage::Closing;
+        let title = match waiting {
+            Some(app) => copy.wait_title(app),
+            None => copy.ask_title(&dialog.change, dialog.apps.first().copied()),
+        };
+        let lines = match waiting {
+            Some(_) => vec![copy.wait_text()],
+            None => self.dialog_lines(dialog, copy),
+        };
+        let confirm = match &dialog.change {
+            Change::Enable(_) => ButtonLabel::EnableAndReopen,
+            Change::Restore(_) => ButtonLabel::RestoreAndReopen,
+            Change::Reopen(_) => ButtonLabel::Reopen,
+            Change::RestoreAll => ButtonLabel::UndoAll,
+            Change::SignOut => ButtonLabel::SignOut,
+        };
+        let chats = (waiting.is_none()
+            && matches!(&dialog.change, Change::Enable(target) if target.client.as_str() == "codex"))
+        .then(|| self.session.earlier_chats_option())
+        .flatten()
+        .map(|_| self.dialog_chats(look, cx));
+        let actions = div()
+            .flex()
+            .justify_end()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                self.button(
+                    Button::outline("dialog-cancel", look.label(ButtonLabel::Cancel))
+                        .large()
+                        .enabled(!closing),
+                    look,
+                    cx,
+                    |this, _, cx| this.cancel_dialog(cx),
+                ),
+            )
+            .children(waiting.is_none().then(|| {
+                self.button(
+                    Button::primary("dialog-confirm", look.label(confirm)).busy(closing),
+                    look,
+                    cx,
+                    |this, window, cx| this.confirm_dialog(window, cx),
+                )
+            }))
+            .children(waiting.map(|_| spinner(18., color(theme.muted))));
+        let panel = card(theme)
+            .debug_selector(|| "dialog".to_owned())
+            .w(px(440.))
+            .max_w_full()
+            .p(px(24.))
+            .gap(px(12.))
+            .shadow_lg()
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .line_height(px(25.))
+                    .font_weight(WEIGHT_SEMIBOLD)
+                    .child(title.clone()),
+            )
+            .children(lines.into_iter().map(|line| {
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(21.))
+                    .text_color(color(theme.soft))
+                    .child(line)
+            }))
+            .children(chats)
+            .child(actions.pt(px(8.)));
+        Some(
+            div()
+                .id("dialog-scrim")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .bg(gpui::black().opacity(0.5))
+                .child(enter(panel, title, motion::PAGE_MS, motion::PAGE_RISE))
+                .into_any_element(),
+        )
+    }
+
+    fn dialog_lines(&self, dialog: &Dialog, copy: Copy) -> Vec<&'static str> {
+        let mut lines = Vec::new();
+        if dialog.change == Change::SignOut && !self.session.targets_set_up().is_empty()
+            || dialog.change == Change::RestoreAll
+        {
+            lines.push(copy.ask_reopens());
+        }
+        if dialog.change == Change::SignOut {
+            lines.push(copy.ask_sign_out_key(self.session.signed_in()));
+        }
+        if !dialog.apps.is_empty() {
+            lines.push(copy.ask_unsent());
+        }
+        if matches!(dialog.change, Change::Enable(_)) && dialog.apps == [DesktopApp::Claude] {
+            lines.push(copy.ask_claude_chats());
+        }
+        lines
+    }
+
+    fn dialog_chats(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let theme = look.theme;
+        self.tap("dialog-earlier-chats", cx)
+            .surface(
+                theme,
+                6.,
+                None,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.session.toggle_earlier_chats();
+                    cx.notify();
+                }),
+            )
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .child(checkbox(
+                self.session.earlier_chats_on(),
+                "dialog-earlier-chats-check",
+                theme,
+            ))
+            .child(look.copy.earlier_chats())
+            .into_any_element()
+    }
+
+    pub(super) fn dialog_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" && self.dialog.is_some() {
+            self.cancel_dialog(cx);
+            cx.stop_propagation();
+        }
+    }
+}

@@ -447,6 +447,28 @@ fn tab_to(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>, id: &str) {
     panic!("Tab never reached {id}");
 }
 
+/// Show the apps for people who write code, which start folded away.
+fn open_tools(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
+    window
+        .update(cx, |app, _, cx| {
+            if !app.session().tools_open() {
+                app.session_mut().toggle_tools();
+                cx.notify();
+            }
+        })
+        .expect("window update");
+    draw(window, cx);
+}
+
+/// Go to the page about the key in use: Settings, Advanced, Key and models.
+fn open_key_page(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
+    for control in ["nav-settings", "btn-more-settings", "btn-open-key"] {
+        tab_to(cx, window, control);
+        press(cx, window, "enter");
+        draw(window, cx);
+    }
+}
+
 /// Let a write that was just asked for run: one frame shows the rows as being
 /// written, and the write follows on the next.
 fn finish_write(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
@@ -701,7 +723,13 @@ async fn language_picker_fits_all_ten_rows_and_the_full_system_name(cx: &mut Tes
         let menu = painted(cx, &window, "language-menu");
         assert_eq!(menu.size.width, px(240.));
         assert_eq!(menu.right(), trigger.right());
-        assert_eq!(menu.top(), trigger.bottom() + px(5.));
+        // Below the control, or as far up as the whole list needs.
+        assert!(menu.top() <= trigger.bottom() + px(5.));
+        assert!(
+            menu.top() == trigger.bottom() + px(5.)
+                || menu.bottom() >= px(MIN_WINDOW_HEIGHT) - px(20.),
+            "{menu:?}"
+        );
         let mut y = menu.top() + px(6.);
         for option in [
             "language-system",
@@ -846,7 +874,7 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
 
     // Change Key withdraws the pair before any replacement is validated.
-    activate(cx, "nav-key");
+    open_key_page(cx, &window);
     activate(cx, "btn-change-key");
     window
         .read_with(cx, |app, _| {
@@ -864,6 +892,7 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
     // button is gone, and pressing its stale handle writes nothing.
     activate(cx, "nav-settings");
     activate(cx, "nav-clients");
+    open_tools(cx, &window);
     activate(cx, "btn-view-steps-cursor");
     activate(cx, "btn-copy-base-url");
     assert_eq!(
@@ -910,7 +939,7 @@ async fn an_empty_machine_still_names_all_twenty_seven_clients(cx: &mut TestAppC
         "other-client-claude-code",
         "other-client-workbuddy",
         "other-client-zcode",
-        "clients-guidance",
+        "downloads-card",
     ] {
         assert!(has_debug_bounds(cx, &window, selector), "{selector}");
     }
@@ -950,7 +979,8 @@ async fn each_result_is_shown_in_its_own_row(cx: &mut TestAppContext) {
             let restart = copy.restart_client(ui::ClientId::from_static("claude-desktop"), true);
             assert!(snapshot.iter().any(|line| line == restart));
             assert!(app.is_focus_mounted("btn-undo-claude-desktop"));
-            assert!(app.is_focus_mounted("btn-write-claude-code"));
+            assert!(app.is_focus_mounted("btn-write-cherry-studio"));
+            assert!(app.is_focus_mounted("btn-contact-codex"));
             assert!(app.is_focus_mounted("btn-write-codex"));
             assert!(!app.is_focus_mounted("btn-undo-codex"));
         })
@@ -983,18 +1013,18 @@ async fn tab_focus_reaches_nav_and_enter_or_space_activates(cx: &mut TestAppCont
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    keystrokes(cx, &window, "tab tab tab");
-    let nav_key = window
-        .read_with(cx, |app, _| app.focus_handle_for("nav-key"))
+    keystrokes(cx, &window, "tab tab");
+    let nav_models = window
+        .read_with(cx, |app, _| app.focus_handle_for("nav-models"))
         .expect("window update/read")
-        .expect("nav-key has a focus handle");
-    assert!(nav_key.tab_stop, "nav reached by Tab must be a tab stop");
-    assert_eq!(focused(cx, &window), Some(nav_key));
+        .expect("nav-models has a focus handle");
+    assert!(nav_models.tab_stop, "nav reached by Tab must be a tab stop");
+    assert_eq!(focused(cx, &window), Some(nav_models));
 
     press(cx, &window, "enter");
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Key)
+            assert_eq!(app.session().state.screen, Screen::Models)
         })
         .expect("window update/read");
 
@@ -1067,6 +1097,7 @@ async fn tab_reaches_the_button_of_every_supported_client(cx: &mut TestAppContex
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
+    open_tools(cx, &window);
 
     for client in [
         "claude-code",
@@ -1099,6 +1130,7 @@ async fn one_press_writes_one_client(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
+    open_tools(cx, &window);
     settle(cx, &window);
     #[cfg(target_os = "macos")]
     let place = |cx: &mut TestAppContext| debug_bounds(cx, &window, "btn-write-codex");
@@ -1143,10 +1175,20 @@ async fn one_press_writes_one_client(cx: &mut TestAppContext) {
     window
         .read_with(cx, |app, _| {
             assert!(app.is_focus_mounted("btn-undo-codex"));
-            assert!(app.is_focus_mounted("btn-undo-all"));
         })
         .expect("window update/read");
+    // Everything at once is in the settings.
+    click(cx, &window, "nav-settings");
+    draw(&window, cx);
+    settle(cx, &window);
     click(cx, &window, "btn-undo-all");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.is_focus_mounted("btn-undo-all"));
+        })
+        .expect("window update/read");
+    click(cx, &window, "nav-clients");
     draw(&window, cx);
     window
         .read_with(cx, |app, _| {
@@ -1323,6 +1365,7 @@ async fn tabbing_to_the_other_clients_below_the_fold_scrolls_them_into_view(
         visual.simulate_resize(gpui::size(gpui::px(900.), gpui::px(480.)));
     }
     draw(&window, cx);
+    open_tools(cx, &window);
 
     tab_to(cx, &window, "btn-other-clients");
     draw(&window, cx);
@@ -1450,7 +1493,7 @@ async fn leaving_connect_cancels_validation_without_affecting_a_retry(cx: &mut T
             next_frame(cx, &window);
         }
         activate(cx, "nav-settings");
-        activate(cx, "nav-key");
+        activate(cx, "btn-go-sign-in");
         window
             .read_with(cx, |app, _| {
                 assert_eq!(app.session().state.screen, Screen::Key);
@@ -1804,7 +1847,7 @@ async fn a_save_in_progress_blocks_edits_and_says_so(cx: &mut TestAppContext) {
                 app.session().key_entry_status(),
                 Some(&KeyEntryStatus::Saving)
             );
-            assert!(snapshot_contains(app.session(), "正在保存 Key"));
+            assert!(snapshot_contains(app.session(), "正在保存密钥"));
             assert!(api.calls().is_empty(), "no synthetic store call was made");
         })
         .expect("window update/read");
@@ -2287,7 +2330,7 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
                 Some(OutcomeStatus::Configured)
             );
             let snapshot = app.session().text_snapshot();
-            assert!(snapshot.iter().any(|line| line.contains("已替换")));
+            assert!(snapshot.iter().any(|line| line.contains("正在用 Alloto")));
             assert!(
                 !snapshot
                     .iter()
@@ -2450,8 +2493,7 @@ async fn a_stored_key_opens_clients_without_ever_showing_key_entry(cx: &mut Test
 
     // The connection page describes this key; nothing there checks it again.
     settle(cx, &window);
-    click(cx, &window, "nav-key");
-    draw(&window, cx);
+    open_key_page(cx, &window);
     settle(cx, &window);
     assert!(has_debug_bounds(cx, &window, "btn-change-key"));
     assert!(has_debug_bounds(cx, &window, "btn-remove-key"));
@@ -2481,14 +2523,15 @@ async fn a_network_failure_keeps_clients_open_and_the_saved_key_available_for_re
             assert_eq!(app.session().state.screen, Screen::Clients);
             assert!(app.focus_handle_for("key-input-field").is_none());
             assert!(!app.session().connected());
-            assert!(snapshot_contains(app.session(), "在「连接」中重试"));
+            assert!(snapshot_contains(
+                app.session(),
+                "连不上 Alloto，请检查网络"
+            ));
         })
         .expect("window read");
     assert_eq!(count.load(Ordering::SeqCst), 1);
 
-    tab_to(cx, &window, "nav-key");
-    press(cx, &window, "enter");
-    draw(&window, cx);
+    tab_to(cx, &window, "btn-retry-connection");
     press(cx, &window, "enter");
     drain_background(cx, &window);
     window
@@ -2517,7 +2560,7 @@ async fn a_rejected_stored_key_can_be_replaced_without_a_second_startup_attempt(
             assert_eq!(app.session().state.screen, Screen::Key);
             assert!(!app.session().connected());
             assert!(app.session().state.catalog.is_none());
-            assert!(snapshot_contains(app.session(), "这个 Key 无效"));
+            assert!(snapshot_contains(app.session(), "这个密钥无效"));
             assert!(!snapshot_contains(app.session(), HARNESS_LOOPBACK_KEY));
             assert!(app.is_focus_mounted("btn-continue-key"));
         })
@@ -2584,7 +2627,7 @@ async fn ordinary_continue_departure_and_return_does_not_advance_on_delayed_succ
         })
         .expect("window read");
 
-    click_without_parking(cx, &window, "nav-key");
+    click_without_parking(cx, &window, "btn-go-sign-in");
     draw_without_parking(&window, cx);
     window
         .read_with(cx, |app, _| {
@@ -2640,9 +2683,10 @@ async fn ordinary_continue_selection_touch_keeps_claude_only_write_target(cx: &m
         configured.clone(),
     );
     let api = Arc::new(SyntheticCredentials::persistent(None));
-    let session = UiSession::new(Box::new(core), Language::Chinese)
+    let mut session = UiSession::new(Box::new(core), Language::Chinese)
         .with_key_entry(api.clone())
         .with_preferences(Arc::new(SyntheticPreferences::default()));
+    session.toggle_tools();
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
         HARNESS_LOOPBACK_KEY.to_owned(),
     ));
@@ -2890,8 +2934,7 @@ async fn a_key_is_not_stored_until_remembering_is_turned_on(cx: &mut TestAppCont
 
     // Turning the switch on stores the key in use at once.
     settle(cx, &window);
-    click(cx, &window, "nav-key");
-    draw(&window, cx);
+    open_key_page(cx, &window);
     settle(cx, &window);
     click(cx, &window, "toggle-remember-key");
     drain_background(cx, &window);
@@ -2930,9 +2973,7 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
         })
         .expect("window update/read");
 
-    tab_to(cx, &window, "nav-key");
-    press(cx, &window, "enter");
-    draw(&window, cx);
+    open_key_page(cx, &window);
     tab_to(cx, &window, "btn-change-key");
     press(cx, &window, "enter");
     draw(&window, cx);
@@ -3113,7 +3154,7 @@ async fn a_refused_key_that_cannot_be_stored_shows_its_reason(cx: &mut TestAppCo
     assert!(has_debug_bounds(cx, &window, "key-message"));
     window
         .read_with(cx, |app, _| {
-            assert!(snapshot_contains(app.session(), "这个 Key 无效"));
+            assert!(snapshot_contains(app.session(), "这个密钥无效"));
         })
         .expect("window read");
 }
@@ -3753,6 +3794,12 @@ async fn scrolling_to_bottom_reveals_the_last_control_on_every_page(cx: &mut Tes
             let window = cx.add_window(|_, _| AllotoApp::new(session));
             resize(cx, &window, width, height);
             draw(&window, cx);
+            if screen == Screen::Settings {
+                // Backups are folded away.
+                tab_to(cx, &window, "btn-more-settings");
+                press(cx, &window, "enter");
+                draw(&window, cx);
+            }
             settle(cx, &window);
             scroll_to_bottom(cx, &window);
 
@@ -3833,6 +3880,7 @@ async fn narrow_windows_have_no_horizontal_overflow(cx: &mut TestAppContext) {
             let window = cx.add_window(|_, _| AllotoApp::new(session));
             resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
             draw(&window, cx);
+            open_tools(cx, &window);
             settle(cx, &window);
 
             #[cfg(target_os = "macos")]
@@ -4276,6 +4324,7 @@ async fn cherry_studio_uses_setup_without_a_link_or_clipboard(cx: &mut TestAppCo
     drain_background(cx, &window);
     resize(cx, &window, 1180., 820.);
     draw(&window, cx);
+    open_tools(cx, &window);
     settle(cx, &window);
 
     let cherry_studio = ui::ClientId::from_static("cherry-studio");
@@ -4284,8 +4333,8 @@ async fn cherry_studio_uses_setup_without_a_link_or_clipboard(cx: &mut TestAppCo
         .read_with(cx, |app, _| {
             assert!(app.is_focus_mounted("btn-write-claude-code"));
             assert!(app.is_focus_mounted("btn-write-cherry-studio"));
-            assert!(snapshot_contains(app.session(), "Claude Code — 替换"));
-            assert!(snapshot_contains(app.session(), "Cherry Studio — 替换"));
+            assert!(snapshot_contains(app.session(), "Claude Code — 启用"));
+            assert!(snapshot_contains(app.session(), "Cherry Studio — 启用"));
             assert!(!snapshot_contains(app.session(), "暂不支持"));
         })
         .expect("window read");
@@ -4617,12 +4666,12 @@ async fn reopened_wsl_row_undo_uses_its_exact_backup_and_no_native_sync(cx: &mut
             assert!(
                 snapshot
                     .iter()
-                    .any(|value| value == "Claude Code · WSL · Debian — 已替换")
+                    .any(|value| value == "Claude Code · WSL · Debian — 正在用 Alloto")
             );
             assert!(
                 snapshot
                     .iter()
-                    .any(|value| value == "Claude Code · WSL · Ubuntu-22.04 — 替换")
+                    .any(|value| value == "Claude Code · WSL · Ubuntu-22.04 — 启用")
             );
         })
         .expect("window read");
@@ -4730,8 +4779,8 @@ async fn synthetic_wsl_rows_keep_min_layout_and_reroute_only_the_named_scope(
             assert!(session.is_wsl_not_running_scope(&stopped));
             let snapshot = session.text_snapshot();
             for line in [
-                "Claude Code · WSL · Ubuntu-22.04 — 替换",
-                "Claude Code · WSL · Debian — 替换",
+                "Claude Code · WSL · Ubuntu-22.04 — 启用",
+                "Claude Code · WSL · Debian — 启用",
             ] {
                 assert!(
                     snapshot.iter().any(|value| value == line),
@@ -4806,7 +4855,7 @@ async fn synthetic_wsl_rows_keep_min_layout_and_reroute_only_the_named_scope(
             assert!(
                 snapshot
                     .iter()
-                    .any(|value| value == "Claude Code · WSL · Ubuntu-22.04 — 替换")
+                    .any(|value| value == "Claude Code · WSL · Ubuntu-22.04 — 启用")
             );
             assert!(
                 snapshot
@@ -4859,12 +4908,12 @@ async fn synthetic_wsl_rows_keep_min_layout_and_reroute_only_the_named_scope(
             assert!(
                 snapshot
                     .iter()
-                    .any(|value| value == "Claude Code · WSL · Ubuntu-22.04 — 替换")
+                    .any(|value| value == "Claude Code · WSL · Ubuntu-22.04 — 启用")
             );
             assert!(
                 snapshot
                     .iter()
-                    .any(|value| value == "Claude Code · WSL · Debian — 替换")
+                    .any(|value| value == "Claude Code · WSL · Debian — 启用")
             );
         })
         .expect("window read");
@@ -4994,7 +5043,7 @@ async fn wsl_and_manual_rows_have_no_button_and_manual_ones_open_their_steps(
         .read_with(cx, |app, _| {
             let snapshot = app.session().text_snapshot();
             for line in [
-                "Claude Code — 替换",
+                "Claude Code — 启用",
                 "Claude Code · WSL · Ubuntu-22.04 — 暂不支持",
                 "Cursor — 需要手动填写",
                 "Cline — 需要手动填写",
@@ -5592,7 +5641,7 @@ async fn zed_row_waits_for_key_and_only_copy_key_click_writes_the_clipboard(
                     .any(|line| line == session.copy().zed_paste_guidance()),
                 "{snapshot:?}"
             );
-            assert!(!snapshot.iter().any(|line| line == "Zed — 已替换"));
+            assert!(!snapshot.iter().any(|line| line == "Zed — 正在用 Alloto"));
         })
         .expect("window read");
     assert_eq!(
@@ -5955,9 +6004,11 @@ async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &m
         assert!(label.left() >= current.left() && label.right() <= current.right());
         assert_eq!(current.origin.y, console.origin.y);
         assert_eq!(status, debug_bounds(cx, &window, "connection-status"));
+        // Above the link, or beside it where the update needs a second line.
         // Reserve the 4px keyboard focus ring between adjacent controls.
         assert!(
-            current.right() + gpui::px(4.) <= shared.left(),
+            shared.bottom() + gpui::px(4.) <= current.top()
+                || current.right() + gpui::px(4.) <= shared.left(),
             "{language:?}: {current:?} {shared:?}"
         );
         assert!(

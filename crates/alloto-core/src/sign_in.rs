@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio_rustls::rustls::crypto::ring;
 use zeroize::Zeroizing;
 
-use crate::models::{ApiKey, Endpoint, call_service};
+use crate::models::{ApiKey, Endpoint, call_service, fetch_models_at_endpoint};
 
 const TOKEN: &str = "/v1/desktop/token";
 const ACCOUNT: &str = "/v1/desktop/account";
@@ -218,19 +218,27 @@ pub fn account(endpoint: &Endpoint, key: &ApiKey) -> Result<Account, Problem> {
     }
 }
 
-/// [`account`] for a key that was just issued, which the service may not know
-/// for a few seconds.
+/// [`account`] for a key or a plan that is seconds old. Every part of the
+/// service has to hear of it before the models can be listed.
 pub fn new_account(endpoint: &Endpoint, key: &ApiKey) -> Result<Account, Problem> {
     let started = Instant::now();
     loop {
         let answer = account(endpoint, key);
-        if matches!(answer, Ok(Account::Ready | Account::Empty))
-            || started.elapsed() >= NEW_KEY_LIMIT
-        {
+        let done = match answer {
+            Ok(Account::Empty) => true,
+            Ok(Account::Ready) => fetch_models_at_endpoint(key, endpoint).is_ok(),
+            _ => false,
+        };
+        if done || started.elapsed() >= NEW_KEY_LIMIT {
             return answer;
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+/// Names a key without giving it away, to tell whose account a saved key is.
+pub fn fingerprint(key: &str) -> String {
+    base64url(&Sha256::digest(key.as_bytes())[..15])
 }
 
 /// Make the service refuse `key` from now on. One it no longer knows is fine.

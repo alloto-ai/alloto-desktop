@@ -419,6 +419,27 @@ impl FilePreferences {
         Ok(record.remember_key)
     }
 
+    /// The account file beside the record. A build before it refuses a record
+    /// with a line it does not know, so the account has a file of its own.
+    fn account_file(&self) -> Self {
+        Self::new(self.path.with_file_name("account"))
+    }
+
+    fn write_whole(&self, contents: &str) -> Result<(), StoreError> {
+        let checked = checked_parent(&self.path, true, sync_parent_directory)?
+            .ok_or(StoreError::WriteFailed)?;
+        let parent = self.path.parent().ok_or(StoreError::WriteFailed)?;
+        let file_name = self.path.file_name().ok_or(StoreError::WriteFailed)?;
+        let _lock = ParentLock::acquire(parent, file_name)?;
+        write_atomic_with(
+            &self.path,
+            parent,
+            contents,
+            |temporary, destination| fs::rename(temporary, destination),
+            |directory_path| sync_parent_directory(directory_path, &checked.directory),
+        )
+    }
+
     #[cfg(target_os = "macos")]
     fn read_existing(&self) -> Result<Option<String>, StoreError> {
         use std::io::Read;
@@ -566,6 +587,25 @@ impl PreferenceApi for FilePreferences {
             ..PreferenceChanges::default()
         };
         self.update(update).map_err(preference_error)
+    }
+
+    fn load_account(&self) -> Option<(String, String)> {
+        let file = self.account_file();
+        checked_parent(&file.path, false, |_, _| Ok(())).ok()??;
+        let contents = file.read_existing().ok()??;
+        let (key, email) = contents.trim_end().split_once(' ')?;
+        Some((key.to_owned(), email.to_owned()))
+    }
+
+    fn save_account(&self, account: Option<&(String, String)>) -> Result<(), PreferenceError> {
+        let file = self.account_file();
+        let contents = match account {
+            Some((key, email)) => format!("{key} {email}\n"),
+            // A run that never signed in leaves no file behind.
+            None if self.load_account().is_none() => return Ok(()),
+            None => String::new(),
+        };
+        file.write_whole(&contents).map_err(preference_error)
     }
 }
 

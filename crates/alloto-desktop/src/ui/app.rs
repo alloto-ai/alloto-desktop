@@ -10,11 +10,13 @@
 
 mod clients;
 mod connection;
+mod dialog;
 mod gate;
 mod language;
 mod models;
 mod quota;
 mod settings;
+mod sign_in;
 mod steps;
 mod widgets;
 
@@ -36,21 +38,21 @@ use zeroize::Zeroizing;
 
 use super::assets;
 use super::clipboard;
-use super::contract::{ClientId, ClientStatus, ErrorCode, Scope, Target};
+use super::contract::{ClientId, ClientStatus, Scope, Target};
 use super::copy::{ButtonLabel, Copy, Language, LanguageSetting};
 use super::credentials::{CredentialJob, KeyEntryStatus, KeyValidationJob};
 use super::menu::{
     self, CloseWindow, FocusNext, FocusPrevious, MinimizeWindow, OpenSettings, Paste,
 };
 use super::model::{
-    KeyState, ManualField, RowState, Screen, Tone, UiSession, UpdateJob, UpdateState,
+    KeyState, ManualField, RowState, Screen, SignInStage, Tone, UiSession, UpdateJob, UpdateState,
+    website_page,
 };
 use super::motion;
 use super::theme::{Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 pub(crate) use widgets::sans;
 use widgets::{
-    Button, Look, brand_mark, card, chip, hint, icon, mix, spinner, spring, website_url,
-    window_drag_strip,
+    Button, Look, brand_mark, card, chip, hint, icon, mix, spinner, spring, window_drag_strip,
 };
 
 /// Smallest ordinary-window size covered by the headless layout harness.
@@ -81,7 +83,7 @@ enum KeyCheck {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
-    /// Asks for a key and fills the window.
+    /// Signs in, or asks for a key, and fills the window.
     Gate,
     Connection,
     Clients,
@@ -157,6 +159,7 @@ pub struct AllotoApp {
     menu_language: Cell<Option<Language>>,
     language_menu_open: bool,
     last_page: Cell<Option<Page>>,
+    last_stage: Cell<Option<SignInStage>>,
     pages_move: Cell<bool>,
     sidebar_moves: Cell<bool>,
     activation_subscription: Option<Subscription>,
@@ -168,6 +171,13 @@ pub struct AllotoApp {
     to_write: VecDeque<Target>,
     /// Whether the app looks again and again for chats Codex has closed.
     following_chats: bool,
+    /// The same for the plan a new account still has to buy.
+    following_plan: bool,
+    /// The question that covers the page.
+    dialog: Option<dialog::Dialog>,
+    dialogs: usize,
+    /// Whether the settings for people who look after files are shown.
+    more_settings: bool,
     /// The value whose copy button says so at the moment.
     copied: Option<ManualField>,
     copies: usize,
@@ -204,6 +214,7 @@ impl AllotoApp {
             menu_language: Cell::new(None),
             language_menu_open: false,
             last_page: Cell::new(None),
+            last_stage: Cell::new(None),
             pages_move: Cell::new(false),
             sidebar_moves: Cell::new(false),
             activation_subscription: None,
@@ -211,6 +222,10 @@ impl AllotoApp {
             writing: None,
             to_write: VecDeque::new(),
             following_chats: false,
+            following_plan: false,
+            dialog: None,
+            dialogs: 0,
+            more_settings: false,
             copied: None,
             copies: 0,
             copied_key: None,
@@ -467,6 +482,9 @@ impl AllotoApp {
                     }
                     this.run_key_check(check, KeyCheck::Startup, cx);
                 }
+                if this.session.sign_in_needs_account() {
+                    this.check_account(true, cx);
+                }
                 cx.notify();
             });
         })
@@ -503,18 +521,14 @@ impl AllotoApp {
                 if !this.session.apply_key_test(outcome) {
                     return;
                 }
-                if source == KeyCheck::Startup
-                    && this.session.state.screen == Screen::Clients
-                    && let KeyState::Invalid(issue) = &this.session.state.key_state
-                    && issue.code == ErrorCode::InvalidKey
-                {
-                    // Only a rejected key needs replacement. A connection
-                    // failure leaves the inventory and undo actions available.
-                    this.session.set_screen(Screen::Key);
-                }
+                // Only a rejected key or an empty account needs another page.
+                // A connection failure leaves the list and its undo there.
+                this.session.follow_key_problem(source == KeyCheck::Startup);
+                this.follow_plan(cx);
                 if let Some(job) = this.session.take_key_continue_save_job() {
                     this.run_key_job(job, cx);
                 }
+                this.to_write.extend(this.session.take_targets_to_renew());
                 cx.notify();
             });
         })
@@ -826,7 +840,7 @@ impl AllotoApp {
         if self.move_language_focus(1, window, cx) {
             return;
         }
-        window.focus_next(cx);
+        self.step_focus(Window::focus_next, window, cx);
         self.reveal_focused(window, cx);
     }
 
@@ -839,8 +853,29 @@ impl AllotoApp {
         if self.move_language_focus(-1, window, cx) {
             return;
         }
-        window.focus_prev(cx);
+        self.step_focus(Window::focus_prev, window, cx);
         self.reveal_focused(window, cx);
+    }
+
+    /// Move the keyboard to the next control. While a question covers the page
+    /// only its own controls can have it.
+    fn step_focus(
+        &self,
+        step: fn(&mut Window, &mut App),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for _ in 0..=self.focus_handles.borrow().len() {
+            step(window, cx);
+            if self.dialog.is_none()
+                || window
+                    .focused(cx)
+                    .and_then(|handle| self.focus_key_for(&handle))
+                    .is_some_and(|key| key.starts_with("dialog-"))
+            {
+                return;
+            }
+        }
     }
 
     /// Draw in one appearance instead of following the window. GPUI's test
@@ -870,7 +905,8 @@ impl AllotoApp {
     }
 
     /// The page the current state shows. The key screen fills the window until
-    /// a key is verified, and describes that key afterwards.
+    /// a key is verified, and describes that key afterwards, as a part of the
+    /// settings.
     fn page(&self) -> Page {
         match self.session.state.screen {
             Screen::Key if !self.session.connected() => Page::Gate,
@@ -879,6 +915,19 @@ impl AllotoApp {
             Screen::Models => Page::Models,
             Screen::Steps => Page::Steps,
             Screen::Settings => Page::Settings,
+        }
+    }
+
+    /// What Return does on the page before there is a key.
+    fn gate_focus(&self) -> Option<&'static str> {
+        match self.session.sign_in_stage() {
+            SignInStage::Welcome => Some("btn-sign-in"),
+            SignInStage::NoPlan => Some("btn-choose-plan"),
+            SignInStage::Manual => self
+                .session
+                .key_entry_can_input()
+                .then_some("key-input-field"),
+            SignInStage::Waiting | SignInStage::Preparing => None,
         }
     }
 
@@ -914,6 +963,14 @@ impl AllotoApp {
         }
         let theme = look.theme;
         let root_focus = self.root_focus(cx);
+        let mut name = format!("page-{page:?}");
+        if page == Page::Gate {
+            let stage = self.session.sign_in_stage();
+            let previous = self.last_stage.replace(Some(stage));
+            self.pages_move
+                .set(self.pages_move.get() || previous.is_some_and(|previous| previous != stage));
+            name = format!("{name}-{stage:?}");
+        }
         let content = match page {
             Page::Gate => self.gate(look, window, cx),
             Page::Connection => self.connection_page(look, cx),
@@ -926,7 +983,7 @@ impl AllotoApp {
             div()
                 .w_full()
                 .when(page == Page::Gate, |this| this.h_full()),
-            format!("page-{page:?}"),
+            name,
             self.pages_move.get(),
             point(px(0.), px(motion::PAGE_RISE)),
         )
@@ -942,6 +999,7 @@ impl AllotoApp {
             .text_size(px(14.))
             .line_height(px(21.))
             .track_focus(&root_focus)
+            .on_key_down(cx.listener(Self::dialog_key))
             .on_key_down(cx.listener(Self::dismiss_quota))
             .on_key_down(cx.listener(Self::language_menu_key))
             .on_action(cx.listener(Self::on_focus_next))
@@ -954,6 +1012,7 @@ impl AllotoApp {
             return root
                 .child(content)
                 .children(self.language_menu(look, cx))
+                .children(self.dialog(look, cx))
                 .into_any_element();
         }
         root.child(self.sidebar(page, look, window, cx))
@@ -986,6 +1045,7 @@ impl AllotoApp {
             )
             .children(self.quota_popup(look, window, cx))
             .children(self.language_menu(look, cx))
+            .children(self.dialog(look, cx))
             .into_any_element()
     }
 
@@ -1001,14 +1061,12 @@ impl AllotoApp {
         let items = [
             (Screen::Clients, assets::ICON_CLIENTS),
             (Screen::Models, assets::ICON_MODELS),
-            (Screen::Key, assets::ICON_KEY),
             (Screen::Settings, assets::ICON_SETTINGS),
         ];
         let at = match page {
             Page::Clients | Page::Steps => 0.,
             Page::Models => 1.,
-            Page::Connection | Page::Gate => 2.,
-            Page::Settings => 3.,
+            Page::Settings | Page::Connection | Page::Gate => 2.,
         };
         let new_models = self.session.new_models().len();
         // One highlight slides between the rows.
@@ -1145,7 +1203,7 @@ impl AllotoApp {
     /// is not one: no page of the app is behind it.
     fn console_row(&self, look: Look, shared: bool, cx: &mut Context<Self>) -> AnyElement {
         let Look { copy, theme } = look;
-        let url = website_url(copy.language, "console");
+        let url = website_page(copy.language, "console");
         self.tap("btn-console", cx)
             .surface(
                 theme,
@@ -1273,7 +1331,7 @@ impl Render for AllotoApp {
                 Some(cx.observe_window_activation(window, |this, window, cx| {
                     motion::follow_system(cx);
                     if window.is_window_active() {
-                        this.sync_earlier_chats(cx);
+                        this.window_returned(cx);
                     }
                 }));
             motion::follow_system(cx);
@@ -1303,15 +1361,22 @@ impl Render for AllotoApp {
                 .bg(color(look.theme.app_bg))
                 .into_any_element();
         }
-        if self.page() == Page::Gate
-            && self.session.key_entry_can_input()
-            && (self.last_page.get() != Some(Page::Gate) || window.focused(cx).is_none())
+        let first = (self.page() == Page::Gate)
+            .then(|| self.gate_focus())
+            .flatten();
+        if let Some(first) = first
+            && (self.last_page.get() != Some(Page::Gate)
+                || self.last_stage.get() != Some(self.session.sign_in_stage())
+                || window.focused(cx).is_none())
         {
-            self.focus_for("key-input-field", cx).focus(window, cx);
+            self.focus_for(first, cx).focus(window, cx);
         } else if window.focused(cx).is_none() {
             self.root_focus(cx).focus(window, cx);
         }
         self.sync_quota(window, cx);
+        if !self.to_write.is_empty() {
+            cx.defer_in(window, |this, window, cx| this.write_next_menu(window, cx));
+        }
         let root = self.shell(look, window, cx);
         self.restore_focus_if_unmounted(window, cx);
         // A control that left the page never reports that the pointer left it.

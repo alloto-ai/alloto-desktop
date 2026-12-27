@@ -7,7 +7,19 @@ impl AllotoApp {
     pub(super) fn connection_page(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
         let copy = look.copy;
         page_column()
-            .child(page_header(copy.screen_title(Screen::Key)))
+            .child(
+                page_header("")
+                    .child(
+                        self.button(
+                            Button::quiet("btn-back-settings", look.label(ButtonLabel::Back))
+                                .icon(assets::ICON_ARROW_LEFT),
+                            look,
+                            cx,
+                            |this, _, cx| this.open_screen(Screen::Settings, cx),
+                        ),
+                    )
+                    .child(page_title(copy.settings_key_and_models())),
+            )
             .children(
                 self.session
                     .connection_notice()
@@ -63,6 +75,7 @@ impl AllotoApp {
                             cx,
                             |this, _, cx| {
                                 this.session.change_key();
+                                this.session.enter_key_by_hand();
                                 cx.notify();
                             },
                         ),

@@ -51,9 +51,9 @@ mod quota;
 pub use quota::{QuotaWindow, SubscriptionQuota, fetch_quota};
 mod types;
 
-pub(crate) use http::call as call_service;
 #[cfg(any(test, feature = "test-endpoint"))]
 pub use http::fetch_models_at;
+pub(crate) use http::{call as call_service, fetch_models_at_endpoint};
 pub use http::{fetch_models, with_client_lists};
 pub use inference::{
     INFERENCE_MODELS_LIMIT, InferenceModels, InferenceModelsUpdate, eligible_inference_model_ids,

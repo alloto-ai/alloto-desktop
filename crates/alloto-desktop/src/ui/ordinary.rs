@@ -52,13 +52,14 @@ use std::sync::Arc;
 use alloto_core::install::{self, Detection, Platform, SCOPE_NATIVE};
 use alloto_core::models as model_api;
 use alloto_core::setup as setup_api;
+use alloto_core::sign_in;
 use alloto_core::wsl;
 
 use super::contract::{
-    ApiKey, Backup, BackupRef, Capabilities, Catalog, ClientStatus, ConfigureMethod, CoreApi,
-    ErrorCode, InstallDetection, Issue, KeyValidation, KeyValidator, Model, NetworkState,
-    OutcomeStatus, Report, Scope, Selection, Target, TargetOutcome, ValidatedEndpoint,
-    configure_method,
+    Account, ApiKey, Backup, BackupRef, Capabilities, Catalog, ClientStatus, ConfigureMethod,
+    CoreApi, ErrorCode, InstallDetection, Issue, KeyValidation, KeyValidator, Model, NetworkState,
+    OutcomeStatus, Report, Scope, Selection, SignInApi, SignInAttempt, SignInProblem, SignedIn,
+    Target, TargetOutcome, ValidatedEndpoint, configure_method,
 };
 use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
@@ -118,7 +119,8 @@ impl ModelValidator {
         }
         let key = model_api::ApiKey::parse(key.expose()).map_err(map_models_issue)?;
         let catalog = match &self.route {
-            ModelRoute::Production => model_api::fetch_models(&key).map_err(map_models_issue),
+            ModelRoute::Production => model_api::fetch_models(&key)
+                .map_err(|issue| models_issue(issue, &key, &model_api::Endpoint::production())),
             ModelRoute::Disabled => Err(not_wired()),
             #[cfg(any(test, feature = "test-endpoint"))]
             ModelRoute::Loopback(endpoint) => {
@@ -163,6 +165,67 @@ impl KeyValidator for ModelValidator {
 
     fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         self.fetch(key)
+    }
+}
+
+/// The service lists no models for an account that cannot pay for any, and
+/// says so only when asked about the account.
+fn models_issue(
+    issue: model_api::Issue,
+    key: &model_api::ApiKey,
+    endpoint: &model_api::Endpoint,
+) -> Issue {
+    if matches!(
+        issue.code,
+        model_api::ErrorCode::Network | model_api::ErrorCode::NoModels
+    ) && sign_in::account(endpoint, key) == Ok(Account::Empty)
+    {
+        return Issue::new(ErrorCode::NoPlan);
+    }
+    map_models_issue(issue)
+}
+
+/// Signing in through the browser, for the service at `endpoint`.
+struct BrowserSignIn {
+    endpoint: model_api::Endpoint,
+}
+
+impl SignInApi for BrowserSignIn {
+    fn start(&self) -> Result<Box<dyn SignInAttempt>, SignInProblem> {
+        Ok(Box::new(sign_in::Attempt::start(&self.endpoint)?))
+    }
+
+    fn account(&self, key: &ApiKey, wait: bool) -> Result<Account, SignInProblem> {
+        let Ok(key) = model_api::ApiKey::parse(key.expose()) else {
+            return Ok(Account::Unknown);
+        };
+        if wait {
+            sign_in::new_account(&self.endpoint, &key)
+        } else {
+            sign_in::account(&self.endpoint, &key)
+        }
+    }
+
+    fn sign_out(&self, key: &ApiKey) -> Result<(), SignInProblem> {
+        match model_api::ApiKey::parse(key.expose()) {
+            Ok(key) => sign_in::sign_out(&self.endpoint, &key),
+            // No service could have issued it.
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+impl SignInAttempt for sign_in::Attempt {
+    fn query(&self) -> String {
+        self.query()
+    }
+
+    fn finish(
+        self: Box<Self>,
+        page: &str,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<SignedIn, SignInProblem> {
+        (*self).finish(page, cancelled)
     }
 }
 
@@ -1168,6 +1231,15 @@ impl CoreApi for OrdinaryCore {
     fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
         Some(Arc::clone(&self.validator))
     }
+
+    fn sign_in(&self) -> Option<Arc<dyn SignInApi>> {
+        // Only the real service has a website to sign in on.
+        self.validator.subscription_reads().then(|| {
+            Arc::new(BrowserSignIn {
+                endpoint: model_api::Endpoint::production(),
+            }) as Arc<dyn SignInApi>
+        })
+    }
 }
 
 /// The opt-in environment variable that selects the literal loopback endpoint
@@ -1407,7 +1479,8 @@ fn test_endpoint_session_for_launch(
 fn production_session(core: Box<dyn CoreApi>) -> UiSession {
     attach_platform_preferences(
         UiSession::new(core, detect_system_language())
-            .with_key_entry(super::credentials::platform_credentials()),
+            .with_key_entry(super::credentials::platform_credentials())
+            .with_apps(super::apps::platform_apps()),
     )
 }
 
@@ -1873,7 +1946,7 @@ mod tests {
                 .settings
                 .notice
                 .as_deref()
-                .is_some_and(|notice| notice.contains("填好 API Key"))
+                .is_some_and(|notice| notice.contains("先登录"))
         );
     }
 

@@ -150,6 +150,17 @@ pub trait PreferenceApi: Send + Sync {
 
     /// Save only the remember-key choice, preserving every other field.
     fn save_remember_key(&self, remember_key: bool) -> Result<(), PreferenceError>;
+
+    /// The fingerprint of the stored key and the account it was made for, kept
+    /// apart from the record above. Only a page that names the account needs
+    /// it.
+    fn load_account(&self) -> Option<(String, String)> {
+        None
+    }
+
+    fn save_account(&self, _account: Option<&(String, String)>) -> Result<(), PreferenceError> {
+        Err(PreferenceError::Unavailable)
+    }
 }
 
 /// The provider the ordinary launch uses.
@@ -184,6 +195,7 @@ pub struct SyntheticPreferences {
     state: Mutex<SettingsPreferences>,
     language: Mutex<LanguageSetting>,
     remember: Mutex<Option<bool>>,
+    account: Mutex<Option<(String, String)>>,
     fail_load: Mutex<bool>,
     fail_every_load: Mutex<bool>,
     fail_save: Mutex<bool>,
@@ -338,6 +350,15 @@ impl PreferenceApi for SyntheticPreferences {
             .push("save_remember_key");
         self.record_save()?;
         *self.remember.lock().expect("synthetic remember choice") = Some(remember_key);
+        Ok(())
+    }
+
+    fn load_account(&self) -> Option<(String, String)> {
+        self.account.lock().expect("synthetic account").clone()
+    }
+
+    fn save_account(&self, account: Option<&(String, String)>) -> Result<(), PreferenceError> {
+        *self.account.lock().expect("synthetic account") = account.cloned();
         Ok(())
     }
 }

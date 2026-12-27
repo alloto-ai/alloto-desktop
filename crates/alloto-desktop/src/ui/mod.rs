@@ -18,6 +18,7 @@
 #![allow(dead_code)]
 
 pub mod app;
+pub mod apps;
 pub mod assets;
 mod clipboard;
 pub mod contract;

@@ -4,9 +4,11 @@
 
 use alloto_credentials::{CredentialError, KeyIssue};
 
-use super::contract::{ClientId, ErrorCode, Issue, Scope, Target};
+use super::contract::{ClientId, DesktopApp, ErrorCode, Issue, Scope, SignInProblem, Target};
 use super::credentials::KeyEntryStatus;
-use super::model::{ManualCopyUnavailable, ManualField, ModelKind, RowState, Screen, Tone};
+use super::model::{
+    Change, ManualCopyUnavailable, ManualField, ModelKind, RowState, Screen, SignInNotice, Tone,
+};
 
 #[allow(unused_imports)]
 pub use super::localization::{
@@ -105,6 +107,23 @@ button_labels! {
     SelectNew => "desktop-button-select-new";
     IgnoreNew => "desktop-button-ignore-new";
     UpdateMenus => "desktop-button-update-menus";
+    SignIn => "desktop-button-sign-in";
+    EnterKey => "desktop-button-enter-key";
+    OpenAgain => "desktop-button-open-again";
+    Cancel => "desktop-button-cancel";
+    ChoosePlan => "desktop-button-choose-plan";
+    Bought => "desktop-button-bought";
+    OtherAccount => "desktop-button-other-account";
+    UseBrowser => "desktop-button-use-browser";
+    Help => "desktop-button-help";
+    NoReply => "desktop-button-no-reply";
+    Contact => "desktop-button-contact";
+    GetApp => "desktop-button-get-app";
+    EnableAndReopen => "desktop-button-enable-reopen";
+    RestoreAndReopen => "desktop-button-restore-reopen";
+    Reopen => "desktop-button-reopen";
+    SignOut => "desktop-button-sign-out";
+    View => "desktop-button-view";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +187,7 @@ impl Copy {
 
     pub fn screen_title(self, screen: Screen) -> &'static str {
         match screen {
-            Screen::Key => self.label("desktop-screen-title-connection"),
+            Screen::Key => self.label("desktop-settings-key-and-models"),
             Screen::Clients => self.label("desktop-screen-title-clients"),
             Screen::Models => self.label("shared-models"),
             Screen::Steps => self.label("desktop-screen-title-steps"),
@@ -189,11 +208,199 @@ impl Copy {
         }
     }
 
-    // ---- key -------------------------------------------------------------
+    // ---- signing in ------------------------------------------------------
 
-    pub fn connect_title(self) -> &'static str {
-        self.label("desktop-connect-title")
+    pub fn welcome_title(self) -> &'static str {
+        self.label("desktop-welcome-title")
     }
+
+    pub fn welcome_text(self) -> &'static str {
+        self.label("desktop-welcome-text")
+    }
+
+    pub fn welcome_note(self) -> &'static str {
+        self.label("desktop-welcome-note")
+    }
+
+    /// Names the button of the website's page with the word it has there.
+    pub fn waiting_title(self) -> &'static str {
+        self.label("desktop-waiting-title")
+    }
+
+    pub fn waiting_text(self) -> &'static str {
+        self.label("desktop-waiting-text")
+    }
+
+    pub fn preparing_title(self) -> &'static str {
+        self.label("desktop-preparing-title")
+    }
+
+    pub fn preparing_text(self) -> &'static str {
+        self.label("desktop-preparing-text")
+    }
+
+    pub fn no_plan_title(self) -> &'static str {
+        self.label("desktop-no-plan-title")
+    }
+
+    pub fn no_plan_text(self, email: Option<&str>) -> String {
+        match email {
+            Some(email) => message!(self, "desktop-no-plan-text", email),
+            None => self.label("desktop-no-plan-text-plain").to_owned(),
+        }
+    }
+
+    pub fn no_plan_note(self) -> &'static str {
+        self.label("desktop-no-plan-note")
+    }
+
+    pub fn sign_in_notice(self, notice: SignInNotice) -> &'static str {
+        self.label(match notice {
+            SignInNotice::SignedOut => "desktop-sign-in-signed-out",
+            SignInNotice::KeyStillWorks => "desktop-sign-in-key-still-works",
+            SignInNotice::StillNoPlan => "desktop-no-plan-still",
+            SignInNotice::Problem(problem) => match problem {
+                SignInProblem::Offline => "desktop-key-problem-offline",
+                SignInProblem::Denied => "desktop-sign-in-denied",
+                SignInProblem::Expired | SignInProblem::Cancelled => "desktop-sign-in-expired",
+                SignInProblem::KeyLimit => "desktop-sign-in-key-limit",
+                SignInProblem::Suspended => "desktop-sign-in-suspended",
+                SignInProblem::Unavailable => "desktop-sign-in-unavailable",
+            },
+        })
+    }
+
+    /// The two steps of getting a key by hand, each a title and what to do.
+    pub fn paste_steps(self) -> [[&'static str; 2]; 2] {
+        [
+            [
+                self.label("desktop-paste-create-title"),
+                self.label("desktop-paste-create-text"),
+            ],
+            [
+                self.label("desktop-paste-paste-title"),
+                self.label("desktop-paste-paste-text"),
+            ],
+        ]
+    }
+
+    // ---- choosing programs -----------------------------------------------
+
+    pub fn apps_title(self) -> &'static str {
+        self.label("desktop-apps-title")
+    }
+
+    pub fn apps_text(self) -> &'static str {
+        self.label("desktop-apps-text")
+    }
+
+    pub fn recommended(self) -> &'static str {
+        self.label("desktop-apps-recommended")
+    }
+
+    /// What a client is for, for someone who has never heard of it.
+    pub fn client_about(self, client: ClientId, codex_alone: bool) -> &'static str {
+        self.label(match client.as_str() {
+            "claude-desktop" => "desktop-about-claude",
+            "codex" if !codex_alone => "desktop-about-chatgpt",
+            "cherry-studio" => "desktop-about-cherry",
+            "kilo-code" | "cline" | "zoo-code" => "desktop-about-vscode",
+            "cursor" | "zed" | "qoder" | "zcode" | "antigravity" | "codebuddy" => {
+                "desktop-about-editor"
+            }
+            "openclaw" | "hermes-agent" | "workbuddy" => "desktop-about-assistant",
+            _ => "desktop-about-terminal",
+        })
+    }
+
+    pub fn tools_summary(self, count: usize) -> String {
+        message!(self, "desktop-tools-summary", count)
+    }
+
+    pub fn empty_title(self) -> &'static str {
+        self.label("desktop-empty-title")
+    }
+
+    pub fn empty_text(self) -> &'static str {
+        self.label("desktop-empty-text")
+    }
+
+    pub fn empty_note(self) -> &'static str {
+        self.label("desktop-empty-note")
+    }
+
+    pub fn empty_app(self, app: DesktopApp) -> &'static str {
+        self.label(match app {
+            DesktopApp::Claude => "desktop-empty-claude",
+            DesktopApp::ChatGpt => "desktop-empty-chatgpt",
+        })
+    }
+
+    pub fn done_title(self, app: DesktopApp) -> String {
+        let app = app.name();
+        message!(self, "desktop-done-title", app)
+    }
+
+    pub fn done_text(self, app: DesktopApp) -> &'static str {
+        self.label(match app {
+            DesktopApp::Claude => "desktop-done-claude",
+            DesktopApp::ChatGpt => "desktop-done-chatgpt",
+        })
+    }
+
+    pub fn open_app(self, app: DesktopApp) -> String {
+        let app = app.name();
+        message!(self, "desktop-done-open", app)
+    }
+
+    // ---- closing and opening programs ------------------------------------
+
+    pub fn ask_title(self, change: &Change, app: Option<DesktopApp>) -> String {
+        let app = app.map_or("", DesktopApp::name);
+        match change {
+            Change::Enable(_) => message!(self, "desktop-ask-enable", app),
+            Change::Restore(_) => message!(self, "desktop-ask-restore", app),
+            Change::Reopen(_) => message!(self, "desktop-ask-reopen", app),
+            Change::RestoreAll => self.label("desktop-ask-restore-all").to_owned(),
+            Change::SignOut => self.label("desktop-ask-sign-out").to_owned(),
+        }
+    }
+
+    pub fn ask_unsent(self) -> &'static str {
+        self.label("desktop-ask-unsent")
+    }
+
+    pub fn ask_claude_chats(self) -> &'static str {
+        self.label("desktop-ask-claude-chats")
+    }
+
+    pub fn ask_reopens(self) -> &'static str {
+        self.label("desktop-ask-reopens")
+    }
+
+    /// What happens to the key of this computer.
+    pub fn ask_sign_out_key(self, signed_in: bool) -> &'static str {
+        if signed_in {
+            self.label("desktop-ask-sign-out-key")
+        } else {
+            self.label("desktop-ask-sign-out-pasted-key")
+        }
+    }
+
+    pub fn wait_title(self, app: DesktopApp) -> String {
+        let app = app.name();
+        message!(self, "desktop-wait-title", app)
+    }
+
+    pub fn wait_text(self) -> &'static str {
+        if self.is_windows() {
+            self.label("desktop-wait-text-windows")
+        } else {
+            self.label("desktop-wait-text-mac")
+        }
+    }
+
+    // ---- key -------------------------------------------------------------
 
     pub fn key_label(self) -> &'static str {
         self.label("shared-key")
@@ -258,7 +465,9 @@ impl Copy {
         match issue.code {
             ErrorCode::InvalidKey => self.label("desktop-key-problem-invalid").to_owned(),
             ErrorCode::Network => self.label("desktop-key-problem-offline").to_owned(),
-            ErrorCode::NoModels => self.label("desktop-key-problem-empty").to_owned(),
+            ErrorCode::NoModels | ErrorCode::NoPlan => {
+                self.label("desktop-key-problem-empty").to_owned()
+            }
             _ => self.error(issue).combined(),
         }
     }
@@ -472,7 +681,7 @@ impl Copy {
             Some(ErrorCode::InvalidConfig) => "desktop-menu-not-updated-invalid-config",
             Some(ErrorCode::Conflict) => "desktop-menu-not-updated-conflict",
             Some(ErrorCode::Network) => "desktop-menu-not-updated-network",
-            Some(ErrorCode::NoModels) => "desktop-menu-not-updated-no-models",
+            Some(ErrorCode::NoModels | ErrorCode::NoPlan) => "desktop-menu-not-updated-no-models",
             _ => "desktop-menu-not-updated",
         })
         .to_owned()
@@ -879,19 +1088,10 @@ impl Copy {
         self.label("desktop-unsupported-heading")
     }
 
-    pub fn backup_note(self) -> &'static str {
-        self.label("desktop-backup-note")
-    }
-
     /// Claude Desktop lists the sessions of the account it is signed in to. It
     /// has no Chinese interface, so the Chinese text names its page in English.
     pub fn claude_desktop_note(self) -> &'static str {
         self.label("desktop-claude-desktop-note")
-    }
-
-    /// Codex lives in the ChatGPT app, which keeps its own account.
-    pub fn codex_note(self) -> &'static str {
-        self.label("desktop-codex-note")
     }
 
     pub fn wsl_note(self, supported: bool) -> &'static str {
@@ -920,10 +1120,6 @@ impl Copy {
         self.label("desktop-wsl-last-known-hint")
     }
 
-    pub fn clients_empty(self) -> &'static str {
-        self.label("desktop-clients-empty")
-    }
-
     /// This platform has no supported install evidence at all.
     pub fn clients_no_detection(self) -> &'static str {
         self.label("desktop-clients-no-detection")
@@ -941,7 +1137,7 @@ impl Copy {
     pub fn saved_key_guidance(self, issue: &Issue) -> String {
         match issue.code {
             ErrorCode::Network => self.label("desktop-saved-key-guidance-network").to_owned(),
-            ErrorCode::NoModels => self
+            ErrorCode::NoModels | ErrorCode::NoPlan => self
                 .label("desktop-saved-key-guidance-no-models")
                 .to_owned(),
             _ => self.key_problem(issue),
@@ -1069,6 +1265,46 @@ impl Copy {
     }
 
     // ---- settings --------------------------------------------------------
+
+    pub fn settings_account(self) -> &'static str {
+        self.label("desktop-settings-account")
+    }
+
+    pub fn settings_signed_in(self) -> &'static str {
+        self.label("desktop-settings-signed-in")
+    }
+
+    pub fn settings_by_key(self) -> &'static str {
+        self.label("desktop-settings-by-key")
+    }
+
+    pub fn settings_signed_out(self) -> &'static str {
+        self.label("desktop-settings-signed-out")
+    }
+
+    pub fn settings_contact_note(self) -> &'static str {
+        self.label("desktop-settings-contact-note")
+    }
+
+    pub fn settings_restore_all(self) -> &'static str {
+        self.label("desktop-settings-restore-all")
+    }
+
+    pub fn settings_restore_all_note(self) -> &'static str {
+        self.label("desktop-settings-restore-all-note")
+    }
+
+    pub fn settings_more(self) -> &'static str {
+        self.label("desktop-settings-more")
+    }
+
+    pub fn settings_key_and_models(self) -> &'static str {
+        self.label("desktop-settings-key-and-models")
+    }
+
+    pub fn settings_files(self) -> &'static str {
+        self.label("desktop-settings-files")
+    }
 
     pub fn settings_language_heading(self) -> &'static str {
         self.label("shared-language")
@@ -1372,7 +1608,7 @@ impl Copy {
                 "desktop-error-network-title",
                 "desktop-error-network-guidance",
             ),
-            ErrorCode::NoModels => (
+            ErrorCode::NoModels | ErrorCode::NoPlan => (
                 "desktop-error-no-models-title",
                 "desktop-error-no-models-guidance",
             ),
