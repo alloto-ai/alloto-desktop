@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloto_core::sign_in::{encode, fingerprint};
+use zeroize::Zeroizing;
 
 use super::super::contract::{
-    Account, ApiKey, ErrorCode, SignInApi, SignInAttempt, SignInProblem, SignedIn,
+    Account, ApiKey, ErrorCode, KeyValidator, SignInApi, SignInAttempt, SignInProblem, SignedIn,
 };
 use super::*;
 
@@ -54,16 +55,33 @@ pub enum AfterSignIn {
     /// Nobody waits for this key any more, so it must not stay valid.
     Revoke(Job<bool>),
     Save(CredentialJob),
-    CheckAccount(AccountJob),
+    CheckKey,
 }
 
 /// What the account check calls for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterAccount {
     Nothing,
-    /// Give a new key or plan the time it needs.
-    Wait,
     CheckKey,
+}
+
+/// Catalog visibility alone does not prove that the account can pay. Keep
+/// both reads on the very same key, in one revision-checked background job.
+struct ConnectionCheck {
+    api: Arc<dyn SignInApi>,
+    models: Arc<dyn KeyValidator>,
+    wait: bool,
+}
+
+impl KeyValidator for ConnectionCheck {
+    fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        match self.api.account(key, self.wait) {
+            Ok(Account::Ready) => self.models.validate(key),
+            Ok(Account::Empty) => Err(Issue::new(ErrorCode::NoPlan)),
+            Ok(Account::Unknown) => Err(Issue::new(ErrorCode::InvalidKey)),
+            Err(_) => Err(Issue::new(ErrorCode::Network)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +99,14 @@ pub(super) struct SignIn {
     asking: bool,
     /// Programs set up earlier still have the key before this one.
     renew: bool,
+    // Never persist an extra credential or put one in the display state.
+    previous: Vec<PreviousLogin>,
+    previous_revoke_failed: bool,
+}
+
+struct PreviousLogin {
+    key: Zeroizing<String>,
+    targets: Vec<Target>,
 }
 
 impl SignIn {
@@ -93,6 +119,20 @@ impl SignIn {
 }
 
 impl UiSession {
+    pub(super) fn connection_check(&self) -> Option<Arc<dyn KeyValidator>> {
+        let models = self.validator.clone()?;
+        let Some(api) = self.sign_in.api.clone() else {
+            // Offline previews and isolated model-only test endpoints.
+            return Some(models);
+        };
+        Some(Arc::new(ConnectionCheck {
+            api,
+            models,
+            wait: self.state.screen == Screen::Key
+                && self.sign_in_stage() == SignInStage::Preparing,
+        }))
+    }
+
     pub fn can_sign_in(&self) -> bool {
         self.sign_in.api.is_some()
     }
@@ -128,6 +168,7 @@ impl UiSession {
     }
 
     pub fn enter_key_by_hand(&mut self) {
+        self.remember_browser_login();
         self.leave_round();
         self.enter_stage(SignInStage::Manual);
         // What is wrong with an earlier key says nothing about the next one.
@@ -147,6 +188,7 @@ impl UiSession {
         if self.key_entry_is_pending() || self.refuse_restart_write() {
             return None;
         }
+        self.remember_browser_login();
         self.leave_round();
         self.sign_in.cancelled = Arc::default();
         self.sign_in.address.clear();
@@ -234,10 +276,7 @@ impl UiSession {
                 entry.abandon_validation();
             }
         }
-        match self.begin_account_check(true) {
-            Some(job) => AfterSignIn::CheckAccount(job),
-            None => AfterSignIn::Nothing,
-        }
+        AfterSignIn::CheckKey
     }
 
     /// Whether the key of a browser sign-in waits for its account check.
@@ -248,14 +287,13 @@ impl UiSession {
             && !self.key_entry_is_validating()
     }
 
-    /// Ask what the account can pay for: with `wait` right after signing in or
-    /// buying, without it to see whether a plan has arrived.
-    pub fn begin_account_check(&mut self, wait: bool) -> Option<AccountJob> {
+    /// Poll for a purchase. Only the subsequent connection check can enable a write.
+    pub fn begin_account_check(&self) -> Option<AccountJob> {
         let api = self.sign_in.api.clone()?;
         let key = self.key_entry.as_ref()?.test_candidate()?;
         Some(AccountJob {
             round: self.sign_in.round,
-            run: Box::new(move || api.account(&key, wait)),
+            run: Box::new(move || api.account(&key, false)),
         })
     }
 
@@ -272,15 +310,9 @@ impl UiSession {
             return AfterAccount::Nothing;
         }
         match (self.sign_in_stage(), answer) {
-            (SignInStage::Preparing, Ok(Account::Empty)) => {
-                self.enter_stage(SignInStage::NoPlan);
-                AfterAccount::Nothing
-            }
-            // The check of the key itself finds out what else is wrong.
-            (SignInStage::Preparing, _) => AfterAccount::CheckKey,
             (SignInStage::NoPlan, Ok(Account::Ready)) => {
                 self.enter_stage(SignInStage::Preparing);
-                AfterAccount::Wait
+                AfterAccount::CheckKey
             }
             (SignInStage::NoPlan, Ok(Account::Unknown)) => {
                 self.show_welcome(Some(SignInNotice::SignedOut));
@@ -312,10 +344,12 @@ impl UiSession {
         let startup = startup && self.state.screen == Screen::Clients;
         match code {
             // Programs that are set up can still be switched back in the list.
-            ErrorCode::NoPlan
-                if self.can_sign_in() && (preparing || self.targets_set_up().is_empty()) =>
-            {
-                self.enter_stage(SignInStage::NoPlan);
+            ErrorCode::NoPlan if self.can_sign_in() => {
+                if self.targets_set_up().is_empty() {
+                    self.enter_stage(SignInStage::NoPlan);
+                } else {
+                    self.set_screen(Screen::Clients);
+                }
             }
             ErrorCode::InvalidKey if startup => {
                 self.show_welcome(Some(SignInNotice::SignedOut));
@@ -405,6 +439,83 @@ impl UiSession {
         Some(Box::new(move || api.sign_out(&key).is_ok()))
     }
 
+    /// Remember only a key known to have come from this browser sign-in.
+    /// Opening the change page or cancelling a login must not retire it.
+    fn remember_browser_login(&mut self) {
+        if !self.signed_in() {
+            return;
+        }
+        let Some(key) = self.key_entry.as_ref().and_then(KeyEntry::test_candidate) else {
+            return;
+        };
+        if !self
+            .sign_in
+            .previous
+            .iter()
+            .any(|prior| prior.key.as_str() == key.expose())
+        {
+            self.sign_in.previous.push(PreviousLogin {
+                key: Zeroizing::new(key.expose().to_owned()),
+                targets: self.targets_set_up(),
+            });
+        }
+    }
+
+    /// The old key is still needed after a failed write or while an open
+    /// program has not read its new configuration. A later retry, reopen or
+    /// successful restore can finish the handoff.
+    pub fn retire_previous_logins(&mut self) -> Option<Job<bool>> {
+        if self.sign_in.previous.is_empty() || !self.connected() {
+            return None;
+        }
+        let current = self.key_entry.as_ref()?.test_candidate()?;
+        let mut ready = Vec::new();
+        for prior in std::mem::take(&mut self.sign_in.previous) {
+            if prior.key.as_str() == current.expose() {
+                continue;
+            }
+            if prior.targets.iter().all(|target| {
+                !self.can_reopen(target)
+                    && match self.outcome(target).map(|row| row.status) {
+                        Some(OutcomeStatus::Undone) => true,
+                        Some(OutcomeStatus::Configured | OutcomeStatus::NeedsRestart) => {
+                            self.written_with.get(target) == Some(&self.evidence_request)
+                        }
+                        _ => false,
+                    }
+            }) {
+                ready.push(prior.key);
+            } else {
+                self.sign_in.previous.push(prior);
+            }
+        }
+        self.revoke_logins(ready)
+    }
+
+    fn revoke_logins(&self, keys: Vec<Zeroizing<String>>) -> Option<Job<bool>> {
+        if keys.is_empty() {
+            return None;
+        }
+        let api = self.sign_in.api.clone()?;
+        Some(Box::new(move || {
+            let mut ok = true;
+            for key in keys {
+                // Always attempt the others even if one request fails.
+                ok &= api.sign_out(&ApiKey::new(key.as_str())).is_ok();
+            }
+            ok
+        }))
+    }
+
+    pub fn previous_login_active(&self) -> bool {
+        self.sign_in.previous_revoke_failed || !self.sign_in.previous.is_empty()
+    }
+
+    pub fn note_previous_login_active(&mut self) {
+        self.sign_in.previous_revoke_failed = true;
+        self.note_key_still_works();
+    }
+
     /// Forget the key on this computer. The first job makes the service refuse
     /// a key that signing in made, the second takes it out of the system's
     /// store. A key the person pasted may be in use elsewhere, so it stays
@@ -413,11 +524,12 @@ impl UiSession {
         if self.key_entry_is_writing() || self.refuse_restart_write() {
             return (None, None);
         }
-        let revoke = self
-            .signed_in()
-            .then(|| self.key_entry.as_ref()?.test_candidate())
-            .flatten()
-            .and_then(|key| self.revoke(key));
+        // A sign-out can also follow an unfinished switch, e.g. before the
+        // customer reopened Claude. Restore has already run at this point.
+        self.remember_browser_login();
+        let keys = self.sign_in.previous.drain(..).map(|old| old.key).collect();
+        let revoke = self.revoke_logins(keys);
+        self.sign_in.renew = false;
         self.sign_in.account = None;
         if let Some(api) = &self.preferences {
             let _ = api.save_account(None);
@@ -440,7 +552,8 @@ impl UiSession {
         self.withdraw_validation_evidence();
         self.state.key_state = KeyState::Missing;
         self.state.results = None;
-        self.show_welcome(None);
+        let warning = std::mem::take(&mut self.sign_in.previous_revoke_failed);
+        self.show_welcome(warning.then_some(SignInNotice::KeyStillWorks));
         (revoke, remove)
     }
 

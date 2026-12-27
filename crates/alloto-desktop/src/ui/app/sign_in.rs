@@ -38,7 +38,7 @@ impl AllotoApp {
                         cx.background_spawn(async move { revoke() }).detach();
                     }
                     AfterSignIn::Save(job) => this.run_key_job(job, cx),
-                    AfterSignIn::CheckAccount(job) => this.run_account_check(job, cx),
+                    AfterSignIn::CheckKey => this.start_key_continue(cx),
                 }
                 // The browser is in front of the window now.
                 cx.activate(true);
@@ -55,9 +55,8 @@ impl AllotoApp {
         }
     }
 
-    /// Ask what the account can pay for; `wait` gives a new key or plan time.
-    pub(super) fn check_account(&mut self, wait: bool, cx: &mut Context<Self>) {
-        if let Some(job) = self.session.begin_account_check(wait) {
+    pub(super) fn check_account(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_account_check() {
             self.run_account_check(job, cx);
         }
     }
@@ -80,7 +79,6 @@ impl AllotoApp {
     ) {
         match self.session.account_checked(round, answer) {
             AfterAccount::Nothing => {}
-            AfterAccount::Wait => self.check_account(true, cx),
             AfterAccount::CheckKey => self.start_key_continue(cx),
         }
         self.follow_plan(cx);
@@ -104,7 +102,7 @@ impl AllotoApp {
                 let Ok(Some(job)) = this.update(cx, |this, _| {
                     let job = this
                         .waits_for_plan()
-                        .then(|| this.session.begin_account_check(false))
+                        .then(|| this.session.begin_account_check())
                         .flatten();
                     this.following_plan = job.is_some();
                     job
@@ -131,9 +129,10 @@ impl AllotoApp {
     /// The person came back to the window, maybe from paying.
     pub(super) fn window_returned(&mut self, cx: &mut Context<Self>) {
         self.session.settle_apps();
+        self.retire_previous_logins(cx);
         self.sync_earlier_chats(cx);
         if self.waits_for_plan() {
-            self.check_account(false, cx);
+            self.check_account(cx);
         }
         if self.session.state.screen == Screen::Clients && self.session.no_apps() {
             self.session.rescan();
@@ -144,15 +143,30 @@ impl AllotoApp {
 
     /// Try the key again after the service could not be reached.
     pub(super) fn retry_connection(&mut self, cx: &mut Context<Self>) {
-        if self.session.offline()
+        if self.session.can_retry_connection()
             && let Some(job) = self.session.begin_key_test()
         {
             self.run_key_check(job, KeyCheck::Startup, cx);
         }
     }
 
-    /// Say goodbye to the account of this computer. Programs were switched
-    /// back before.
+    pub(super) fn retire_previous_logins(&mut self, cx: &mut Context<Self>) {
+        let Some(revoke) = self.session.retire_previous_logins() else {
+            return;
+        };
+        let task = cx.background_spawn(async move { revoke() });
+        cx.spawn(async move |this, cx| {
+            if !task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.session.note_previous_login_active();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Restore has succeeded or the customer has explicitly chosen to leave.
     pub(super) fn sign_out(&mut self, cx: &mut Context<Self>) {
         let (revoke, remove) = self.session.sign_out();
         if let Some(job) = remove {

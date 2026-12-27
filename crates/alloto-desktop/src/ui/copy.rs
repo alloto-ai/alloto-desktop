@@ -123,6 +123,7 @@ button_labels! {
     RestoreAndReopen => "desktop-button-restore-reopen";
     Reopen => "desktop-button-reopen";
     SignOut => "desktop-button-sign-out";
+    SignOutAnyway => "desktop-button-sign-out-anyway";
     View => "desktop-button-view";
 }
 
@@ -376,6 +377,18 @@ impl Copy {
 
     pub fn ask_reopens(self) -> &'static str {
         self.label("desktop-ask-reopens")
+    }
+
+    pub fn restore_incomplete(self) -> &'static str {
+        self.label("desktop-restore-incomplete")
+    }
+
+    pub fn restore_before_logout(self) -> &'static str {
+        self.label("desktop-restore-before-logout")
+    }
+
+    pub fn previous_login(self) -> &'static str {
+        self.label("desktop-previous-login")
     }
 
     /// What happens to the key of this computer.

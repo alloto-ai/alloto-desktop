@@ -221,7 +221,7 @@ impl AllotoApp {
                 cx,
                 |this, _, cx| {
                     this.session.ask_about_plan();
-                    this.check_account(false, cx);
+                    this.check_account(cx);
                     cx.notify();
                 },
             ),

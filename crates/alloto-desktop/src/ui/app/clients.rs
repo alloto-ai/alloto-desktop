@@ -35,6 +35,24 @@ impl AllotoApp {
         if let Some(text) = &session.state.notice {
             page = page.child(notice_bar(Tone::Warn, text.clone(), "clients-notice", look));
         }
+        if session.previous_login_active() && self.to_write.is_empty() && self.writing.is_none() {
+            let review = self.button(
+                Button::outline("btn-review-keys", look.label(ButtonLabel::View))
+                    .icon_after(assets::ICON_EXTERNAL),
+                look,
+                cx,
+                |this, _, cx| {
+                    cx.open_url(&website_page(this.session.copy().language, "console/keys"));
+                },
+            );
+            page = page.child(notice_with(
+                Tone::Warn,
+                look.copy.previous_login().to_owned(),
+                "previous-login",
+                look,
+                vec![review],
+            ));
+        }
         if session.no_apps() {
             return page
                 .child(self.downloads_card(look, cx))
@@ -98,31 +116,36 @@ impl AllotoApp {
         if session.key_entry_is_validating() || session.connected() {
             return Vec::new();
         }
-        if session.offline() {
-            return vec![self.button(
+        if session.can_retry_connection() {
+            let mut actions = vec![self.button(
                 Button::outline("btn-retry-connection", look.label(ButtonLabel::Retry)),
                 look,
                 cx,
                 |this, _, cx| this.retry_connection(cx),
             )];
+            if matches!(&session.state.key_state, KeyState::Invalid(issue) if issue.code == ErrorCode::NoPlan)
+            {
+                actions.push(
+                    self.button(
+                        Button::outline("btn-choose-plan", look.label(ButtonLabel::ChoosePlan))
+                            .icon_after(assets::ICON_EXTERNAL),
+                        look,
+                        cx,
+                        |this, _, cx| this.open_plans(cx),
+                    ),
+                );
+            }
+            return actions;
         }
-        match &session.state.key_state {
-            KeyState::Invalid(issue) if issue.code == ErrorCode::NoPlan => vec![
-                self.button(
-                    Button::outline("btn-choose-plan", look.label(ButtonLabel::ChoosePlan))
-                        .icon_after(assets::ICON_EXTERNAL),
-                    look,
-                    cx,
-                    |this, _, cx| this.open_plans(cx),
-                ),
-            ],
-            _ if session.capabilities().configure => vec![self.button(
+        if session.capabilities().configure {
+            vec![self.button(
                 Button::outline("btn-go-sign-in", look.label(ButtonLabel::SignIn)),
                 look,
                 cx,
                 |this, _, cx| this.open_screen(Screen::Key, cx),
-            )],
-            _ => Vec::new(),
+            )]
+        } else {
+            Vec::new()
         }
     }
 
@@ -826,6 +849,7 @@ impl AllotoApp {
                     let _ = this.session.write_target(&target);
                     this.session.settle_apps();
                     this.session.note_done(&target);
+                    this.retire_previous_logins(cx);
                 }
                 this.write_next_menu(window, cx);
                 this.follow_earlier_chats(cx);

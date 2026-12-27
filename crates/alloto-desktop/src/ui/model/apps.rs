@@ -67,7 +67,12 @@ impl UiSession {
                     scope: scope.clone(),
                 })
             })
-            .filter(|target| self.can_undo(target))
+            .filter(|target| {
+                // A failed undo replaces the row outcome. Keep the affected
+                // program in subsequent restore/quit attempts.
+                self.can_undo(target)
+                    || (self.set_up_on_disk(target) && self.row_state(target) == RowState::Failed)
+            })
             .collect()
     }
 
