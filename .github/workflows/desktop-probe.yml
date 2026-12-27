@@ -484,8 +484,11 @@ jobs:
       # The harness above replaces the platform. This opens the real window and
       # sends it real key events, because a missing menu bar or a clipboard
       # shape that only real macOS produces is invisible to the harness.
+      # On queue pushes use the same working desktops as capture and locale
+      # checks. The 26 Intel VM cannot reliably drive a real GPUI window.
+      # Keep standalone diagnostic dispatches available on every image.
       - name: Type, paste and quit in the real macOS window
-        if: inputs.macos_suites
+        if: inputs.macos_suites && (inputs.screenshot || github.event_name != 'push')
         shell: bash
         run: |
           printf %s alloto-ci-clipboard-text | pbcopy

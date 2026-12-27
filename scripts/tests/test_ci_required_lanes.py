@@ -111,6 +111,17 @@ class RequiredLaneRoutingTests(unittest.TestCase):
         required = tomllib.loads(MERGE_SPAN.read_text(encoding="utf-8"))["required_checks"]
         self.assertEqual(required, ["ci-full"])
 
+    def test_native_window_follows_capture_on_queue_only(self) -> None:
+        self.assertIn(
+            "      - name: Type, paste and quit in the real macOS window\n"
+            "        if: inputs.macos_suites && (inputs.screenshot || github.event_name != 'push')\n",
+            self.probe,
+        )
+        self.assertIn(
+            "      - name: Run the 31 config-write cases\n        if: inputs.macos_suites\n",
+            self.probe,
+        )
+
     def test_probe_keeps_suite_input_opt_in(self) -> None:
         self.assertIn("      macos_suites:\n", self.probe)
         self.assertIn("id: ui-harness\n        if: inputs.macos_suites", self.probe)

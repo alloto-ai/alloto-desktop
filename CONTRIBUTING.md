@@ -146,7 +146,8 @@ GitHub 托管的 macOS 机器整个组织同时最多用五台，还经常缺货
 
 产品改动的候选同时请求 `macos-15`（Apple 芯片）、`macos-15-intel` 和 `macos-26-intel`。
 `ci-gate` 等三项都有最终结果，至少一台接手且每台接手的机器都通过才放行。
-每台接手的 Mac 都跑 UI harness 和 31 项配置写入测试。只有 26 Intel 接手时没有 Mac 截图。
+每台接手的 Mac 都跑无窗口 UI 测试和 31 项配置写入测试。两个 macOS 15 镜像还要检查
+真实窗口截图、多语言字体和快捷键。如果只有 26 Intel 接手，本轮没有 macOS 真实窗口检查。
 
 只有 GitHub 明确报告未分配托管机器的任务可以排除。`scripts/ci_macos.py` 通过只读的
 Actions 和 Checks API 核对当前候选、运行轮次、机器信息、执行步骤和分配失败注释。
