@@ -64,9 +64,20 @@ pub(super) fn address(context: &TargetContext) -> Option<String> {
         return None;
     }
     let document = Doc::parse(&snapshot.text).ok()?;
-    document
-        .get_str(&["models", "providers", PROVIDER, "baseUrl"])
-        .map(str::to_owned)
+    let base = document.get_str(&["models", "providers", PROVIDER, "baseUrl"])?;
+    // A retained model list without a credential or selection is inactive.
+    let selected = document
+        .get_str(&MODEL_PATH)
+        .or_else(|| document.get_str(&MODEL_PRIMARY_PATH))
+        .is_some_and(|m| m.starts_with("alloto/"));
+    if !selected
+        && document
+            .get(&["models", "providers", PROVIDER, "apiKey"])
+            .is_none()
+    {
+        return None;
+    }
+    Some(base.to_owned())
 }
 
 fn conflict(path: &Path, message: &str) -> Issue {

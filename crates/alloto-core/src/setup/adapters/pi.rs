@@ -61,9 +61,15 @@ pub(super) fn path(context: &TargetContext) -> PathBuf {
 /// The provider's address in pi's configuration, if it is there.
 pub(super) fn address(context: &TargetContext) -> Option<String> {
     let document = read_jsonc(&models_path(context)).ok()?;
-    document
-        .get_str(&["providers", PROVIDER, "baseUrl"])
-        .map(str::to_owned)
+    let base = document.get_str(&["providers", PROVIDER, "baseUrl"])?;
+    // Undo may retain edited model declarations without the setup key.
+    if document.get(&["providers", PROVIDER, "apiKey"]).is_none()
+        && !read_jsonc(&settings_path(context))
+            .is_ok_and(|settings| settings.get_str(&["defaultProvider"]) == Some(PROVIDER))
+    {
+        return None;
+    }
+    Some(base.to_owned())
 }
 
 /// pi resolves `apiKey` as a template. Escape a literal so pi returns it as-is:

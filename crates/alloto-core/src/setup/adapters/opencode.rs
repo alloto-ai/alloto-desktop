@@ -58,10 +58,25 @@ pub(super) fn path(context: &TargetContext) -> PathBuf {
     }
 }
 
-/// Alloto's address in OpenCode's configuration, if it is there.
+/// Undo can retain user-edited model definitions. Their URL alone does
+/// not mean that a key is installed or that the provider is selected.
+fn configured_address(document: &Doc) -> Option<String> {
+    let base = document.get_str(&ADDRESS)?;
+    let selected = document
+        .get_str(&["model"])
+        .is_some_and(|m| m.starts_with("alloto/"));
+    if !selected
+        && document
+            .get(&["provider", PROVIDER, "options", "apiKey"])
+            .is_none()
+    {
+        return None;
+    }
+    Some(base.to_owned())
+}
+
 pub(super) fn address(context: &TargetContext) -> Option<String> {
-    let document = read_jsonc(&path(context)).ok()?;
-    document.get_str(&ADDRESS).map(str::to_owned)
+    configured_address(&read_jsonc(&path(context)).ok()?)
 }
 
 fn check(context: &ReadContext<'_>, path: &Path) -> Result<(), Issue> {
@@ -182,7 +197,7 @@ pub(super) fn kilo_address(context: &TargetContext) -> Option<String> {
     let chosen = kilo_path(context);
     [chosen, jsonc, json]
         .into_iter()
-        .find_map(|path| read_jsonc(&path).ok()?.get_str(&ADDRESS).map(str::to_owned))
+        .find_map(|path| configured_address(&read_jsonc(&path).ok()?))
 }
 
 /// The file an OpenCode plan writes, chosen through the operation's read view:

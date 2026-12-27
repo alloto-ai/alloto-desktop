@@ -282,6 +282,40 @@ fn model_inputs_survive_reapply_and_undo_without_leaving_the_setup_key() {
             assert_eq!(end.pointer(&target), Some(&custom), "{client}");
             assert_eq!(end.pointer(&format!("{prefix}/other")), Some(&other));
             assert!(!f.text(path).contains(key().expose()), "{client}");
+            assert!(
+                !client_file_in(&f.context).unwrap().points_at_alloto,
+                "{client}"
+            );
+            f.write_ok(&c);
+            assert!(
+                client_file_in(&f.context).unwrap().points_at_alloto,
+                "{client}"
+            );
+            assert_eq!(f.json(path).pointer(&target), Some(&custom), "{client}");
+            f.undo();
+            assert!(
+                !client_file_in(&f.context).unwrap().points_at_alloto,
+                "{client}"
+            );
+
+            // A manual selection may use credentials outside the model file.
+            let mut selected = f.json(path);
+            match client {
+                "pi" => f.put(".pi/agent/settings.json", r#"{"defaultProvider":"alloto"}"#),
+                "openclaw" => {
+                    selected["agents"]["defaults"]["model"] = if reapply {
+                        json!({"primary":"alloto/vision-sample"})
+                    } else {
+                        json!("alloto/vision-sample")
+                    }
+                }
+                _ => selected["model"] = json!("alloto/vision-sample"),
+            }
+            f.put(path, &selected.to_string());
+            assert!(
+                client_file_in(&f.context).unwrap().points_at_alloto,
+                "{client}"
+            );
         }
     }
 }
