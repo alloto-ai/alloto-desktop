@@ -37,6 +37,8 @@ gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "531fd5d
 
 # The included UI source reads the native clipboard through these bindings.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+# Use the same text shaper as the app for width assertions on a test thread.
+gpui_platform_apple = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", features = ["font-kit"] }
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAccessibility",

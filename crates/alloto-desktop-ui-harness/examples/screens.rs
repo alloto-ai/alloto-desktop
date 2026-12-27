@@ -270,7 +270,7 @@ thread_local! {
 }
 
 /// A session as the app starts with it.
-fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
+fn new_session(shot: Shot, language: LanguageSetting, system: Language) -> UiSession {
     let scenario = match shot {
         Shot::PartlyWritten => Scenario::PartialFailure,
         _ => Scenario::Full,
@@ -299,7 +299,7 @@ fn new_session(shot: Shot, language: LanguageSetting) -> UiSession {
             accepts: !matches!(shot, Shot::Refused),
             codex_alone: matches!(shot, Shot::CodexAlone | Shot::CodexAloneWritten),
         }),
-        Language::Chinese,
+        system,
     )
     .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
     .with_preferences(Arc::new(SyntheticPreferences::default()))
@@ -517,6 +517,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shots = [
         ("gate", Shot::Gate),
         ("language-picker", Shot::Gate),
+        ("settings-language-picker", Shot::Page(Screen::Settings)),
         ("gate-typed", Shot::Typed),
         ("gate-refused", Shot::Refused),
         ("clients", Shot::Page(Screen::Clients)),
@@ -566,7 +567,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &[Language::Chinese, Language::English]
     };
     for &locale in languages {
-        let language = locale.setting();
         let language_name = if locale == Language::Chinese {
             "zh"
         } else {
@@ -578,10 +578,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ] {
             for (width, height, size_name) in [ordinary, smallest] {
                 for (name, shot) in shots {
-                    let picker = name == "language-picker";
+                    let picker = name.ends_with("language-picker");
                     if picker && !all_languages {
                         continue;
                     }
+                    // Exercise manual selection over Chinese on the gate, and
+                    // following each system locale in Settings.
+                    let (language, system) = if name == "settings-language-picker" {
+                        (LanguageSetting::System, locale)
+                    } else {
+                        (locale.setting(), Language::Chinese)
+                    };
                     let name = format!("{name}-{language_name}-{appearance_name}{size_name}");
                     if !name.contains(&only) {
                         continue;
@@ -594,7 +601,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cx.update(ui::assets::install_fonts);
                     let window = cx.open_window(size(px(width), px(height)), |_, cx| {
                         cx.new(|_| {
-                            AllotoApp::new(new_session(shot, language)).with_appearance(appearance)
+                            AllotoApp::new(new_session(shot, language, system))
+                                .with_appearance(appearance)
                         })
                     })?;
                     cx.run_until_parked();
@@ -642,6 +650,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 gpui::KeyUpEvent { keystroke }.to_platform_input(),
                                 cx,
                             );
+                            // Keep the focus ring in the regular window. Show
+                            // the pointer appearance at the minimum size.
+                            if width == MIN_WINDOW_WIDTH {
+                                window.dispatch_event(
+                                    MouseMoveEvent {
+                                        position: point(px(width - 8.), px(8.)),
+                                        ..Default::default()
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                            }
                         })?;
                         finish_transitions(&mut cx, window)?;
                         if !cx.update(|cx| {

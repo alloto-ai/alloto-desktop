@@ -10,6 +10,33 @@ fn option_id(setting: LanguageSetting) -> String {
 }
 
 impl AllotoApp {
+    fn language_label(&self, look: Look, setting: LanguageSetting) -> Div {
+        let language = setting.resolve(self.session.state.system_language);
+        let label = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .whitespace_nowrap();
+        if setting != LanguageSetting::System {
+            return label.font(sans(language)).child(language.name());
+        }
+
+        // The prefix follows the UI. The native name can use a different script.
+        let prefix = look.copy.language_setting_label(setting);
+        let detail = format!(" · {}", language.name());
+        label
+            .debug_selector(|| format!("language-label-{prefix}{detail}"))
+            .child(prefix)
+            .child(
+                div()
+                    .font(sans(language))
+                    .font_weight(WEIGHT_REGULAR)
+                    .text_color(color(look.theme.muted))
+                    .child(detail),
+            )
+    }
+
     pub(super) fn language_picker(
         &self,
         look: Look,
@@ -17,25 +44,49 @@ impl AllotoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let setting = self.session.state.language_setting;
-        let label = if gate {
-            look.copy.language.name()
+        let shown = if gate {
+            look.copy.language.setting()
         } else {
-            look.copy.language_setting_label(setting)
+            setting
         };
-        self.button(
-            Button::outline(TRIGGER, label).icon_after(assets::ICON_CHEVRON_DOWN),
-            look,
-            cx,
-            move |this, window, cx| {
-                if this.language_menu_open {
-                    this.close_language_menu(window, cx);
-                } else {
-                    this.language_menu_open = true;
-                    window.focus(&this.focus_for(&option_id(setting), cx), cx);
-                    cx.notify();
-                }
-            },
-        )
+        let theme = look.theme;
+        self.tap(TRIGGER, cx)
+            .surface(
+                theme,
+                7.,
+                Some(theme.active_bg),
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if this.language_menu_open {
+                        this.close_language_menu(window, cx);
+                    } else {
+                        this.language_menu_open = true;
+                        window.focus(&this.focus_for(&option_id(setting), cx), cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(30.))
+            .px(px(11.))
+            .border_1()
+            .border_color(color(theme.input_line))
+            .bg(color(theme.card))
+            .child(widgets::enter(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.5))
+                    .child(icon(assets::ICON_GLOBE, 14., color(theme.text)))
+                    .child(self.language_label(look, shown).font_weight(WEIGHT_MEDIUM))
+                    .child(icon(assets::ICON_CHEVRON_DOWN, 12., color(theme.text))),
+                shown.preference(),
+                motion::SWAP_MS,
+                0.,
+            ))
+            .into_any_element()
     }
 
     fn close_language_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -91,18 +142,26 @@ impl AllotoApp {
             return None;
         }
         let (bounds, _) = self.focus_tracking.bounds_for(TRIGGER)?;
-        let Look { copy, theme } = look;
+        // The focus probe is inset by the trigger's 1px border.
+        let bounds = bounds.dilate(px(1.));
+        let theme = look.theme;
+        let (selected_bg, shadow) = if theme.dark {
+            (theme.line, color(0).opacity(0.5))
+        } else {
+            (theme.active_bg, color(theme.text).opacity(0.14))
+        };
         let mut list = div()
             .id("language-menu")
+            .debug_selector(|| "language-menu".to_owned())
             .occlude()
-            .w(px(212.))
-            .max_h(px(360.))
-            .overflow_y_scroll()
+            .w(px(240.))
             .rounded(px(10.))
             .bg(color(theme.card))
             .border_1()
             .border_color(color(theme.line))
-            .shadow_lg()
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(10.), shadow.into()).blur_radius(px(30.)),
+            ])
             .p(px(5.))
             .on_mouse_down_out(cx.listener(
                 move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -113,13 +172,12 @@ impl AllotoApp {
             ));
         for &setting in LanguageSetting::ALL {
             let active = setting == self.session.state.language_setting;
-            let language = setting.resolve(copy.language);
             list = list.child(
                 self.tap(option_id(setting), cx)
                     .surface(
                         theme,
                         6.,
-                        Some(theme.active_bg),
+                        (!active).then_some(theme.active_bg),
                         cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.session.set_language_setting(setting);
                             this.close_language_menu(window, cx);
@@ -130,15 +188,17 @@ impl AllotoApp {
                     .items_center()
                     .justify_between()
                     .px(px(10.))
-                    .font(sans(language))
                     .text_size(px(13.))
-                    .child(div().relative().child(copy.language_setting_label(setting)))
+                    .child(self.language_label(look, setting))
                     .when(active, |row| {
-                        row.child(
+                        row.bg(color(selected_bg)).child(
                             icon(assets::ICON_CHECK, 14., color(theme.accent_text)).relative(),
                         )
                     }),
             );
+            if setting == LanguageSetting::System {
+                list = list.child(div().mx(px(10.)).my(px(5.)).h(px(1.)).bg(color(theme.line)));
+            }
         }
         Some(
             anchored()

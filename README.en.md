@@ -45,7 +45,8 @@ windows stay visible. The section disappears when there is no visible subscripti
 
 To go back to your original settings, press **Undo**.
 
-The app follows your system language by default. In **Settings** you can select English,
+Select the globe on the connection screen or in **Settings** to change languages.
+The default **System** option shows which language it will use. You can select English,
 Simplified or Traditional Chinese, Japanese, Korean, Spanish, Brazilian Portuguese, German
 or French. All nine language packs work offline. See the [translation guide](scripts/i18n/README.md)
 to contribute translations.
