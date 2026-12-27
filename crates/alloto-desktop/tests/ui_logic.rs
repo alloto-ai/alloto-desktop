@@ -957,6 +957,62 @@ fn cherry_studio_sets_up_and_undoes_without_handing_off_the_key() {
 }
 
 #[test]
+fn cherry_studio_undo_survives_rescan_without_a_database_backup() {
+    let (mut session, _) = session_with_key(Scenario::Full);
+    let cherry = Target::native(ClientId::from_static("cherry-studio"));
+    session.write_target(&cherry).expect("setup");
+    assert!(
+        session
+            .state
+            .results
+            .as_ref()
+            .unwrap()
+            .outcome_for(&cherry)
+            .unwrap()
+            .backup
+            .is_none()
+    );
+    session.state.results = None;
+    session.rescan();
+    assert!(session.can_undo(&cherry));
+    session.undo_target(cherry.clone());
+    assert!(!session.can_undo(&cherry));
+}
+
+#[test]
+fn cherry_studio_failure_explains_what_to_check_without_exposing_private_details() {
+    use alloto_core::setup::IssueReason;
+    let (mut session, _) = session_with_key(Scenario::Full);
+    let cherry = Target::native(ClientId::from_static("cherry-studio"));
+    for (code, reason, hint) in [
+        (ErrorCode::FileBusy, IssueReason::CherryRunning, "托盘"),
+        (
+            ErrorCode::InvalidConfig,
+            IssueReason::CherryLayout,
+            "2.2.12",
+        ),
+        (ErrorCode::Conflict, IssueReason::CherryConflict, "服务商"),
+    ] {
+        let mut issue = Issue::new(code).with_detail("sensitive-fixture");
+        issue.reason = Some(reason);
+        let mut report = session.state.status.clone();
+        report.outcomes = vec![TargetOutcome {
+            target: cherry.clone(),
+            status: OutcomeStatus::Failed,
+            issue: Some(issue),
+            backup: None,
+            note: None,
+            can_undo: false,
+        }];
+        session.state.results = Some(report);
+        let text = row_text(&session, &cherry).unwrap();
+        assert!(text.contains(hint));
+        assert!(!text.contains("sensitive-fixture"));
+        assert!(!session.can_undo(&cherry));
+    }
+}
+
+#[test]
 fn cherry_studio_needs_a_connection_and_an_installed_native_target() {
     let cherry = Target::native(ClientId::from_static("cherry-studio"));
     let (core, _) = BatchTwoCore::new(&["cherry-studio"], &[], None);
@@ -8335,14 +8391,14 @@ fn antigravity_warning_is_visible_before_replace_and_conflicts_are_specific() {
     );
 }
 
-/// A ZCode Undo whose row fails with one exact issue and no request-level
+/// An undo whose row fails with one exact issue and no request-level
 /// error.
-struct ZcodeUndoFails {
+struct ScopedUndoFails {
     inner: BatchTwoCore,
     issue: Issue,
 }
 
-impl CoreApi for ZcodeUndoFails {
+impl CoreApi for ScopedUndoFails {
     fn status(&self) -> Report {
         self.inner.status()
     }
@@ -8375,9 +8431,32 @@ impl CoreApi for ZcodeUndoFails {
     }
 }
 
+#[test]
+fn cherry_studio_undo_notice_gives_the_same_action_as_setup() {
+    use alloto_core::setup::IssueReason;
+    let cherry = Target::native(ClientId::from_static("cherry-studio"));
+    for language in [Language::Chinese, Language::English] {
+        for (code, reason) in [
+            (ErrorCode::FileBusy, IssueReason::CherryRunning),
+            (ErrorCode::InvalidConfig, IssueReason::CherryLayout),
+            (ErrorCode::Conflict, IssueReason::CherryConflict),
+        ] {
+            let issue = Issue {
+                reason: Some(reason),
+                ..Issue::new(code).with_file("/private/fixture", None)
+            };
+            let expected = Copy::new(language).cherry_issue(&issue).unwrap();
+            let (inner, _) = BatchTwoCore::new(&["cherry-studio"], &["cherry-studio"], None);
+            let mut session = UiSession::new(Box::new(ScopedUndoFails { inner, issue }), language);
+            session.undo_target(cherry.clone());
+            assert_eq!(session.state.notice.as_deref(), Some(expected));
+        }
+    }
+}
+
 fn zcode_undo_session(issue: Issue, language: Language) -> UiSession {
     let (inner, _changed) = BatchTwoCore::new(&["zcode"], &["zcode"], None);
-    let mut session = UiSession::new(Box::new(ZcodeUndoFails { inner, issue }), language)
+    let mut session = UiSession::new(Box::new(ScopedUndoFails { inner, issue }), language)
         .with_preferences(Arc::new(SyntheticPreferences::default()));
     session.set_test_key_input("sk-test-key");
     session.submit_key().expect("synthetic key validates");
