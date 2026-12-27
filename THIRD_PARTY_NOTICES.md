@@ -63,7 +63,7 @@ brand marks.
 From the local `3rd-cc-switch` checkout
 (<https://github.com/farion1231/cc-switch>), supplied by the project owner:
 
-- `claude.svg` (Anthropic Claude; used for Claude Code and Claude Desktop)
+- `claude.svg` (Anthropic Claude; used for Claude Desktop)
 - `opencode.svg` (OpenCode; redrawn after the official transparent mark, on a
   square canvas, so it reads in one color)
 - `openclaw.svg` (OpenClaw; the eyes are cut out so they show in one color)
@@ -71,6 +71,7 @@ From the local `3rd-cc-switch` checkout
 From Lobe Icons (<https://github.com/lobehub/lobe-icons>), npm package
 `@lobehub/icons-static-svg` 1.107.0:
 
+- `claudecode.svg` (Anthropic Claude Code; `claudecode-color.svg` in the package)
 - `chatgpt.svg` (OpenAI ChatGPT; `openai.svg` in the package)
 - `codex.svg` (OpenAI Codex; `codex-color.svg` in the package, without its white
   tile)

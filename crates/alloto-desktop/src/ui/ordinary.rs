@@ -1507,8 +1507,11 @@ mod tests {
 
         assert_eq!(report.clients.len(), alloto_core::CLIENTS.len());
         assert_eq!(report.install_detection, InstallDetection::Supported);
-        let claude_code = &report.clients[0];
-        assert_eq!(claude_code.client.as_str(), "claude-code");
+        let claude_code = report
+            .clients
+            .iter()
+            .find(|status| status.client.as_str() == "claude-code")
+            .expect("claude-code row");
         assert!(claude_code.installed);
         assert_eq!(
             claude_code.scopes,

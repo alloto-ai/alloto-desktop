@@ -890,8 +890,8 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
     assert_eq!(
         ids(session.writable_clients()),
         [
-            "claude-code",
             "claude-desktop",
+            "claude-code",
             "codex",
             "opencode",
             "kilo-code",
@@ -3004,8 +3004,8 @@ fn unsupported_preview_targets_are_never_routed() {
     assert_eq!(
         writable_targets(&session),
         vec![
-            claude.clone(),
             Target::native(ClientId::from_static("claude-desktop")),
+            claude.clone(),
             codex,
             Target::native(ClientId::from_static("opencode")),
             Target::native(ClientId::from_static("kilo-code")),
@@ -8832,8 +8832,8 @@ fn the_models_page_starts_with_every_model_in_every_menu() {
     assert_eq!(
         menu_texts(&session),
         [
-            ("claude-code", "2 个 Claude 模型".to_owned()),
             ("claude-desktop", "2 个 Claude 模型".to_owned()),
+            ("claude-code", "2 个 Claude 模型".to_owned()),
             ("codex", "6 个 · 默认 gpt-6.2-astra".to_owned()),
             ("opencode", "6 个 · 默认 gpt-6.2-astra".to_owned()),
         ]
@@ -8861,7 +8861,7 @@ fn a_smaller_choice_is_stored_and_reaches_every_client_that_uses_alloto() {
     let written = save(&mut session);
     assert_eq!(
         written,
-        ["claude-code", "claude-desktop", "codex", "opencode"].map(native)
+        ["claude-desktop", "claude-code", "codex", "opencode"].map(native)
     );
     assert_eq!(stats.borrow().configure_calls, 4);
     assert_eq!(
@@ -8888,8 +8888,8 @@ fn a_smaller_choice_is_stored_and_reaches_every_client_that_uses_alloto() {
     assert_eq!(
         menu_texts(&session),
         [
-            ("claude-code", "1 个 Claude 模型 · 已生效".to_owned()),
             ("claude-desktop", "1 个 Claude 模型 · 重启后生效".to_owned()),
+            ("claude-code", "1 个 Claude 模型 · 已生效".to_owned()),
             ("codex", "4 个 · 重启后生效".to_owned()),
             ("opencode", "4 个 · 重启后生效".to_owned()),
         ]
@@ -8985,7 +8985,11 @@ fn a_client_whose_list_was_not_read_asks_for_the_list_again() {
         .insert("claude-code", ErrorCode::Network);
     save(&mut session);
     assert!(session.menu_needs_list(&native("claude-code")));
-    assert_eq!(menu_texts(&session)[0].1, "没更新，没读到它的模型列表");
+    let row = menu_texts(&session)
+        .into_iter()
+        .find(|row| row.0 == "claude-code")
+        .expect("claude-code row");
+    assert_eq!(row.1, "没更新，没读到它的模型列表");
 }
 
 #[test]
@@ -9138,7 +9142,7 @@ fn an_undone_client_leaves_the_list_of_menus() {
     save(&mut session);
     session.undo_target(native("codex"));
     let clients: Vec<_> = menu_texts(&session).into_iter().map(|row| row.0).collect();
-    assert_eq!(clients, ["claude-code", "claude-desktop", "opencode"]);
+    assert_eq!(clients, ["claude-desktop", "claude-code", "opencode"]);
     assert_eq!(
         session.menus_result(),
         Some((Tone::Good, "已更新 3 个客户端。".to_owned()))
