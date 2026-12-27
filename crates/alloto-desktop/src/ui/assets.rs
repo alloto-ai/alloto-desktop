@@ -36,6 +36,7 @@ pub const ICON_COPY: &str = "icons/copy.svg";
 pub const ICON_UNDO: &str = "icons/undo.svg";
 pub const ICON_REFRESH: &str = "icons/refresh.svg";
 pub const ICON_INFO: &str = "icons/info.svg";
+pub const ICON_GLOBE: &str = "icons/globe.svg";
 pub const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const ICON_SPINNER: &str = "icons/spinner.svg";
 
@@ -85,6 +86,7 @@ const ICONS: &[&str] = &[
     ICON_UNDO,
     ICON_REFRESH,
     ICON_INFO,
+    ICON_GLOBE,
     ICON_CHEVRON_DOWN,
     ICON_SPINNER,
 ];
@@ -182,6 +184,7 @@ impl AssetSource for UiAssets {
             ICON_UNDO => include_bytes!("../../assets/icons/undo.svg"),
             ICON_REFRESH => include_bytes!("../../assets/icons/refresh.svg"),
             ICON_INFO => include_bytes!("../../assets/icons/info.svg"),
+            ICON_GLOBE => include_bytes!("../../assets/icons/globe.svg"),
             ICON_CHEVRON_DOWN => include_bytes!("../../assets/icons/chevron-down.svg"),
             ICON_SPINNER => include_bytes!("../../assets/icons/spinner.svg"),
             LOGO_CLAUDE => include_bytes!("../../assets/logos/claude.svg"),

@@ -609,8 +609,18 @@ async fn keyboard_language_picker_preserves_the_draft_and_returns_to_system(
     for option in ["language-system", "language-pt-BR", "language-fr"] {
         assert_fully_visible(cx, &window, option);
     }
+    press(cx, &window, "up");
+    draw(&window, cx);
+    let last = window
+        .read_with(cx, |app, _| app.focus_handle_for("language-fr"))
+        .unwrap();
+    assert_eq!(focused(cx, &window), last);
     press(cx, &window, "escape");
     draw(&window, cx);
+    let trigger = window
+        .read_with(cx, |app, _| app.focus_handle_for("language-picker"))
+        .unwrap();
+    assert_eq!(focused(cx, &window), trigger);
     for &setting in LanguageSetting::ALL
         .iter()
         .skip(1)
@@ -634,6 +644,107 @@ async fn keyboard_language_picker_preserves_the_draft_and_returns_to_system(
         api.calls().is_empty(),
         "language changes cannot touch credentials"
     );
+}
+
+#[gpui::test]
+async fn language_picker_keeps_the_system_name_under_a_manual_override(cx: &mut TestAppContext) {
+    let mut session = ordinary_key_session(Arc::new(SyntheticCredentials::persistent(None)));
+    session.set_language_setting(LanguageSetting::Ja);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    tab_to(cx, &window, "language-picker");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    let row = debug_bounds(cx, &window, "language-system");
+    let label = debug_bounds(cx, &window, "language-label-システム設定 · 简体中文");
+    assert!(row.contains(&label.center()));
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn language_picker_fits_all_ten_rows_and_the_full_system_name(cx: &mut TestAppContext) {
+    use gpui::px;
+    // The default test text system gives every character the same width.
+    let cx = &mut TestAppContext::build_with_text_system(
+        cx.dispatcher.clone(),
+        cx.test_function_name(),
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+    );
+    assert!(cx.update(ui::assets::install_fonts));
+    let system_label = "language-label-Sistema · Português (Brasil)";
+    for (screen, appearance, highlight) in [
+        (Screen::Key, gpui::WindowAppearance::Light, 0xEBECEF),
+        (Screen::Settings, gpui::WindowAppearance::Dark, 0x1C1F24),
+    ] {
+        let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::PtBr)
+            .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)));
+        session.set_screen(screen);
+        let window = cx.add_window(|_, _| AllotoApp::new(session).with_appearance(appearance));
+        resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+        draw(&window, cx);
+        settle(cx, &window);
+        assert_fully_visible(cx, &window, "language-picker");
+        let trigger = painted(cx, &window, "language-picker");
+        if screen == Screen::Settings {
+            let label = painted(cx, &window, system_label);
+            assert!(label.left() >= trigger.left() + px(32.));
+            assert!(label.right() <= trigger.right() - px(30.));
+            assert!(label.size.height < trigger.size.height);
+        } else {
+            assert!(!has_debug_bounds(cx, &window, system_label));
+        }
+
+        click(cx, &window, "language-picker");
+        draw(&window, cx);
+        settle(cx, &window);
+        assert_fully_visible(cx, &window, "language-menu");
+        let menu = painted(cx, &window, "language-menu");
+        assert_eq!(menu.size.width, px(240.));
+        assert_eq!(menu.right(), trigger.right());
+        assert_eq!(menu.top(), trigger.bottom() + px(5.));
+        let mut y = menu.top() + px(6.);
+        for option in [
+            "language-system",
+            "language-english",
+            "language-chinese",
+            "language-zh-Hant",
+            "language-ja",
+            "language-ko",
+            "language-es",
+            "language-pt-BR",
+            "language-de",
+            "language-fr",
+        ] {
+            assert_fully_visible(cx, &window, option);
+            let row = painted(cx, &window, option);
+            assert_eq!(row.top(), y, "{option}");
+            assert_eq!(row.size.height, px(32.), "{option}");
+            y = row.bottom();
+            if option == "language-system" {
+                let label = painted(cx, &window, system_label);
+                assert!(label.size.width > px(150.));
+                assert!(label.left() >= row.left() + px(10.));
+                // Reserve the checkmark and the right inset on a single line.
+                assert!(label.right() <= row.right() - px(24.));
+                assert!(label.size.height < row.size.height);
+                window
+                    .update(cx, |_, window, _| {
+                        let bounds = row.scale(window.scale_factor());
+                        assert!(
+                            window.painted_quads().iter().any(|quad| {
+                                quad.bounds == bounds
+                                    && quad.background == gpui::rgb(highlight).into()
+                            }),
+                            "selected row must stay highlighted without hover"
+                        );
+                    })
+                    .unwrap();
+                y += px(11.);
+            }
+        }
+        assert_eq!(y + px(6.), menu.bottom());
+    }
+    cx.quit();
 }
 
 #[gpui::test]
