@@ -45,7 +45,10 @@ windows stay visible. The section disappears when there is no visible subscripti
 
 To go back to your original settings, press **Undo**.
 
-The app is in English and Chinese. It follows your system, or you can pick a language in **Settings**.
+The app follows your system language by default. In **Settings** you can select English,
+Simplified or Traditional Chinese, Japanese, Korean, Spanish, Brazilian Portuguese, German
+or French. All nine language packs work offline. See the [translation guide](scripts/i18n/README.md)
+to contribute translations.
 
 ## Supported clients
 

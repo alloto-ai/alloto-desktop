@@ -17,7 +17,9 @@ use gpui::{
 };
 use gpui_platform::application;
 
-use ui::{AllotoApp, LanguageSetting, Scenario, Screen, assets::UiAssets, mock::preview_session};
+use ui::{
+    AllotoApp, Language, LanguageSetting, Scenario, Screen, assets::UiAssets, mock::preview_session,
+};
 
 #[derive(Debug)]
 struct Options {
@@ -54,12 +56,21 @@ fn parse_appearance(value: &str) -> Result<Option<WindowAppearance>, String> {
 }
 
 fn parse_language(value: &str) -> Result<LanguageSetting, String> {
-    match value {
-        "system" => Ok(LanguageSetting::System),
-        "en" | "english" => Ok(LanguageSetting::English),
-        "zh" | "chinese" => Ok(LanguageSetting::Chinese),
-        other => Err(format!("unknown --lang value: {other}")),
-    }
+    LanguageSetting::from_preference(value)
+        .or_else(|| {
+            Language::ALL
+                .iter()
+                .copied()
+                .find(|lang| {
+                    lang.tag().eq_ignore_ascii_case(value)
+                        || lang
+                            .web_prefix()
+                            .strip_prefix('/')
+                            .is_some_and(|slug| slug.eq_ignore_ascii_case(value))
+                })
+                .map(Language::setting)
+        })
+        .ok_or_else(|| format!("unknown --lang value: {value}"))
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -109,12 +120,17 @@ fn print_help() {
         "Alloto Desktop D2 UI trial (fake data only)\n\
          \n\
          Usage: ui_preview [--screen key|clients|models|steps|settings]\n\
-         \x20                 [--lang system|en|zh]\n\
+         \x20                 [--lang system|zh|{}]\n\
          \x20                 [--scenario full|empty|offline|invalid-key|no-models|partial-failure|request-failed|action-request-failed]\n\
          \x20                 [--appearance system|light|dark]\n\
          \n\
          The demo badge appears only when --scenario is explicit.\n\
-         This preview never writes a key, a client configuration, or the OS keychain."
+         This preview never writes a key, a client configuration, or the OS keychain.",
+        Language::ALL
+            .iter()
+            .map(|lang| lang.tag())
+            .collect::<Vec<_>>()
+            .join("|")
     );
 }
 
@@ -163,6 +179,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_recognizes_all_locales_and_keeps_legacy_names() {
+        for &language in Language::ALL {
+            assert_eq!(parse_language(language.tag()).unwrap(), language.setting());
+        }
+        assert_eq!(parse_language("system").unwrap(), LanguageSetting::System);
+        assert_eq!(parse_language("chinese").unwrap(), LanguageSetting::Chinese);
+        assert_eq!(parse_language("zh").unwrap(), LanguageSetting::Chinese);
+        assert_eq!(parse_language("english").unwrap(), LanguageSetting::English);
+        assert!(parse_language("missing").is_err());
+    }
 
     #[test]
     fn appearance_argument_is_preview_only_and_optional() {

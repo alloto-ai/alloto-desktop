@@ -458,8 +458,9 @@ fn finish_write(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
 }
 
 #[gpui::test]
-async fn every_page_draws_in_both_languages(cx: &mut TestAppContext) {
-    for setting in [LanguageSetting::Chinese, LanguageSetting::English] {
+async fn every_page_draws_in_every_language(cx: &mut TestAppContext) {
+    for &language in Language::ALL {
+        let setting = language.setting();
         for screen in Screen::ALL {
             let session = preview_session(Scenario::Full, screen, setting);
             let window = cx.add_window(|_, _| AllotoApp::new(session));
@@ -468,7 +469,9 @@ async fn every_page_draws_in_both_languages(cx: &mut TestAppContext) {
             window
                 .read_with(cx, |app, _| {
                     assert_eq!(app.session().state.screen, screen);
-                    assert!(app.session().copy().screen_title(screen).len() > 4);
+                    let title = app.session().copy().screen_title(screen);
+                    assert!(!title.is_empty() && !title.starts_with("desktop-"));
+                    assert_eq!(app.session().state.language, language);
                 })
                 .expect("window update/read");
         }
@@ -583,6 +586,54 @@ async fn the_keyboard_ring_is_a_stroke_around_the_control(cx: &mut TestAppContex
     assert!(!rings.is_empty(), "no ring around the focused control");
     let stroke = (gpui::transparent_black().into(), true);
     assert!(rings.iter().all(|ring| *ring == stroke), "{rings:?}");
+}
+
+#[gpui::test]
+async fn keyboard_language_picker_preserves_the_draft_and_returns_to_system(
+    cx: &mut TestAppContext,
+) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = ordinary_key_session(api.clone());
+    session
+        .paste_key_text("synthetic-language-draft")
+        .expect("draft");
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    draw(&window, cx);
+    settle(cx, &window);
+    tab_to(cx, &window, "language-picker");
+
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    #[cfg(target_os = "macos")]
+    for option in ["language-system", "language-pt-BR", "language-fr"] {
+        assert_fully_visible(cx, &window, option);
+    }
+    press(cx, &window, "escape");
+    draw(&window, cx);
+    for &setting in LanguageSetting::ALL
+        .iter()
+        .skip(1)
+        .chain([&LanguageSetting::System])
+    {
+        for key in ["enter", "down", "enter"] {
+            press(cx, &window, key);
+            draw(&window, cx);
+        }
+        window
+            .read_with(cx, |app, _| {
+                let state = &app.session().state;
+                assert_eq!(state.language_setting, setting);
+                assert_eq!(state.language, setting.resolve(Language::Chinese));
+                assert!(app.session().key_entry_has_draft());
+                assert!(!app.is_focus_mounted("language-system"));
+            })
+            .expect("window read");
+    }
+    assert!(
+        api.calls().is_empty(),
+        "language changes cannot touch credentials"
+    );
 }
 
 #[gpui::test]
@@ -2973,7 +3024,7 @@ async fn ordinary_settings_show_no_control_that_cannot_work(cx: &mut TestAppCont
 
     window
         .read_with(cx, |app, _| {
-            for id in ["language-chinese", "language-english", "btn-downloads"] {
+            for id in ["language-picker", "btn-downloads"] {
                 assert!(app.is_focus_mounted(id), "{id}");
             }
             for id in ["btn-check-updates", "toggle-auto-update"] {
@@ -3617,6 +3668,13 @@ async fn the_sidebar_opens_the_web_console_in_the_app_language(cx: &mut TestAppC
     for (setting, url) in [
         (LanguageSetting::Chinese, "https://alloto.ai/zh/console"),
         (LanguageSetting::English, "https://alloto.ai/console"),
+        (LanguageSetting::ZhHant, "https://alloto.ai/zh-hant/console"),
+        (LanguageSetting::Ja, "https://alloto.ai/ja/console"),
+        (LanguageSetting::Ko, "https://alloto.ai/ko/console"),
+        (LanguageSetting::Es, "https://alloto.ai/es/console"),
+        (LanguageSetting::PtBr, "https://alloto.ai/pt-br/console"),
+        (LanguageSetting::De, "https://alloto.ai/de/console"),
+        (LanguageSetting::Fr, "https://alloto.ai/fr/console"),
     ] {
         let session = preview_session(Scenario::Full, Screen::Clients, setting);
         let window = cx.add_window(|_, _| AllotoApp::new(session));
@@ -3629,47 +3687,53 @@ async fn the_sidebar_opens_the_web_console_in_the_app_language(cx: &mut TestAppC
 
 #[gpui::test]
 async fn narrow_windows_have_no_horizontal_overflow(cx: &mut TestAppContext) {
-    for (screen, selectors) in [
-        (
-            Screen::Key,
-            &["btn-continue-key", "nav-settings", "language-english"][..],
-        ),
-        (
-            Screen::Clients,
-            &[
-                "btn-refresh-clients",
-                "btn-write-claude-code",
-                "btn-write-codex",
-                "client-row-codex",
-                "btn-view-steps-cursor",
-                "btn-other-clients",
-                "btn-console",
-            ][..],
-        ),
-        (
-            Screen::Steps,
-            &[
-                "btn-back-to-clients",
-                "steps-cursor",
-                "steps-cline",
-                "steps-openhands",
-                "steps-zoo-code",
-                "steps-qoder",
-                "btn-steps-done",
-            ][..],
-        ),
-        (Screen::Settings, &["language-english", "btn-downloads"][..]),
-    ] {
-        let session = preview_session(Scenario::Full, screen, LanguageSetting::English);
-        let window = cx.add_window(|_, _| AllotoApp::new(session));
-        resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
-        draw(&window, cx);
-        settle(cx, &window);
+    for &language in Language::ALL {
+        for (screen, selectors) in [
+            (
+                Screen::Key,
+                &["btn-continue-key", "nav-settings", "language-picker"][..],
+            ),
+            (
+                Screen::Clients,
+                &[
+                    "btn-refresh-clients",
+                    "btn-write-claude-code",
+                    "btn-write-codex",
+                    "client-row-codex",
+                    "btn-view-steps-cursor",
+                    "btn-other-clients",
+                    "btn-console",
+                ][..],
+            ),
+            (
+                Screen::Steps,
+                &[
+                    "btn-back-to-clients",
+                    "steps-cursor",
+                    "steps-cline",
+                    "steps-openhands",
+                    "steps-zoo-code",
+                    "steps-qoder",
+                    "btn-steps-done",
+                ][..],
+            ),
+            (
+                Screen::Models,
+                &["models-card", "menus-card", "btn-refresh-models"][..],
+            ),
+            (Screen::Settings, &["language-picker", "btn-downloads"][..]),
+        ] {
+            let session = preview_session(Scenario::Full, screen, language.setting());
+            let window = cx.add_window(|_, _| AllotoApp::new(session));
+            resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+            draw(&window, cx);
+            settle(cx, &window);
 
-        #[cfg(target_os = "macos")]
-        {
-            for selector in selectors {
-                assert_horizontally_inside(cx, &window, selector);
+            #[cfg(target_os = "macos")]
+            {
+                for selector in selectors {
+                    assert_horizontally_inside(cx, &window, selector);
+                }
             }
         }
     }
@@ -5166,6 +5230,8 @@ async fn a_press_on_a_control_never_moves_the_window(cx: &mut TestAppContext) {
     let session = ordinary_key_session(Arc::new(SyntheticCredentials::persistent(None)));
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
+    click(cx, &window, "language-picker");
+    draw(&window, cx);
     click(cx, &window, "language-english");
     draw(&window, cx);
     window
@@ -5730,8 +5796,8 @@ async fn the_menus_move_under_the_model_list_in_a_narrow_window(cx: &mut TestApp
 #[gpui::test]
 async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &mut TestAppContext) {
     use alloto_core::models::{QuotaWindow, SubscriptionQuota};
-    for language in [LanguageSetting::Chinese, LanguageSetting::English] {
-        let session = preview_session(Scenario::Full, Screen::Clients, language);
+    for &language in Language::ALL {
+        let session = preview_session(Scenario::Full, Screen::Clients, language.setting());
         let window = cx.add_window(|_, _| AllotoApp::new(session).with_demo_badge(false));
         resize(cx, &window, 760., 480.);
         settle(cx, &window);
@@ -5783,7 +5849,8 @@ async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &m
                 && panel.bottom() <= gpui::px(480.),
             "{panel:?}"
         );
-        assert!(has_debug_bounds(cx, &window, "quota-retry"));
+        let retry = debug_bounds(cx, &window, "quota-retry");
+        assert!(retry.left() >= panel.left() && retry.right() <= panel.right());
         assert_eq!(debug_bounds(cx, &window, "btn-console"), current);
         press(cx, &window, "escape");
         draw(&window, cx);

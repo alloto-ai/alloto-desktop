@@ -10,7 +10,7 @@ impl AllotoApp {
             .child(page_header(copy.screen_title(Screen::Key)))
             .children(
                 self.session
-                    .settings_notice()
+                    .connection_notice()
                     .map(|text| notice_bar(Tone::Warn, text.to_owned(), "connection-notice", look)),
             )
             .children(

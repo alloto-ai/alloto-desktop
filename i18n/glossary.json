@@ -1,0 +1,197 @@
+[
+  {
+    "term": "Settings",
+    "context": "Navigation destination",
+    "translations": {
+      "en": "Settings",
+      "zh-Hans": "设置",
+      "zh-Hant": "設定",
+      "ja": "設定",
+      "ko": "설정",
+      "es": "Configuración",
+      "pt-BR": "Configurações",
+      "de": "Einstellungen",
+      "fr": "Paramètres"
+    }
+  },
+  {
+    "term": "Retry",
+    "context": "Repeat a failed operation",
+    "translations": {
+      "en": "Retry",
+      "zh-Hans": "重试",
+      "zh-Hant": "重試",
+      "ja": "再試行",
+      "ko": "다시 시도",
+      "es": "Reintentar",
+      "pt-BR": "Tentar novamente",
+      "de": "Erneut versuchen",
+      "fr": "Réessayer"
+    }
+  },
+  {
+    "term": "Copy",
+    "context": "Copy a value to the clipboard",
+    "translations": {
+      "en": "Copy",
+      "zh-Hans": "复制",
+      "zh-Hant": "複製",
+      "ja": "コピー",
+      "ko": "복사",
+      "es": "Copiar",
+      "pt-BR": "Copiar",
+      "de": "Kopieren",
+      "fr": "Copier"
+    }
+  },
+  {
+    "term": "Language",
+    "context": "Language preference",
+    "translations": {
+      "en": "Language",
+      "zh-Hans": "语言",
+      "zh-Hant": "語言",
+      "ja": "言語",
+      "ko": "언어",
+      "es": "Idioma",
+      "pt-BR": "Idioma",
+      "de": "Sprache",
+      "fr": "Langue"
+    }
+  },
+  {
+    "term": "Usage",
+    "context": "Model usage view",
+    "translations": {
+      "en": "Usage",
+      "zh-Hans": "用量",
+      "zh-Hant": "使用量",
+      "ja": "使用量",
+      "ko": "사용량",
+      "es": "Uso",
+      "pt-BR": "Uso",
+      "de": "Nutzung",
+      "fr": "Utilisation"
+    }
+  },
+  {
+    "term": "API Key",
+    "context": "API access key label",
+    "translations": {
+      "en": "API Key",
+      "zh-Hans": "API Key",
+      "zh-Hant": "API Key",
+      "ja": "API キー",
+      "ko": "API 키",
+      "es": "Clave de API",
+      "pt-BR": "Chave de API",
+      "de": "API-Schlüssel",
+      "fr": "Clé API"
+    }
+  },
+  {
+    "term": "Models",
+    "context": "Model list",
+    "translations": {
+      "en": "Models",
+      "zh-Hans": "模型",
+      "zh-Hant": "模型",
+      "ja": "モデル",
+      "ko": "모델",
+      "es": "Modelos",
+      "pt-BR": "Modelos",
+      "de": "Modelle",
+      "fr": "Modèles"
+    }
+  },
+  {
+    "term": "Plan",
+    "context": "Subscription plan",
+    "translations": {
+      "en": "Plan",
+      "zh-Hans": "套餐",
+      "zh-Hant": "方案",
+      "ja": "プラン",
+      "ko": "요금제",
+      "es": "Plan",
+      "pt-BR": "Plano",
+      "de": "Tarif",
+      "fr": "Offre"
+    }
+  },
+  {
+    "term": "Balance",
+    "context": "Funds available for usage",
+    "translations": {
+      "en": "Balance",
+      "zh-Hans": "余额",
+      "zh-Hant": "餘額",
+      "ja": "残高",
+      "ko": "잔액",
+      "es": "Saldo",
+      "pt-BR": "Saldo",
+      "de": "Guthaben",
+      "fr": "Solde"
+    }
+  },
+  {
+    "term": "Billing",
+    "context": "Manage payments and invoices",
+    "translations": {
+      "en": "Billing",
+      "zh-Hans": "账单",
+      "zh-Hant": "帳單",
+      "ja": "お支払い",
+      "ko": "결제",
+      "es": "Facturación",
+      "pt-BR": "Cobrança",
+      "de": "Abrechnung",
+      "fr": "Facturation"
+    }
+  },
+  {
+    "term": "Undo",
+    "context": "Revert a configuration change",
+    "translations": {
+      "en": "Undo",
+      "zh-Hans": "撤销",
+      "zh-Hant": "復原",
+      "ja": "元に戻す",
+      "ko": "실행 취소",
+      "es": "Deshacer",
+      "pt-BR": "Desfazer",
+      "de": "Rückgängig machen",
+      "fr": "Annuler la modification"
+    }
+  },
+  {
+    "term": "Subscription",
+    "context": "Recurring access to a plan",
+    "translations": {
+      "en": "Subscription",
+      "zh-Hans": "订阅",
+      "zh-Hant": "訂閱",
+      "ja": "サブスクリプション",
+      "ko": "구독",
+      "es": "Suscripción",
+      "pt-BR": "Assinatura",
+      "de": "Abonnement",
+      "fr": "Abonnement"
+    }
+  },
+  {
+    "term": "Cancel subscription",
+    "context": "End renewal of a subscription",
+    "translations": {
+      "en": "Cancel subscription",
+      "zh-Hans": "取消订阅",
+      "zh-Hant": "取消訂閱",
+      "ja": "サブスクリプションを解約",
+      "ko": "구독 취소",
+      "es": "Cancelar suscripción",
+      "pt-BR": "Cancelar assinatura",
+      "de": "Abo kündigen",
+      "fr": "Résilier l’abonnement"
+    }
+  }
+]
