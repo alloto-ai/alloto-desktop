@@ -488,6 +488,30 @@ fn chinese_buttons_are_chinese_only_and_english_buttons_are_english_only() {
 }
 
 #[test]
+fn account_link_and_key_guidance_use_the_local_account_name() {
+    use Language::*;
+    for (language, link, account) in [
+        (English, "My account", "your account"),
+        (Chinese, "我的账户", "「我的账户」"),
+        (ZhHant, "我的帳號", "「我的帳號」"),
+        (Ja, "マイページ", "マイページ"),
+        (Ko, "내 계정", "내 계정"),
+        (Es, "Mi cuenta", "tu cuenta"),
+        (PtBr, "Minha conta", "sua conta"),
+        (De, "Mein Konto", "Ihrem Konto"),
+        (Fr, "Mon compte", "votre compte"),
+    ] {
+        let copy = Copy::new(language);
+        assert_eq!(copy.console_link(), link);
+        let invalid = copy.key_problem(&Issue::new(ErrorCode::InvalidKey));
+        let unavailable = copy.manual_copy_unavailable(ManualCopyUnavailable::KeyNotCopyable);
+        for text in [invalid, unavailable.guidance] {
+            assert!(text.contains(account), "{language:?}: {text}");
+        }
+    }
+}
+
+#[test]
 fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party_terms() {
     let copy = Copy::new(Language::Chinese);
     let mut strings: Vec<String> = ButtonLabel::ALL

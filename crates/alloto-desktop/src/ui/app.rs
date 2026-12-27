@@ -1143,7 +1143,7 @@ impl AllotoApp {
 
     /// Opens the web console in the browser. It looks like a sidebar entry but
     /// is not one: no page of the app is behind it.
-    fn console_row(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+    fn console_row(&self, look: Look, shared: bool, cx: &mut Context<Self>) -> AnyElement {
         let Look { copy, theme } = look;
         let url = website_url(copy.language, "console");
         self.tap("btn-console", cx)
@@ -1155,12 +1155,18 @@ impl AllotoApp {
             )
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(if shared { 2. } else { 10. }))
             .h(px(NAV_HEIGHT))
-            .px(px(10.))
+            .px(px(if shared { 3. } else { 10. }))
             .text_color(color(theme.muted))
             .child(icon(assets::ICON_EXTERNAL, 16., color(theme.muted)))
-            .child(copy.console_link())
+            .child(
+                div()
+                    .debug_selector(|| "console-label".to_owned())
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child(copy.console_link()),
+            )
             .into_any_element()
     }
 
