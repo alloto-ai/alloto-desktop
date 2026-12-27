@@ -1,5 +1,6 @@
-//! Language, version, updates and backups.
+//! The account, language, updates, and what someone who looks after files needs.
 
+use super::super::model::Change;
 use super::widgets::*;
 use super::*;
 
@@ -35,9 +36,159 @@ impl AllotoApp {
                     look,
                 )
             }))
+            .child(self.account_card(look, cx))
             .child(self.general_card(look, cx))
-            .child(self.backups_card(look, cx))
+            .child(self.help_card(look, cx))
+            .child(self.more_card(look, cx))
+            .when(self.more_settings, |this| {
+                this.children(self.files_card(look))
+                    .child(self.backups_card(look, cx))
+            })
             .into_any_element()
+    }
+
+    fn account_card(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let Look { copy, theme } = look;
+        let session = &self.session;
+        let leaves = session.connected() || session.key_entry_has_active();
+        let button = if leaves {
+            self.button(
+                Button::outline("btn-sign-out", look.label(ButtonLabel::SignOut))
+                    .enabled(!session.key_entry_is_pending() && self.writing.is_none()),
+                look,
+                cx,
+                |this, window, cx| this.request(Change::SignOut, window, cx),
+            )
+        } else {
+            self.button(
+                Button::outline("btn-go-sign-in", look.label(ButtonLabel::SignIn)),
+                look,
+                cx,
+                |this, _, cx| this.open_screen(Screen::Key, cx),
+            )
+        };
+        card(theme)
+            .rounded(px(10.))
+            .child(
+                row(theme, true, 60.)
+                    .debug_selector(|| "settings-account-row".to_owned())
+                    .child(row_text(
+                        copy.settings_account(),
+                        Some(session.account_line()),
+                        theme,
+                    ))
+                    .when(
+                        session.signed_in() && session.account_email().is_some(),
+                        |this| {
+                            this.child(chip(
+                                copy.settings_signed_in(),
+                                Some(Tone::Good),
+                                "settings-signed-in",
+                                None,
+                                0,
+                                look,
+                            ))
+                        },
+                    )
+                    .child(button),
+            )
+            .into_any_element()
+    }
+
+    fn help_card(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let Look { copy, theme } = look;
+        card(theme)
+            .rounded(px(10.))
+            .child(
+                row(theme, true, 60.)
+                    .child(row_text(
+                        look.label(ButtonLabel::Contact),
+                        Some(copy.settings_contact_note()),
+                        theme,
+                    ))
+                    .child(
+                        self.button(
+                            Button::outline("btn-contact", look.label(ButtonLabel::CreateKey))
+                                .icon_after(assets::ICON_EXTERNAL),
+                            look,
+                            cx,
+                            |this, _, cx| this.open_support(None, cx),
+                        ),
+                    ),
+            )
+            .when(!self.session.targets_set_up().is_empty(), |this| {
+                this.child(
+                    row(theme, false, 60.)
+                        .child(row_text(
+                            copy.settings_restore_all(),
+                            Some(copy.settings_restore_all_note()),
+                            theme,
+                        ))
+                        .child(
+                            self.button(
+                                Button::outline("btn-undo-all", look.label(ButtonLabel::UndoAll))
+                                    .enabled(self.writing.is_none()),
+                                look,
+                                cx,
+                                |this, window, cx| this.request(Change::RestoreAll, window, cx),
+                            ),
+                        ),
+                )
+            })
+            .children(self.session.state.notice.clone().map(|text| {
+                hint(text, theme)
+                    .debug_selector(|| "settings-restore-all-notice".to_owned())
+                    .px(px(18.))
+                    .pb(px(12.))
+            }))
+            .into_any_element()
+    }
+
+    /// The key, the models it reaches, backups and files, folded away.
+    fn more_card(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let Look { copy, theme } = look;
+        let open = self.more_settings;
+        card(theme)
+            .rounded(px(10.))
+            .child(self.disclosure(
+                "btn-more-settings",
+                copy.settings_more(),
+                open,
+                look,
+                cx,
+                |this| this.more_settings = !this.more_settings,
+            ))
+            .when(open && self.session.connected(), |this| {
+                this.child(
+                    row(theme, false, 60.)
+                        .child(row_text(copy.settings_key_and_models(), None, theme))
+                        .child(self.button(
+                            Button::outline("btn-open-key", look.label(ButtonLabel::View)),
+                            look,
+                            cx,
+                            |this, _, cx| this.open_screen(Screen::Key, cx),
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Which file holds the settings of each program.
+    fn files_card(&self, look: Look) -> Option<AnyElement> {
+        let Look { copy, theme } = look;
+        let files = self.session.config_files();
+        (!files.is_empty()).then(|| {
+            card(theme)
+                .rounded(px(10.))
+                .debug_selector(|| "settings-files".to_owned())
+                .child(card_header(copy.settings_files(), files.len(), look))
+                .children(files.into_iter().enumerate().map(|(index, (name, path))| {
+                    row(theme, index == 0, 52.)
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(name))
+                        .child(hint(path, theme).font(mono()).min_w(px(0.)).truncate())
+                }))
+                .into_any_element()
+        })
     }
 
     fn general_card(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
@@ -69,7 +220,7 @@ impl AllotoApp {
                             look,
                             cx,
                             |this, _, cx| {
-                                cx.open_url(&website_url(this.session.copy().language, "desktop"));
+                                cx.open_url(&website_page(this.session.copy().language, "desktop"));
                             },
                         ),
                     ),

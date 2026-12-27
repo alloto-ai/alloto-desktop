@@ -17,10 +17,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use alloto_core::CLIENTS;
 use alloto_core::setup::ModelChoice;
 pub use alloto_core::setup::{ChatSync, EarlierChats};
+pub use alloto_core::sign_in::{Account, Problem as SignInProblem, SignedIn};
 
 /// One of the thirteen stable D0 client IDs.
 ///
@@ -264,6 +266,8 @@ impl Catalog {
 pub enum ErrorCode {
     InvalidKey,
     Network,
+    /// The account has neither a plan nor a balance.
+    NoPlan,
     NoModels,
     InvalidConfig,
     FileBusy,
@@ -276,9 +280,10 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 11] = [
+    pub const ALL: [ErrorCode; 12] = [
         Self::InvalidKey,
         Self::Network,
+        Self::NoPlan,
         Self::NoModels,
         Self::InvalidConfig,
         Self::FileBusy,
@@ -295,6 +300,7 @@ impl ErrorCode {
         match self {
             Self::InvalidKey => "invalid_key",
             Self::Network => "network",
+            Self::NoPlan => "no_plan",
             Self::NoModels => "no_models",
             Self::InvalidConfig => "invalid_config",
             Self::FileBusy => "file_busy",
@@ -311,6 +317,7 @@ impl ErrorCode {
         match code {
             "invalid_key" => Self::InvalidKey,
             "network" => Self::Network,
+            "no_plan" => Self::NoPlan,
             "no_models" => Self::NoModels,
             "invalid_config" => Self::InvalidConfig,
             "file_busy" => Self::FileBusy,
@@ -404,6 +411,54 @@ pub trait KeyValidator: Send + Sync {
     fn subscription_reads(&self) -> bool {
         false
     }
+}
+
+/// Signing in through the browser. Every call may block, so the view runs it
+/// off the UI thread.
+pub trait SignInApi: Send + Sync {
+    /// Get ready for one answer from the browser.
+    fn start(&self) -> Result<Box<dyn SignInAttempt>, SignInProblem>;
+
+    /// What the account behind `key` can pay for. With `wait`, a key or a plan
+    /// that is seconds old gets the time it needs to work everywhere.
+    fn account(&self, key: &ApiKey, wait: bool) -> Result<Account, SignInProblem>;
+
+    /// Make the service refuse `key` from now on.
+    fn sign_out(&self, key: &ApiKey) -> Result<(), SignInProblem>;
+}
+
+/// One sign-in, from opening the page of the website to its answer.
+pub trait SignInAttempt: Send {
+    /// The query of the page to open.
+    fn query(&self) -> String;
+
+    /// Wait for the answer, then send the browser on to `page`.
+    fn finish(
+        self: Box<Self>,
+        page: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<SignedIn, SignInProblem>;
+}
+
+/// A desktop program that reads its settings only while it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DesktopApp {
+    Claude,
+    /// The ChatGPT app, which holds Codex.
+    ChatGpt,
+}
+
+/// Closing and opening those programs for the person.
+pub trait AppControl: Send + Sync {
+    /// Quick enough for the UI thread.
+    fn is_running(&self, app: DesktopApp) -> bool;
+
+    /// Ask the program to quit and wait until it has. `false` when it is still
+    /// open after a while. Blocks.
+    fn quit(&self, app: DesktopApp) -> bool;
+
+    /// Blocks. `false` when nothing could be opened.
+    fn open(&self, app: DesktopApp) -> bool;
 }
 
 /// Whether this build ships a usable signed-update helper.
@@ -882,6 +937,12 @@ pub trait CoreApi {
     /// The blocking model-list validator for the ordinary Key screen. A preview
     /// or synchronous fake returns `None` and keeps using `fetch_models`.
     fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        None
+    }
+
+    /// Signing in through the browser. Without it the first page asks for a
+    /// key.
+    fn sign_in(&self) -> Option<Arc<dyn SignInApi>> {
         None
     }
 

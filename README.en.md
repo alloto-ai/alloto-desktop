@@ -31,19 +31,24 @@ You don't need to turn off SmartScreen or Defender.
 
 ## Use
 
-1. The first time you open Alloto, paste your API key and press **Continue**. If you don't have a key, create one in
-   [your account](https://alloto.ai/console/keys).
-2. The app lists the clients on your computer. Press **Set up** next to each one you want to use with Alloto.
-3. Reopen the client to start using Alloto.
+1. The first time you open Alloto, press **Sign in with your browser**. Your browser opens the Alloto website. Sign in
+   there, choose **Allow**, and you are back in the app.
+2. The app lists the programs on your computer. Press **Turn on** next to each one you want to use with Alloto.
+3. If Claude or ChatGPT is open, the app asks you first and then reopens it for you. Reopen other programs yourself.
 
-When Alloto can read your saved key automatically, it opens **Clients** directly and checks the key
-in the background. You can set up clients once the check succeeds.
+The next time you open Alloto, it connects by itself.
 
 After connecting, the sidebar shows your account’s subscription usage and local reset times.
 In short windows, select the summary or **Quota** next to **My account** for details. Exhausted
 windows stay visible. The section disappears when there is no visible subscription quota.
 
-To go back to your original settings, press **Undo**.
+To go back to your original settings, press **Switch back**. In **Settings** you can switch everything back at once, and
+sign out.
+
+You can also paste a key instead of using the browser. Create one in [your account](https://alloto.ai/console/keys).
+
+When you sign in, the key goes straight from the Alloto service to the app on this computer, never through an address
+in the browser. For this, the app opens a port that only this computer can reach, and closes it when you are done.
 
 Select the globe on the connection screen or in **Settings** to change languages.
 The default **System** option shows which language it will use. You can select English,
@@ -55,21 +60,21 @@ to contribute translations.
 
 | Client | How it is set up |
 | --- | --- |
-| Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness, OpenCode, Strix | Written for you, with Undo |
-| Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy (experimental) | Written for you, with Undo |
-| Qwen Code, Copilot CLI, Antigravity (experimental), Zed (experimental), Kimi Code, Grok Build | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
-| Hermes Agent, oh-my-pi, Goose, ZCode | Written for you, with Undo; after ZCode is set up, pick an Alloto model in its model picker |
+| Claude Code, Claude Desktop, ChatGPT app / Codex, DeepSeek Harness, OpenCode, Strix | One press to turn on, one to switch back |
+| Kilo Code, pi, OpenClaw, CodeBuddy, WorkBuddy (experimental) | One press to turn on, one to switch back |
+| Qwen Code, Copilot CLI, Antigravity (experimental), Zed (experimental), Kimi Code, Grok Build | One press to turn on, one to switch back; after Zed is set up, paste your key once inside Zed |
+| Hermes Agent, oh-my-pi, Goose, ZCode | One press to turn on, one to switch back; after ZCode is set up, pick an Alloto model in its model picker |
 | Cursor, Cline, OpenHands, Zoo Code, Qoder | By hand, following the steps in the app |
-| Cherry Studio 2.2.12 | Quit completely, click Set up, then reopen and select an Alloto model. Supports Undo. |
+| Cherry Studio 2.2.12 | Quit completely, press **Turn on**, then reopen and select an Alloto model. Can be switched back. |
 
-Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way. Real-client checks were done on macOS; Windows only ran fixture tests.
+Clients marked experimental are still being checked against the real apps. Turning on and switching back work the same way. Real-client checks were done on macOS; Windows only ran fixture tests.
 
 ### WSL2
 
-On Windows, command-line clients installed inside WSL2 distributions are listed too, with the same one-click setup and Undo: Claude Code, Codex, OpenCode, Kilo Code, OpenClaw, CodeBuddy, pi, Qwen Code, Copilot CLI, Antigravity's `agy`, Kimi Code, Grok Build, Hermes Agent, oh-my-pi and Goose. Desktop apps, VS Code extensions and clients with manual steps are not covered.
+On Windows, command-line clients installed inside WSL2 distributions are listed too, and are turned on and switched back in the same way: Claude Code, Codex, OpenCode, Kilo Code, OpenClaw, CodeBuddy, pi, Qwen Code, Copilot CLI, Antigravity's `agy`, Kimi Code, Grok Build, Hermes Agent, oh-my-pi and Goose. Desktop apps, VS Code extensions and clients with manual steps are not covered.
 
 - Each client in each distribution has its own row, separate from the one on Windows itself.
-- Checking and refreshing never start a stopped distribution; its rows show what was last seen. It is started only when you press Replace or Undo on its row.
+- Checking and refreshing never start a stopped distribution; its rows show what was last seen. It is started only when you press **Turn on** or **Switch back** on its row.
 - Settings go to the default place inside the distribution, such as `~/.claude/settings.json`. Folder variables set inside it, such as `CODEX_HOME`, can't be read, so the default place is still used.
 - If a program inside the distribution is changing the same settings file at the very moment of setup, that change can be lost. Quit the client first to be safe.
 - Real-client checks covered Claude Code and Codex only; the others ran fixture tests.
@@ -94,7 +99,7 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 | --- | --- | --- |
 | Claude Code | `~/.claude/settings.json` | Adds the service address and your key under `env`, and turns on reading the model list from Alloto. With only selected models shown, also writes a menu (`modelPicker`) |
 | Claude Desktop | `configLibrary` in its settings folder, `claude-desktop` in the Alloto folder | Adds a connection named Alloto and selects it. The key is in a small script in `claude-desktop`, and Claude gets it from there. With only selected models shown, also writes the model list (`inferenceModels`) |
-| ChatGPT app / Codex | `~/.codex/config.toml`, and `alloto-models.json` in the same folder | Adds a model provider named Alloto, with the service address and your key, and selects it and a model. `alloto-models.json` is the model menu of Codex; Undo deletes it |
+| ChatGPT app / Codex | `~/.codex/config.toml`, and `alloto-models.json` in the same folder | Adds a model provider named Alloto, with the service address and your key, and selects it and a model. `alloto-models.json` is the model menu of Codex; switching back deletes it |
 | DeepSeek Harness | `~/.dsh/.credentials.yaml`, `~/.dsh/profiles/web/cordis.patch.yml`, `~/.dsh/profiles/desktop/cordis.patch.yml` | Adds your key, a model provider named Alloto, and makes Alloto the default for new sessions in both the web and desktop apps |
 | OpenCode | `~/.config/opencode/opencode.jsonc`, or `opencode.json` if that is the only one | Adds a model provider named Alloto, with the service address, your key and the models in your plan, and makes one of them the default |
 | Kilo Code | `~/.config/kilo/kilo.jsonc`, or `kilo.json` if that is the only one; `KILO_CONFIG_DIR` when set | Adds a model provider named alloto, with the service address, your key and the models in your plan, and makes one of them the default |
@@ -105,10 +110,10 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 | Qwen Code | `~/.qwen/settings.json`; the folder in `QWEN_HOME` when set | Stores your key in `env.ALLOTO_API_KEY`, adds Alloto's models under `modelProviders` by protocol and makes one the default. If `ALLOTO_API_KEY` is set in your environment, it takes precedence |
 | Copilot CLI | `~/.copilot/providers.json` and `~/.copilot/settings.json`; the folder in `COPILOT_HOME` when set, and `COPILOT_PROVIDERS_CONFIG` when set names the providers file | Adds providers named `alloto`, `alloto-gpt` and `alloto-claude`, adds the models in your plan and makes one the default. Restart to apply it. If you use `COPILOT_PROVIDER_*` environment variables for another provider, they stop taking effect once this file is set up |
 | Antigravity | `~/.gemini/config/config.json`, and `~/.antigravity/settings.json` as well when desktop 2.29 or earlier is installed | Turns on Alloto's gateway and sets the default model; the desktop app and agy switch together. You cannot use Google sign-in at the same time. An administrator's `admin_settings.json` takes precedence, and the app leaves everything alone when it is present; `AGY_LLM_GATEWAY_*` environment variables take precedence when set |
-| Zed | `~/.config/zed/settings.json` (follows `XDG_CONFIG_HOME` on Linux); `%APPDATA%\Zed\settings.json` on Windows | Adds a model provider named Alloto and makes it the default. The key is not written to the file: Zed keeps it in the system keychain, and after setup you paste it once in Zed's Settings → AI → LLM Providers → Alloto. Undo restores `settings.json` only; delete the stored key in Zed yourself |
-| Kimi Code | `~/.kimi-code/config.toml`; the folder in `KIMI_CODE_HOME` when set | Adds providers named `alloto`, `alloto-gpt` and `alloto-claude` by protocol, adds the models in your plan and makes one the default. Undo reports a conflict and changes nothing if your own entries still refer to Alloto's providers |
+| Zed | `~/.config/zed/settings.json` (follows `XDG_CONFIG_HOME` on Linux); `%APPDATA%\Zed\settings.json` on Windows | Adds a model provider named Alloto and makes it the default. The key is not written to the file: Zed keeps it in the system keychain, and after setup you paste it once in Zed's Settings → AI → LLM Providers → Alloto. Switching back restores `settings.json` only; delete the stored key in Zed yourself |
+| Kimi Code | `~/.kimi-code/config.toml`; the folder in `KIMI_CODE_HOME` when set | Adds providers named `alloto`, `alloto-gpt` and `alloto-claude` by protocol, adds the models in your plan and makes one the default. Switching back reports a conflict and changes nothing if your own entries still refer to Alloto's providers |
 | Grok Build | `~/.grok/config.toml`; the folder in `GROK_HOME` when set | Adds an entry for every model in your plan, each with your key, and makes one the default. After you sign in to xAI, its own campaigns may change the default model; `GROK_DEFAULT_MODEL` takes precedence when set. An organization's `requirements.toml` that restricts the available models and leaves Alloto out causes a conflict and nothing is changed |
-| Hermes Agent | `~/.hermes/config.yaml` and `.env` beside it; `%LOCALAPPDATA%\hermes` on Windows; `HERMES_HOME` when set: a leading `~` or `~/` (`~\` on Windows), `$HOME`, `${HOME}`, `%USERPROFILE%` or `%HOME%` expand to your current home folder only, and the result must be an absolute path | Writes `ALLOTO_API_KEY` in `.env`, adds a model provider named alloto in `config.yaml` and makes one model the default. Any `base_url`, `api_key` or `context_length` under `model` left for the previous provider is saved and removed, then put back on Undo. `custom_providers` and profiles under `profiles/` are left alone |
+| Hermes Agent | `~/.hermes/config.yaml` and `.env` beside it; `%LOCALAPPDATA%\hermes` on Windows; `HERMES_HOME` when set: a leading `~` or `~/` (`~\` on Windows), `$HOME`, `${HOME}`, `%USERPROFILE%` or `%HOME%` expand to your current home folder only, and the result must be an absolute path | Writes `ALLOTO_API_KEY` in `.env`, adds a model provider named alloto in `config.yaml` and makes one model the default. Any `base_url`, `api_key` or `context_length` under `model` left for the previous provider is saved and removed, then put back when you switch back. `custom_providers` and profiles under `profiles/` are left alone |
 | oh-my-pi | `~/.omp/agent/models.yml` and `~/.omp/agent/config.yml` (`models.yaml` when it already exists); the base folder `<base>` is `PI_CONFIG_DIR` joined under your home (relative spellings too; `~/.omp` when unset); a named profile is set by `OMP_PROFILE` (which wins over `PI_PROFILE`) and writes to `<base>/profiles/<name>/agent/`, ignoring `PI_CODING_AGENT_DIR`; the default profile can use an independent absolute `PI_CODING_AGENT_DIR` | Adds a model provider named alloto in `models.yml` with the service address, your key and the models in your plan; sets `modelRoles.default` in `config.yml` to Alloto's default model and leaves other roles alone |
 | Goose | `~/.config/goose/custom_providers/alloto.json` and `~/.config/goose/config.yaml`; `<XDG_CONFIG_HOME>/goose` on macOS and Linux when `XDG_CONFIG_HOME` is set to an absolute path; `%APPDATA%\Block\goose\config\` on Windows; `<GOOSE_PATH_ROOT>/config` when `GOOSE_PATH_ROOT` is set, taking priority over `XDG_CONFIG_HOME` | Writes a model provider named Alloto in `alloto.json`, and enables it and makes one model the default in `config.yaml` (uses the new layout when `providers` or `active_provider` is already present, otherwise the older `GOOSE_PROVIDER` and `GOOSE_MODEL` keys). If `GOOSE_PROVIDER` or `GOOSE_MODEL` is set in your environment, it takes precedence. The command line and desktop app share this configuration |
 | Strix | `~/.strix/cli-config.json` | Writes the service address, your key and a model (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `STRIX_LLM`) under `env`, and takes out the address and key of the previous provider |
@@ -118,23 +123,23 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 - Alloto backs up regular settings files before changing them. For Cherry Studio it uses a database transaction and
   saves only verification data and the ID, enabled flag and timestamp needed to restore a recognized legacy
   placeholder. It never copies the chat database.
-- If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
+- If you change other settings or sign in again later, switching back keeps that and only takes out what Alloto wrote.
 - Claude Desktop's settings folder is `~/Library/Application Support/Claude-3p` on macOS and `%LOCALAPPDATA%\Claude-3p` on
   Windows. The app works with Claude models only, so nothing is written if your plan has none.
 - Claude Desktop runs that script about every two minutes. When the models in your plan change, its menu follows without a
-  restart. Alloto does not have to be open, or even installed, but do not delete the `claude-desktop` folder before Undo:
+  restart. Alloto does not have to be open, or even installed, but do not delete the `claude-desktop` folder before you switch back:
   Claude could no longer get the key. Claude Code reads the current models each time you open a new window.
 - After switching, Claude Desktop does not show sessions from your original account. To go on with them, import a copy in
   its Settings → Import & export. Nothing is deleted; switch back to the original login and they are still there.
 - Codex in the ChatGPT app and the Codex command line share one set of settings, so both start using Alloto. Your ChatGPT
   login and chats stay as they are, and the login is never sent to Alloto.
 - A Codex session keeps the service it was started with: new sessions use Alloto, old ones keep their original service.
-  After Undo you can still read the sessions you had with Alloto; set Codex up again to continue them.
-- To use Alloto for old sessions too, turn on "Use Alloto for old sessions too" under Codex. What you see in them stays the
-  same, and Undo puts them back. Sessions that are open change after you quit the ChatGPT app. In very long sessions, the
+  After switching back you can still read the sessions you had with Alloto; set Codex up again to continue them.
+- To use Alloto for old sessions too, turn on "Use Alloto for earlier Codex sessions too" under Codex. What you see in them stays the
+  same, and switching back puts them back. Sessions that are open change after you quit the ChatGPT app. In very long sessions, the
   parts Codex compacted earlier do not carry over, so the model forgets them.
 - Do not delete `alloto-models.json` by itself: `config.toml` points at it, and Codex does not start without it. If that
-  happens, open Alloto and press **Set up** next to Codex. A `model_catalog_json` of your own is put back by Undo, and one
+  happens, open Alloto and press **Turn on** next to Codex. A `model_catalog_json` of your own is put back when you switch back, and one
   you set after setup is left alone.
 - If the Codex profile you selected sets its own model or provider, the app leaves it alone and tells you why.
 - DeepSeek Harness keeps its settings in `~/.dsh`, or the folder in `DSH_HOME` when set. You do not have to restart it:
@@ -167,21 +172,21 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
   switch to Alloto together. An administrator's `admin_settings.json` takes precedence, and the app leaves everything
   alone when it is present; if `AGY_LLM_GATEWAY_*` environment variables are set, they take precedence.
 - Zed keeps its key in the system keychain, not in its settings file: after setup, click "Copy key" and paste it once in
-  Zed's Settings → AI → LLM Providers → Alloto. Undo restores `settings.json` only; delete the key stored in Zed
+  Zed's Settings → AI → LLM Providers → Alloto. Switching back restores `settings.json` only; delete the key stored in Zed
   yourself.
-- Kimi Code writes its configuration in one go. Undo reports a conflict and changes nothing if your own entries still
+- Kimi Code writes its configuration in one go. Switching back reports a conflict and changes nothing if your own entries still
   refer to Alloto's providers.
 - Grok Build writes your key into every model entry. After you sign in to xAI, its own campaigns may change the default
   model; if `GROK_DEFAULT_MODEL` is set in your environment, it takes precedence. An organization's `requirements.toml`
   that restricts the available models and leaves Alloto out causes a conflict and nothing is changed.
 - Hermes Agent writes only the default profile: profiles under `profiles/` and any existing `custom_providers` are left
-  alone. Any `base_url`, `api_key` or `context_length` under `model` left for the previous provider is put back on Undo,
+  alone. Any `base_url`, `api_key` or `context_length` under `model` left for the previous provider is put back when you switch back,
   and a `model` written as a plain string is restored too. An empty `HERMES_HOME` counts as unset. A relative path, a
   value with a `..` path segment, a leading `~` in any other form, and any variable not listed above or left unresolved
   are refused, and nothing is written instead of falling back to the default folder.
 - oh-my-pi reads the model list and default model written at setup, so set it up again when the models
   in your plan change; other `modelRoles` stay as they are, but a role pointing at an Alloto model that is no longer
-  offered reports a conflict and changes nothing, on setup or Undo.
+  offered reports a conflict and changes nothing, on turning on or switching back.
 - Goose keeps its key in `custom_providers/alloto.json` rather than the system keychain. In `config.yaml`, when
   `providers` or `active_provider` is already present, setup uses the new layout; when neither is present, it uses the
   older `GOOSE_PROVIDER` and `GOOSE_MODEL` keys, never both. If `GOOSE_PROVIDER` or `GOOSE_MODEL` is set in your
@@ -191,16 +196,16 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
   `OPENAI_BASE_URL`, Strix uses them instead of the connection saved in the file.
 - The sub-agent models, extra headers and extra body fields saved for the previous provider, and a deduplication or
   approval model without an address of its own, cannot work with Alloto. Setup takes them out, the main model takes over,
-  and Undo puts them back. Strix does not read a file with comments, so such a file is left alone.
+  and switching back puts them back. Strix does not read a file with comments, so such a file is left alone.
 - Cherry Studio requires 2.2.12 and the default installation and data folders. Open it once, then quit completely,
-  including the system tray. Click Set up to add the provider or update the key and models. Reopen Cherry Studio
+  including the system tray. Press **Turn on** to add the provider or update the key and models. Reopen Cherry Studio
   and select an Alloto model. Cherry stores the key in plain text. Other processes under the same account and backup
   tools may read it. Alloto keeps it out of links and the clipboard.
   Alloto refuses to overwrite existing personal keys, manually edited settings or unfamiliar database layouts.
-  Quit Cherry Studio before Undo. Undo removes the key and deletes the new provider or restores a recognized old
-  placeholder. If chats or settings still refer to models, Undo disables the provider and keeps those models.
+  Quit Cherry Studio before you switch back. This removes the key and deletes the new provider or restores a recognized old
+  placeholder. If chats or settings still refer to models, switching back disables the provider and keeps those models.
   If the recovery record is damaged or accessible to other users, or the managed settings have changed, Alloto
-  stops. Check the key in Cherry Studio. Undo does not revoke the key or remove copies in existing backups.
+  stops. Check the key in Cherry Studio. Switching back does not revoke the key or remove copies in existing backups.
 - OpenHands Agent Canvas stores LLM profiles encrypted in its backend and has no file that can be written safely, so
   setup only shows manual steps. The older OpenHands command-line app is no longer maintained and is not supported.
 - Zoo Code is manual steps only: its key stays in VS Code Secret Storage, and the automatic settings import was removed
@@ -212,14 +217,14 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 - ZCode's default model is left alone: after setup, pick an Alloto model in ZCode's model picker. Its configuration
   file is strict JSON; when `schemaVersion` is not 1, a field has the wrong shape or a required rules array is
   missing, nothing is changed and a conflict is reported.
-- If ZCode is using the file during setup or Undo (another program holds `<file>.lock`), Alloto waits until it times
+- If ZCode is using the file while turning on or switching back (another program holds `<file>.lock`), Alloto waits until it times
   out, never removes someone else's lock, and changes nothing; quit ZCode and try again.
 - When ZCode is installed but its data folder does not exist yet (it was never opened), Alloto does not create the
-  folder; open ZCode once, then choose Set up again.
-- Undo in ZCode removes only the exact entry setup wrote. If the address, key or headers were changed inside ZCode,
-  or the data folder was moved afterwards, Undo reports a conflict and leaves the entry alone: delete Alloto inside
-  ZCode. Nothing is undone across folders.
-- ZCode setup and Undo have been checked with the real v4.0.0 command line on macOS. The signed-in ZCode window is still
+  folder; open ZCode once, then press **Turn on** again.
+- Switching ZCode back removes only the exact entry setup wrote. If the address, key or headers were changed inside ZCode,
+  or the data folder was moved afterwards, switching back reports a conflict and leaves the entry alone: delete Alloto inside
+  ZCode. Nothing is switched back across folders.
+- Turning on and switching back ZCode have been checked with the real v4.0.0 command line on macOS. The signed-in ZCode window is still
   to be checked by hand.
 
 The Alloto folder holds the backups and the `claude-desktop` folder above. There are keys in both, so don't share them:
@@ -229,8 +234,9 @@ The Alloto folder holds the backups and the `claude-desktop` folder above. There
 
 ## Where your key is kept
 
-- With **Remember on this computer** on, the key is kept in the macOS Keychain or Windows Credential Manager. With it
-  off, the key is used only until you quit.
+- After you sign in with your browser, or paste a key with **Remember on this computer** on, the key is kept in the macOS
+  Keychain or Windows Credential Manager. With it off, the key is used only until you quit. **Sign out** removes it, and
+  a key from the browser sign-in stops working at the same time.
 - On Windows, other programs running under the same Windows account may be able to read it.
 - After setup, the key is also in the files listed above, in plain text. The clients need it to connect to Alloto. Keep
   those files and their backups private.
@@ -240,7 +246,8 @@ The Alloto folder holds the backups and the `claude-desktop` folder above. There
 New versions download in the background. When the bottom left says a new version is ready, click **Restart to update**.
 You can also install new versions from the download links above.
 
-Before you uninstall, undo every client you set up under **Clients**, then remove the saved key under **Connection**.
+Before you uninstall, press **Sign out** in **Settings**. This gives the programs you turned on their original settings
+back, and this computer no longer keeps your key.
 Removing the app alone does not bring back the clients' original settings.
 
 ## Feedback

@@ -1,5 +1,7 @@
 //! The client list. A write reports its result in the same rows.
 
+use super::super::contract::{DesktopApp, ErrorCode};
+use super::super::model::{AppRow, Change};
 use super::widgets::*;
 use super::*;
 
@@ -9,7 +11,8 @@ impl AllotoApp {
         let mut page = page_column().child(self.clients_header(look, cx));
 
         if let Some((tone, text)) = session.clients_guidance() {
-            page = page.child(notice_bar(tone, text, "clients-guidance", look));
+            let actions = self.guidance_actions(look, cx);
+            page = page.child(notice_with(tone, text, "clients-guidance", look, actions));
         }
         if let Some(text) = session.key_continue_unsaved_notice() {
             page = page.child(notice_bar(
@@ -26,13 +29,26 @@ impl AllotoApp {
             .and_then(|r| r.issue.as_ref());
         if let Some(issue) = request_issue {
             let text = session.error_text(issue).combined();
-            page = page.child(notice_bar(Tone::Bad, text, "write-issue", look));
+            let actions = vec![self.contact_button("btn-contact-write", None, look, cx)];
+            page = page.child(notice_with(Tone::Bad, text, "write-issue", look, actions));
         }
         if let Some(text) = &session.state.notice {
             page = page.child(notice_bar(Tone::Warn, text.clone(), "clients-notice", look));
         }
+        if session.no_apps() {
+            return page
+                .child(self.downloads_card(look, cx))
+                .children(self.other_clients_card(look, cx))
+                .into_any_element();
+        }
 
-        page.children(self.writable_card(look, cx))
+        let (everyday, tools) = session.app_rows();
+        let manual = session.manual_clients();
+        page.children(self.done_card(look, cx))
+            .children(self.rows_card(everyday, look, cx))
+            .children(
+                (!tools.is_empty() || !manual.is_empty()).then(|| self.tools_card(tools, look, cx)),
+            )
             .children(self.other_clients_card(look, cx))
             .children(
                 session
@@ -49,24 +65,17 @@ impl AllotoApp {
     }
 
     fn clients_header(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
-        let session = &self.session;
-        let undo_all = session.can_undo_all().then(|| {
-            self.button(
-                Button::outline("btn-undo-all", look.label(ButtonLabel::UndoAll))
-                    .icon(assets::ICON_UNDO)
-                    .large()
-                    .enabled(self.writing.is_none()),
-                look,
-                cx,
-                |this, _, cx| {
-                    this.session.undo_all();
-                    this.follow_earlier_chats(cx);
-                    cx.notify();
-                },
-            )
-        });
-        page_header(look.copy.screen_title(Screen::Clients))
-            .child(self.icon_button(
+        let copy = look.copy;
+        let (title, text) = if self.session.no_apps() {
+            (copy.empty_title(), copy.empty_text())
+        } else {
+            (copy.apps_title(), copy.apps_text())
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(page_header(title).child(self.icon_button(
                 "btn-refresh-clients",
                 ButtonLabel::Rescan,
                 self.turning_refresh_icon(look),
@@ -78,9 +87,156 @@ impl AllotoApp {
                     this.refreshes += 1;
                     cx.notify();
                 },
-            ))
-            .child(div().flex_1())
-            .children(undo_all)
+            )))
+            .child(div().text_color(color(look.theme.muted)).child(text))
+            .into_any_element()
+    }
+
+    /// What to do about the problem named above the list.
+    fn guidance_actions(&self, look: Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let session = &self.session;
+        if session.key_entry_is_validating() || session.connected() {
+            return Vec::new();
+        }
+        if session.offline() {
+            return vec![self.button(
+                Button::outline("btn-retry-connection", look.label(ButtonLabel::Retry)),
+                look,
+                cx,
+                |this, _, cx| this.retry_connection(cx),
+            )];
+        }
+        match &session.state.key_state {
+            KeyState::Invalid(issue) if issue.code == ErrorCode::NoPlan => vec![
+                self.button(
+                    Button::outline("btn-choose-plan", look.label(ButtonLabel::ChoosePlan))
+                        .icon_after(assets::ICON_EXTERNAL),
+                    look,
+                    cx,
+                    |this, _, cx| this.open_plans(cx),
+                ),
+            ],
+            _ if session.capabilities().configure => vec![self.button(
+                Button::outline("btn-go-sign-in", look.label(ButtonLabel::SignIn)),
+                look,
+                cx,
+                |this, _, cx| this.open_screen(Screen::Key, cx),
+            )],
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn contact_button(
+        &self,
+        id: impl Into<SharedString>,
+        about: Option<String>,
+        look: Look,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.button(
+            Button::quiet(id, look.label(ButtonLabel::Contact)),
+            look,
+            cx,
+            move |this, _, cx| this.open_support(about.as_deref(), cx),
+        )
+    }
+
+    /// The one that was turned on last, and how to see that it works.
+    fn done_card(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Look { copy, theme } = look;
+        let target = self.session.done()?.clone();
+        let app = self.session.app_of(&target)?;
+        let title = copy.done_title(app);
+        let about = format!("no-reply: {}", target.client);
+        let body = div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().font_weight(WEIGHT_SEMIBOLD).child(title.clone()))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(color(theme.soft))
+                    .child(copy.done_text(app)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pt(px(8.))
+                    .child(self.button(
+                        Button::primary("btn-open-app", copy.open_app(app)),
+                        look,
+                        cx,
+                        move |this, _, cx| this.open_app(app, cx),
+                    ))
+                    .child(self.button(
+                        Button::quiet("btn-no-reply", look.label(ButtonLabel::NoReply)),
+                        look,
+                        cx,
+                        move |this, _, cx| this.open_support(Some(&about), cx),
+                    )),
+            );
+        Some(enter(
+            card(theme)
+                .debug_selector(|| "done-card".to_owned())
+                .rounded(px(10.))
+                .border_color(color(theme.success).opacity(0.4))
+                .bg(color(theme.success_bg))
+                .p(px(16.))
+                .flex_row()
+                .gap(px(12.))
+                .child(icon(assets::ICON_CHECK_CIRCLE, 20., color(theme.success)))
+                .child(body),
+            title,
+            motion::PAGE_MS,
+            motion::PAGE_RISE,
+        ))
+    }
+
+    /// Where to get a program first.
+    fn downloads_card(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let Look { copy, theme } = look;
+        let places = [
+            (
+                DesktopApp::Claude,
+                "claude-desktop",
+                "https://claude.ai/download",
+            ),
+            (DesktopApp::ChatGpt, "codex", "https://chatgpt.com/download"),
+        ];
+        let mut list = card(theme)
+            .rounded(px(10.))
+            .debug_selector(|| "downloads-card".to_owned());
+        for (index, (app, client, address)) in places.into_iter().enumerate() {
+            list = list.child(
+                row(theme, index == 0, 68.)
+                    .child(logo(ClientId::from_static(client), false, theme))
+                    .child(row_text(app.name(), Some(copy.empty_app(app)), theme))
+                    .child(
+                        self.button(
+                            Button::outline(
+                                format!("btn-get-{client}"),
+                                look.label(ButtonLabel::GetApp),
+                            )
+                            .icon_after(assets::ICON_EXTERNAL),
+                            look,
+                            cx,
+                            move |_, _, cx| cx.open_url(address),
+                        ),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(list)
+            .child(hint(copy.empty_note(), theme))
             .into_any_element()
     }
 
@@ -106,40 +262,114 @@ impl AllotoApp {
     }
 
     /// Clients this build writes, one row for each place they are installed.
-    fn writable_card(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rows: Vec<(ClientStatus, Target)> = self
-            .session
-            .writable_clients()
-            .into_iter()
-            .flat_map(|status| {
-                status.scopes.iter().map(|scope| {
-                    let target = Target {
-                        client: status.client,
-                        scope: scope.clone(),
-                    };
-                    (status.clone(), target)
-                })
-            })
-            .collect();
-        if rows.is_empty() {
-            return None;
-        }
-        Some(
+    fn rows_card(
+        &self,
+        rows: Vec<AppRow>,
+        look: Look,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        (!rows.is_empty()).then(|| {
             card(look.theme)
                 .rounded(px(10.))
-                .children(
-                    rows.into_iter()
-                        .enumerate()
-                        .flat_map(|(index, (status, target))| {
-                            let codex =
-                                target.client.as_str() == "codex" && target.scope.is_native();
-                            let row = self.writable_row(index, &status, target, look, cx);
-                            let option = codex.then(|| self.earlier_chats_option(look, cx));
-                            [Some(row), option.flatten()].into_iter().flatten()
+                .children(self.writable_rows(rows, true, look, cx))
+                .into_any_element()
+        })
+    }
+
+    fn writable_rows(
+        &self,
+        rows: Vec<AppRow>,
+        first: bool,
+        look: Look,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        rows.into_iter()
+            .enumerate()
+            .flat_map(|(index, (status, target))| {
+                let codex = target.client.as_str() == "codex" && target.scope.is_native();
+                let index = index + usize::from(!first);
+                let row = self.writable_row(index, &status, target, look, cx);
+                let option = codex.then(|| self.earlier_chats_option(look, cx)).flatten();
+                [Some(row), option].into_iter().flatten()
+            })
+            .collect()
+    }
+
+    /// What people who write code use, folded away until they want it.
+    fn tools_card(&self, rows: Vec<AppRow>, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.session.tools_open();
+        let content = open.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .children(self.writable_rows(rows, false, look, cx))
+                .children(self.manual_rows(look, cx))
+                .into_any_element()
+        });
+        card(look.theme)
+            .rounded(px(10.))
+            .debug_selector(|| "tools-card".to_owned())
+            .child(self.disclosure(
+                "btn-tools",
+                look.copy.tools_summary(self.session.tools_count()),
+                open,
+                look,
+                cx,
+                |this| this.session.toggle_tools(),
+            ))
+            .children(content)
+            .into_any_element()
+    }
+
+    /// The line that shows and hides the rest of a card.
+    pub(super) fn disclosure(
+        &self,
+        id: &'static str,
+        summary: impl Into<SharedString>,
+        open: bool,
+        look: Look,
+        cx: &mut Context<Self>,
+        toggle: impl Fn(&mut Self) + 'static,
+    ) -> AnyElement {
+        let theme = look.theme;
+        // The card does not cut what is inside to its round corners, so the
+        // fill under the pointer stays clear of them.
+        div()
+            .p(px(4.))
+            .child(
+                self.tap(id, cx)
+                    .surface(
+                        theme,
+                        6.,
+                        Some(theme.active_bg),
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            toggle(this);
+                            cx.notify();
                         }),
-                )
-                .into_any_element(),
-        )
+                    )
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(14.))
+                    .text_size(px(13.))
+                    .text_color(color(theme.muted))
+                    .child(
+                        icon(assets::ICON_CHEVRON_DOWN, 14., color(theme.muted)).with_spring(
+                            SharedString::from(format!("{id}-chevron")),
+                            spring(open),
+                            |chevron, on| {
+                                // The icon points down; closed, it points right.
+                                chevron.with_transformation(Transformation::rotate(gpui::radians(
+                                    (on.0 - 1.0) * std::f32::consts::FRAC_PI_2,
+                                )))
+                            },
+                        ),
+                    )
+                    .child(div().relative().child(summary.into())),
+            )
+            .into_any_element()
     }
 
     fn writable_row(
@@ -159,40 +389,50 @@ impl AllotoApp {
             .row_detail(status, &target)
             .or_else(|| (!supported).then(|| (Tone::Quiet, copy.unsupported_heading().to_owned())));
 
-        // Keep the key handoff and Cherry's storage warning readable.
-        // Controls move to their own line in the minimum-width window.
-        let wrap_actions =
-            session.key_pending(&target) || target.client.as_str() == "cherry-studio";
+        // Controls that leave no room for the text move to their own line.
         let text_id = format!("client-text-{key}");
 
         row(theme, index == 0, 68.)
-            .when(wrap_actions, |this| this.flex_wrap())
+            .flex_wrap()
             .debug_selector(move || row_id)
             .child(logo(target.client, session.is_codex_alone(&target), theme))
             .child(
                 div()
                     .debug_selector(move || text_id)
                     .flex_1()
-                    .min_w(px(if wrap_actions { 280. } else { 0. }))
+                    .min_w(px(240.))
                     .flex()
                     .flex_col()
                     .gap(px(1.))
                     .child(
                         div()
-                            .truncate()
-                            .font_weight(WEIGHT_MEDIUM)
-                            .child(session.target_label(&target)),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(WEIGHT_MEDIUM)
+                                    .child(session.target_label(&target)),
+                            )
+                            .when(session.is_recommended(&target), |this| {
+                                this.child(chip(
+                                    copy.recommended(),
+                                    Some(Tone::Warn),
+                                    format!("{key}-recommended"),
+                                    None,
+                                    0,
+                                    look,
+                                ))
+                            }),
                     )
                     .children(detail.map(|(tone, text)| {
-                        let quiet = tone == Tone::Quiet;
                         enter(
                             div()
                                 .text_size(px(12.))
                                 .line_height(px(18.))
                                 .text_color(color(look.tone(tone)))
-                                .when(quiet && target.scope.is_native(), |this| {
-                                    this.font(mono()).truncate()
-                                })
                                 .child(text.clone()),
                             text,
                             motion::SWAP_MS,
@@ -203,19 +443,18 @@ impl AllotoApp {
             .when(supported, |this| {
                 let chip = self.row_state_chip(index, &target, &key, look);
                 let actions = self.row_actions(&target, &key, look, cx);
-                if wrap_actions {
-                    this.child(
-                        div()
-                            .ml_auto()
-                            .flex()
-                            .items_center()
-                            .gap(px(14.))
-                            .children(chip)
-                            .children(actions),
-                    )
-                } else {
-                    this.children(chip).children(actions)
-                }
+                this.child(
+                    div()
+                        .ml_auto()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(12.))
+                        .children(chip)
+                        .children(actions),
+                )
             })
             .into_any_element()
     }
@@ -338,7 +577,7 @@ impl AllotoApp {
             RowState::NeedsConfirmation => Tone::Warn,
             RowState::Failed => Tone::Bad,
         };
-        copy.row_state_for(target.client, state).map(|label| {
+        self.session.row_state_label(target).map(|label| {
             chip(
                 label,
                 Some(tone),
@@ -374,7 +613,7 @@ impl AllotoApp {
                 button.enabled(idle && self.session.can_write(&target)),
                 look,
                 cx,
-                move |this, window, cx| this.start_write(target.clone(), window, cx),
+                move |this, window, cx| this.request(Change::Enable(target.clone()), window, cx),
             )
         });
         let copy_key = self.session.can_copy_key(target).then(|| {
@@ -398,18 +637,32 @@ impl AllotoApp {
         let undo = self.session.can_undo(target).then(|| {
             let target = target.clone();
             self.button(
-                Button::outline(format!("btn-undo-{key}"), look.label(ButtonLabel::Undo))
+                Button::quiet(format!("btn-undo-{key}"), look.label(ButtonLabel::Undo))
                     .enabled(idle),
                 look,
                 cx,
-                move |this, _, cx| {
-                    this.session.undo_target(target.clone());
-                    this.follow_earlier_chats(cx);
-                    cx.notify();
-                },
+                move |this, window, cx| this.request(Change::Restore(target.clone()), window, cx),
             )
         });
-        write.into_iter().chain(copy_key).chain(undo).collect()
+        let reopen = self.session.can_reopen(target).then(|| {
+            let target = target.clone();
+            self.button(
+                Button::outline(format!("btn-reopen-{key}"), look.label(ButtonLabel::Reopen))
+                    .enabled(idle),
+                look,
+                cx,
+                move |this, window, cx| this.request(Change::Reopen(target.clone()), window, cx),
+            )
+        });
+        let contact = (self.session.row_state(target) == RowState::Failed)
+            .then(|| self.contact_button(format!("btn-contact-{key}"), None, look, cx));
+        write
+            .into_iter()
+            .chain(copy_key)
+            .chain(reopen)
+            .chain(undo)
+            .chain(contact)
+            .collect()
     }
 
     /// Copy the verified key for a row that waits for it in another app. Only
@@ -441,37 +694,27 @@ impl AllotoApp {
         cx.notify();
     }
 
-    /// Clients the user fills in by hand, then the ones that are not offered.
-    fn other_clients_card(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Clients the user fills in by hand.
+    fn manual_rows(&self, look: Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Look { copy, theme } = look;
-        let manual: Vec<ClientId> = self
+        let clients: Vec<ClientId> = self
             .session
             .manual_clients()
             .into_iter()
             .map(|status| status.client)
             .collect();
-        let others = self.session.others_count();
-        if manual.is_empty() && others == 0 {
-            return None;
-        }
-        let mut list = card(theme)
-            .rounded(px(10.))
-            .debug_selector(|| "other-clients-card".to_owned());
-        for (index, client) in manual.iter().copied().enumerate() {
-            let name = client.as_str();
-            list = list.child(
-                row(theme, index == 0, 60.)
+        clients
+            .into_iter()
+            .map(|client| {
+                let name = client.as_str();
+                row(theme, false, 60.)
                     .debug_selector(move || format!("client-row-{name}"))
                     .child(logo(client, false, theme))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .font_weight(WEIGHT_MEDIUM)
-                            .child(copy.client_name(client)),
-                    )
-                    .child(hint(copy.by_hand(), theme).flex_none())
+                    .child(row_text(
+                        copy.client_name(client),
+                        Some(copy.by_hand()),
+                        theme,
+                    ))
                     .child(self.button(
                         Button::outline(
                             format!("btn-view-steps-{name}"),
@@ -483,16 +726,24 @@ impl AllotoApp {
                             this.session.open_steps(client);
                             cx.notify();
                         },
-                    )),
-            );
-        }
-        if others > 0 {
-            list = list.child(self.other_clients(manual.is_empty(), look, cx));
-        }
-        Some(list.into_any_element())
+                    ))
+                    .into_any_element()
+            })
+            .collect()
     }
 
-    fn other_clients(&self, first: bool, look: Look, cx: &mut Context<Self>) -> AnyElement {
+    /// The clients that are not offered here.
+    fn other_clients_card(&self, look: Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        (self.session.others_count() > 0).then(|| {
+            card(look.theme)
+                .rounded(px(10.))
+                .debug_selector(|| "other-clients-card".to_owned())
+                .child(self.other_clients(look, cx))
+                .into_any_element()
+        })
+    }
+
+    fn other_clients(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
         let Look { copy, theme } = look;
         let session = &self.session;
         let open = session.state.show_others;
@@ -533,45 +784,10 @@ impl AllotoApp {
         let natural = self.others_height.clone();
 
         div()
-            .when(!first, |this| {
-                this.border_t_1().border_color(color(theme.line))
-            })
-            // The card does not cut what is inside to its round corners, so
-            // the fill under the pointer stays clear of them.
             .child(
-                div().p(px(4.)).child(
-                    self.tap("btn-other-clients", cx)
-                        .surface(
-                            theme,
-                            6.,
-                            Some(theme.active_bg),
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.session.toggle_others();
-                                cx.notify();
-                            }),
-                        )
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .w_full()
-                        .h(px(36.))
-                        .px(px(14.))
-                        .text_size(px(13.))
-                        .text_color(color(theme.muted))
-                        .child(
-                            icon(assets::ICON_CHEVRON_DOWN, 14., color(theme.muted)).with_spring(
-                                "others-chevron",
-                                spring(open),
-                                |chevron, on| {
-                                    // The icon points down; closed, it points right.
-                                    chevron.with_transformation(Transformation::rotate(
-                                        gpui::radians((on.0 - 1.0) * std::f32::consts::FRAC_PI_2),
-                                    ))
-                                },
-                            ),
-                        )
-                        .child(div().relative().child(summary)),
-                ),
+                self.disclosure("btn-other-clients", summary, open, look, cx, |this| {
+                    this.session.toggle_others();
+                }),
             )
             .child(div().flex().flex_col().overflow_hidden().with_spring(
                 "others-list",
@@ -608,6 +824,8 @@ impl AllotoApp {
             cx.on_next_frame(window, |this, window, cx| {
                 if let Some(target) = this.writing.take() {
                     let _ = this.session.write_target(&target);
+                    this.session.settle_apps();
+                    this.session.note_done(&target);
                 }
                 this.write_next_menu(window, cx);
                 this.follow_earlier_chats(cx);

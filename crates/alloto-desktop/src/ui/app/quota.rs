@@ -36,9 +36,9 @@ enum Layout {
 }
 
 fn fit(height: f32, update: f32, details: f32, folded: bool) -> Layout {
-    // Same fixed dimensions as the four navigation rows and footer in app.rs.
+    // Same fixed dimensions as the three navigation rows and footer in app.rs.
     // Keep both 20px gaps around the flexible spacer, even at its minimum.
-    let nav = SIDEBAR_TOP + 21. + 20. + NAV_HEIGHT * 4. + NAV_GAP * 3. + 40.;
+    let nav = SIDEBAR_TOP + 21. + 20. + NAV_HEIGHT * 3. + NAV_GAP * 2. + 40.;
     let free = height - nav - CONSOLE_BOTTOM - NAV_HEIGHT - update - GAP;
     if free < SUMMARY {
         Layout::Shared
@@ -644,10 +644,11 @@ mod tests {
     #[test]
     fn quota_space_is_budgeted_before_rendering_the_optional_card() {
         assert_eq!(fit(700., 96., 210., false), Layout::Expanded);
-        assert_eq!(fit(700., 96., 262., false), Layout::Summary);
+        assert_eq!(fit(700., 96., 262., false), Layout::Expanded);
+        assert_eq!(fit(640., 96., 262., false), Layout::Summary);
         assert_eq!(fit(700., 0., 210., true), Layout::Summary);
         assert_eq!(fit(480., 0., 210., false), Layout::Summary);
         assert_eq!(fit(480., 0., 98., false), Layout::Expanded);
-        assert_eq!(fit(480., 116., 262., false), Layout::Shared);
+        assert_eq!(fit(480., 136., 262., false), Layout::Shared);
     }
 }

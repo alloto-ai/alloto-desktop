@@ -4,7 +4,9 @@
 //! integration tests and by the GPUI view, so the transitions can be checked
 //! without opening a window.
 
+mod apps;
 mod menus;
+mod sign_in;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,9 +16,9 @@ use alloto_core::setup::{IssueReason, client_menu};
 
 use super::contract::{
     ApiKey, AvailableUpdate, Backup, Capabilities, Catalog, ClientId, ClientStatus,
-    ConfigureMethod, CoreApi, EarlierChats, Issue, KeyValidation, NetworkState, OutcomeStatus,
-    Report, Scope, Selection, StagedUpdate, Target, TargetOutcome, UpdateAvailability,
-    UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
+    ConfigureMethod, CoreApi, DesktopApp, EarlierChats, Issue, KeyValidation, NetworkState,
+    OutcomeStatus, Report, Scope, Selection, StagedUpdate, Target, TargetOutcome,
+    UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
 use super::copy::{ButtonLabel, Copy, CopyPlatform, ErrorText, Language, LanguageSetting};
 use super::credentials::{
@@ -25,7 +27,9 @@ use super::credentials::{
 };
 use super::preferences::{LoadedPreferences, PreferenceApi, PreferenceError, SettingsChanges};
 
+pub use apps::{AppRow, Change};
 pub use menus::{MenuRow, ModelGroup, ModelKind, ModelRow};
+pub use sign_in::{AccountJob, AfterAccount, AfterSignIn, SignInNotice, SignInStage, website_page};
 
 /// Stable registry id of DeepSeek Harness.
 pub const DSH_CLIENT_ID: &str = "deepseek-harness";
@@ -598,6 +602,8 @@ pub struct UiSession {
     /// How many of them were put back since Codex itself last changed.
     earlier_chats_restored: usize,
     menus: menus::Menus,
+    sign_in: sign_in::SignIn,
+    apps: apps::Apps,
     core: Box<dyn CoreApi>,
 }
 
@@ -665,6 +671,7 @@ impl UiSession {
         let status = core.status();
         let earlier_chats = core.earlier_chats();
         let menus = menus::Menus::new(core.model_choice());
+        let sign_in = sign_in::SignIn::new(core.sign_in());
         let validator = core.key_validator();
         let update_backend = core.update_backend();
         let initial_update = match update_backend.as_ref() {
@@ -727,6 +734,8 @@ impl UiSession {
             earlier_chats_failed: false,
             earlier_chats_restored: 0,
             menus,
+            sign_in,
+            apps: apps::Apps::default(),
             core,
         }
     }
@@ -839,6 +848,7 @@ impl UiSession {
         }
         if self.state.screen != screen {
             self.menus_follow_screen(screen);
+            self.forget_done();
             // Both messages answer an action on the page being left.
             self.state.settings.notice = None;
             self.state.settings.restore = None;
@@ -1262,6 +1272,13 @@ impl UiSession {
     }
 
     /// Whether Continue is checking or storing the key right now.
+    pub fn offline(&self) -> bool {
+        matches!(&self.state.key_state, KeyState::Invalid(issue)
+            if issue.code == super::contract::ErrorCode::Network)
+            && self.key_entry_has_active()
+            && !self.key_entry_has_draft()
+    }
+
     pub fn connecting(&self) -> bool {
         self.key_entry_is_validating()
             || self.key_entry_is_saving()
@@ -1667,6 +1684,11 @@ impl UiSession {
         }
         self.pending_continue_save_job = None;
         self.pending_continue = None;
+        match self.key_entry_status() {
+            Some(KeyEntryStatus::Saved) => self.follow_account(true),
+            Some(KeyEntryStatus::Loaded) => self.follow_account(false),
+            _ => {}
+        }
         let continue_save = self.pending_continue_save.take().filter(|pending| {
             save_generation == Some(pending.revision)
                 && self.key_entry_revision() == Some(pending.revision)
@@ -2128,6 +2150,7 @@ impl UiSession {
     pub fn row_state(&self, target: &Target) -> RowState {
         match self.outcome(target).map(|outcome| outcome.status) {
             Some(OutcomeStatus::Configured) => RowState::Written,
+            Some(OutcomeStatus::NeedsRestart) if self.is_settled(target) => RowState::Written,
             Some(OutcomeStatus::NeedsRestart) => RowState::NeedsRestart,
             Some(OutcomeStatus::AwaitingConfirmation) => RowState::NeedsConfirmation,
             Some(OutcomeStatus::Failed) => RowState::Failed,
@@ -2391,6 +2414,7 @@ impl UiSession {
         for outcome in &report.outcomes {
             self.written_with
                 .insert(outcome.target.clone(), self.evidence_request);
+            self.note_change(&outcome.target);
             if outcome.target == Self::codex() {
                 self.earlier_chats_restored = 0;
             }
@@ -2560,6 +2584,7 @@ impl UiSession {
     fn forget_undone(&mut self, report: &Report) {
         for outcome in &report.outcomes {
             if outcome.status == OutcomeStatus::Undone {
+                self.note_change(&outcome.target);
                 self.written_with.remove(&outcome.target);
                 self.forget_menu_write(&outcome.target);
                 if outcome.target == Self::codex() {
@@ -2779,6 +2804,7 @@ impl UiSession {
     /// written once someone has changed it back.
     pub fn rescan(&mut self) {
         self.refresh_status();
+        self.settle_apps();
         self.sync_earlier_chats();
         let Some(results) = self.state.results.as_mut() else {
             return;
@@ -3539,16 +3565,30 @@ impl UiSession {
         self.state.steps_focus = Some(client);
     }
 
-    /// What a person should know before writing to the listed clients.
-    fn client_notes(&self) -> impl Iterator<Item = String> {
+    fn sign_in_lines(&self, copy: Copy, lines: &mut Vec<String>) {
+        lines.extend(
+            self.sign_in_notice()
+                .map(|notice| copy.sign_in_notice(notice).to_owned()),
+        );
+        let (title, text) = self.sign_in_text();
+        lines.push(title.to_owned());
+        lines.push(text);
+    }
+
+    /// The title of the page before there is a key, and the line under it.
+    pub fn sign_in_text(&self) -> (&'static str, String) {
         let copy = self.copy();
-        self.writable_clients()
-            .into_iter()
-            .filter_map(move |status| match status.client.as_str() {
-                "claude-desktop" => Some(copy.claude_desktop_note().to_owned()),
-                "codex" if self.has_chatgpt_app() => Some(copy.codex_note().to_owned()),
-                _ => None,
-            })
+        match self.sign_in_stage() {
+            SignInStage::Welcome | SignInStage::Manual => {
+                (copy.welcome_title(), copy.welcome_text().to_owned())
+            }
+            SignInStage::Waiting => (copy.waiting_title(), copy.waiting_text().to_owned()),
+            SignInStage::Preparing => (copy.preparing_title(), copy.preparing_text().to_owned()),
+            SignInStage::NoPlan => (
+                copy.no_plan_title(),
+                copy.no_plan_text(self.account_email()),
+            ),
+        }
     }
 
     /// Every sentence and value on the current page, in reading order. The view
@@ -3562,6 +3602,9 @@ impl UiSession {
         lines.push(self.connection_status());
         match self.state.screen {
             Screen::Key if self.connected() => self.connection_lines(copy, &mut lines),
+            Screen::Key if self.sign_in_stage() != SignInStage::Manual => {
+                self.sign_in_lines(copy, &mut lines);
+            }
             Screen::Key => self.key_lines(copy, &mut lines),
             Screen::Clients => self.client_lines(copy, &mut lines),
             Screen::Models => self.menu_lines(copy, &mut lines),
@@ -3580,8 +3623,7 @@ impl UiSession {
     }
 
     fn key_lines(&self, copy: Copy, lines: &mut Vec<String>) {
-        lines.push(copy.connect_title().to_owned());
-        lines.push(copy.key_label().to_owned());
+        lines.extend(copy.paste_steps().into_iter().flatten().map(str::to_owned));
         lines.extend(self.masked_key());
         lines.extend(self.key_message().map(|(_, text)| text));
         lines.extend(self.connection_notice().map(str::to_owned));
@@ -3613,23 +3655,43 @@ impl UiSession {
         }
     }
 
+    /// Rows that are folded away count too.
     fn client_lines(&self, copy: Copy, lines: &mut Vec<String>) {
+        let empty = self.no_apps();
+        let head = if empty {
+            [copy.empty_title(), copy.empty_text()]
+        } else {
+            [copy.apps_title(), copy.apps_text()]
+        };
+        lines.extend(head.map(str::to_owned));
         lines.extend(self.clients_guidance().map(|(_, text)| text));
         lines.extend(self.key_continue_unsaved_notice().map(str::to_owned));
         if let Some(issue) = self.state.results.as_ref().and_then(|r| r.issue.as_ref()) {
             lines.push(self.error_text(issue).combined());
         }
-        for status in self.writable_clients() {
-            for scope in &status.scopes {
-                let target = Target {
-                    client: status.client,
-                    scope: scope.clone(),
-                };
+        if empty {
+            for app in [DesktopApp::Claude, DesktopApp::ChatGpt] {
+                lines.push(app.name().to_owned());
+                lines.push(copy.empty_app(app).to_owned());
+            }
+            lines.push(copy.empty_note().to_owned());
+        }
+        if let Some(app) = self.done().and_then(|target| self.app_of(target)) {
+            lines.push(copy.done_title(app));
+            lines.push(copy.done_text(app).to_owned());
+        }
+        let (everyday, tools) = self.app_rows();
+        for (part, rows) in [everyday, tools].into_iter().enumerate() {
+            if part == 1 && self.tools_count() > 0 {
+                lines.push(copy.tools_summary(self.tools_count()));
+            }
+            for (status, target) in rows {
                 let name = self.target_label(&target);
+                if self.is_recommended(&target) {
+                    lines.push(copy.recommended().to_owned());
+                }
                 if self.is_offered(&target) {
-                    let state = copy
-                        .row_state_for(target.client, self.row_state(&target))
-                        .into_iter();
+                    let state = self.row_state_label(&target).into_iter();
                     let button = self.write_label(&target);
                     let words = state.chain(button.map(|button| button.text(copy.language)));
                     lines.push(format!(
@@ -3639,7 +3701,7 @@ impl UiSession {
                 } else {
                     lines.push(format!("{name} — {}", copy.unsupported_heading()));
                 }
-                lines.extend(self.row_detail(status, &target).map(|(_, text)| text));
+                lines.extend(self.row_detail(&status, &target).map(|(_, text)| text));
                 if target == Self::codex()
                     && let Some((count, _, text)) = self.earlier_chats_option()
                 {
@@ -3690,14 +3752,31 @@ impl UiSession {
         self.dsh_default.clone()
     }
 
+    /// The state next to a row's buttons. A program that still works with its
+    /// earlier settings does not use Alloto yet, whatever its file says.
+    pub fn row_state_label(&self, target: &Target) -> Option<&'static str> {
+        (!self.can_reopen(target))
+            .then(|| {
+                self.copy()
+                    .row_state_for(target.client, self.row_state(target))
+            })
+            .flatten()
+    }
+
     /// The small line under a client's name: why it failed, what is left to
-    /// do, or the file a write changes.
+    /// do, or what the program is for.
     pub fn row_detail(&self, status: &ClientStatus, target: &Target) -> Option<(Tone, String)> {
         let copy = self.copy();
         let state = self.row_state(target);
         let written = matches!(state, RowState::Written | RowState::NeedsRestart);
         if written && self.is_out_of_date(target) {
             return Some((Tone::Warn, copy.write_again().to_owned()));
+        }
+        if self.can_reopen(target) {
+            return Some((Tone::Warn, copy.reopen_client().to_owned()));
+        }
+        if self.is_settled(target) && state != RowState::Failed && !status.menu_broken {
+            return Some((Tone::Quiet, self.about(target).to_owned()));
         }
         if matches!(state, RowState::Written | RowState::NeedsRestart)
             && target.client.as_str() == DSH_CLIENT_ID
@@ -3793,19 +3872,18 @@ impl UiSession {
                 if target.client.as_str() == "cherry-studio" && target.scope.is_native() {
                     return Some((Tone::Warn, copy.cherry_before().to_owned()));
                 }
-                if target.client.as_str() == DSH_CLIENT_ID && target.scope.is_native() {
-                    return Some((
-                        Tone::Quiet,
-                        copy.dsh_profiles_display(status.config_path.as_deref()),
-                    ));
-                }
-                status
-                    .config_path
-                    .clone()
-                    .filter(|_| target.scope.is_native())
-                    .map(|path| (Tone::Quiet, path))
+                target
+                    .scope
+                    .is_native()
+                    .then(|| (Tone::Quiet, self.about(target).to_owned()))
             }
         }
+    }
+
+    /// What a program is for, in a few words.
+    fn about(&self, target: &Target) -> &'static str {
+        self.copy()
+            .client_about(target.client, self.is_codex_alone(target))
     }
 
     /// What stops the list from being useful, most important first.
@@ -3817,16 +3895,12 @@ impl UiSession {
         {
             return Some((Tone::Warn, copy.saved_key_guidance(issue)));
         }
-        let detection = self.state.status.install_detection;
-        if self.writable_clients().is_empty() && self.manual_clients().is_empty() {
-            return Some((
-                Tone::Warn,
-                if detection == super::contract::InstallDetection::Unsupported {
-                    copy.clients_no_detection().to_owned()
-                } else {
-                    copy.clients_empty().to_owned()
-                },
-            ));
+        if self.state.status.install_detection == super::contract::InstallDetection::Unsupported {
+            return Some((Tone::Warn, copy.clients_no_detection().to_owned()));
+        }
+        // The page itself says what to install.
+        if self.no_apps() {
+            return None;
         }
         if !self.capabilities().configure {
             return Some((Tone::Warn, copy.configure_unavailable_guidance().to_owned()));
@@ -3841,22 +3915,25 @@ impl UiSession {
     pub fn clients_notes(&self) -> Vec<String> {
         let copy = self.copy();
         let mut notes = Vec::new();
-        // Cherry tracks provider rows privately without copying its database.
-        if self.writable_clients().iter().any(|status| {
-            status.client.as_str() != "cherry-studio"
-                && self.client_has_setup_supported(status.client)
-        }) {
-            notes.push(copy.backup_note().to_owned());
-        }
-        if self
-            .writable_clients()
-            .iter()
-            .any(|status| super::copy::is_experimental_client(status.client))
+        // Notes about folded rows wait until the rows are shown.
+        let tools_open = self.tools_open();
+        if tools_open
+            && self
+                .writable_clients()
+                .iter()
+                .any(|status| super::copy::is_experimental_client(status.client))
         {
             notes.push(copy.experimental_setup_note().to_owned());
         }
-        notes.extend(self.client_notes());
-        if self.has_wsl_scopes() {
+        // Where the earlier chats are, once somebody can miss them.
+        if self
+            .targets_set_up()
+            .iter()
+            .any(|target| target.client.as_str() == "claude-desktop")
+        {
+            notes.push(copy.claude_desktop_note().to_owned());
+        }
+        if tools_open && self.has_wsl_scopes() {
             notes.push(copy.wsl_note(self.wsl_setup_supported()).to_owned());
         }
         if self.state.status.install_detection == super::contract::InstallDetection::Partial {
@@ -3894,6 +3971,8 @@ impl UiSession {
     fn settings_lines(&self, copy: Copy, lines: &mut Vec<String>) {
         lines.extend(self.settings_preferences_warning().map(str::to_owned));
         lines.extend(self.settings_notice().map(str::to_owned));
+        lines.push(copy.settings_account().to_owned());
+        lines.push(self.account_line().to_owned());
         lines.push(copy.settings_language_heading().to_owned());
         lines.push(format!(
             "{} {}",
@@ -3903,6 +3982,15 @@ impl UiSession {
         if self.update_supported() || self.update_restart_requested() {
             lines.push(copy.settings_update_heading().to_owned());
             lines.push(self.update_text());
+        }
+        lines.push(copy.settings_contact_note().to_owned());
+        if !self.targets_set_up().is_empty() {
+            lines.push(copy.settings_restore_all().to_owned());
+            lines.push(copy.settings_restore_all_note().to_owned());
+        }
+        lines.push(copy.settings_more().to_owned());
+        for (name, path) in self.config_files() {
+            lines.push(format!("{name} — {path}"));
         }
         lines.push(copy.backups_heading().to_owned());
         lines.extend(

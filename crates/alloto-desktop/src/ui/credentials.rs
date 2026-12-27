@@ -729,6 +729,23 @@ impl KeyEntry {
         Ok(())
     }
 
+    /// Drop the draft without waiting for a check of it.
+    pub(crate) fn drop_draft(&mut self) {
+        self.invalidate_validation();
+        if !self.is_writing() {
+            self.draft.clear();
+        }
+    }
+
+    /// Forget a key that no store holds.
+    pub(crate) fn drop_active(&mut self) {
+        self.invalidate_validation();
+        if !self.is_writing() {
+            self.active = None;
+            self.status = KeyEntryStatus::Idle;
+        }
+    }
+
     /// Start the one startup, non-interactive saved-key read for this window.
     ///
     /// The caller decides whether the startup attempt is allowed (both

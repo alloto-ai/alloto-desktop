@@ -14,16 +14,16 @@ desktop-models-gone = { $gone ->
    *[other] { $gone } models you selected are no longer available, but menus may still list them.
 }
 desktop-menus-updated = { $done ->
-    [one] { $done } client updated.
-   *[other] { $done } clients updated.
+    [one] { $done } app updated.
+   *[other] { $done } apps updated.
 }
 desktop-menus-failed = { $failed ->
-    [one] { $failed } client not updated.
-   *[other] { $failed } clients not updated.
+    [one] { $failed } app not updated.
+   *[other] { $failed } apps not updated.
 }
 desktop-menus-partial = { $done ->
-    [one] { $done } client updated, { $failed } not updated.
-   *[other] { $done } clients updated, { $failed } not updated.
+    [one] { $done } app updated, { $failed } not updated.
+   *[other] { $done } apps updated, { $failed } not updated.
 }
 desktop-earlier-sessions = { $updated } If an earlier Claude Desktop session used a model you left out, pick one again there. Until then it uses the first one in its menu.
 desktop-menu-count = { $count ->
@@ -43,14 +43,14 @@ desktop-earlier-chats-restore = Still open: { $open }. Quit { $host } and they g
 desktop-others-missing = { $uninstalled } more not found
 desktop-others-unsupported = { $unsupported } more not supported yet
 desktop-others-both = { $unsupported } more not supported yet, { $uninstalled } not found
-desktop-undo-chats = The original configuration is back, and so are your old sessions ({ $restored }). Reopen the client if it is running.
+desktop-undo-chats = The original configuration is back, and so are your old sessions ({ $restored }). Reopen the app if it is running.
 desktop-manual-title = Set up { $name }
 desktop-update-available = Version { $version } is available.
 desktop-update-staged = Version { $version } is ready and applies after a restart.
 desktop-update-download = Downloading { $version }…
 desktop-update-progress = Downloading { $version } ({ $percent }%)…
 desktop-update-reopening = Reopening as version { $version }…
-desktop-backup-restored = { $label } uses the backed-up configuration again. Reopen the client if it is running.
+desktop-backup-restored = { $label } uses the backed-up configuration again. Reopen the app if it is running.
 desktop-backup-restore-failed = The backup for { $label } was not restored. { $error }
 desktop-backup-restore-nothing = There was nothing to restore for { $label }.
 desktop-backup-refresh-failed = The backup list could not be refreshed. { $error }
@@ -59,3 +59,14 @@ desktop-quota-month-used = { $used }% this month
 desktop-quota-reset = Resets { $at }
 desktop-quota-used-percent = Used { $used }%
 desktop-quota-updated-at = Updated { $time }
+# $email is the address of the account that signed in.
+desktop-no-plan-text = Signed in as { $email }. Your account has no plan or balance yet.
+# Opens the rest of the list. $count is how many apps are in it.
+desktop-tools-summary = Coding tools and other apps: { $count }
+# $app is Claude or ChatGPT here and below.
+desktop-done-title = { $app } now uses Alloto
+desktop-done-open = Open { $app }
+desktop-ask-enable = Turning this on closes and reopens { $app }
+desktop-ask-restore = Switching back closes and reopens { $app }
+desktop-ask-reopen = Reopen { $app }?
+desktop-wait-title = Please quit { $app } first

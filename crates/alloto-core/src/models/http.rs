@@ -1,4 +1,4 @@
-//! Bounded authenticated reads for the model catalog and subscription quota.
+//! Bounded requests for the model catalog, subscription quota and signing in.
 //!
 //! Exactly one request is made per call. Redirects are disabled and
 //! only a 2xx response is accepted. TLS is verified by the bundled roots,
@@ -16,11 +16,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1;
-use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, HOST, HeaderValue};
-use hyper::{Request, Uri};
+use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderValue};
+use hyper::{Method, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
@@ -93,7 +93,10 @@ pub fn fetch_models_at(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Iss
     fetch_models_at_endpoint(key, endpoint)
 }
 
-fn fetch_models_at_endpoint(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Issue> {
+pub(crate) fn fetch_models_at_endpoint(
+    key: &ApiKey,
+    endpoint: &Endpoint,
+) -> Result<Catalog, Issue> {
     fetch_with_input_limit(key, endpoint, MAX_HTTP_INPUT_BYTES)
 }
 
@@ -251,13 +254,62 @@ fn split_parsed(parsed: Vec<ParsedModel>) -> (Vec<Model>, Vec<RowMetadata>) {
 }
 
 fn request_body(key: &ApiKey, endpoint: &Endpoint, ask: Ask) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    run(ask.timeout, async {
+        let mut request = request(Method::GET, ask.target, Some(key))?;
+        if ask.claude {
+            request = request.header("anthropic-version", "2023-06-01");
+        }
+        let response = dial(endpoint, request, Vec::new(), ask.input_limit).await?;
+        let status = response.status();
+        if ask.target == super::quota::PATH {
+            match status.as_u16() {
+                // Missing on an older service, explicitly hidden, or authority
+                // withdrawn: never keep a previous snapshot in these cases.
+                204 | 401 | 403 | 404 | 405 => return Ok(Zeroizing::new(Vec::new())),
+                200 => {}
+                _ => return Err(read_failed()),
+            }
+        }
+        if !status.is_success() {
+            return Err(status_issue(status.as_u16()));
+        }
+        let bytes = read_body(response, ask.body_limit).await?;
+        if ask.target == super::quota::PATH && bytes.is_empty() {
+            return Err(read_failed());
+        }
+        Ok(bytes)
+    })
+}
+
+/// One small call for signing in, on the same connection rules as the reads
+/// above. The caller decides what each status means. With a body it is a POST.
+pub(crate) fn call(
+    endpoint: &Endpoint,
+    target: &'static str,
+    key: Option<&ApiKey>,
+    body: Option<Vec<u8>>,
+) -> Result<(u16, Zeroizing<Vec<u8>>), Issue> {
+    run(Duration::from_secs(15), async {
+        let method = if body.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let request = request(method, target, key)?.header(CONTENT_TYPE, "application/json");
+        let response = dial(endpoint, request, body.unwrap_or_default(), 80 * 1024).await?;
+        let status = response.status().as_u16();
+        Ok((status, read_body(response, 8 * 1024).await?))
+    })
+}
+
+fn run<T>(limit: Duration, work: impl Future<Output = Result<T, Issue>>) -> Result<T, Issue> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()
         .map_err(|_| unreachable())?;
     let result = runtime.block_on(async {
-        tokio::time::timeout(ask.timeout, connect_and_request(key, endpoint, ask))
+        tokio::time::timeout(limit, work)
             .await
             .map_err(|_| unreachable())?
     });
@@ -266,35 +318,45 @@ fn request_body(key: &ApiKey, endpoint: &Endpoint, ask: Ask) -> Result<Zeroizing
     result
 }
 
-async fn connect_and_request(
-    key: &ApiKey,
+fn request(
+    method: Method,
+    target: &'static str,
+    key: Option<&ApiKey>,
+) -> Result<hyper::http::request::Builder, Issue> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(target)
+        .header(ACCEPT, "application/json")
+        .header(CONNECTION, "close");
+    if let Some(key) = key {
+        let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
+        let mut authorization = HeaderValue::from_str(&bearer).map_err(|_| unreachable())?;
+        authorization.set_sensitive(true);
+        request = request.header(AUTHORIZATION, authorization);
+    }
+    Ok(request)
+}
+
+async fn dial(
     endpoint: &Endpoint,
-    ask: Ask,
-) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    request: hyper::http::request::Builder,
+    body: Vec<u8>,
+    input_limit: u64,
+) -> Result<Response<Incoming>, Issue> {
     let uri: Uri = endpoint.origin().parse().map_err(|_| unreachable())?;
     let authority = uri.authority().ok_or_else(unreachable)?;
+    let request = request
+        .header(HOST, authority.as_str())
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|_| unreachable())?;
     // Direct dialing: no proxy discovery, pool, redirect or HTTP retry layer.
     let socket = TcpStream::connect((authority.host(), authority.port_u16().unwrap_or(443)))
         .await
         .map_err(|_| unreachable())?;
-    let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
-    let mut authorization = HeaderValue::from_str(&bearer).map_err(|_| unreachable())?;
-    authorization.set_sensitive(true);
-    let mut request = Request::get(ask.target)
-        .header(HOST, authority.as_str())
-        .header(AUTHORIZATION, authorization)
-        .header(ACCEPT, "application/json")
-        .header(CONNECTION, "close");
-    if ask.claude {
-        request = request.header("anthropic-version", "2023-06-01");
-    }
-    let request = request
-        .body(Empty::<Bytes>::new())
-        .map_err(|_| unreachable())?;
 
     if !endpoint.is_https() {
         #[cfg(any(test, feature = "test-endpoint"))]
-        return send_request(socket, request, ask).await;
+        return send_request(socket, request, input_limit).await;
         #[cfg(not(any(test, feature = "test-endpoint")))]
         return Err(unreachable());
     }
@@ -316,7 +378,7 @@ async fn connect_and_request(
         .connect(server, socket)
         .await
         .map_err(|_| unreachable())?;
-    send_request(stream, request, ask).await
+    send_request(stream, request, input_limit).await
 }
 
 /// Tokio enforces the byte limit; turn exhaustion into a read error instead
@@ -338,50 +400,37 @@ impl<R: AsyncRead + Unpin> AsyncRead for BoundedInput<R> {
 
 async fn send_request<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: T,
-    request: Request<Empty<Bytes>>,
-    ask: Ask,
-) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    request: Request<Full<Bytes>>,
+    input_limit: u64,
+) -> Result<Response<Incoming>, Issue> {
     let (read, write) = tokio::io::split(stream);
-    let io = TokioIo::new(tokio::io::join(
-        BoundedInput(read.take(ask.input_limit)),
-        write,
-    ));
+    let io = TokioIo::new(tokio::io::join(BoundedInput(read.take(input_limit)), write));
     let (mut sender, connection) = http1::Builder::new()
         .max_header_size(MAX_RESPONSE_HEADER_BYTES)
         .handshake(io)
         .await
         .map_err(|_| unreachable())?;
     tokio::spawn(connection);
-    let response = sender
+    sender
         .send_request(request)
         .await
-        .map_err(|_| unreachable())?;
-    if ask.target == super::quota::PATH {
-        match response.status().as_u16() {
-            // Missing on an older service, explicitly hidden, or authority
-            // withdrawn: never keep a previous snapshot in these cases.
-            204 | 401 | 403 | 404 | 405 => return Ok(Zeroizing::new(Vec::new())),
-            200 => {}
-            _ => return Err(read_failed()),
-        }
-    }
-    if !response.status().is_success() {
-        return Err(status_issue(response.status().as_u16()));
-    }
+        .map_err(|_| unreachable())
+}
 
+async fn read_body(
+    response: Response<Incoming>,
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, Issue> {
     let mut body = response.into_body();
     // Read through the final frame (including trailers) before accepting any JSON.
     let mut bytes = Zeroizing::new(Vec::new());
     while let Some(frame) = body.frame().await {
         if let Ok(data) = frame.map_err(|_| read_failed())?.into_data() {
-            if data.len() > ask.body_limit - bytes.len() {
+            if data.len() > limit - bytes.len() {
                 return Err(payload_too_large());
             }
             bytes.extend_from_slice(&data);
         }
-    }
-    if ask.target == super::quota::PATH && bytes.is_empty() {
-        return Err(read_failed());
     }
     Ok(bytes)
 }

@@ -12,16 +12,16 @@ desktop-models-gone = { $gone ->
    *[other] { $gone } modelos seleccionados ya no están disponibles, pero aún pueden aparecer en los menús.
 }
 desktop-menus-updated = { $done ->
-    [one] Se actualizó { $done } cliente.
-   *[other] Se actualizaron { $done } clientes.
+    [one] Se actualizó { $done } aplicación.
+   *[other] Se actualizaron { $done } aplicaciones.
 }
 desktop-menus-failed = { $failed ->
-    [one] No se actualizó { $failed } cliente.
-   *[other] No se actualizaron { $failed } clientes.
+    [one] No se actualizó { $failed } aplicación.
+   *[other] No se actualizaron { $failed } aplicaciones.
 }
 desktop-menus-partial = { $done ->
-    [one] Se actualizó { $done } cliente. Sin actualizar: { $failed }.
-   *[other] Se actualizaron { $done } clientes. Sin actualizar: { $failed }.
+    [one] Se actualizó { $done } aplicación. Sin actualizar: { $failed }.
+   *[other] Se actualizaron { $done } aplicaciones. Sin actualizar: { $failed }.
 }
 desktop-earlier-sessions = { $updated } Si una sesión anterior de Claude Desktop usaba un modelo que has excluido, elige otro en esa sesión. Hasta entonces usará el primero del menú.
 desktop-menu-count = { $count ->
@@ -41,14 +41,14 @@ desktop-earlier-chats-restore = Sesiones aún abiertas: { $open }. Volverán al 
 desktop-others-missing = Otros sin detectar: { $uninstalled }
 desktop-others-unsupported = Otros aún no compatibles: { $unsupported }
 desktop-others-both = Otros sin soporte: { $unsupported }. Sin detectar: { $uninstalled }
-desktop-undo-chats = Se restauraron la configuración original y las sesiones anteriores ({ $restored }). Si el cliente está abierto, ciérralo y vuelve a abrirlo.
+desktop-undo-chats = Se restauraron la configuración original y las sesiones anteriores ({ $restored }). Si la aplicación está abierta, ciérrala y vuelve a abrirla.
 desktop-manual-title = Configurar { $name }
 desktop-update-available = La versión { $version } está disponible.
 desktop-update-staged = La versión { $version } está lista. Se aplicará al reiniciar.
 desktop-update-download = Descargando { $version }…
 desktop-update-progress = Descargando { $version } ({ $percent } %)…
 desktop-update-reopening = Abriendo la versión { $version }…
-desktop-backup-restored = { $label } vuelve a usar la configuración de la copia de seguridad. Si el cliente está abierto, ciérralo y vuelve a abrirlo.
+desktop-backup-restored = { $label } vuelve a usar la configuración de la copia de seguridad. Si la aplicación está abierta, ciérrala y vuelve a abrirla.
 desktop-backup-restore-failed = No se restauró la copia de seguridad de { $label }. { $error }
 desktop-backup-restore-nothing = No había nada que restaurar para { $label }.
 desktop-backup-refresh-failed = No se pudo actualizar la lista de copias de seguridad. { $error }
@@ -57,3 +57,11 @@ desktop-quota-month-used = { $used } % este mes
 desktop-quota-reset = Reinicio: { $at }
 desktop-quota-used-percent = Usado: { $used } %
 desktop-quota-updated-at = Actualizado: { $time }
+desktop-no-plan-text = Sesión iniciada como { $email }. Tu cuenta aún no tiene plan ni saldo.
+desktop-tools-summary = Herramientas de programación y otras: { $count }
+desktop-done-title = { $app } ya usa Alloto
+desktop-done-open = Abrir { $app }
+desktop-ask-enable = Al activar, { $app } se cerrará y se reabrirá
+desktop-ask-restore = Al restablecer, { $app } se cerrará y se reabrirá
+desktop-ask-reopen = ¿Reabrir { $app }?
+desktop-wait-title = Primero cierra { $app }
