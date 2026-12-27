@@ -115,7 +115,8 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 | Cherry Studio | `~/Library/Application Support/CherryStudio/Data/cherrystudio.sqlite` on macOS or `%APPDATA%\CherryStudio\Data\cherrystudio.sqlite` on Windows | Sets up the Alloto provider, key and models. Keeps other providers and chats. |
 
 - Alloto backs up regular settings files before changing them. For Cherry Studio it uses a database transaction and
-  saves only verification data and any recognized old placeholder. It never copies the chat database.
+  saves only verification data and the ID, enabled flag and timestamp needed to restore a recognized legacy
+  placeholder. It never copies the chat database.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
 - Claude Desktop's settings folder is `~/Library/Application Support/Claude-3p` on macOS and `%LOCALAPPDATA%\Claude-3p` on
   Windows. The app works with Claude models only, so nothing is written if your plan has none.
@@ -197,7 +198,8 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
   Alloto refuses to overwrite existing personal keys, manually edited settings or unfamiliar database layouts.
   Quit Cherry Studio before Undo. Undo removes the key and deletes the new provider or restores a recognized old
   placeholder. If chats or settings still refer to models, Undo disables the provider and keeps those models.
-  Undo does not revoke the key or remove copies in existing backups.
+  If the recovery record is damaged or accessible to other users, or the managed settings have changed, Alloto
+  stops. Check the key in Cherry Studio. Undo does not revoke the key or remove copies in existing backups.
 - OpenHands Agent Canvas stores LLM profiles encrypted in its backend and has no file that can be written safely, so
   setup only shows manual steps. The older OpenHands command-line app is no longer maintained and is not supported.
 - Zoo Code is manual steps only: its key stays in VS Code Secret Storage, and the automatic settings import was removed
