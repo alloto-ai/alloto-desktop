@@ -57,22 +57,22 @@ pub(crate) fn install(cx: &mut App) {
 pub(crate) fn menus(copy: Copy) -> Vec<Menu> {
     vec![
         Menu::new("Alloto").items([
-            MenuItem::action(copy.text("设置…", "Settings…"), OpenSettings),
+            MenuItem::action(copy.label("desktop-menu-settings"), OpenSettings),
             MenuItem::separator(),
-            MenuItem::action(copy.text("隐藏 Alloto", "Hide Alloto"), Hide),
-            MenuItem::action(copy.text("隐藏其他", "Hide Others"), HideOthers),
-            MenuItem::action(copy.text("全部显示", "Show All"), ShowAll),
+            MenuItem::action(copy.label("desktop-menu-hide"), Hide),
+            MenuItem::action(copy.label("desktop-menu-hide-others"), HideOthers),
+            MenuItem::action(copy.label("desktop-menu-show-all"), ShowAll),
             MenuItem::separator(),
-            MenuItem::action(copy.text("退出 Alloto", "Quit Alloto"), Quit),
+            MenuItem::action(copy.label("desktop-menu-quit"), Quit),
         ]),
-        Menu::new(copy.text("编辑", "Edit")).items([MenuItem::os_action(
-            copy.text("粘贴", "Paste"),
+        Menu::new(copy.label("desktop-menu-edit")).items([MenuItem::os_action(
+            copy.label("desktop-menu-paste"),
             Paste,
             OsAction::Paste,
         )]),
-        Menu::new(copy.text("窗口", "Window")).items([
-            MenuItem::action(copy.text("最小化", "Minimize"), MinimizeWindow),
-            MenuItem::action(copy.text("关闭", "Close"), CloseWindow),
+        Menu::new(copy.label("desktop-menu-window")).items([
+            MenuItem::action(copy.label("desktop-menu-minimize"), MinimizeWindow),
+            MenuItem::action(copy.label("desktop-menu-close"), CloseWindow),
         ]),
     ]
 }

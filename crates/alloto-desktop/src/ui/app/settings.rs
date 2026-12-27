@@ -42,32 +42,7 @@ impl AllotoApp {
 
     fn general_card(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
         let Look { copy, theme } = look;
-        let label = |setting| copy.language_setting_label(setting);
-        let language = self.segments(
-            "language",
-            &[
-                (
-                    "system",
-                    label(LanguageSetting::System),
-                    LanguageSetting::System,
-                ),
-                (
-                    "chinese",
-                    label(LanguageSetting::Chinese),
-                    LanguageSetting::Chinese,
-                ),
-                (
-                    "english",
-                    label(LanguageSetting::English),
-                    LanguageSetting::English,
-                ),
-            ],
-            Some(self.session.state.language_setting),
-            72.,
-            look,
-            cx,
-            |this, setting, _| this.session.set_language_setting(setting),
-        );
+        let language = self.language_picker(look, false, cx);
         let updates = self.session.update_supported() || self.session.update_restart_requested();
         card(theme)
             .rounded(px(10.))
@@ -240,7 +215,7 @@ impl AllotoApp {
                             .child(hint(backup.path.clone(), theme).font(mono()).truncate()),
                     )
                     .child(
-                        hint(backup.created_at.clone(), theme)
+                        hint(copy.backup_date(&backup.created_at), theme)
                             .font(mono())
                             .flex_none(),
                     )

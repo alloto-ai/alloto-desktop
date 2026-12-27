@@ -51,23 +51,7 @@ impl AllotoApp {
                             |this, _, cx| this.open_screen(Screen::Settings, cx),
                         ),
                     )
-                    .child(self.segments(
-                        "language",
-                        &[
-                            ("chinese", "中文", Language::Chinese),
-                            ("english", "EN", Language::English),
-                        ],
-                        Some(look.copy.language),
-                        48.,
-                        look,
-                        cx,
-                        |this, language, _| {
-                            this.session.set_language_setting(match language {
-                                Language::Chinese => LanguageSetting::Chinese,
-                                Language::English => LanguageSetting::English,
-                            });
-                        },
-                    )),
+                    .child(self.language_picker(look, true, cx)),
             )
             .when(self.demo_badge, |this| {
                 this.child(

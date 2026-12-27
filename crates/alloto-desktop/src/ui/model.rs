@@ -550,6 +550,9 @@ pub struct UiSession {
     pending_continue_save: Option<PendingContinueSave>,
     pending_continue_save_job: Option<CredentialJob>,
     key_continue_unsaved: bool,
+    /// Presentation context for the otherwise generic Failed status. Only
+    /// applies to this revision, never to a later read of the same saved key.
+    failed_key_removal: Option<u64>,
     evidence_request: u64,
     /// The accepted Test whose key and models each client got in this run.
     written_with: BTreeMap<Target, u64>,
@@ -704,6 +707,7 @@ impl UiSession {
             pending_continue_save: None,
             pending_continue_save_job: None,
             key_continue_unsaved: false,
+            failed_key_removal: None,
             evidence_request: 0,
             written_with: BTreeMap::new(),
             dsh_default: None,
@@ -1193,6 +1197,14 @@ impl UiSession {
     /// the request state itself, so an edit or key replacement that abandons
     /// the request cannot leave a stale "Syncing" notice behind.
     pub fn settings_notice(&self) -> Option<&str> {
+        self.connection_notice().or_else(|| {
+            self.key_removal_failed()
+                .then(|| self.copy().settings_key_remove_failed())
+        })
+    }
+
+    /// The key form already renders removal failures beside the affected key.
+    pub fn connection_notice(&self) -> Option<&str> {
         if self.key_entry_is_syncing() {
             Some(self.copy().settings_sync_running())
         } else {
@@ -1284,6 +1296,13 @@ impl UiSession {
         })
     }
 
+    fn key_removal_failed(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(|entry| {
+            self.failed_key_removal == Some(entry.revision())
+                && matches!(entry.status(), KeyEntryStatus::Failed(_))
+        })
+    }
+
     /// The one line under the key field.
     pub fn key_message(&self) -> Option<(Tone, String)> {
         let copy = self.copy();
@@ -1294,6 +1313,9 @@ impl UiSession {
                 copy.key_problem(issue)
             };
             return Some((Tone::Bad, text));
+        }
+        if self.key_removal_failed() {
+            return Some((Tone::Bad, copy.settings_key_remove_failed().to_owned()));
         }
         if let Some(entry) = &self.key_entry {
             return copy.key_status(entry.status());
@@ -1672,12 +1694,13 @@ impl UiSession {
         self.withdraw_validation_evidence();
         self.state.key_state = KeyState::Missing;
         if removed {
-            let notice = if matches!(self.key_entry_status(), Some(KeyEntryStatus::Missing)) {
-                self.copy().settings_key_removed()
+            if matches!(self.key_entry_status(), Some(KeyEntryStatus::Missing)) {
+                self.failed_key_removal = None;
+                self.state.settings.notice = Some(self.copy().settings_key_removed().to_owned());
             } else {
-                self.copy().settings_key_remove_failed()
-            };
-            self.state.settings.notice = Some(notice.to_owned());
+                self.failed_key_removal = self.key_entry_revision();
+                self.state.settings.notice = None;
+            }
         }
         true
     }
@@ -3598,7 +3621,7 @@ impl UiSession {
         lines.push(copy.key_label().to_owned());
         lines.extend(self.masked_key());
         lines.extend(self.key_message().map(|(_, text)| text));
-        lines.extend(self.settings_notice().map(str::to_owned));
+        lines.extend(self.connection_notice().map(str::to_owned));
         lines.push(self.key_storage_line().to_owned());
     }
 
@@ -3615,7 +3638,7 @@ impl UiSession {
             .to_owned(),
         );
         lines.push(self.connected_key_storage_line().to_owned());
-        lines.extend(self.settings_notice().map(str::to_owned));
+        lines.extend(self.connection_notice().map(str::to_owned));
         lines.push(copy.models_heading().to_owned());
         for model in self
             .state
@@ -3939,7 +3962,7 @@ impl UiSession {
             lines.push(format!(
                 "{} · {} · {}",
                 self.target_label(&backup.reference.target),
-                backup.created_at,
+                copy.backup_date(&backup.created_at),
                 backup.path
             ));
         }

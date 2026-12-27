@@ -49,12 +49,40 @@ pub(super) fn spring<T: gpui::SpringTarget>(target: T) -> gpui::SpringAnimation<
     gpui::SpringAnimation::new(motion::SPRING).to(target)
 }
 
-pub(super) fn sans() -> Font {
+// Prefer local glyph variants for unified Han characters. Include each
+// script in the fallback list so the picker can always show native names.
+pub(crate) fn sans(language: Language) -> Font {
     let mut font = gpui::font(assets::SANS_FAMILY);
-    font.fallbacks = Some(FontFallbacks::from_fonts(vec![
-        "PingFang SC".to_owned(),
-        "Microsoft YaHei UI".to_owned(),
-    ]));
+    let mut names = Vec::new();
+    let scripts = [
+        (
+            "zh-Hans",
+            "PingFang SC",
+            "Microsoft YaHei UI",
+            "Noto Sans CJK SC",
+        ),
+        (
+            "zh-Hant",
+            "PingFang TC",
+            "Microsoft JhengHei UI",
+            "Noto Sans CJK TC",
+        ),
+        ("ja", "Hiragino Sans", "Yu Gothic UI", "Noto Sans CJK JP"),
+        (
+            "ko",
+            "Apple SD Gothic Neo",
+            "Malgun Gothic",
+            "Noto Sans CJK KR",
+        ),
+    ];
+    for preferred in [true, false] {
+        for (tag, mac, windows, linux) in scripts {
+            if (tag == language.tag()) == preferred {
+                names.extend([mac, windows, linux].map(str::to_owned));
+            }
+        }
+    }
+    font.fallbacks = Some(FontFallbacks::from_fonts(names));
     font
 }
 
@@ -65,6 +93,12 @@ pub(super) fn mono() -> Font {
         "Consolas".to_owned(),
         "PingFang SC".to_owned(),
         "Microsoft YaHei UI".to_owned(),
+        "PingFang TC".to_owned(),
+        "Microsoft JhengHei UI".to_owned(),
+        "Hiragino Sans".to_owned(),
+        "Yu Gothic UI".to_owned(),
+        "Apple SD Gothic Neo".to_owned(),
+        "Malgun Gothic".to_owned(),
     ]));
     font
 }
@@ -323,7 +357,7 @@ impl Render for Tooltip {
                 .bg(color(theme.card))
                 .px(px(8.))
                 .py(px(4.))
-                .font(sans())
+                .font(sans(self.look.copy.language))
                 .text_size(px(12.))
                 .line_height(px(18.))
                 .text_color(color(theme.text))
@@ -621,10 +655,7 @@ impl AllotoApp {
 
 /// A page of alloto.ai in the app's language. English lives at the root.
 pub(super) fn website_url(language: Language, path: &str) -> String {
-    let prefix = match language {
-        Language::Chinese => "/zh",
-        Language::English => "",
-    };
+    let prefix = language.web_prefix();
     format!("https://alloto.ai{prefix}/{path}")
 }
 
@@ -776,8 +807,14 @@ pub(super) fn page_title(title: impl Into<SharedString>) -> Div {
 
 /// The width a single line of text takes in the app's sans font, so a row can
 /// give each label the same padding and drop a title only when it will not fit.
-pub(super) fn text_width(window: &Window, text: &str, size: f32, weight: gpui::FontWeight) -> f32 {
-    let mut font = sans();
+pub(super) fn text_width(
+    window: &Window,
+    language: Language,
+    text: &str,
+    size: f32,
+    weight: gpui::FontWeight,
+) -> f32 {
+    let mut font = sans(language);
     font.weight = weight;
     let run = gpui::TextRun {
         len: text.len(),

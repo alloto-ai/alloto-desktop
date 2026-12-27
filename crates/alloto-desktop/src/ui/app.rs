@@ -11,6 +11,7 @@
 mod clients;
 mod connection;
 mod gate;
+mod language;
 mod models;
 mod quota;
 mod settings;
@@ -46,8 +47,9 @@ use super::model::{
 };
 use super::motion;
 use super::theme::{Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
+pub(crate) use widgets::sans;
 use widgets::{
-    Button, Look, brand_mark, card, chip, hint, icon, mix, sans, spinner, spring, website_url,
+    Button, Look, brand_mark, card, chip, hint, icon, mix, spinner, spring, website_url,
     window_drag_strip,
 };
 
@@ -153,6 +155,7 @@ pub struct AllotoApp {
     next_validation_attempt: u64,
     keys_bound: Cell<bool>,
     menu_language: Cell<Option<Language>>,
+    language_menu_open: bool,
     last_page: Cell<Option<Page>>,
     pages_move: Cell<bool>,
     sidebar_moves: Cell<bool>,
@@ -199,6 +202,7 @@ impl AllotoApp {
             next_validation_attempt: 0,
             keys_bound: Cell::new(false),
             menu_language: Cell::new(None),
+            language_menu_open: false,
             last_page: Cell::new(None),
             pages_move: Cell::new(false),
             sidebar_moves: Cell::new(false),
@@ -819,6 +823,9 @@ impl AllotoApp {
     }
 
     fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.move_language_focus(1, window, cx) {
+            return;
+        }
         window.focus_next(cx);
         self.reveal_focused(window, cx);
     }
@@ -829,6 +836,9 @@ impl AllotoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.move_language_focus(-1, window, cx) {
+            return;
+        }
         window.focus_prev(cx);
         self.reveal_focused(window, cx);
     }
@@ -928,11 +938,12 @@ impl AllotoApp {
             .flex()
             .bg(color(theme.app_bg))
             .text_color(color(theme.text))
-            .font(sans())
+            .font(sans(look.copy.language))
             .text_size(px(14.))
             .line_height(px(21.))
             .track_focus(&root_focus)
             .on_key_down(cx.listener(Self::dismiss_quota))
+            .on_key_down(cx.listener(Self::language_menu_key))
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_previous))
             .on_action(cx.listener(Self::on_paste))
@@ -940,7 +951,10 @@ impl AllotoApp {
             .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| window.minimize_window()))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()));
         if page == Page::Gate {
-            return root.child(content).into_any_element();
+            return root
+                .child(content)
+                .children(self.language_menu(look, cx))
+                .into_any_element();
         }
         root.child(self.sidebar(page, look, window, cx))
             .child(
@@ -971,6 +985,7 @@ impl AllotoApp {
                     ),
             )
             .children(self.quota_popup(look, window, cx))
+            .children(self.language_menu(look, cx))
             .into_any_element()
     }
 
@@ -1241,6 +1256,9 @@ impl Render for AllotoApp {
                         .set(_this.appearance_notifications.get() + 1);
                     cx.notify();
                 }));
+        }
+        if self.last_page.get() != Some(self.page()) {
+            self.language_menu_open = false;
         }
         self.focus_tracking.begin_frame();
         if self.activation_subscription.is_none() {

@@ -1,0 +1,6 @@
+{
+  "name": "alloto-i18n",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "dependencies": { "@fluent/syntax": "0.19.0" }
+}

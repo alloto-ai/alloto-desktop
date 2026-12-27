@@ -763,12 +763,7 @@ fn parse_bool(value: &str, line: usize) -> Result<bool, StoreError> {
 }
 
 fn parse_language(value: &str, line: usize) -> Result<LanguageSetting, StoreError> {
-    match value {
-        "system" => Ok(LanguageSetting::System),
-        "english" => Ok(LanguageSetting::English),
-        "chinese" => Ok(LanguageSetting::Chinese),
-        _ => Err(StoreError::Invalid { line }),
-    }
+    LanguageSetting::from_preference(value).ok_or(StoreError::Invalid { line })
 }
 
 fn parse_scope(value: &str, line: usize) -> Result<Scope, StoreError> {
@@ -876,11 +871,7 @@ fn push_field(out: &mut String, key: &str, value: &str) {
 }
 
 fn language_name(language: LanguageSetting) -> &'static str {
-    match language {
-        LanguageSetting::System => "system",
-        LanguageSetting::English => "english",
-        LanguageSetting::Chinese => "chinese",
-    }
+    language.preference()
 }
 
 fn bool_name(value: bool) -> &'static str {
@@ -1462,5 +1453,26 @@ mod tests {
         assert_eq!(error, StoreError::WriteFailed);
         assert_eq!(fs::read_to_string(&target).expect("read target"), "keep");
         assert!(!path.exists());
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    #[test]
+    fn every_language_round_trips_in_existing_v1_records() {
+        let mut record = parse("version = 1\nlanguage = chinese\nremember_key = true\nselected_model = sample-model\nfuture_flag = false\n").unwrap();
+        assert_eq!(record.language, LanguageSetting::Chinese);
+        for &setting in LanguageSetting::ALL {
+            record.language = setting;
+            let saved = render_checked(&record).unwrap();
+            assert!(saved.contains("future_flag = false"));
+            assert_eq!(parse(&saved).unwrap(), record);
+        }
+        assert_eq!(LanguageSetting::English.preference(), "english");
+        assert_eq!(LanguageSetting::Chinese.preference(), "chinese");
+        assert_eq!(LanguageSetting::System.preference(), "system");
+        assert!(parse("version = 1\nlanguage = unsupported\n").is_err());
     }
 }
