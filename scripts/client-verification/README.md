@@ -390,7 +390,7 @@ Still open:
   never executes a client.
 - Real `/v1/models` and request shapes (needs a valid key; owned by D4/D7b).
 - Desktop GUI observations: Claude 桌面端 third-party mode and restart prompt,
-  Cursor settings-page wording, Cherry Studio deep-link confirmation, WorkBuddy
+  Cursor settings-page wording, Cherry Studio model selection after restart, WorkBuddy
   edition/model-picker reload.
 - Cline automatic-write feasibility and exact extension state paths; Zoo Code stays manual steps only.
 - Claude Desktop / Codex old-session visibility and continuation after switching

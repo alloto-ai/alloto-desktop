@@ -61,7 +61,6 @@ use super::contract::{
     configure_method,
 };
 use super::copy::{Language, detect_system_language};
-use super::import_link::import_link;
 use super::model::UiSession;
 
 /// Where the ordinary model check may go.
@@ -411,7 +410,7 @@ fn status_method(
     supported: impl Fn(&Target) -> bool,
 ) -> ConfigureMethod {
     let method = configure_method(client);
-    if method == ConfigureMethod::Steps || import_link(client).is_some() {
+    if method == ConfigureMethod::Steps {
         return method;
     }
     if setup_active
@@ -2058,7 +2057,7 @@ mod tests {
     #[test]
     fn ordinary_setup_rejects_a_mixed_batch_as_a_whole() {
         let claude_code = Target::native(native_client("claude-code"));
-        let unsupported = Target::native(native_client("cherry-studio"));
+        let unsupported = Target::native(native_client("cline"));
         let failures = setup_targets(&[claude_code.clone(), unsupported.clone()])
             .expect_err("one unsupported target rejects the batch");
         assert_eq!(failures.len(), 1);
@@ -2123,8 +2122,11 @@ mod tests {
         assert_eq!(method("cline"), ConfigureMethod::Steps);
         assert_eq!(
             method("cherry-studio"),
-            ConfigureMethod::Confirm,
-            "a link needs no write support"
+            if supported_native {
+                ConfigureMethod::AutomaticRestart
+            } else {
+                ConfigureMethod::Unsupported
+            }
         );
     }
 
@@ -2670,6 +2672,7 @@ mod tests {
             "omp",
             "goose",
             "strix",
+            "cherry-studio",
         ] {
             assert_eq!(
                 core.setup_supported(&Target::native(native_client(client))),
@@ -2679,7 +2682,7 @@ mod tests {
         }
         for target in [
             Target::native(native_client("cursor")),
-            Target::native(native_client("cherry-studio")),
+            Target::wsl(native_client("cherry-studio"), "Ubuntu"),
             Target::wsl(native_client("cursor"), "Ubuntu"),
         ] {
             assert!(

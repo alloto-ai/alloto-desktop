@@ -22,6 +22,7 @@ saphyr-parser = "0.4.1"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 memchr = "2"
+uuid = { version = "1", features = ["v4"] }
 # One HTTP/1 connection over verified TLS. Do not enable Hyper's `tracing`
 # or Rustls's `logging` for this bearer transport. Use bundled roots and ring.
 hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }
@@ -62,6 +63,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_IO",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Win32_System_Threading",

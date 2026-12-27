@@ -1,6 +1,6 @@
 # Config-write tests — hosted runner standard (Round 5)
 
-The 30 ignored config-write cases run only as the last steps of the required
+The 31 ignored config-write cases run only as the last steps of the required
 `macos-15-intel` desktop job (`macos_suites` in
 `.github/workflows/desktop-probe.yml`), on a GitHub-hosted runner. A hosted
 runner is a disposable virtual machine; that is
@@ -29,9 +29,9 @@ not used by this standard.
   There is no offline flag, cold build, pinned archive, trusted pin or
   temporary account.
 - The job summary lists every case with executed/pass/fail/not-run, grouped
-  Execute 25, File operations 3, Recovery record 2. A build failure, a missing
-  case, an extra or duplicate case, or an `ignored` result fails the job
-  instead of passing.
+  Cherry Studio receipt 1, Execute 25, File operations 3, Recovery record 2.
+  A build failure, a missing case, an extra or duplicate case, or an `ignored`
+  result fails the job.
 - `ci-gate` requires the suite by name on every MergeSpan queue candidate that
   changes product code, and on scheduled and manual runs. Pull requests do not
   run macOS jobs, so a failure here first shows up on the candidate.
@@ -39,8 +39,9 @@ not used by this standard.
   the two markers to make it run. Production write gates stay closed in this
   change.
 
-macOS 15 runs all 30 cases. Windows is intentionally absent: seven cases are
-`#[cfg(unix)]`, so a Windows job would only compile and run 23. The four new
+macOS 15 runs all 31 cases. The Cherry Studio case verifies that undo rejects
+public or hard-linked receipts. Eight cases are Unix-only, so a Windows job
+would only compile and run 23. The four
 round trips preserve the existing 0644 and 0600 modes of a config inside a
 0755 directory; they are Unix-only (Linux/macOS), and macOS 15 remains the
 required hosted run. Add Windows later only as a complete matrix.
@@ -50,7 +51,7 @@ required hosted run. Add Windows later only as a complete matrix.
 A separate manual-only `cli-setup-smoke` job in `.github/workflows/ci.yml` has
 one opt-in `workflow_dispatch` boolean, `cli_setup_smoke` (default `false`).
 It is not in `ci-gate.needs`. It uses the same original-home snapshot and
-post-hash checks as the 30 cases, but runs on its own hosted macOS 15 ARM64
+post-hash checks as the 31 cases, but runs on its own hosted macOS 15 ARM64
 runner. Before any override it hashes the original
 runner HOME, then creates one owned private direct child
 `R=$(mktemp -d "$RUNNER_TEMP/alloto-installed-smoke-XXXXXX")` under the
@@ -89,7 +90,7 @@ user directory. The binary reads only the explicit integer
 `ALLOTO_TEST_ENDPOINT_PORT` from the fixture; the assertions require the
 literal `127.0.0.1` origin and reject `api.alloto.ai`.
 Pull-request, queue-candidate, scheduled and default manual runs skip the job,
-so the 30-case inventory and the required `ci` check semantics do not change.
+so the 31-case inventory and the required `ci` check semantics do not change.
 No client is launched, no real user configuration or key is read, and no new
 workflow or verification script is added. A compile is not a result: only the
 executed commands and their exit statuses are recorded. The smoke fails closed

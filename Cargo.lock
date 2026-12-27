@@ -177,6 +177,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml_edit 0.22.27",
+ "uuid",
  "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",

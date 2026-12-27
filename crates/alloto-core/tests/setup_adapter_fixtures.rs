@@ -117,7 +117,8 @@ fn string_array<'a>(case: &'a Value, case_dir: &Path, key: &str) -> Vec<&'a str>
 fn expected_setup_mode(client_id: &str) -> &'static str {
     match client_id {
         "claude-desktop" => "restart-required",
-        "cherry-studio" | "zed" => "confirm-in-client",
+        "cherry-studio" => "restart-required",
+        "zed" => "confirm-in-client",
         "cursor" | "cline" | "openhands" | "zoo-code" | "qoder" => "manual-steps",
         _ => "automatic",
     }

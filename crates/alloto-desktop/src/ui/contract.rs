@@ -111,9 +111,8 @@ pub enum ConfigureMethod {
 /// whether a client needs a restart or manual steps.
 pub fn configure_method(client: ClientId) -> ConfigureMethod {
     match client.as_str() {
-        "claude-desktop" => ConfigureMethod::AutomaticRestart,
-        // Cherry Studio is added from a link it asks about; Zed waits for its key.
-        "cherry-studio" | "zed" => ConfigureMethod::Confirm,
+        "claude-desktop" | "cherry-studio" => ConfigureMethod::AutomaticRestart,
+        "zed" => ConfigureMethod::Confirm,
         "cursor" | "cline" | "openhands" | "zoo-code" | "qoder" => ConfigureMethod::Steps,
         _ => ConfigureMethod::Automatic,
     }

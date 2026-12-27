@@ -439,7 +439,7 @@ impl CoreApi for FakeCore {
                         (OutcomeStatus::Configured, Some(Self::backup_for(target)))
                     }
                     ConfigureMethod::AutomaticRestart => {
-                        (OutcomeStatus::NeedsRestart, Some(Self::backup_for(target)))
+                        (OutcomeStatus::NeedsRestart, (target.client.as_str()!="cherry-studio").then(||Self::backup_for(target)))
                     }
                     ConfigureMethod::Confirm if target.client.as_str() == "zed" => (
                         OutcomeStatus::AwaitingConfirmation,
@@ -624,7 +624,8 @@ impl CoreApi for FakeCore {
                 target: target.clone(),
                 status: OutcomeStatus::Undone,
                 issue: None,
-                backup: Some(Self::backup_for(target)),
+                backup: (target.client.as_str() != "cherry-studio")
+                    .then(|| Self::backup_for(target)),
                 note: None,
                 can_undo: false,
             })

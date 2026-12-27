@@ -1802,6 +1802,27 @@ fn ensure_retention(path: &Path, legacy: bool) -> Result<(), Issue> {
     }
 }
 
+/// Check the default SQLite profile before opening it. On Unix, do not
+/// reopen/close the file once SQLite holds process-scoped record locks.
+pub(super) fn verify_profile_database(profile: &Path, path: &Path) -> Result<(), Issue> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let parent = PinnedParent::open(dir)?;
+    verify_retention_eligible_in(&parent, name, false)?;
+    #[cfg(not(windows))]
+    verify_private_directory(profile)?;
+    #[cfg(windows)]
+    {
+        PinnedParent::open(profile)?.verify_restricted(None)?;
+        parent.verify_restricted(Some(name))?;
+    }
+    Ok(())
+}
+
 /// The same retention proof, but through a parent descriptor the caller will
 /// keep using for the move. No path component is re-resolved between the
 /// eligibility check and the rename.
@@ -4000,6 +4021,30 @@ impl PrivateJournal {
             .map_err(|error| Issue::io(&self.path, &error))?;
         self.parent.sync()
     }
+}
+
+/// A row receipt can authorize deletes. Check both the pinned state
+/// directory and the exact descriptor whose bytes are being trusted.
+pub(super) fn read_private_receipt(path: &Path) -> Result<Option<Vec<u8>>, Issue> {
+    const LIMIT: u64 = 4096;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Issue::io(path, &e)),
+        Ok(meta) if !meta.is_file() || meta.len() > LIMIT => return Err(retention_refused(path)),
+        Ok(_) => (),
+    }
+    let parent = PinnedParent::open(path.parent().ok_or_else(|| retention_refused(path))?)?;
+    parent.verify_private()?;
+    let name = path.file_name().ok_or_else(|| retention_refused(path))?;
+    let read = parent
+        .read_captured(name)?
+        .ok_or_else(|| retention_refused(path))?;
+    let meta = read.file.metadata().map_err(|e| Issue::io(path, &e))?;
+    verify_private_stage(path, &read.file, &meta)?;
+    if read.bytes.len() as u64 > LIMIT {
+        return Err(retention_refused(path));
+    }
+    Ok(Some(read.bytes))
 }
 
 pub fn read_private(path: &Path) -> Result<Vec<u8>, Issue> {

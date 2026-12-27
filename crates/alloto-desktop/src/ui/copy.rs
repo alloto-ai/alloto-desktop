@@ -82,8 +82,6 @@ button_labels! {
     Rescan => "desktop-button-rescan";
     Retry => "shared-retry";
     Replace => "desktop-button-replace";
-    Add => "desktop-button-add";
-    OpenAgain => "desktop-button-open-again";
     ReplaceAgain => "desktop-button-replace-again";
     Undo => "desktop-button-undo";
     UndoAll => "desktop-button-undo-all";
@@ -595,32 +593,33 @@ impl Copy {
         }
     }
 
-    /// The pill in a client row. Zed and Cherry Studio have their own waiting
-    /// state because the key is pasted there rather than written by Alloto.
+    /// Zed waits for the user to paste the key.
     pub fn row_state_for(self, client: ClientId, state: RowState) -> Option<&'static str> {
         match (client.as_str(), state) {
             ("zed", RowState::NeedsConfirmation) => Some(self.zed_waiting_for_key()),
-            ("cherry-studio", RowState::NeedsConfirmation) => {
-                Some(self.cherry_studio_waiting_for_key())
-            }
             _ => self.row_state(state),
         }
     }
 
-    pub fn cherry_studio_waiting_for_key(self) -> &'static str {
-        self.label("desktop-cherry-studio-waiting-for-key")
+    pub fn cherry_before(self) -> &'static str {
+        self.label("desktop-cherry-studio-before")
     }
 
-    /// Adding Alloto a second time would mix the placeholder in with the key
-    /// that is already there, so the line says when not to.
-    pub fn cherry_studio_before_add(self) -> &'static str {
-        self.label("desktop-cherry-studio-before-add")
+    pub fn cherry_undone(self) -> &'static str {
+        self.label("desktop-cherry-studio-undone")
     }
 
-    /// Cherry Studio got a placeholder instead of a key. The names of its
-    /// controls are the ones it shows.
-    pub fn cherry_studio_after_add(self) -> &'static str {
-        self.label("desktop-cherry-studio-after-add")
+    pub fn cherry_issue(self, issue: &Issue) -> Option<&'static str> {
+        use alloto_core::setup::IssueReason;
+        match issue.reason {
+            Some(IssueReason::CherryRunning) => Some(self.label("desktop-cherry-studio-running")),
+            Some(IssueReason::CherryLayout) => Some(self.label("desktop-cherry-studio-layout")),
+            Some(IssueReason::CherryConflict) => Some(self.label("desktop-cherry-studio-conflict")),
+            Some(IssueReason::CherryCommitted) => {
+                Some(self.label("desktop-cherry-studio-committed"))
+            }
+            _ => None,
+        }
     }
 
     /// Zed keeps the key in its own keychain. The row stays in this state
@@ -792,6 +791,7 @@ impl Copy {
     /// configuration. `chatgpt_app` says whether the app may be here.
     pub fn restart_client(self, client: ClientId, chatgpt_app: bool) -> &'static str {
         match (client.as_str(), chatgpt_app) {
+            ("cherry-studio", _) => self.label("desktop-cherry-studio-ready"),
             // A chat keeps the provider it was started with.
             ("codex", true) => self.label("desktop-restart-client-chatgpt"),
             ("codex", false) => self.label("desktop-restart-client-codex"),
@@ -1717,14 +1717,8 @@ mod tests {
                 copy.row_state_for(zed, RowState::NeedsConfirmation),
                 Some(copy.zed_waiting_for_key())
             );
-            assert_eq!(
-                copy.row_state_for(client("cherry-studio"), RowState::NeedsConfirmation),
-                Some(copy.cherry_studio_waiting_for_key())
-            );
-            assert_ne!(
-                copy.cherry_studio_before_add(),
-                copy.cherry_studio_after_add()
-            );
+            assert!(copy.cherry_before().contains("2.2.12"));
+            assert_ne!(copy.cherry_before(), copy.cherry_undone());
             assert_eq!(
                 copy.row_state_for(zed, RowState::Written),
                 copy.row_state(RowState::Written)

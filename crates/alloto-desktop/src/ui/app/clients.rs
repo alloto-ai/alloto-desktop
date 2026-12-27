@@ -159,20 +159,21 @@ impl AllotoApp {
             .row_detail(status, &target)
             .or_else(|| (!supported).then(|| (Tone::Quiet, copy.unsupported_heading().to_owned())));
 
-        // A row that waits for a key has the most to say and the most buttons.
-        // The buttons take a line of their own when both do not fit.
-        let waiting = session.key_pending(&target);
+        // Keep the key handoff and Cherry's storage warning readable.
+        // Controls move to their own line in the minimum-width window.
+        let wrap_actions =
+            session.key_pending(&target) || target.client.as_str() == "cherry-studio";
         let text_id = format!("client-text-{key}");
 
         row(theme, index == 0, 68.)
-            .when(waiting, |this| this.flex_wrap())
+            .when(wrap_actions, |this| this.flex_wrap())
             .debug_selector(move || row_id)
             .child(logo(target.client, session.is_codex_alone(&target), theme))
             .child(
                 div()
                     .debug_selector(move || text_id)
                     .flex_1()
-                    .min_w(px(if waiting { 280. } else { 0. }))
+                    .min_w(px(if wrap_actions { 280. } else { 0. }))
                     .flex()
                     .flex_col()
                     .gap(px(1.))
@@ -202,7 +203,7 @@ impl AllotoApp {
             .when(supported, |this| {
                 let chip = self.row_state_chip(index, &target, &key, look);
                 let actions = self.row_actions(&target, &key, look, cx);
-                if waiting {
+                if wrap_actions {
                     this.child(
                         div()
                             .ml_auto()
@@ -363,7 +364,7 @@ impl AllotoApp {
         let idle = self.writing.is_none();
         let write = self.session.write_label(target).map(|label| {
             let id = format!("btn-write-{key}");
-            let button = if matches!(label, ButtonLabel::Replace | ButtonLabel::Add) {
+            let button = if label == ButtonLabel::Replace {
                 Button::primary(id, look.label(label))
             } else {
                 Button::outline(id, look.label(label))
@@ -599,13 +600,6 @@ impl AllotoApp {
         cx: &mut Context<Self>,
     ) {
         if self.writing.is_some() {
-            return;
-        }
-        if self.session.opens_link(&target) {
-            if let Some(link) = self.session.open_import(&target) {
-                cx.open_url(link);
-            }
-            cx.notify();
             return;
         }
         self.writing = Some(target);

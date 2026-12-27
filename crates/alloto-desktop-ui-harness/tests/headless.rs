@@ -302,7 +302,7 @@ impl CoreApi for MixedSetupCore {
         Capabilities {
             demo_token: false,
             configure: true,
-            undo: false,
+            undo: true,
             sync_models: false,
             automatic_sync_models: false,
             check_updates: false,
@@ -847,24 +847,19 @@ async fn each_result_is_shown_in_its_own_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn the_preview_shows_the_cherry_studio_steps_without_opening_it(cx: &mut TestAppContext) {
+async fn the_preview_sets_up_cherry_without_opening_it(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
     tab_to(cx, &window, "btn-write-cherry-studio");
     press(cx, &window, "enter");
-    draw(&window, cx);
+    finish_write(cx, &window);
     window
         .read_with(cx, |app, _| {
             let session = app.session();
             assert_eq!(session.state.screen, Screen::Clients);
-            let copy = session.copy();
-            assert!(snapshot_contains(
-                session,
-                copy.cherry_studio_waiting_for_key()
-            ));
-            assert!(snapshot_contains(session, copy.cherry_studio_after_add()));
+            assert!(app.is_focus_mounted("btn-undo-cherry-studio"));
             assert!(!app.is_focus_mounted("btn-copy-key-cherry-studio"));
         })
         .expect("window update/read");
@@ -4148,7 +4143,7 @@ fn drain_background(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn cherry_studio_opens_its_link_and_only_claude_code_is_written(cx: &mut TestAppContext) {
+async fn cherry_studio_uses_setup_without_a_link_or_clipboard(cx: &mut TestAppContext) {
     let (port, count, handle) = harness_loopback(vec![harness_response(
         "200 OK",
         r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
@@ -4179,13 +4174,13 @@ async fn cherry_studio_opens_its_link_and_only_claude_code_is_written(cx: &mut T
             assert!(app.is_focus_mounted("btn-write-claude-code"));
             assert!(app.is_focus_mounted("btn-write-cherry-studio"));
             assert!(snapshot_contains(app.session(), "Claude Code — 替换"));
-            assert!(snapshot_contains(app.session(), "Cherry Studio — 添加"));
+            assert!(snapshot_contains(app.session(), "Cherry Studio — 替换"));
             assert!(!snapshot_contains(app.session(), "暂不支持"));
         })
         .expect("window read");
     assert_eq!(cx.opened_url(), None, "drawing the row opens nothing");
 
-    // Add hands the link to the system and leaves the key to an explicit click.
+    // The native setup must not hand credentials to other apps.
     let sentinel = "clipboard sentinel before copying the key";
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
     let clipboard = |cx: &mut TestAppContext| {
@@ -4194,24 +4189,16 @@ async fn cherry_studio_opens_its_link_and_only_claude_code_is_written(cx: &mut T
             .expect("clipboard text")
     };
     click(cx, &window, "btn-write-cherry-studio");
-    draw(&window, cx);
-    settle(cx, &window);
-    let link = cx.opened_url().expect("the import link");
-    assert!(link.starts_with("cherrystudio://providers/api-keys?v=1&data="));
-    assert!(!link.contains(HARNESS_LOOPBACK_KEY));
+    finish_write(cx, &window);
+    assert_eq!(cx.opened_url(), None);
     assert_eq!(clipboard(cx), sentinel);
     window
         .read_with(cx, |app, _| {
-            assert!(!app.is_focus_mounted("btn-undo-cherry-studio"));
-            assert!(snapshot_contains(
-                app.session(),
-                "Cherry Studio — 等待填密钥 · 再打开一次"
-            ));
+            assert!(!app.is_focus_mounted("btn-copy-key-cherry-studio"));
+            assert!(app.is_focus_mounted("btn-undo-cherry-studio"));
         })
         .expect("window read");
-    click(cx, &window, "btn-copy-key-cherry-studio");
-    assert_eq!(clipboard(cx), HARNESS_LOOPBACK_KEY);
-    assert!(configured.borrow().is_empty(), "nothing was written");
+    assert_eq!(*configured.borrow(), vec![Target::native(cherry_studio)]);
 
     // The same mixed list reaches a successful Claude Code write boundary.
     draw(&window, cx);
@@ -4225,7 +4212,7 @@ async fn cherry_studio_opens_its_link_and_only_claude_code_is_written(cx: &mut T
                 report
                     .outcome_for(&Target::native(cherry_studio))
                     .map(|row| row.status),
-                Some(OutcomeStatus::AwaitingConfirmation),
+                Some(OutcomeStatus::Configured),
                 "another client's write leaves the row as it was"
             );
             assert_eq!(
@@ -4234,7 +4221,10 @@ async fn cherry_studio_opens_its_link_and_only_claude_code_is_written(cx: &mut T
             );
         })
         .expect("window read");
-    assert_eq!(*configured.borrow(), vec![claude_target]);
+    assert_eq!(
+        *configured.borrow(),
+        vec![Target::native(cherry_studio), claude_target]
+    );
     let requests = handle.join().expect("loopback server");
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(requests.len(), 1);
@@ -5356,8 +5346,8 @@ impl CoreApi for ZedHarnessCore {
     }
 }
 
-/// A row that waits for a key carries a sentence, a state and two buttons. In
-/// the smallest window they must not squeeze the sentence into a column.
+/// The manual Zed handoff and the automatic Cherry setup both need room
+/// for instructions and the actions available at each step.
 #[cfg(target_os = "macos")]
 #[gpui::test]
 async fn rows_that_wait_for_a_key_stay_readable_in_the_smallest_window(cx: &mut TestAppContext) {
@@ -5372,7 +5362,7 @@ async fn rows_that_wait_for_a_key_stay_readable_in_the_smallest_window(cx: &mut 
                 [
                     "client-text-cherry-studio",
                     "btn-write-cherry-studio",
-                    "btn-copy-key-cherry-studio",
+                    "btn-undo-cherry-studio",
                 ],
             ),
         ] {
@@ -5407,18 +5397,26 @@ async fn rows_that_wait_for_a_key_stay_readable_in_the_smallest_window(cx: &mut 
             draw(&window, cx);
             settle(cx, &window);
             if client == "cherry-studio" {
+                assert_fully_visible(cx, &window, parts[1]);
+                let notice = painted(cx, &window, parts[0]);
+                assert!(notice.size.width >= gpui::px(280.));
+                assert!(!painted(cx, &window, parts[1]).intersects(&notice));
                 click(cx, &window, "btn-write-cherry-studio");
-                draw(&window, cx);
-                settle(cx, &window);
+                finish_write(cx, &window);
             }
 
-            let [text, buttons @ ..] = parts;
+            let text = parts[0];
+            let buttons = if client == "cherry-studio" {
+                &parts[2..]
+            } else {
+                &parts[1..]
+            };
             let words = painted(cx, &window, text);
             assert!(
                 words.size.width >= gpui::px(280.),
                 "{language:?} {text}: {words:?}"
             );
-            for button in buttons {
+            for &button in buttons {
                 assert_fully_visible(cx, &window, button);
                 assert!(
                     !painted(cx, &window, button).intersects(&words),
