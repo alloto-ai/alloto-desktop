@@ -14,6 +14,7 @@
 //! environment, a leading `!` runs a command, and `$$` / `$!` are literal `$`
 //! and `!`. Alloto escapes its key so pi reads it back unchanged.
 
+use super::model_settings::Format::Pi as ModelSettings;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -400,7 +401,8 @@ pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, I
     let (settings_snapshot, mut settings_document) = load_pi_jsonc(context, &settings_file, false)?;
     check_enabled_models(&settings_document, &settings_file, wire)?;
 
-    let pi_provider = provider(wire, &base, anthropic_base);
+    let mut pi_provider = provider(wire, &base, anthropic_base);
+    ModelSettings.carry(&models_document, &["providers", PROVIDER], &mut pi_provider)?;
     let models_json = serde_json::to_string(&pi_provider["models"]).map_err(|error| {
         Issue::new(ErrorCode::InvalidConfig, error.to_string())
             .at_path(models_file.display().to_string())
@@ -415,10 +417,11 @@ pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, I
         .and_then(|()| settings_document.set(&["defaultModel"], &json!(model)))
         .map_err(|error| json_error(&settings_file, error))?;
 
-    let models_managed = vec![
+    let mut models_managed = vec![
         managed("providers.alloto", &base),
         managed("providers.alloto.models", &models_json),
     ];
+    models_managed.extend(ModelSettings.receipt(&pi_provider)?);
     let settings_managed = vec![
         managed("defaultProvider", PROVIDER),
         managed("defaultModel", model),
@@ -501,6 +504,7 @@ fn restore_models(
     current: &[u8],
     baseline: Option<&[u8]>,
     identity: &ManagedField,
+    managed: &[ManagedField],
 ) -> Result<Option<Vec<u8>>, Issue> {
     let mut document = parse_current(current, true)?;
     let before = baseline.map(parse_document).transpose()?;
@@ -512,9 +516,12 @@ fn restore_models(
             // The provider was pointed somewhere else, so it belongs to the user now.
             return Ok(Some(current.to_vec()));
         }
-        document
-            .put_back(&["providers", PROVIDER], before.as_ref())
-            .map_err(jsonc_parse_issue)?;
+        ModelSettings.restore(
+            &mut document,
+            &["providers", PROVIDER],
+            before.as_ref(),
+            managed,
+        )?;
     }
     let providers_empty = matches!(
         document.get(&["providers"]).map(|node| &node.kind),
@@ -571,7 +578,7 @@ pub(super) fn restore(
         .first()
         .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
     match identity.path.as_str() {
-        "providers.alloto" => restore_models(current, baseline, identity),
+        "providers.alloto" => restore_models(current, baseline, identity, managed),
         "defaultProvider" => restore_settings(current, baseline, identity),
         _ => Err(Issue::code(ErrorCode::RecoveryRequired)),
     }
@@ -734,7 +741,12 @@ mod tests {
                 .iter()
                 .map(|field| field.path.as_str())
                 .collect::<Vec<_>>(),
-            ["providers.alloto", "providers.alloto.models"]
+            [
+                "providers.alloto",
+                "providers.alloto.models",
+                "alloto.modelSettings",
+                "alloto.apiKey"
+            ]
         );
         assert_eq!(
             plan.writes[1]

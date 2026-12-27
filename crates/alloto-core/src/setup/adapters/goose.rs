@@ -19,7 +19,7 @@
 //! * `config.yaml` selects the provider and default model. All edits are
 //!   source-span splices over the strict block-YAML subset in `setup/yaml.rs`,
 //!   so comments, ordering and unrelated entries stay byte-for-byte. Anchors,
-//!   aliases, tags, flow collections, duplicate keys and parse failures are
+//!   aliases, tags, ambiguous flow edits, duplicate keys and parse failures are
 //!   refused as conflicts before any byte changes.
 //!
 //! Goose's own stable layout is used as the selector: when `providers` or
@@ -142,7 +142,7 @@ fn selected_provider_in(text: &str) -> Option<String> {
     if text.trim().is_empty() || comment_only(text) {
         return None;
     }
-    let document = yaml::parse(text).ok()?;
+    let document = yaml::parse_client(text).ok()?;
     let root = document.root.as_mapping()?;
     let key = if root.get(PROVIDERS_KEY).is_some() || root.get(ACTIVE_PROVIDER_KEY).is_some() {
         ACTIVE_PROVIDER_KEY
@@ -228,7 +228,7 @@ fn comment_only(text: &str) -> bool {
 /// Parse planning YAML, turning every parse or subset failure into a
 /// conflict: an existing file Alloto cannot safely edit is left untouched.
 fn parse_plan_yaml(text: &str, path: &Path) -> Result<Document, Issue> {
-    yaml::parse(text).map_err(|issue| {
+    yaml::parse_client(text).map_err(|issue| {
         let mut mapped = conflict(issue.message);
         if let Some(line) = issue.line {
             mapped = mapped.at_line(line);
@@ -238,7 +238,7 @@ fn parse_plan_yaml(text: &str, path: &Path) -> Result<Document, Issue> {
 }
 
 fn parse_restore_yaml(text: &str) -> Result<Document, Issue> {
-    yaml::parse(text).map_err(|issue| {
+    yaml::parse_client(text).map_err(|issue| {
         let mut mapped = conflict(issue.message);
         if let Some(line) = issue.line {
             mapped = mapped.at_line(line);
@@ -505,7 +505,7 @@ struct GooseProviderFile<'a> {
     headers: GooseHeaders,
 }
 
-fn provider_file_bytes(wire: &Wire<'_>, base: &str) -> Result<Vec<u8>, Issue> {
+fn provider_file_bytes(wire: &Wire<'_>, base: &str, previous: &Value) -> Result<Vec<u8>, Issue> {
     let key = wire.key.expose();
     if key.is_empty() || !key.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
         return Err(conflict(
@@ -513,6 +513,19 @@ fn provider_file_bytes(wire: &Wire<'_>, base: &str) -> Result<Vec<u8>, Issue> {
         ));
     }
     let header = format!("Bearer {key}");
+    let limits: std::collections::HashMap<_, _> = previous
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|_| previous["base_url"] == base)
+        .filter_map(|m| {
+            Some((
+                m["name"].as_str()?,
+                super::model_settings::limit(&m["context_limit"])? as usize,
+            ))
+        })
+        .collect();
     let provider = GooseProviderFile {
         name: PROVIDER_ID,
         engine: ENGINE,
@@ -523,7 +536,10 @@ fn provider_file_bytes(wire: &Wire<'_>, base: &str) -> Result<Vec<u8>, Issue> {
             .iter()
             .map(|model| GooseModel {
                 name: model.id.as_str(),
-                context_limit: CONTEXT_LIMIT,
+                context_limit: limits
+                    .get(model.id.as_str())
+                    .copied()
+                    .unwrap_or(CONTEXT_LIMIT),
             })
             .collect(),
         supports_streaming: true,
@@ -588,7 +604,7 @@ fn validate_provider_bytes(bytes: &[u8], wire: &Wire<'_>, base: &str) -> Result<
     }
     for (entry, model) in models.iter().zip(wire.models.iter()) {
         if entry.get("name").and_then(Value::as_str) != Some(model.id.as_str())
-            || entry.get("context_limit").and_then(Value::as_u64) != Some(CONTEXT_LIMIT as u64)
+            || super::model_settings::limit(&entry["context_limit"]).is_none()
         {
             return Err(recovery_required());
         }
@@ -596,13 +612,13 @@ fn validate_provider_bytes(bytes: &[u8], wire: &Wire<'_>, base: &str) -> Result<
     Ok(())
 }
 
-fn validate_existing_provider_file(snapshot: &Snapshot, path: &Path) -> Result<(), Issue> {
+fn validate_existing_provider_file(snapshot: &Snapshot, path: &Path) -> Result<Value, Issue> {
     if snapshot.raw.is_none() {
-        return Ok(());
+        return Ok(Value::Null);
     }
     let text = snapshot.text.as_str();
     if text.trim().is_empty() {
-        return Ok(());
+        return Ok(Value::Null);
     }
     let value: Value = serde_json::from_str(text).map_err(|_| {
         conflict(
@@ -617,7 +633,7 @@ fn validate_existing_provider_file(snapshot: &Snapshot, path: &Path) -> Result<(
         .at_path(path.display().to_string())
     })?;
     match object.get("name").and_then(Value::as_str) {
-        Some(PROVIDER_ID) => Ok(()),
+        Some(PROVIDER_ID) => Ok(value),
         Some(_) => Err(conflict(
             "The existing Goose custom_providers/alloto.json belongs to a provider with another name; it was not overwritten.",
         )
@@ -915,7 +931,9 @@ fn plan_config_text(
     snapshot: &Snapshot,
     selected: &str,
 ) -> Result<(String, Vec<ManagedField>), Issue> {
-    let text = snapshot.text.as_str();
+    let expanded = yaml::expand_sections(&snapshot.text, &[PROVIDERS_KEY])
+        .map_err(|e| e.at_path(path.display().to_string()))?;
+    let text = expanded.as_str();
     if text.trim().is_empty() || comment_only(text) {
         let newline = newline_for(&snapshot.style, text);
         let mut body = text.to_owned();
@@ -1023,7 +1041,7 @@ pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, I
     let provider = provider_path(context);
 
     let provider_snapshot = load_config_snapshot(context, &provider)?;
-    validate_existing_provider_file(&provider_snapshot, &provider)?;
+    let previous = validate_existing_provider_file(&provider_snapshot, &provider)?;
     check_sibling_providers(context, &provider)?;
 
     let config_snapshot = load_config_snapshot(context, &config)?;
@@ -1034,7 +1052,7 @@ pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, I
             .at_path(config.display().to_string())
     })?;
 
-    let provider_bytes = provider_file_bytes(wire, &base)?;
+    let provider_bytes = provider_file_bytes(wire, &base, &previous)?;
     validate_provider_bytes(&provider_bytes, wire, &base)?;
 
     Ok(Plan::default()
@@ -1265,13 +1283,14 @@ fn parse_baseline(baseline: Option<&[u8]>) -> Result<Option<BaselineDoc>, Issue>
         return Ok(None);
     };
     let (_, text) = decode_text(bytes)?;
+    let text = yaml::expand_sections(&text, &[PROVIDERS_KEY])?;
     if text.trim().is_empty() || comment_only(&text) {
         return Ok(Some(BaselineDoc {
             text,
             document: None,
         }));
     }
-    let document = yaml::parse(&text).map_err(|issue| {
+    let document = yaml::parse_client(&text).map_err(|issue| {
         let mut mapped = conflict(
             "The saved Goose config.yaml baseline is not valid YAML; nothing was changed.",
         );
@@ -2565,7 +2584,7 @@ mod tests {
     #[test]
     fn unsupported_yaml_and_layouts_are_refused_without_changes() {
         for before in [
-            "providers: {other: {enabled: true}}\n",
+            "providers: {other: {enabled: true, enabled: false}}\n",
             "active_provider: &a alloto\nproviders:\n  other: *a\n",
             "providers: !custom\n  alloto:\n    enabled: true\n",
             "providers:\n  - other\n",
@@ -3452,10 +3471,27 @@ mod tests {
     }
 
     #[test]
+    fn inline_provider_fixture_is_editable_and_reversible() {
+        let path = ".config/goose/config.yaml";
+        let src =
+            std::fs::read_to_string(fixture_root().join("yaml-flow/before").join(path)).unwrap();
+        let (_temp, ctx) = home(&[(path, &src)]);
+        let plan = plan_for(&ctx).unwrap();
+        let config = plan
+            .writes
+            .iter()
+            .find(|w| w.path.ends_with("config.yaml"))
+            .unwrap();
+        assert_eq!(
+            undo_config(&config.bytes, Some(src.as_bytes()), config).unwrap(),
+            src.as_bytes()
+        );
+    }
+
+    #[test]
     fn failure_fixtures_conflict_and_leave_every_file_untouched() {
         let fixtures = fixture_root();
         for case in [
-            "yaml-flow",
             "yaml-anchor",
             "yaml-tag",
             "providers-wrong-type",

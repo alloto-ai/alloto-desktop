@@ -7,6 +7,7 @@
 //! `kilo.json` when that is the file the user has, and merges higher-priority
 //! configurations over it.
 
+use super::model_settings::Format::OpenCode as ModelSettings;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -332,8 +333,12 @@ fn provider_plan(context: &ReadContext<'_>, path: PathBuf, wire: &Wire<'_>) -> R
     let base = wire.openai_base();
     let model = format!("{PROVIDER}/{}", wire.primary_model()?);
     ensure_object(&mut document, &ENTRY[..1])?;
+    let mut value = provider(wire, &base);
+    ModelSettings.carry(&document, &ENTRY, &mut value)?;
+    let mut fields = vec![managed("provider.alloto", &base), managed("model", &model)];
+    fields.extend(ModelSettings.receipt(&value)?);
     document
-        .set(&ENTRY, &provider(wire, &base))
+        .set(&ENTRY, &value)
         .and_then(|()| document.set(&["model"], &json!(model)))
         .map_err(|error| json_error(&path, error))?;
     Ok(Plan::default().write_snapshot(
@@ -342,7 +347,7 @@ fn provider_plan(context: &ReadContext<'_>, path: PathBuf, wire: &Wire<'_>) -> R
         true,
         &snapshot,
         ManagedFormat::OpenCode,
-        vec![managed("provider.alloto", &base), managed("model", &model)],
+        fields,
     ))
 }
 
@@ -406,9 +411,7 @@ pub(super) fn restore(
             // Someone pointed the provider elsewhere, so it is theirs now.
             return Ok(Some(current.to_vec()));
         }
-        document
-            .put_back(&ENTRY, before.as_ref())
-            .map_err(jsonc_parse_issue)?;
+        ModelSettings.restore(&mut document, &ENTRY, before.as_ref(), managed)?;
     }
     if document
         .get_str(&["model"])

@@ -896,12 +896,32 @@ fn plan_targets(
     let primary = wire.primary_model()?;
     let gateway = gateway_value(wire);
     let output = Route::from_gateway(Some(&gateway))?;
-    let models = models_value(wire, primary);
+    let defaults = models_value(wire, primary);
     let mut plan = Plan::default();
     for (file, legacy, label) in targets {
         let legacy = *legacy;
         let label = *label;
         let (snapshot, mut document) = load_config(context, file, label)?;
+        let mut models = defaults.clone();
+        if document.get_str(&[GATEWAY_FIELD, "url"]) == gateway["url"].as_str()
+            && let Some(previous) = node_value(&document, &[MODELS_FIELD])
+            && let Some(list) = previous["list"].as_array()
+            && let Some(rows) = models["list"].as_array_mut()
+        {
+            let by_id: std::collections::HashMap<_, _> = list
+                .iter()
+                .filter_map(|m| Some((m["modelId"].as_str()?, m)))
+                .collect();
+            for row in rows {
+                if let Some(old) = row["modelId"].as_str().and_then(|id| by_id.get(id)) {
+                    super::model_settings::carry_limits(
+                        old,
+                        row,
+                        &["maxTokens", "maxOutputTokens"],
+                    );
+                }
+            }
+        }
         let fields = managed_fields(
             legacy,
             &gateway,

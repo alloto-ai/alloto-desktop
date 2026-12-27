@@ -450,14 +450,15 @@ fn provider_text(protocol: Protocol, wire: &Wire<'_>, indent: &str) -> String {
 }
 
 /// Render one model entry with the documented field order.
-fn model_text(model: &Model, protocol: Protocol, indent: &str) -> String {
+fn model_text(model: &Value, indent: &str) -> String {
     let child = format!("{indent}  ");
-    let name = model.name.as_deref().unwrap_or(&model.id);
     format!(
-        "{{\n{child}\"id\": {},\n{child}\"provider\": {},\n{child}\"name\": {},\n{child}\"maxPromptTokens\": {MAX_PROMPT_TOKENS},\n{child}\"maxOutputTokens\": {MAX_OUTPUT_TOKENS}\n{indent}}}",
-        json_string(&model.id),
-        json_string(protocol.provider()),
-        json_string(name),
+        "{{\n{child}\"id\": {},\n{child}\"provider\": {},\n{child}\"name\": {},\n{child}\"maxPromptTokens\": {},\n{child}\"maxOutputTokens\": {}\n{indent}}}",
+        model["id"],
+        model["provider"],
+        model["name"],
+        model["maxPromptTokens"],
+        model["maxOutputTokens"]
     )
 }
 
@@ -1206,10 +1207,46 @@ pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, I
     // `alloto`, `alloto-gpt` and `alloto-claude`. A provider whose protocol
     // has no model in this snapshot simply has no model entries.
     let needed: Vec<Protocol> = PROTOCOL_ORDER.to_vec();
+    // Match protocol, provider address and id before inheriting limits.
+    let matching: std::collections::HashSet<_> = needed
+        .iter()
+        .copied()
+        .filter(|&protocol| {
+            let expected = provider_value(protocol, wire);
+            baseline_value[PROVIDERS_ARRAY]
+                .as_array()
+                .is_some_and(|ps| {
+                    ps.iter().any(|p| {
+                        p["name"] == expected["name"]
+                            && p["baseUrl"] == expected["baseUrl"]
+                            && p["type"] == expected["type"]
+                    })
+                })
+        })
+        .map(Protocol::provider)
+        .collect();
+    let previous: std::collections::HashMap<_, _> = baseline_value[MODELS_ARRAY]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some(((m["provider"].as_str()?, m["id"].as_str()?), m)))
+        .filter(|((provider, _), _)| matching.contains(provider))
+        .collect();
     let model_values: Vec<Value> = wire
         .models
         .iter()
-        .map(|model| model_value(model, protocol_for(&model.id)))
+        .map(|model| {
+            let protocol = protocol_for(&model.id);
+            let mut row = model_value(model, protocol);
+            if let Some(old) = previous.get(&(protocol.provider(), model.id.as_str())) {
+                super::model_settings::carry_limits(
+                    old,
+                    &mut row,
+                    &["maxPromptTokens", "maxOutputTokens"],
+                );
+            }
+            row
+        })
         .collect();
 
     document.ensure_top_array(PROVIDERS_ARRAY).map_err(|_| {
@@ -1273,8 +1310,8 @@ pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, I
     let model_indent = document
         .insertion_indent(MODELS_ARRAY)
         .map_err(|_| recovery_metadata(&providers_file))?;
-    for (offset, model) in wire.models.iter().enumerate() {
-        let rendered = model_text(model, protocol_for(&model.id), &model_indent);
+    for (offset, model) in model_values.iter().enumerate() {
+        let rendered = model_text(model, &model_indent);
         document
             .insert_item_raw(MODELS_ARRAY, insert_at + offset, &rendered)
             .map_err(|_| recovery_metadata(&providers_file))?;

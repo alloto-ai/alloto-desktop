@@ -11,9 +11,10 @@
 //! sequences, and plain, quoted or block scalars. Anchors, aliases, tags,
 //! explicit keys and duplicate mapping keys are refused with a conflict.
 //! Only the empty top-level `[]` template admits flow syntax by default.
-//! Harness profiles also allow inline model entries and their input lists.
+//! Profiles allow inline model rows and input lists. Other adapters can
+//! also read flow values when they do not edit their children by line.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use saphyr_parser::{Event, Parser, ScalarStyle};
 
@@ -295,8 +296,81 @@ pub(crate) fn parse_dsh_profile(text: &str) -> Result<Document, Issue> {
     parse_with_layout(text, Layout::Profile)
 }
 
+/// The client adapters replace provider rows as a unit. Values outside
+/// their editable containers may use flow syntax without moving any bytes.
+pub(crate) fn parse_client(text: &str) -> Result<Document, Issue> {
+    parse_with_layout(text, Layout::Client)
+}
+
+/// Expand only a single-line container that the caller needs to edit by
+/// line. Keep the source spelling of each child, including scalar types.
+/// Use the same view of the baseline for undo, retaining the original bytes.
+pub(crate) fn expand_sections(text: &str, keys: &[&str]) -> Result<String, Issue> {
+    if !text.contains('{') {
+        return Ok(text.to_owned());
+    }
+    let doc = parse_with_layout(text, Layout::ReadOnly)?;
+    let Some(root) = doc.root.as_mapping() else {
+        return Ok(text.to_owned());
+    };
+    if text.as_bytes().get(root.start) == Some(&b'{') {
+        return Err(unsupported("Expected a block YAML document.", None));
+    }
+    let mut edits = Vec::new();
+    for entry in &root.entries {
+        if !keys.contains(&entry.key.as_str()) {
+            continue;
+        }
+        let Some(section) = entry.value.as_mapping() else {
+            continue;
+        };
+        if text.as_bytes().get(section.start) != Some(&b'{') {
+            continue;
+        }
+        let ambiguous = || unsupported("Cannot safely edit this inline YAML section.", None);
+        let header = text
+            .get(entry.key_span.end..section.start)
+            .ok_or_else(ambiguous)?;
+        let tail = text
+            .get(section.end..entry.line_end)
+            .ok_or_else(ambiguous)?
+            .trim_end_matches(['\r', '\n']);
+        if header.trim() != ":"
+            || text[entry.line_start..section.end].contains(['\r', '\n'])
+            || (!tail.trim().is_empty() && !tail.trim_start().starts_with('#'))
+        {
+            return Err(ambiguous());
+        }
+        let mut replacement = format!(":{tail}");
+        for child in &section.entries {
+            let raw = text
+                .get(child.key_span.start..child.value.end())
+                .ok_or_else(ambiguous)?;
+            let colon = text
+                .get(child.key_span.end..child.value.start())
+                .ok_or_else(ambiguous)?;
+            if colon.trim() != ":" || child.key == "<<" {
+                return Err(ambiguous());
+            }
+            replacement.push_str(doc.newline);
+            replacement.push_str(&spaces(root.indent + 2));
+            replacement.push_str(raw);
+        }
+        edits.push(Edit {
+            start: entry.key_span.end,
+            end: section.end + tail.len(),
+            text: replacement,
+        });
+    }
+    splice(text, edits)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
+    Client,
+    ClientProviders,
+    ClientProvider,
+    ReadOnly,
     Root,
     Block,
     Profile,
@@ -312,6 +386,7 @@ enum Layout {
 impl Layout {
     fn item(self) -> Self {
         match self {
+            Self::ReadOnly => Self::ReadOnly,
             Self::Profile => Self::Row,
             Self::Models => Self::Model,
             _ => Self::Block,
@@ -320,6 +395,11 @@ impl Layout {
 
     fn value(self, key: &str) -> Self {
         match (self, key) {
+            (Self::Client, "providers") => Self::ClientProviders,
+            (Self::Client, "modelRoles" | "model") => Self::Block,
+            (Self::ClientProviders, "alloto") => Self::ClientProvider,
+            (Self::ClientProvider, "models") => Self::Models,
+            (Self::ReadOnly | Self::Client | Self::ClientProviders, _) => Self::ReadOnly,
             (Self::Row, "config") => Self::Config,
             (Self::Config, "providers") => Self::Providers,
             (Self::Providers, _) => Self::Provider,
@@ -477,7 +557,7 @@ impl Builder<'_> {
     fn build_sequence(&mut self, layout: Layout, start: Token) -> Result<Node, Issue> {
         let flow = self.text.as_bytes().get(start.start) == Some(&b'[');
         self.position += 1;
-        if flow && layout != Layout::Input {
+        if flow && !matches!(layout, Layout::Input | Layout::ReadOnly) {
             let Some(next) = self.peek().cloned() else {
                 return Err(invalid(INVALID_YAML, Some(start.line)));
             };
@@ -514,7 +594,7 @@ impl Builder<'_> {
                 self.position += 1;
                 break end;
             }
-            if flow && !matches!(next.event, OwnedEvent::Scalar { .. }) {
+            if flow && layout == Layout::Input && !matches!(next.event, OwnedEvent::Scalar { .. }) {
                 return Err(unsupported(
                     "Expected a list of model input types.",
                     Some(next.line),
@@ -564,7 +644,7 @@ impl Builder<'_> {
 
     fn build_mapping(&mut self, layout: Layout, start: Token) -> Result<Node, Issue> {
         let flow = self.text.as_bytes().get(start.start) == Some(&b'{');
-        if flow && layout != Layout::Model {
+        if flow && !matches!(layout, Layout::Model | Layout::ReadOnly) {
             return Err(unsupported(
                 "YAML flow collections are not supported; nothing was changed.",
                 Some(start.line),
@@ -639,10 +719,8 @@ impl Builder<'_> {
                 indent = Some(key_span.start - key_line_start);
             }
         };
-        let last = entries
-            .last()
-            .ok_or_else(|| invalid(INVALID_YAML, Some(start.line)))?;
         if flow
+            && layout == Layout::Model
             && !entries.iter().any(|e| {
                 e.key == "id"
                     && e.value
@@ -659,13 +737,68 @@ impl Builder<'_> {
             start: if flow {
                 start.start
             } else {
-                entries[0].key_span.start
+                entries
+                    .first()
+                    .ok_or_else(|| invalid(INVALID_YAML, Some(start.line)))?
+                    .key_span
+                    .start
             },
-            end: if flow { close } else { last.value.end() },
+            end: if flow {
+                close
+            } else {
+                entries
+                    .last()
+                    .ok_or_else(|| invalid(INVALID_YAML, Some(start.line)))?
+                    .value
+                    .end()
+            },
             indent: indent.unwrap_or(0),
             entries,
         }))
     }
+}
+
+pub(crate) type ModelRows<'a> = HashMap<&'a str, &'a Mapping>;
+
+/// Index one provider's models by exact id. Validate input types before
+/// using them in generated rows. No credential or routing fields are copied.
+pub(crate) fn model_rows(previous: &Node) -> Result<ModelRows<'_>, Issue> {
+    let mut rows = HashMap::new();
+    let Some(list) = previous.as_sequence() else {
+        return Ok(rows);
+    };
+    for item in &list.items {
+        let Some(model) = item.node.as_mapping() else {
+            continue;
+        };
+        let Some(id) = model
+            .get("id")
+            .and_then(|e| e.value.as_scalar())
+            .filter(|s| !s.is_null())
+        else {
+            continue;
+        };
+        let input = model.get("input").map(|entry| &entry.value);
+        if rows.insert(id.value.as_str(), model).is_some() {
+            return Err(unsupported(
+                "The profile contains duplicate model ids; nothing was changed.",
+                None,
+            ));
+        }
+        if let Some(input) = input
+            && !input.as_sequence().is_some_and(|seq| {
+                seq.items
+                    .iter()
+                    .all(|item| item.node.as_scalar().is_some_and(|s| !s.is_null()))
+            })
+        {
+            return Err(unsupported(
+                "A model input list cannot be preserved safely; nothing was changed.",
+                None,
+            ));
+        }
+    }
+    Ok(rows)
 }
 
 /// Byte offset of the start of the line containing `offset`.

@@ -7,6 +7,7 @@
 //! and unquoted keys. Anything it cannot safely edit is refused as a conflict.
 //! The running Gateway watches the file and applies a valid change itself.
 
+use super::model_settings::Format::Pi as ModelSettings;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -275,8 +276,10 @@ pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, I
     let model = format!("{PROVIDER}/{}", wire.primary_model()?);
 
     ensure_object_at(&mut document, &["models", "providers"], &path)?;
+    let mut value = provider(wire, &base);
+    ModelSettings.carry(&document, &PROVIDER_PATH, &mut value)?;
     document
-        .set(&PROVIDER_PATH, &provider(wire, &base))
+        .set(&PROVIDER_PATH, &value)
         .map_err(|error| operation_conflict(&path, error))?;
 
     let model_field = match document.get(&MODEL_PATH).map(|node| &node.kind) {
@@ -316,6 +319,7 @@ pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, I
     }
 
     let mut fields = vec![managed(PROVIDER_ADDRESS_PATH, &base), model_field];
+    fields.extend(ModelSettings.receipt(&value)?);
     if allow_added {
         fields.push(managed(ALLOW_FIELD, ALLOW_ENTRY));
     }
@@ -422,15 +426,7 @@ pub(super) fn restore(
             // Someone pointed the provider elsewhere, so it is theirs now.
             return Ok(Some(current.to_vec()));
         }
-        document
-            .put_back(&PROVIDER_PATH, before.as_ref())
-            .map_err(|error| {
-                line_conflict(
-                    None,
-                    error,
-                    "OpenClaw's provider could not be put back; nothing was changed.",
-                )
-            })?;
+        ModelSettings.restore(&mut document, &PROVIDER_PATH, before.as_ref(), managed)?;
     }
 
     let model_is_managed = managed
@@ -697,7 +693,12 @@ mod tests {
                 .iter()
                 .map(|field| field.path.as_str())
                 .collect::<Vec<_>>(),
-            [PROVIDER_ADDRESS_PATH, MODEL_FIELD]
+            [
+                PROVIDER_ADDRESS_PATH,
+                MODEL_FIELD,
+                "alloto.modelSettings",
+                "alloto.apiKey"
+            ]
         );
         assert!(address(&context).is_none(), "planning must not write");
     }

@@ -221,13 +221,11 @@ fn parse_restore_document(text: &str) -> Result<DocumentMut, Issue> {
     })
 }
 
-/// The containers Alloto edits must be standard TOML tables. An inline table
-/// or a scalar cannot hold the tables and values Alloto needs without
-/// rewriting the user's shape.
+/// Both block and inline TOML tables support entry-level edits.
 fn check_layout(document: &DocumentMut, path: Option<&Path>) -> Result<(), Issue> {
     for key in ["providers", "models"] {
         if let Some(item) = document.get(key)
-            && !matches!(item, Item::Table(_))
+            && item.as_table_like().is_none()
         {
             return Err(conflict(
                 path,
@@ -376,6 +374,13 @@ fn check_references(document: &DocumentMut, path: Option<&Path>) -> Result<(), I
 /// existing key. `Table::insert` formats a fresh key and drops that decor.
 fn put_replacing(table: &mut dyn TableLike, key: &str, mut item: Item) {
     if let Some(current) = table.get_mut(key) {
+        // An inline parent can contain only values, even when overwriting
+        // one of its existing provider or model entries.
+        if current.is_inline_table()
+            && let Item::Table(table) = item
+        {
+            item = Item::Value(Value::InlineTable(table.into_inline_table()));
+        }
         match (&mut item, &*current) {
             (Item::Value(new_value), Item::Value(old_value)) => {
                 *new_value.decor_mut() = old_value.decor().clone();
@@ -395,25 +400,23 @@ fn ensure_container<'a>(
     document: &'a mut DocumentMut,
     key: &str,
     path: &Path,
-) -> Result<&'a mut Table, Issue> {
-    let root = document.as_table_mut();
-    if let Some(item) = root.get_mut(key)
-        && !matches!(item, Item::Table(_))
-    {
-        return Err(conflict(
-            Some(path),
-            format!("Kimi Code's {key} setting has an unsupported layout; nothing was changed."),
-        ));
-    }
-    if !root.contains_key(key) {
-        let mut table = Table::new();
-        table.set_implicit(true);
-        root.insert(key, Item::Table(table));
-    }
-    match root.get_mut(key) {
-        Some(Item::Table(table)) => Ok(table),
-        _ => unreachable!("the container was just checked or inserted"),
-    }
+) -> Result<&'a mut dyn TableLike, Issue> {
+    document
+        .entry(key)
+        .or_insert_with(|| {
+            let mut table = Table::new();
+            table.set_implicit(true);
+            Item::Table(table)
+        })
+        .as_table_like_mut()
+        .ok_or_else(|| {
+            conflict(
+                Some(path),
+                format!(
+                    "Kimi Code's {key} setting has an unsupported layout; nothing was changed."
+                ),
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -717,6 +720,7 @@ pub(super) fn plan_with_record(
         used[Protocol::for_model(&model.id).slot()] = true;
     }
 
+    let prior_providers = document.get("providers").cloned();
     let mut provider_hashes: [Option<String>; 3] = [None, None, None];
     if used.iter().any(|needed| *needed) {
         let providers = ensure_container(&mut document, "providers", &file)?;
@@ -741,7 +745,23 @@ pub(super) fn plan_with_record(
     for model in wire.models {
         let protocol = Protocol::for_model(&model.id);
         let alias = model_alias(&model.id);
-        let table = build_model_table(model, protocol);
+        let mut table = build_model_table(model, protocol);
+        if let Some(old) = models.get(&alias).and_then(Item::as_table_like)
+            && old.get("model").and_then(Item::as_str) == Some(model.id.as_str())
+            && old.get("provider").and_then(Item::as_str) == Some(protocol.provider_name())
+            && prior_providers
+                .as_ref()
+                .and_then(|ps| ps.get(protocol.provider_name()))
+                .and_then(|p| p.get("base_url"))
+                .and_then(Item::as_str)
+                == Some(protocol.base_url(wire).as_str())
+        {
+            super::model_settings::carry_toml_limits(
+                old,
+                &mut table,
+                &["max_context_size", "max_output_size"],
+            );
+        }
         let canonical = canonical_table_string(&table);
         entries.push(BuddyEntry {
             id_hash: alias_proof_key(&alias),
@@ -2062,10 +2082,7 @@ display_name = \"Other One\"\n";
             ),
             ("providers = []\n", ErrorCode::Conflict),
             ("models = \"none\"\n", ErrorCode::Conflict),
-            (
-                "providers = { other = { type = \"openai\" } }\n",
-                ErrorCode::Conflict,
-            ),
+            ("providers = { other = 1 }\n", ErrorCode::Conflict),
             (
                 "[secondary_model]\nproviders = [\"missing\"]\n",
                 ErrorCode::Conflict,

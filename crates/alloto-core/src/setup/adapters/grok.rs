@@ -760,7 +760,7 @@ fn verify_planned(
         if table
             .get("context_window")
             .and_then(toml_edit::Item::as_integer)
-            != Some(CONTEXT_WINDOW)
+            .is_none_or(|v| !(1..=i64::from(u32::MAX)).contains(&v))
         {
             return Err(conflict(
                 path,
@@ -770,7 +770,7 @@ fn verify_planned(
         if table
             .get("max_completion_tokens")
             .and_then(toml_edit::Item::as_integer)
-            != Some(MAX_COMPLETION_TOKENS)
+            .is_none_or(|v| !(1..=i64::from(u32::MAX)).contains(&v))
         {
             return Err(conflict(
                 path,
@@ -897,18 +897,39 @@ pub(super) fn plan_with_record(
             table.set_implicit(true);
             toml_edit::Item::Table(table)
         });
-        let model_root = item.as_table_mut().ok_or_else(|| {
-            conflict(
+        if item.as_table_like().is_none() {
+            return Err(conflict(
                 &file,
                 "Grok Build's [model] setting is not a table Alloto can edit; nothing was changed.",
-            )
-        })?;
+            ));
+        }
         for model in wire.models {
             let key = model_key(&model.id);
-            let table = model_table(model, wire, &file)?;
+            let mut table = model_table(model, wire, &file)?;
+            if let Some(old) = item.get(&key).and_then(toml_edit::Item::as_table_like)
+                && old.get("model").and_then(toml_edit::Item::as_str) == Some(model.id.as_str())
+                && old.get("base_url").and_then(toml_edit::Item::as_str) == Some(base.as_str())
+            {
+                super::model_settings::carry_toml_limits(
+                    old,
+                    &mut table,
+                    &["context_window", "max_completion_tokens"],
+                );
+            }
             let entry_hash = canonical_digest(&key, &table);
             let formatted = quoted_key(&key, &file)?;
-            model_root.insert_formatted(&formatted, toml_edit::Item::Table(table));
+            match item {
+                toml_edit::Item::Table(root) => {
+                    root.insert_formatted(&formatted, toml_edit::Item::Table(table));
+                }
+                toml_edit::Item::Value(toml_edit::Value::InlineTable(root)) => {
+                    root.insert_formatted(
+                        &formatted,
+                        toml_edit::Value::InlineTable(table.into_inline_table()),
+                    );
+                }
+                _ => unreachable!("checked table-like model container"),
+            }
             entries.push(BuddyEntry {
                 id_hash: proof_key(&key),
                 entry_hash,

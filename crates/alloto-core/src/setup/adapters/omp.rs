@@ -26,7 +26,7 @@
 //! `config.yml` only gets `modelRoles.default = alloto/<id>`. Other roles,
 //! presets, profile contents and credentials are never read for writing or
 //! changed. Allow/disable lists that exclude Alloto, an active preset that
-//! overrides the default role, unsupported YAML (anchors, aliases, tags, flow
+//! overrides the default role, unsupported YAML (anchors, aliases, tags, ambiguous flow
 //! collections, duplicate keys, non-mapping layouts), or legacy JSON files omp
 //! would otherwise migrate all refuse the whole change with zero writes.
 //!
@@ -265,7 +265,7 @@ fn encode_yaml(bom: bool, body: &str) -> Vec<u8> {
 
 /// Parse a file body that must be a mapping, an empty file, or a YAML null
 /// document. Comments-only and blank bodies are `None`; a null scalar root is
-/// kept as an empty document. Sequences, flow collections, anchors, aliases,
+/// kept as an empty document. Root sequences, ambiguous flow edits, anchors, aliases,
 /// tags and non-mapping scalars are refused with zero writes.
 fn parse_mapping_document(
     path: Option<&Path>,
@@ -274,7 +274,7 @@ fn parse_mapping_document(
     if is_blank_yaml(text) {
         return Ok(None);
     }
-    let document = yaml::parse(text).map_err(|issue| match path {
+    let document = yaml::parse_client(text).map_err(|issue| match path {
         Some(path) => attach_path(issue, path),
         None => issue,
     })?;
@@ -1179,7 +1179,12 @@ fn model_name(model: &Model) -> &str {
         .unwrap_or(&model.id)
 }
 
-fn models_block(indent: usize, wire: &Wire<'_>, newline: &str) -> String {
+fn models_block(
+    indent: usize,
+    wire: &Wire<'_>,
+    newline: &str,
+    rows: &yaml::ModelRows<'_>,
+) -> String {
     let mut out = format!("{}models:{newline}", yaml::spaces(indent));
     for model in wire.models {
         out.push_str(&format!(
@@ -1192,14 +1197,27 @@ fn models_block(indent: usize, wire: &Wire<'_>, newline: &str) -> String {
             yaml::spaces(indent + 4),
             yaml::scalar_text(model_name(model))
         ));
-        out.push_str(&format!(
-            "{}contextWindow: {CONTEXT_WINDOW}{newline}",
-            yaml::spaces(indent + 4)
-        ));
-        out.push_str(&format!(
-            "{}maxTokens: {MAX_TOKENS}{newline}",
-            yaml::spaces(indent + 4)
-        ));
+        let prior = rows.get(model.id.as_str());
+        for (name, default) in [("contextWindow", CONTEXT_WINDOW), ("maxTokens", MAX_TOKENS)] {
+            let value = prior
+                .and_then(|row| row.get(name))
+                .and_then(|v| v.value.as_scalar())
+                .and_then(|v| v.value.parse::<u32>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(default);
+            out.push_str(&format!(
+                "{}{name}: {value}{newline}",
+                yaml::spaces(indent + 4)
+            ));
+        }
+        if let Some(input) = prior.and_then(|row| row.get("input")) {
+            out.push_str(&yaml::emit_entry(
+                indent + 4,
+                "input",
+                &input.value,
+                newline,
+            ));
+        }
         match model_api(&model.id) {
             Some(ANTHROPIC_MESSAGES) => {
                 out.push_str(&format!(
@@ -1224,7 +1242,13 @@ fn models_block(indent: usize, wire: &Wire<'_>, newline: &str) -> String {
     out
 }
 
-fn provider_fields_block(indent: usize, wire: &Wire<'_>, base: &str, newline: &str) -> String {
+fn provider_fields_block(
+    indent: usize,
+    wire: &Wire<'_>,
+    base: &str,
+    newline: &str,
+    rows: &yaml::ModelRows<'_>,
+) -> String {
     let mut out = String::new();
     out.push_str(&yaml::emit_scalar_entry(
         indent,
@@ -1245,15 +1269,21 @@ fn provider_fields_block(indent: usize, wire: &Wire<'_>, base: &str, newline: &s
         wire.key.expose(),
         newline,
     ));
-    out.push_str(&models_block(indent, wire, newline));
+    out.push_str(&models_block(indent, wire, newline, rows));
     out
 }
 
-fn alloto_block(indent: usize, wire: &Wire<'_>, base: &str, newline: &str) -> String {
+fn alloto_block(
+    indent: usize,
+    wire: &Wire<'_>,
+    base: &str,
+    newline: &str,
+    rows: &yaml::ModelRows<'_>,
+) -> String {
     format!(
         "{}{PROVIDER}:{newline}{}",
         yaml::spaces(indent),
-        provider_fields_block(indent + 2, wire, base, newline)
+        provider_fields_block(indent + 2, wire, base, newline, rows)
     )
 }
 
@@ -1261,7 +1291,7 @@ fn providers_block(indent: usize, wire: &Wire<'_>, base: &str, newline: &str) ->
     format!(
         "{}providers:{newline}{}",
         yaml::spaces(indent),
-        alloto_block(indent + 2, wire, base, newline)
+        alloto_block(indent + 2, wire, base, newline, &yaml::ModelRows::new())
     )
 }
 
@@ -1300,7 +1330,20 @@ fn edit_models(
                     Node::Mapping(providers) => {
                         if let Some(alloto) = providers.get(PROVIDER) {
                             let indent = entry_indent(text, alloto);
-                            let block = alloto_block(indent, wire, base, newline);
+                            let rows = alloto
+                                .value
+                                .lookup(&["models"])
+                                .filter(|_| {
+                                    alloto
+                                        .value
+                                        .lookup(&["baseUrl"])
+                                        .and_then(Node::as_scalar)
+                                        .is_none_or(|url| url.value == base)
+                                })
+                                .map(yaml::model_rows)
+                                .transpose()?
+                                .unwrap_or_default();
+                            let block = alloto_block(indent, wire, base, newline, &rows);
                             let had_newline =
                                 text.as_bytes().get(alloto.line_end.saturating_sub(1))
                                     == Some(&b'\n');
@@ -1323,7 +1366,8 @@ fn edit_models(
                             )?
                         } else {
                             let indent = providers.indent;
-                            let block = alloto_block(indent, wire, base, newline);
+                            let block =
+                                alloto_block(indent, wire, base, newline, &yaml::ModelRows::new());
                             let offset = providers
                                 .entries
                                 .last()
@@ -1334,7 +1378,13 @@ fn edit_models(
                     }
                     Node::Scalar(scalar) if scalar.is_null() => {
                         let key_indent = entry_indent(text, providers_entry);
-                        let block = alloto_block(key_indent + 2, wire, base, newline);
+                        let block = alloto_block(
+                            key_indent + 2,
+                            wire,
+                            base,
+                            newline,
+                            &yaml::ModelRows::new(),
+                        );
                         insert_null_mapping(text, providers_entry, &block, newline)?
                     }
                     _ => return Err(conflict_at(path, UNSUPPORTED_LAYOUT)),
@@ -1451,6 +1501,7 @@ fn validate_wire(wire: &Wire<'_>, models_path: &Path) -> Result<String, Issue> {
 /// included in an error or log.
 fn alloto_model_ids(models: &[u8]) -> Option<BTreeSet<String>> {
     let (_, text) = decode_yaml(models).ok()?;
+    let text = yaml::expand_sections(&text, &["providers"]).ok()?;
     let document = parse_mapping_document(None, &text).ok()?;
     let Some(document) = document else {
         return Some(BTreeSet::new());
@@ -1497,6 +1548,7 @@ fn alloto_model_ids(models: &[u8]) -> Option<BTreeSet<String>> {
 /// Explicit Alloto candidates in direct roles and named presets, including dormant ones.
 fn alloto_role_refs(config: &[u8]) -> Result<Vec<String>, Issue> {
     let (_, text) = decode_yaml(config).map_err(|_| conflict(STRANDED_ROLE))?;
+    let text = yaml::expand_sections(&text, &["modelRoles"])?;
     let document = parse_mapping_document(None, &text).map_err(|_| conflict(STRANDED_ROLE))?;
     let Some(document) = document else {
         return Ok(Vec::new());
@@ -1628,8 +1680,12 @@ pub(super) fn plan(context: &ReadContext<'_>, wire: &Wire<'_>) -> Result<Plan, I
     let primary = validate_wire(wire, &models_file)?;
     check_legacy_migration(context)?;
 
-    let models_snapshot = context.snapshot(&models_file, "")?;
-    let config_snapshot = context.snapshot(&config_file, "")?;
+    let mut models_snapshot = context.snapshot(&models_file, "")?;
+    let mut config_snapshot = context.snapshot(&config_file, "")?;
+    models_snapshot.text = yaml::expand_sections(&models_snapshot.text, &["providers"])
+        .map_err(|e| attach_path(e, &models_file))?;
+    config_snapshot.text = yaml::expand_sections(&config_snapshot.text, &["modelRoles"])
+        .map_err(|e| attach_path(e, &config_file))?;
     // Validate both layouts and all config-level refusals before producing any
     // bytes, so a failure in either file leaves both untouched.
     let models_document = parse_mapping_document(Some(&models_file), &models_snapshot.text)?;
@@ -1709,6 +1765,7 @@ fn parse_baseline(baseline: Option<&[u8]>) -> Result<Option<BaselineText>, Issue
         return Ok(None);
     };
     let (_, body) = decode_yaml(bytes)?;
+    let body = yaml::expand_sections(&body, &["providers", "modelRoles"])?;
     let document = parse_mapping_document(None, &body)?;
     Ok(Some(BaselineText { document, body }))
 }
@@ -1717,7 +1774,7 @@ fn baseline_plain_empty(body: &str) -> bool {
     if is_blank_yaml(body) {
         return body.trim().is_empty();
     }
-    match yaml::parse(body) {
+    match yaml::parse_client(body) {
         Ok(document) => {
             matches!(
                 &document.root,
@@ -1768,6 +1825,7 @@ fn restore_models(
     identity: &ManagedField,
 ) -> Result<Option<Vec<u8>>, Issue> {
     let (bom, text) = decode_yaml(current)?;
+    let text = yaml::expand_sections(&text, &["providers", "modelRoles"])?;
     let baseline_text = parse_baseline(baseline)?;
     let baseline_pair = baseline_text.as_ref().and_then(|baseline| {
         baseline
@@ -1826,6 +1884,7 @@ fn restore_config(
     identity: &ManagedField,
 ) -> Result<Option<Vec<u8>>, Issue> {
     let (bom, text) = decode_yaml(current)?;
+    let text = yaml::expand_sections(&text, &["providers", "modelRoles"])?;
     let baseline_text = parse_baseline(baseline)?;
     let baseline_pair = baseline_text.as_ref().and_then(|baseline| {
         baseline
@@ -2711,7 +2770,7 @@ mod tests {
             ),
             (
                 CONFIG,
-                "modelRoles: {default: old/model}\n",
+                "modelRoles: {default: old/model, default: other/model}\n",
                 ErrorCode::Conflict,
             ),
             (CONFIG, "modelRoles:\n  - old/model\n", ErrorCode::Conflict),

@@ -864,50 +864,11 @@ fn insert_null_mapping(
     yaml::splice(text, edits)
 }
 
-/// A catalog supplies ids and names, but not the Harness input types. Only
-/// copy that field from the same provider, profile and exact model id.
-fn model_inputs(previous: &Node) -> Result<HashMap<&str, Option<&Node>>, Issue> {
-    let mut inputs = HashMap::new();
-    let Some(list) = previous.as_sequence() else {
-        return Ok(inputs);
-    };
-    for item in &list.items {
-        let Some(model) = item.node.as_mapping() else {
-            continue;
-        };
-        let Some(id) = model
-            .get("id")
-            .and_then(|e| e.value.as_scalar())
-            .filter(|s| !s.is_null())
-        else {
-            continue;
-        };
-        let input = model.get("input").map(|entry| &entry.value);
-        if inputs.insert(id.value.as_str(), input).is_some() {
-            return Err(conflict(
-                "The profile contains duplicate model ids; nothing was changed.",
-            ));
-        }
-        if let Some(input) = input
-            && !input.as_sequence().is_some_and(|seq| {
-                seq.items
-                    .iter()
-                    .all(|item| item.node.as_scalar().is_some_and(|s| !s.is_null()))
-            })
-        {
-            return Err(conflict(
-                "A model input list cannot be preserved safely; nothing was changed.",
-            ));
-        }
-    }
-    Ok(inputs)
-}
-
 fn models_block(
     indent: usize,
     models: &[Model],
     newline: &str,
-    inputs: &HashMap<&str, Option<&Node>>,
+    rows: &yaml::ModelRows<'_>,
 ) -> String {
     let mut out = format!("{}models:{newline}", yaml::spaces(indent));
     for model in models {
@@ -923,8 +884,13 @@ fn models_block(
                 yaml::scalar_text(name)
             ));
         }
-        if let Some(Some(input)) = inputs.get(model.id.as_str()) {
-            out.push_str(&yaml::emit_entry(indent + 4, "input", input, newline));
+        if let Some(input) = rows.get(model.id.as_str()).and_then(|row| row.get("input")) {
+            out.push_str(&yaml::emit_entry(
+                indent + 4,
+                "input",
+                &input.value,
+                newline,
+            ));
         }
     }
     out
@@ -1138,7 +1104,7 @@ fn update_alloto_fields(text: &str, base: &str, models: &[Model]) -> Result<Stri
             edits.push(Edit {
                 start: entry.line_start,
                 end: entry.line_end,
-                text: models_block(indent, models, newline, &model_inputs(&entry.value)?),
+                text: models_block(indent, models, newline, &yaml::model_rows(&entry.value)?),
             });
         }
         None => insertions.push_str(&models_block(
