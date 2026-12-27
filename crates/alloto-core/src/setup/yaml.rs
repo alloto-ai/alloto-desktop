@@ -1,4 +1,4 @@
-//! Strict, source-span block YAML for the DeepSeek Harness adapter.
+//! Strict, source-span YAML for client configuration.
 //!
 //! Alloto edits a few fields of files people also maintain by hand. The
 //! adapter therefore never serializes a parsed document back: it parses with a
@@ -9,9 +9,9 @@
 //!
 //! The subset is deliberate: a single implicit document, block mappings and
 //! sequences, and plain, quoted or block scalars. Anchors, aliases, tags,
-//! flow collections (other than an empty top-level `[]` template), explicit
-//! keys and duplicate mapping keys are refused with a conflict, before any
-//! byte of a target file can change.
+//! explicit keys and duplicate mapping keys are refused with a conflict.
+//! Only the empty top-level `[]` template admits flow syntax by default.
+//! Harness profiles also allow inline model entries and their input lists.
 
 use std::collections::HashSet;
 
@@ -57,12 +57,13 @@ pub(crate) struct Entry {
     pub line_end: usize,
 }
 
-/// One block mapping in source order.
+/// One mapping in source order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mapping {
     pub entries: Vec<Entry>,
-    /// Source offset of the first key.
+    /// Source offset of the first key or opening brace.
     pub start: usize,
+    end: usize,
     /// Byte column of the first key from its line start.
     pub indent: usize,
 }
@@ -73,35 +74,22 @@ impl Mapping {
     }
 }
 
-/// One sequence item: its node and the line its `-` indicator starts.
+/// One sequence item and its source lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Item {
     pub node: Node,
-    pub dash: usize,
     pub line_start: usize,
     pub line_end: usize,
-    pub indent: usize,
 }
 
-/// One block sequence, or the empty top-level `[]` template.
+/// One sequence, including the closing bracket for flow lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sequence {
     pub items: Vec<Item>,
     pub start: usize,
+    end: usize,
     /// Exact `[`..`]` span when the whole document is the empty flow template.
     pub flow_empty: Option<Span>,
-}
-
-impl Sequence {
-    pub fn end(&self) -> usize {
-        if let Some(span) = self.flow_empty {
-            return span.end;
-        }
-        self.items
-            .last()
-            .map(|item| item.node.end())
-            .unwrap_or(self.start)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,12 +132,8 @@ impl Node {
     pub fn end(&self) -> usize {
         match self {
             Self::Scalar(scalar) => scalar.span.end,
-            Self::Mapping(mapping) => mapping
-                .entries
-                .last()
-                .map(|entry| entry.value.end())
-                .unwrap_or(mapping.start),
-            Self::Sequence(sequence) => sequence.end(),
+            Self::Mapping(mapping) => mapping.end,
+            Self::Sequence(sequence) => sequence.end,
         }
     }
 
@@ -302,6 +286,51 @@ fn collect_tokens(text: &str) -> Result<Vec<Token>, Issue> {
 
 /// Parse a single implicit YAML document inside the supported block subset.
 pub(crate) fn parse(text: &str) -> Result<Document, Issue> {
+    parse_with_layout(text, Layout::Root)
+}
+
+/// Only the model list is replaced as a unit. Never expose inline containers
+/// to code which splices individual entries by their physical line boundaries.
+pub(crate) fn parse_dsh_profile(text: &str) -> Result<Document, Issue> {
+    parse_with_layout(text, Layout::Profile)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Root,
+    Block,
+    Profile,
+    Row,
+    Config,
+    Providers,
+    Provider,
+    Models,
+    Model,
+    Input,
+}
+
+impl Layout {
+    fn item(self) -> Self {
+        match self {
+            Self::Profile => Self::Row,
+            Self::Models => Self::Model,
+            _ => Self::Block,
+        }
+    }
+
+    fn value(self, key: &str) -> Self {
+        match (self, key) {
+            (Self::Row, "config") => Self::Config,
+            (Self::Config, "providers") => Self::Providers,
+            (Self::Providers, _) => Self::Provider,
+            (Self::Provider, "models") => Self::Models,
+            (Self::Model, "input") => Self::Input,
+            _ => Self::Block,
+        }
+    }
+}
+
+fn parse_with_layout(text: &str, layout: Layout) -> Result<Document, Issue> {
     let tokens = collect_tokens(text)?;
     let mut index = 0usize;
     let Some(first) = tokens.get(index) else {
@@ -384,7 +413,7 @@ pub(crate) fn parse(text: &str) -> Result<Document, Issue> {
         tokens: &tokens[body_start..body_end],
         position: 0,
     };
-    let root = builder.build_node(0)?;
+    let root = builder.build_node(layout)?;
     if builder.position != builder.tokens.len() {
         return Err(invalid(
             "The YAML file contains more than one top-level value.",
@@ -406,7 +435,24 @@ impl Builder<'_> {
         self.tokens.get(self.position)
     }
 
-    fn build_node(&mut self, depth: usize) -> Result<Node, Issue> {
+    // Saphyr's closing token can include whitespace and a trailing comment.
+    // For a mapping with a trailing comma it can point at the comma instead.
+    // Only accept a source range we can prove ends at the closing delimiter.
+    fn flow_end(&self, token: &Token, delimiter: char) -> Result<usize, Issue> {
+        let mut tail = &self.text[token.start..];
+        if tail.starts_with(',') {
+            tail = self.text[token.end..].trim_start();
+        }
+        if !tail.starts_with(delimiter) {
+            return Err(unsupported(
+                "Ambiguous YAML flow collection.",
+                Some(token.line),
+            ));
+        }
+        Ok(self.text.len() - tail.len() + 1)
+    }
+
+    fn build_node(&mut self, layout: Layout) -> Result<Node, Issue> {
         let Some(token) = self.peek().cloned() else {
             return Err(invalid(INVALID_YAML, None));
         };
@@ -422,26 +468,22 @@ impl Builder<'_> {
                     },
                 }))
             }
-            OwnedEvent::SequenceStart => self.build_sequence(depth, token),
-            OwnedEvent::MappingStart => self.build_mapping(depth, token),
+            OwnedEvent::SequenceStart => self.build_sequence(layout, token),
+            OwnedEvent::MappingStart => self.build_mapping(layout, token),
             _ => Err(invalid(INVALID_YAML, Some(token.line))),
         }
     }
 
-    fn build_sequence(&mut self, depth: usize, start: Token) -> Result<Node, Issue> {
+    fn build_sequence(&mut self, layout: Layout, start: Token) -> Result<Node, Issue> {
         let flow = self.text.as_bytes().get(start.start) == Some(&b'[');
         self.position += 1;
-        if flow {
+        if flow && layout != Layout::Input {
             let Some(next) = self.peek().cloned() else {
                 return Err(invalid(INVALID_YAML, Some(start.line)));
             };
-            if !matches!(next.event, OwnedEvent::SequenceEnd) {
-                return Err(unsupported(
-                    "YAML flow collections are not supported; nothing was changed.",
-                    Some(start.line),
-                ));
-            }
-            if depth != 0 {
+            if !matches!(next.event, OwnedEvent::SequenceEnd)
+                || !matches!(layout, Layout::Root | Layout::Profile)
+            {
                 return Err(unsupported(
                     "YAML flow collections are not supported; nothing was changed.",
                     Some(start.line),
@@ -451,6 +493,7 @@ impl Builder<'_> {
             return Ok(Node::Sequence(Sequence {
                 items: Vec::new(),
                 start: start.start,
+                end: next.end,
                 flow_empty: Some(Span {
                     start: start.start,
                     end: next.end,
@@ -458,55 +501,70 @@ impl Builder<'_> {
             }));
         }
         let mut nodes = Vec::new();
-        loop {
+        let close = loop {
             let Some(next) = self.peek() else {
                 return Err(invalid(INVALID_YAML, Some(start.line)));
             };
             if matches!(next.event, OwnedEvent::SequenceEnd) {
+                let end = if flow {
+                    self.flow_end(next, ']')?
+                } else {
+                    next.end
+                };
                 self.position += 1;
-                break;
+                break end;
             }
-            nodes.push(self.build_node(depth + 1)?);
-        }
-        if nodes.is_empty() {
-            return Err(invalid(INVALID_YAML, Some(start.line)));
-        }
+            if flow && !matches!(next.event, OwnedEvent::Scalar { .. }) {
+                return Err(unsupported(
+                    "Expected a list of model input types.",
+                    Some(next.line),
+                ));
+            }
+            nodes.push(self.build_node(layout.item())?);
+        };
+        let end = if flow {
+            close
+        } else {
+            nodes
+                .last()
+                .ok_or_else(|| invalid(INVALID_YAML, Some(start.line)))?
+                .end()
+        };
         let mut items = Vec::with_capacity(nodes.len());
         let mut floor = line_start(self.text, start.start);
-        let mut sequence_start = None;
+        let mut sequence_start = flow.then_some(start.start);
         for node in nodes {
-            let dash = find_dash(self.text, node.start(), floor).ok_or_else(|| {
-                invalid(
-                    "The YAML sequence layout is ambiguous; nothing was changed.",
-                    None,
-                )
-            })?;
-            let dash_line = line_start(self.text, dash);
-            let column = dash - dash_line;
-            if sequence_start.is_none() {
-                sequence_start = Some(dash);
-            }
+            let offset = if flow {
+                node.start()
+            } else {
+                find_dash(self.text, node.start(), floor).ok_or_else(|| {
+                    invalid(
+                        "The YAML sequence layout is ambiguous; nothing was changed.",
+                        None,
+                    )
+                })?
+            };
+            sequence_start.get_or_insert(offset);
             let content_end = node.end();
             let line_end = content_line_end(self.text, content_end);
             items.push(Item {
                 node,
-                dash,
-                line_start: dash_line,
+                line_start: line_start(self.text, offset),
                 line_end,
-                indent: column,
             });
             floor = line_end;
         }
         Ok(Node::Sequence(Sequence {
+            end,
             items,
             start: sequence_start.unwrap_or(start.start),
             flow_empty: None,
         }))
     }
 
-    fn build_mapping(&mut self, _depth: usize, start: Token) -> Result<Node, Issue> {
+    fn build_mapping(&mut self, layout: Layout, start: Token) -> Result<Node, Issue> {
         let flow = self.text.as_bytes().get(start.start) == Some(&b'{');
-        if flow {
+        if flow && layout != Layout::Model {
             return Err(unsupported(
                 "YAML flow collections are not supported; nothing was changed.",
                 Some(start.line),
@@ -516,13 +574,18 @@ impl Builder<'_> {
         let mut entries = Vec::new();
         let mut keys = HashSet::new();
         let mut indent = None;
-        loop {
+        let close = loop {
             let Some(next) = self.peek() else {
                 return Err(invalid(INVALID_YAML, Some(start.line)));
             };
             if matches!(next.event, OwnedEvent::MappingEnd) {
+                let end = if flow {
+                    self.flow_end(next, '}')?
+                } else {
+                    next.end
+                };
                 self.position += 1;
-                break;
+                break end;
             }
             let key_token = next.clone();
             let OwnedEvent::Scalar { value: key, plain } = key_token.event else {
@@ -544,11 +607,12 @@ impl Builder<'_> {
                 .text
                 .get(key_line_start..key_span.start)
                 .unwrap_or_default();
-            if prefix
-                .trim_start()
-                .trim_start_matches('-')
-                .trim_start()
-                .starts_with('?')
+            if (flow && prefix.trim_end().ends_with('?'))
+                || prefix
+                    .trim_start()
+                    .trim_start_matches('-')
+                    .trim_start()
+                    .starts_with('?')
             {
                 return Err(unsupported(
                     "Explicit YAML mapping keys are not supported; nothing was changed.",
@@ -562,7 +626,7 @@ impl Builder<'_> {
                     Some(key_token.line),
                 ));
             }
-            let value = self.build_node(_depth + 1)?;
+            let value = self.build_node(layout.value(&key))?;
             let content_end = value.end();
             entries.push(Entry {
                 key,
@@ -574,12 +638,30 @@ impl Builder<'_> {
             if indent.is_none() {
                 indent = Some(key_span.start - key_line_start);
             }
-        }
-        if entries.is_empty() {
-            return Err(invalid(INVALID_YAML, Some(start.line)));
+        };
+        let last = entries
+            .last()
+            .ok_or_else(|| invalid(INVALID_YAML, Some(start.line)))?;
+        if flow
+            && !entries.iter().any(|e| {
+                e.key == "id"
+                    && e.value
+                        .as_scalar()
+                        .is_some_and(|id| !id.is_null() && !id.value.is_empty())
+            })
+        {
+            return Err(unsupported(
+                "An inline model needs an unambiguous id.",
+                Some(start.line),
+            ));
         }
         Ok(Node::Mapping(Mapping {
-            start: entries[0].key_span.start,
+            start: if flow {
+                start.start
+            } else {
+                entries[0].key_span.start
+            },
+            end: if flow { close } else { last.value.end() },
             indent: indent.unwrap_or(0),
             entries,
         }))
@@ -1001,6 +1083,42 @@ mod tests {
     }
 
     #[test]
+    fn only_harness_model_items_and_inputs_admit_inline_collections() {
+        let profile = "# 中文\n- id: llm-pi-ai\n  config:\n    providers:\n      custom:\n        models:\n          - { id: '模型',\n              input: [ text,\n                image ]\n            } # keep\n        sibling: unchanged\n";
+        assert_eq!(parse(profile).unwrap_err().code, ErrorCode::Conflict);
+        let document = parse_dsh_profile(profile).unwrap();
+        let row = &document.root.as_sequence().unwrap().items[0].node;
+        let models = row
+            .lookup(&["config", "providers", "custom", "models"])
+            .unwrap();
+        let model = &models.as_sequence().unwrap().items[0].node;
+        let input = model.lookup(&["input"]).unwrap();
+        assert_eq!(
+            &profile[input.start()..input.end()],
+            "[ text,\n                image ]"
+        );
+        assert!(profile[model.start()..model.end()].ends_with("\n            }"));
+        let provider = row.lookup(&["config", "providers", "custom"]).unwrap();
+        let entry = provider.as_mapping().unwrap().get("models").unwrap();
+        assert!(profile[entry.line_end..].starts_with("        sibling: unchanged"));
+        let trailing = profile.replace("image ]", "image, ],");
+        parse_dsh_profile(&trailing).unwrap();
+        for unsupported in [
+            profile.replace("models:", "options:"),
+            profile.replace("providers:", "settings:"),
+            profile.replace("input:", "headers:"),
+            profile.replace("{ id:", "{ ? id :"),
+            "- id: llm-pi-ai\n  config: { providers: {} }\n".to_owned(),
+        ] {
+            assert_eq!(
+                parse_dsh_profile(&unsupported).unwrap_err().code,
+                ErrorCode::Conflict,
+                "{unsupported}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_flow_anchors_aliases_tags_multi_document_and_duplicates() {
         for (text, expected) in [
             ("- id: x\n  config: {}\n", ErrorCode::Conflict),
@@ -1097,6 +1215,7 @@ mod tests {
     fn emitted_entries_parse_back_to_the_same_values() {
         let node = Node::Mapping(Mapping {
             start: 0,
+            end: 0,
             indent: 0,
             entries: vec![
                 Entry {
@@ -1117,6 +1236,7 @@ mod tests {
                         items: vec![Item {
                             node: Node::Mapping(Mapping {
                                 start: 0,
+                                end: 0,
                                 indent: 0,
                                 entries: vec![
                                     Entry {
@@ -1143,12 +1263,11 @@ mod tests {
                                     },
                                 ],
                             }),
-                            dash: 0,
                             line_start: 0,
                             line_end: 0,
-                            indent: 0,
                         }],
                         start: 0,
+                        end: 0,
                         flow_empty: None,
                     }),
                     line_start: 0,

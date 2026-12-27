@@ -8,6 +8,7 @@
 //! stay byte-for-byte as they were. One plan writes all three files, and one
 //! journaled transaction commits or rolls them back together.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -132,33 +133,14 @@ fn json_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-/// Canonical JSON for the model snapshot Alloto writes.
-pub(crate) fn canonical_models_json(models: &[Model]) -> String {
-    let mut out = String::from("[");
-    for (index, model) in models.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"id\":");
-        out.push_str(&json_string(&model.id));
-        if let Some(name) = &model.name {
-            out.push_str(",\"name\":");
-            out.push_str(&json_string(name));
-        }
-        out.push('}');
-    }
-    out.push(']');
-    out
-}
-
-fn managed_fields(base: &str, models: &[Model], selected: &Model) -> Vec<ManagedField> {
+fn managed_fields(base: &str, models: &Node, selected: &Model) -> Vec<ManagedField> {
     let prefix = format!("{PROVIDER_ENTRY_ID}.config.providers.{PROVIDER_ROUTE}");
     vec![
         managed(&format!("{prefix}.baseURL"), base),
         managed(&format!("{prefix}.displayName"), DISPLAY_NAME),
         managed(&format!("{prefix}.apiKeyEnv"), API_KEY_REF),
         managed(&format!("{prefix}.api"), API_PROTOCOL),
-        managed(&format!("{prefix}.models"), &canonical_models_json(models)),
+        managed(&format!("{prefix}.models"), &canonical_node_json(models)),
         managed(
             &format!("{DEFAULT_MODEL_ENTRY_ID}.config.provider"),
             PROVIDER_ROUTE,
@@ -297,7 +279,7 @@ pub(super) fn detect_configured(context: &TargetContext) -> bool {
         let Some(text) = String::from_utf8(bytes_without_bom(&bytes).to_vec()).ok() else {
             continue;
         };
-        let Ok(document) = yaml::parse(&text) else {
+        let Ok(document) = yaml::parse_dsh_profile(&text) else {
             continue;
         };
         let base = row_value(
@@ -367,7 +349,7 @@ pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Iss
     let credentials_snapshot = super::load_snapshot(&credentials, "")?;
     let credentials_body = credentials_body(&credentials_snapshot, wire.key.expose())?;
     let credentials_bytes = encode_body(&credentials_snapshot.style, &credentials_body);
-    verify_planned_yaml(&credentials, &credentials_bytes)?;
+    verify_planned_yaml(&credentials, &credentials_bytes, yaml::parse)?;
 
     let mut plan = Plan::default().write_snapshot(
         credentials,
@@ -385,25 +367,37 @@ pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Iss
         let bytes = encode_body(&snapshot.style, &body);
         // The bytes are spliced by source span, so prove the result is still
         // a document the adapter can parse before scheduling any write.
-        verify_planned_yaml(&path, &bytes)?;
+        let planned = verify_planned_yaml(&path, &bytes, yaml::parse_dsh_profile)?;
+        // The two profiles can declare different input types for the same id.
+        // Bind undo to what was written, including the retained declarations.
+        let models = row_value(
+            &planned.root,
+            PROVIDER_ENTRY_ID,
+            &["config", "providers", PROVIDER_ROUTE, "models"],
+        )
+        .ok_or_else(|| invalid("The planned model list is missing."))?;
         plan = plan.write_snapshot(
             path,
             bytes,
             true,
             &snapshot,
             ManagedFormat::Yaml,
-            managed_fields(&base, wire.models, selected),
+            managed_fields(&base, models, selected),
         );
     }
     Ok(plan)
 }
 
-fn verify_planned_yaml(path: &Path, bytes: &[u8]) -> Result<(), Issue> {
+fn verify_planned_yaml(
+    path: &Path,
+    bytes: &[u8],
+    parse: fn(&str) -> Result<yaml::Document, Issue>,
+) -> Result<yaml::Document, Issue> {
     let body = bytes_without_bom(bytes);
     let text = std::str::from_utf8(body).map_err(|_| {
         invalid("The planned YAML output is not valid UTF-8.").at_path(path.display().to_string())
     })?;
-    yaml::parse(text).map(|_| ()).map_err(|issue| {
+    parse(text).map_err(|issue| {
         if issue.path.is_some() {
             issue
         } else {
@@ -766,7 +760,7 @@ fn patch_body(
         return Ok(out);
     }
     let text = &snapshot.text;
-    let document = yaml::parse(text)?;
+    let document = yaml::parse_dsh_profile(text)?;
     validate_patch_items(&document)?;
     let mut body = text.clone();
     body = merge_provider_row(&body, base, wire.models)?;
@@ -775,7 +769,7 @@ fn patch_body(
 }
 
 fn append_block(text: &str, block: &str) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = yaml::parse_dsh_profile(text)?;
     let sequence = document
         .root
         .as_sequence()
@@ -870,7 +864,51 @@ fn insert_null_mapping(
     yaml::splice(text, edits)
 }
 
-fn models_block(indent: usize, models: &[Model], newline: &str) -> String {
+/// A catalog supplies ids and names, but not the Harness input types. Only
+/// copy that field from the same provider, profile and exact model id.
+fn model_inputs(previous: &Node) -> Result<HashMap<&str, Option<&Node>>, Issue> {
+    let mut inputs = HashMap::new();
+    let Some(list) = previous.as_sequence() else {
+        return Ok(inputs);
+    };
+    for item in &list.items {
+        let Some(model) = item.node.as_mapping() else {
+            continue;
+        };
+        let Some(id) = model
+            .get("id")
+            .and_then(|e| e.value.as_scalar())
+            .filter(|s| !s.is_null())
+        else {
+            continue;
+        };
+        let input = model.get("input").map(|entry| &entry.value);
+        if inputs.insert(id.value.as_str(), input).is_some() {
+            return Err(conflict(
+                "The profile contains duplicate model ids; nothing was changed.",
+            ));
+        }
+        if let Some(input) = input
+            && !input.as_sequence().is_some_and(|seq| {
+                seq.items
+                    .iter()
+                    .all(|item| item.node.as_scalar().is_some_and(|s| !s.is_null()))
+            })
+        {
+            return Err(conflict(
+                "A model input list cannot be preserved safely; nothing was changed.",
+            ));
+        }
+    }
+    Ok(inputs)
+}
+
+fn models_block(
+    indent: usize,
+    models: &[Model],
+    newline: &str,
+    inputs: &HashMap<&str, Option<&Node>>,
+) -> String {
     let mut out = format!("{}models:{newline}", yaml::spaces(indent));
     for model in models {
         out.push_str(&format!(
@@ -884,6 +922,9 @@ fn models_block(indent: usize, models: &[Model], newline: &str) -> String {
                 yaml::spaces(indent + 4),
                 yaml::scalar_text(name)
             ));
+        }
+        if let Some(Some(input)) = inputs.get(model.id.as_str()) {
+            out.push_str(&yaml::emit_entry(indent + 4, "input", input, newline));
         }
     }
     out
@@ -910,7 +951,7 @@ fn provider_fields_block(indent: usize, base: &str, models: &[Model], newline: &
         newline,
     ));
     out.push_str(&yaml::emit_scalar_entry(indent, "baseURL", base, newline));
-    out.push_str(&models_block(indent, models, newline));
+    out.push_str(&models_block(indent, models, newline, &HashMap::new()));
     out
 }
 
@@ -961,7 +1002,7 @@ fn default_fields_block(indent: usize, selected: &str, newline: &str) -> String 
 }
 
 fn merge_provider_row(text: &str, base: &str, models: &[Model]) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = yaml::parse_dsh_profile(text)?;
     let newline = document.newline;
     let Some(row) = find_row_mapping(&document, PROVIDER_ENTRY_ID)? else {
         return append_block(text, &provider_row_block(base, models, newline));
@@ -1018,7 +1059,7 @@ fn merge_provider_row(text: &str, base: &str, models: &[Model]) -> Result<String
 }
 
 fn update_alloto_fields(text: &str, base: &str, models: &[Model]) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = yaml::parse_dsh_profile(text)?;
     let newline = document.newline;
     let sequence = validate_patch_items(&document)?;
     let row = sequence
@@ -1097,10 +1138,15 @@ fn update_alloto_fields(text: &str, base: &str, models: &[Model]) -> Result<Stri
             edits.push(Edit {
                 start: entry.line_start,
                 end: entry.line_end,
-                text: models_block(indent, models, newline),
+                text: models_block(indent, models, newline, &model_inputs(&entry.value)?),
             });
         }
-        None => insertions.push_str(&models_block(alloto.indent, models, newline)),
+        None => insertions.push_str(&models_block(
+            alloto.indent,
+            models,
+            newline,
+            &HashMap::new(),
+        )),
     }
     if !insertions.is_empty() {
         let prefix = if insertion == text.len() && !text.ends_with('\n') {
@@ -1118,7 +1164,7 @@ fn update_alloto_fields(text: &str, base: &str, models: &[Model]) -> Result<Stri
 }
 
 fn merge_default_row(text: &str, selected: &str) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = yaml::parse_dsh_profile(text)?;
     let newline = document.newline;
     let Some(row) = find_row_mapping(&document, DEFAULT_MODEL_ENTRY_ID)? else {
         return append_block(text, &default_row_block(selected, newline));
@@ -1796,16 +1842,17 @@ mod tests {
             Platform::MacOs,
         ));
         let invalid = b"version: 1\nrefs: null\n  ALLOTO_API_KEY: key\n";
-        let error = verify_planned_yaml(&credentials, invalid).unwrap_err();
+        let error = verify_planned_yaml(&credentials, invalid, yaml::parse).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidConfig);
-        assert_eq!(
-            verify_planned_yaml(&credentials, b"version: 1\nrefs:\n  ALLOTO_API_KEY: key\n")
-                .unwrap(),
-            ()
-        );
+        verify_planned_yaml(
+            &credentials,
+            b"version: 1\nrefs:\n  ALLOTO_API_KEY: key\n",
+            yaml::parse,
+        )
+        .unwrap();
         // A duplicated mapping key is refused too, so an invalid serialized
         // mapping cannot be scheduled even if it looks like YAML.
         let duplicate = b"- id: agent-default-model\n  config:\n    provider: alloto\n  config:\n    model: m\n";
-        assert!(verify_planned_yaml(&credentials, duplicate).is_err());
+        assert!(verify_planned_yaml(&credentials, duplicate, yaml::parse).is_err());
     }
 }
