@@ -51,7 +51,7 @@ pub(super) fn spring<T: gpui::SpringTarget>(target: T) -> gpui::SpringAnimation<
 
 // Prefer local glyph variants for unified Han characters. Include each
 // script in the fallback list so the picker can always show native names.
-pub(super) fn sans(language: Language) -> Font {
+pub(crate) fn sans(language: Language) -> Font {
     let mut font = gpui::font(assets::SANS_FAMILY);
     let mut names = Vec::new();
     let scripts = [

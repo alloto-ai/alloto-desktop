@@ -1,3 +1,5 @@
+### Client window, menus, settings and updates. Match button labels. Keep client, file and configuration identifiers unchanged. Undo applies only to changes made by Alloto.
+
 desktop-button-continue = Continue
 desktop-button-connecting = Connecting
 desktop-button-paste = Paste
@@ -157,7 +159,8 @@ desktop-claude-desktop-note = After switching, Claude Desktop does not show sess
 desktop-codex-note = ChatGPT app / Codex: only Codex uses Alloto. Your ChatGPT login and chats stay as they are.
 desktop-wsl-note-detected = A row with a WSL distribution sets up the command-line tool installed inside it.
 desktop-wsl-note-missing = WSL distributions are listed only; this version does not write inside them.
-desktop-wsl-not-running-hint-can-start = This distribution is stopped. Showing the last known state. Choosing Set up or Undo will start it.
+# WSL client row. Use the exact localized labels of the Set up and Undo buttons.
+desktop-wsl-not-running-hint-can-start = This distribution is not running. Showing what was last seen. Choosing Set up or Undo will start it.
 desktop-wsl-not-running-hint-unavailable = This distribution is not running. Showing what was last seen.
 desktop-wsl-last-known-hint = Showing what was last seen; this check did not read inside the distribution.
 desktop-clients-empty = No supported client was found. Install one, then use the refresh button next to the title.

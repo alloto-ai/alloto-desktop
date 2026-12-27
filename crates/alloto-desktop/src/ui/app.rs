@@ -47,8 +47,9 @@ use super::model::{
 };
 use super::motion;
 use super::theme::{Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
+pub(crate) use widgets::sans;
 use widgets::{
-    Button, Look, brand_mark, card, chip, hint, icon, mix, sans, spinner, spring, website_url,
+    Button, Look, brand_mark, card, chip, hint, icon, mix, spinner, spring, website_url,
     window_drag_strip,
 };
 

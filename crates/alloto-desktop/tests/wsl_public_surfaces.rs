@@ -6,7 +6,7 @@
 //! the backend is bound:
 //!
 //! * a stopped distribution keeps the existing `WSL · distro` row layout and
-//!   shows last-known evidence plus the bilingual "not running" hint;
+//!   shows last-known evidence plus the localized "not running" hint;
 //! * only the core-allowed client + distribution scopes get actions;
 //! * passive status, Rescan, native writes and bulk Undo route no WSL target;
 //! * an explicit Replace or Undo on a WSL row routes only that named target;
@@ -363,10 +363,13 @@ fn stopped_wsl_row_keeps_its_layout_and_shows_the_bilingual_not_running_hint() {
     assert!(!zh_seen.contains("没有运行"));
     assert!(!en_seen.contains("not running"));
 
-    for (language, copy, hint, quiet_hint, seen_hint) in [
-        (Language::Chinese, chinese, zh_hint, zh_quiet, zh_seen),
-        (Language::English, english, en_hint, en_quiet, en_seen),
-    ] {
+    for &language in Language::ALL {
+        let copy = Copy::new(language);
+        let hint = copy.wsl_not_running_hint(true);
+        let quiet_hint = copy.wsl_not_running_hint(false);
+        let seen_hint = copy.wsl_last_known_hint();
+        assert!(hint.contains(ButtonLabel::Replace.text(language)));
+        assert!(hint.contains(ButtonLabel::Undo.text(language)));
         let (session, _log) = session(language, None);
         assert!(
             session.is_last_known_scope(&ubuntu()),

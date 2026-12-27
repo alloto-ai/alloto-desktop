@@ -388,6 +388,27 @@ jobs:
             throw "screenshot validation failed"
           }
 
+      # Use the mock preview on one real desktop per OS. Each process exits
+      # after the first frame and checks the platform's text shaping.
+      - name: Check localized windows and native fonts
+        if: inputs.screenshot && (inputs.os == 'windows-2025' || inputs.macos_suites)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked -p alloto-desktop --example ui_preview
+          if ($LASTEXITCODE -ne 0) { throw "preview build failed" }
+          $preview = Join-Path $env:CARGO_TARGET_DIR "debug/examples/ui_preview"
+          if ($IsWindows) { $preview += ".exe" }
+          foreach ($locale in (Get-Content -Raw i18n/locales.json | ConvertFrom-Json)) {
+            $tag = $locale.tag
+            $output = & $preview --check-locale --lang $tag
+            if ($LASTEXITCODE -ne 0 -or $output -notcontains "LOCALE_FRAME $tag") {
+              throw "Native locale frame failed for $tag"
+            }
+            Write-Output $output
+          }
+
       # Publish only the exact PNG that the successful capture step already
       # validated. There is intentionally no `always()`: a failed capture or
       # validator never publishes a failed or ambiguous screenshot.

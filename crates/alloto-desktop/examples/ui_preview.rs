@@ -32,6 +32,7 @@ struct Options {
     /// True only when `--scenario` appeared on the command line, so the demo
     /// badge cannot leak into an unflagged preview run.
     scenario_explicit: bool,
+    check_locale: bool,
 }
 
 impl Default for Options {
@@ -42,6 +43,7 @@ impl Default for Options {
             scenario: Scenario::Full,
             appearance: None,
             scenario_explicit: false,
+            check_locale: false,
         }
     }
 }
@@ -78,6 +80,7 @@ fn parse_args() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
+            "--check-locale" => options.check_locale = true,
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -123,6 +126,7 @@ fn print_help() {
          \x20                 [--lang system|zh|{}]\n\
          \x20                 [--scenario full|empty|offline|invalid-key|no-models|partial-failure|request-failed|action-request-failed]\n\
          \x20                 [--appearance system|light|dark]\n\
+         \x20                 [--check-locale]\n\
          \n\
          The demo badge appears only when --scenario is explicit.\n\
          This preview never writes a key, a client configuration, or the OS keychain.",
@@ -132,6 +136,29 @@ fn print_help() {
             .collect::<Vec<_>>()
             .join("|")
     );
+}
+
+// Exercise native shaping and fallback fonts on the same desktop that renders
+// the preview. This uses only the mock session, including on hosted Windows.
+fn check_label(window: &gpui::Window, language: Language, text: &str) -> gpui::Pixels {
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: ui::app::sans(language),
+        color: gpui::transparent_black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .layout_line(text, px(13.), &[run], None);
+    assert!(line.width > px(0.) && !line.runs.is_empty(), "{text}");
+    for run in &line.runs {
+        for glyph in &run.glyphs {
+            assert_ne!(glyph.id.0, 0, "missing glyph for {text} at {}", glyph.index);
+        }
+    }
+    line.width
 }
 
 fn main() {
@@ -144,6 +171,8 @@ fn main() {
     };
 
     let session = preview_session(options.scenario, options.screen, options.language);
+    let language = session.state.language;
+    let check = options.check_locale;
     let appearance = options.appearance;
     let scenario_explicit = options.scenario_explicit;
     let title = "Alloto Desktop".to_owned();
@@ -160,14 +189,31 @@ fn main() {
                     ui::assets::MONO_FAMILY
                 );
             }
-            let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
+            let dimensions = if check {
+                size(px(ui::MIN_WINDOW_WIDTH), px(ui::MIN_WINDOW_HEIGHT))
+            } else {
+                size(px(1080.0), px(700.0))
+            };
+            let bounds = Bounds::centered(None, dimensions, cx);
             cx.open_window(
                 WindowOptions {
                     titlebar: Some(ui::titlebar(title.clone())),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_window, cx| {
+                move |window, cx| {
+                    if check {
+                        window.on_next_frame(move |window, cx| {
+                            // Menu width less border, insets and selected-state icon.
+                            let width = check_label(window, language, language.name());
+                            assert!(width <= px(166.), "language menu overflow: {language:?}");
+                            for button in ui::ButtonLabel::ALL {
+                                check_label(window, language, button.text(language));
+                            }
+                            println!("LOCALE_FRAME {}", language.tag());
+                            cx.quit();
+                        });
+                    }
                     cx.new(|_| AllotoApp::new(session).with_demo_badge(scenario_explicit))
                 },
             )

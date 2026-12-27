@@ -1,3 +1,5 @@
+### Error title and recovery action. File names and line numbers identify a specific setting. Keep error codes, paths and configuration fields intact.
+
 desktop-error-invalid-key-title = The API key is invalid (401)
 desktop-error-invalid-key-guidance = Get the API key again, then choose Continue.
 desktop-error-network-title = No network

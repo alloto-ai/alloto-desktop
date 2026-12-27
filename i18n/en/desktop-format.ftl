@@ -1,3 +1,5 @@
+### Counts and formatted client states. Use the target language plural rules. Preserve model names, paths and untrusted input exactly.
+
 desktop-connected = { $models ->
     [one] Connected · { $models } model
    *[other] Connected · { $models } models
