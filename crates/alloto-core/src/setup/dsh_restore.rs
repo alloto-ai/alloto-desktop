@@ -150,7 +150,7 @@ fn baseline_lookup<'a>(
     path: &[&str],
     credentials: bool,
     flat: bool,
-) -> Result<Option<&'a Node>, Issue> {
+) -> Result<Option<&'a yaml::Entry>, Issue> {
     let Some(document) = baseline else {
         return Ok(None);
     };
@@ -166,13 +166,12 @@ fn baseline_lookup<'a>(
         if *first != "refs" || rest.len() != 1 {
             return Ok(None);
         }
-        return Ok(root.get(rest[0]).map(|entry| &entry.value));
+        return Ok(root.get(rest[0]));
     }
-    if credentials {
-        Ok(document.root.lookup(path))
-    } else {
-        lookup_patch(document, path)
-    }
+    let (key, parent) = path
+        .split_last()
+        .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+    Ok(parent_mapping(document, parent, credentials)?.and_then(|mapping| mapping.get(key)))
 }
 
 /// The current mapping at a managed-field parent path, when it exists.
@@ -235,18 +234,44 @@ fn insert_after_colon(text: &str, entry: &yaml::Entry, value: &str) -> Result<Ed
     })
 }
 
+fn parse_file(text: &str, credentials: bool) -> Result<Document, Issue> {
+    if credentials {
+        yaml::parse(text)
+    } else {
+        yaml::parse_dsh_profile(text)
+    }
+}
+
 fn restore_value(
     text: &str,
     path: &[&str],
-    baseline: &Node,
+    original: &yaml::Entry,
+    source: &str,
     credentials: bool,
 ) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = parse_file(text, credentials)?;
     let (key, parent_path) = path
         .split_last()
         .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
     let Some(parent) = parent_mapping(&document, parent_path, credentials)? else {
         return Ok(text.to_owned());
+    };
+    let baseline = &original.value;
+    let render = |indent| {
+        // Preserve inline model syntax, comments and scalar types even when
+        // an edit elsewhere in the file requires a field-level undo.
+        if !credentials
+            && *key == "models"
+            && indent == original.key_span.start - original.line_start
+        {
+            let mut raw = source[original.line_start..original.line_end].to_owned();
+            if !raw.ends_with('\n') {
+                raw.push_str(document.newline);
+            }
+            raw
+        } else {
+            yaml::emit_entry(indent, key, baseline, document.newline)
+        }
     };
     let Some(entry) = parent.get(key) else {
         // Re-introduce a managed field Alloto wrote before and the person
@@ -261,7 +286,7 @@ fn restore_value(
         } else {
             ""
         };
-        let rendered = yaml::emit_entry(parent.indent, key, baseline, document.newline);
+        let rendered = render(parent.indent);
         return yaml::splice(
             text,
             vec![Edit {
@@ -292,7 +317,7 @@ fn restore_value(
         _ => {
             let line_start = yaml::line_start(text, entry.key_span.start);
             let indent = entry.key_span.start - line_start;
-            let rendered = yaml::emit_entry(indent, key, baseline, document.newline);
+            let rendered = render(indent);
             yaml::splice(
                 text,
                 vec![Edit {
@@ -306,7 +331,7 @@ fn restore_value(
 }
 
 fn remove_value(text: &str, path: &[&str], credentials: bool) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = parse_file(text, credentials)?;
     let (key, parent_path) = path
         .split_last()
         .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
@@ -336,7 +361,7 @@ fn is_empty_container(node: &Node) -> bool {
 
 /// Remove an adapter-created container when nothing is left inside it.
 fn cleanup_container(text: &str, path: &[&str], credentials: bool) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = parse_file(text, credentials)?;
     let (key, parent_path) = path
         .split_last()
         .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
@@ -362,7 +387,7 @@ fn cleanup_container(text: &str, path: &[&str], credentials: bool) -> Result<Str
 /// Remove a top-level row Alloto added when only its `id` remains. If it was
 /// the last row, the file goes back to the empty `[]` template in place.
 fn cleanup_row(text: &str, id: &str) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = yaml::parse_dsh_profile(text)?;
     let Some(sequence) = document.root.as_sequence() else {
         return Ok(text.to_owned());
     };
@@ -451,7 +476,7 @@ pub(crate) fn restore_managed(
         parse_path(&field.path)?;
     }
     let (bom, mut text) = decode(current)?;
-    let document = yaml::parse(&text)?;
+    let document = parse_file(&text, credentials)?;
     if credentials {
         if document.root.as_mapping().is_none() {
             return Err(invalid(
@@ -474,17 +499,12 @@ pub(crate) fn restore_managed(
         row_mapping(&document.root, DEFAULT_MODEL_ENTRY_ID)?;
     }
 
-    let baseline_document = match baseline {
-        Some(bytes) => {
-            let (_, body) = decode(bytes)?;
-            if credentials && (body.trim().is_empty() || comment_only(&body)) {
-                None
-            } else {
-                Some(yaml::parse(&body)?)
-            }
-        }
-        None => None,
-    };
+    let baseline_text = baseline.map(decode).transpose()?.map(|(_, body)| body);
+    let baseline_document = baseline_text
+        .as_deref()
+        .filter(|body| !credentials || !(body.trim().is_empty() || comment_only(body)))
+        .map(|body| parse_file(body, credentials))
+        .transpose()?;
     let flat = credentials
         && baseline_document.as_ref().is_some_and(|document| {
             document
@@ -505,8 +525,8 @@ pub(crate) fn restore_managed(
     for field in selected {
         let path = parse_path(&field.path)?;
         let baseline_value = baseline_lookup(baseline_document.as_ref(), &path, credentials, flat)?;
-        text = match baseline_value {
-            Some(value) => restore_value(&text, &path, value, credentials)?,
+        text = match baseline_value.zip(baseline_text.as_deref()) {
+            Some((entry, source)) => restore_value(&text, &path, entry, source, credentials)?,
             None => remove_value(&text, &path, credentials)?,
         };
     }
@@ -593,7 +613,7 @@ pub(crate) fn profile_endpoint(bytes: Option<&[u8]>) -> Result<Option<String>, I
     if body.trim().is_empty() || comment_only(&body) {
         return Ok(None);
     }
-    let document = yaml::parse(&body)?;
+    let document = yaml::parse_dsh_profile(&body)?;
     let base_path = dsh_base_path();
     let field_path = parse_path(&base_path)?;
     match lookup_patch(&document, &field_path)? {

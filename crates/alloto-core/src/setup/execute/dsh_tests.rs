@@ -93,10 +93,13 @@ impl Fixture {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
+        use std::os::unix::fs::PermissionsExt;
+        // Match the Harness writer even under a group-writable process umask.
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
@@ -280,6 +283,135 @@ fn existing_other_provider_round_trips_exactly_and_preserves_later_edits() {
     );
     assert!(!after.contains(PROVIDER_ENTRY_ID), "{after}");
     assert!(!after.contains(DEFAULT_MODEL_ENTRY_ID), "{after}");
+}
+
+#[test]
+fn desktop_inline_models_keep_inputs_on_replace_and_reapply_then_undo_exactly() {
+    let fixture = Fixture::new(Platform::MacOs);
+    let desktop = fixture.patch("desktop");
+    let mut before = format!(
+        "# profile\n- id: {PROVIDER_ENTRY_ID}\n  config:\n    providers:\n      {PROVIDER_ROUTE}:\n        displayName: Alloto\n        apiKeyEnv: {API_KEY_REF}\n        api: openai-completions\n        baseURL: https://api.alloto.ai/v1\n        defaultContextWindow: 1000000\n        defaultMaxTokens: 128000\n        models:\n"
+    );
+    before.push_str("          - { id: removed }\n          - { id: vendor-two }\n");
+    let mut catalog = models(true);
+    for n in (1..=8).rev() {
+        before.push_str(&format!(
+            "          - {{ id: vision-{n}, input: [ text, image ] }}\n"
+        ));
+    }
+    for n in 1..=11 {
+        catalog.push(Model {
+            id: format!("vision-{n}"),
+            name: Some(format!("Vision {n}")),
+        });
+    }
+    before.push_str(&format!(
+        "- id: settings\n  config:\n    keep: true\n- id: {DEFAULT_MODEL_ENTRY_ID}\n  config:\n    provider: alloto\n    model: vendor-two\n"
+    ));
+    let creds = format!(
+        "version: 1\nrecords:\n  login:\n    version: 1\nrefs:\n  {API_KEY_REF}: \"{OLD_KEY}\"\n"
+    );
+    fixture.write(&fixture.credentials(), creds.as_bytes());
+    fixture.write(&desktop, before.as_bytes());
+    let snapshot = fixture.snapshot();
+    assert!(client_file_in(&fixture.context).unwrap().points_at_alloto);
+    for _ in 0..2 {
+        let row = fixture.configure_row(catalog.clone(), Endpoint::production());
+        assert_eq!(row.state, RowState::Configured, "{row:?}");
+        let after = std::fs::read_to_string(&desktop).unwrap();
+        assert_eq!(after.matches("          - id: ").count(), 15);
+        assert_eq!(after.matches("input:").count(), 8);
+        for n in 1..=8 {
+            assert!(after.contains(&format!("          - id: vision-{n}\n            name: Vision {n}\n            input:\n              - text\n              - image\n")), "{after}");
+        }
+        assert!(after.contains("          - id: vendor-two\n"));
+        assert!(!after.contains("removed"));
+        assert!(
+            after.contains(
+                "        defaultContextWindow: 1000000\n        defaultMaxTokens: 128000\n"
+            )
+        );
+        assert!(after.contains("- id: settings\n  config:\n    keep: true\n"));
+        assert!(after.contains(&format!("    model: {PREFERRED_MODEL_ID}\n")));
+        let web = std::fs::read_to_string(fixture.patch("web")).unwrap();
+        assert!(web.contains("          - id: vendor-one\n"));
+        assert!(!web.contains("input:"));
+        let credentials = std::fs::read_to_string(fixture.credentials()).unwrap();
+        assert!(credentials.contains("  login:\n    version: 1\n"));
+        assert!(credentials.contains(KEY));
+        assert_mode_0600(&fixture.credentials());
+    }
+    assert!(fixture.undo().undo_completed);
+    assert_eq!(fixture.snapshot(), snapshot);
+}
+
+#[test]
+fn model_inputs_stay_profile_local_and_undo_checks_the_written_list() {
+    let fixture = Fixture::new(Platform::MacOs);
+    let other = "      other:\n        models:\n          - { id: vendor-two, input: [ text, image ] } # keep\n";
+    let mut originals = Vec::new();
+    for (profile, input) in [("web", "text"), ("desktop", "text, image")] {
+        let before = format!(
+            "- id: {PROVIDER_ENTRY_ID}\n  config:\n    providers:\n{other}      {PROVIDER_ROUTE}:\n        baseURL: https://old.example/v1\n        models:\n          - id: vendor-one\n            input: [ {input} ]\n          - {{ id: earlier }}\n        extra: kept\n"
+        );
+        let path = fixture.patch(profile);
+        fixture.write(&path, before.as_bytes());
+        originals.push((path, before));
+    }
+    fixture.configure(false);
+    for (path, before) in &originals {
+        let after = std::fs::read_to_string(path).unwrap();
+        assert!(after.contains(other));
+        assert_eq!(after.matches("input:").count(), 2);
+        assert_eq!(
+            after.contains("              - image\n"),
+            before.contains("input: [ text, image ]\n")
+        );
+        // With the address changed, undo checks the hash of each other
+        // field independently. The model hash must include retained inputs.
+        fixture.write(
+            path,
+            after
+                .replace("https://api.alloto.ai/v1", "https://edited.example/v1")
+                .as_bytes(),
+        );
+    }
+    assert!(fixture.undo().undo_completed);
+    for (path, before) in originals {
+        let after = std::fs::read_to_string(path).unwrap();
+        assert!(after.contains("https://edited.example/v1"));
+        assert!(after.contains(other));
+        assert_eq!(
+            after,
+            before.replace("https://old.example/v1", "https://edited.example/v1")
+        );
+    }
+}
+
+#[test]
+fn ambiguous_inline_models_are_rejected_before_writing() {
+    for entry in [
+        "{ name: 'no id', input: [text] }",
+        "{ id: null, input: [text] }",
+        "{ id: a, id: b }",
+        "{ id: &a vendor-one, input: [*a] }",
+        "{ id: a, input: [text, { image: true }] }",
+        "{ id: a, input: [text], input: [image] }",
+        "{ id: vendor-one }\n          - { id: vendor-one, input: [image] }",
+    ] {
+        let fixture = Fixture::new(Platform::MacOs);
+        let before = provider_row(
+            "",
+            &format!("        models:\n          - {entry}\n"),
+            "https://old.example/v1",
+        );
+        fixture.write(&fixture.patch("desktop"), before.as_bytes());
+        let snapshot = fixture.snapshot();
+        let row = fixture.configure_row(models(true), Endpoint::production());
+        assert_eq!(row.error.unwrap().code, ErrorCode::Conflict, "{entry}");
+        assert_eq!(fixture.snapshot(), snapshot);
+        assert!(!fixture.state.exists());
+    }
 }
 
 #[test]
