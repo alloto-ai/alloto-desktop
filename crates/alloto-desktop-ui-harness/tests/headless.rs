@@ -5905,12 +5905,22 @@ async fn the_menus_move_under_the_model_list_in_a_narrow_window(cx: &mut TestApp
 #[gpui::test]
 async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &mut TestAppContext) {
     use alloto_core::models::{QuotaWindow, SubscriptionQuota};
+    // Text widths matter when the account link and quota share one row.
+    let cx = &mut TestAppContext::build_with_text_system(
+        cx.dispatcher.clone(),
+        cx.test_function_name(),
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+    );
+    assert!(cx.update(ui::assets::install_fonts));
     for &language in Language::ALL {
         let session = preview_session(Scenario::Full, Screen::Clients, language.setting());
         let window = cx.add_window(|_, _| AllotoApp::new(session).with_demo_badge(false));
-        resize(cx, &window, 760., 480.);
+        resize(cx, &window, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
         settle(cx, &window);
         let console = debug_bounds(cx, &window, "btn-console");
+        let full_label = debug_bounds(cx, &window, "console-label");
+        assert!(full_label.size.height < console.size.height);
+        assert!(full_label.left() >= console.left() && full_label.right() <= console.right());
         let status = debug_bounds(cx, &window, "connection-status");
         assert!(!has_debug_bounds(cx, &window, "quota-summary"));
         let at = jiff::Timestamp::now().as_second();
@@ -5940,10 +5950,20 @@ async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &m
         settle(cx, &window);
         let shared = debug_bounds(cx, &window, "quota-summary");
         let current = debug_bounds(cx, &window, "btn-console");
+        let label = debug_bounds(cx, &window, "console-label");
+        assert_eq!(label.size, full_label.size, "{language:?}");
+        assert!(label.left() >= current.left() && label.right() <= current.right());
         assert_eq!(current.origin.y, console.origin.y);
         assert_eq!(status, debug_bounds(cx, &window, "connection-status"));
-        assert!(current.right() <= shared.left(), "{current:?} {shared:?}");
-        assert!(shared.right() <= gpui::px(200.));
+        // Reserve the 4px keyboard focus ring between adjacent controls.
+        assert!(
+            current.right() + gpui::px(4.) <= shared.left(),
+            "{language:?}: {current:?} {shared:?}"
+        );
+        assert!(
+            shared.right() <= console.right(),
+            "{language:?}: {shared:?}"
+        );
         assert!(
             debug_bounds(cx, &window, "nav-settings").bottom()
                 <= debug_bounds(cx, &window, "update-ready").top()

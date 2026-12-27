@@ -261,7 +261,7 @@ impl AllotoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(data) = self.quota.visible(now()) else {
-            return self.console_row(look, cx);
+            return self.console_row(look, false, cx);
         };
         let layout = self.quota_layout(window, self.quota.folded);
         let show = match layout {
@@ -274,7 +274,7 @@ impl AllotoApp {
                 cx,
             ),
         };
-        let console = self.console_row(look, cx);
+        let console = self.console_row(look, layout == Layout::Shared, cx);
         if layout == Layout::Shared {
             div()
                 .flex()
@@ -392,12 +392,12 @@ impl AllotoApp {
             )
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(if shared { 3. } else { 5. }))
             .border_1()
             .border_color(color(theme.line))
             .bg(color(theme.card))
             .h(px(if shared { 32. } else { SUMMARY }))
-            .px(px(if shared { 6. } else { 9. }))
+            .px(px(if shared { 3. } else { 9. }))
             .when(shared, |el| el.max_w(px(76.)))
             .when(!shared, |el| el.w_full())
             .text_size(px(12.))
