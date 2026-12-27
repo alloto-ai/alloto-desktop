@@ -216,7 +216,7 @@ impl ApiKey {
     pub fn masked(&self) -> String {
         let chars: Vec<char> = self.0.chars().collect();
         if chars.is_empty() {
-            return "未填写".to_owned();
+            return "—".to_owned();
         }
         if chars.len() <= 8 {
             return "•".repeat(chars.len().max(4));

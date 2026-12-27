@@ -1,5 +1,6 @@
 //! A verified connection owns a single refresh loop. The quota is never
 //! persisted and a transport failure cannot affect the model catalog.
+use super::super::copy::message;
 use super::*;
 use alloto_core::models::{QuotaWindow, SubscriptionQuota};
 use jiff::{Timestamp, tz::TimeZone};
@@ -52,15 +53,20 @@ fn now() -> i64 {
     Timestamp::now().as_second()
 }
 
-fn local(seconds: i64, date: bool) -> String {
+fn local(copy: Copy, seconds: i64, date: bool) -> String {
     Timestamp::from_second(seconds)
         .map(|t| {
             let zone = TimeZone::system();
             let local = t.to_zoned(zone.clone());
             let show_date = date && local.date() != Timestamp::now().to_zoned(zone).date();
-            local
-                .strftime(if show_date { "%m/%d %H:%M" } else { "%H:%M" })
-                .to_string()
+            let time = local.strftime("%H:%M").to_string();
+            if show_date {
+                let month = local.strftime("%m").to_string();
+                let day = local.strftime("%d").to_string();
+                message!(copy, "desktop-quota-date", day, month, time)
+            } else {
+                time
+            }
         })
         .unwrap_or_default()
 }
@@ -72,11 +78,15 @@ fn windows(
 ) -> impl Iterator<Item = (&'static str, QuotaWindow)> {
     [
         (
-            copy.text("5 小时", if compact { "5h" } else { "5 hours" }),
+            copy.label(if compact {
+                "desktop-quota-hours-short"
+            } else {
+                "desktop-quota-hours"
+            }),
             data.window_5h,
         ),
-        (copy.text("本周", "Weekly"), data.window_7d),
-        (copy.text("本月", "Monthly"), Some(data.month)),
+        (copy.label("desktop-quota-weekly"), data.window_7d),
+        (copy.label("desktop-quota-monthly"), Some(data.month)),
     ]
     .into_iter()
     .filter_map(|(label, value)| value.map(|w| (label, w)))
@@ -339,36 +349,27 @@ impl AllotoApp {
         let exhausted = windows(data, copy, true).find(|(_, w)| w.used_percent >= 100);
         let (summary, ink) = if self.quota.failed {
             (
-                copy.text("刷新失败", "Refresh failed").to_owned(),
+                copy.label("desktop-quota-refresh-failed").to_owned(),
                 theme.warn,
             )
         } else if let Some((label, limit)) = exhausted {
             let time = limit
                 .resets_at
-                .map(|t| format!(" · {}", local(t, true)))
+                .map(|t| format!(" · {}", local(copy, t, true)))
                 .unwrap_or_default();
             (
                 if shared {
-                    copy.text("已用完", "At limit").to_owned()
+                    copy.label("desktop-quota-at-limit").to_owned()
                 } else {
-                    match copy.language {
-                        Language::Chinese => format!("{label}已用完{time}"),
-                        Language::English => format!("{label} limit{time}"),
-                    }
+                    message!(copy, "desktop-quota-limit", label, time)
                 },
                 theme.danger,
             )
         } else if shared {
-            (copy.text("额度", "Quota").to_owned(), theme.text)
+            (copy.label("desktop-quota-title").to_owned(), theme.text)
         } else {
             let used = data.month.used_percent;
-            (
-                match copy.language {
-                    Language::Chinese => format!("本月已用 {used}%"),
-                    Language::English => format!("{used}% this month"),
-                },
-                theme.text,
-            )
+            (message!(copy, "desktop-quota-month-used", used), theme.text)
         };
 
         self.tap("quota-summary", cx)
@@ -410,7 +411,7 @@ impl AllotoApp {
             })
             .child(div().relative().min_w(px(0.)).truncate().child(
                 if shared && self.quota.failed {
-                    copy.text("额度", "Quota").to_owned()
+                    copy.label("desktop-quota-title").to_owned()
                 } else {
                     summary
                 },
@@ -454,7 +455,7 @@ impl AllotoApp {
             .gap(px(6.))
             .px(px(3.))
             .font_weight(WEIGHT_SEMIBOLD)
-            .child(div().relative().child(copy.text("订阅额度", "Usage")))
+            .child(div().relative().child(copy.label("desktop-quota-usage")))
             .child(plan_badge(data, theme))
             .child(
                 div()
@@ -469,15 +470,10 @@ impl AllotoApp {
                 theme.accent
             };
             let time = match w.resets_at {
-                None => copy
-                    .text("首次使用后开始计时", "Starts on first use")
-                    .to_owned(),
+                None => copy.label("desktop-quota-starts").to_owned(),
                 Some(t) => {
-                    let at = local(t, true);
-                    match copy.language {
-                        Language::Chinese => format!("{at} 重置"),
-                        Language::English => format!("Resets {at}"),
-                    }
+                    let at = local(copy, t, true);
+                    message!(copy, "desktop-quota-reset", at)
                 }
             };
             div()
@@ -500,11 +496,10 @@ impl AllotoApp {
                                 } else {
                                     theme.soft
                                 }))
-                                .child(format!(
-                                    "{} {}%",
-                                    copy.text("已用", "Used"),
-                                    w.used_percent
-                                )),
+                                .child({
+                                    let used = w.used_percent;
+                                    message!(copy, "desktop-quota-used-percent", used)
+                                }),
                         ),
                 )
                 .child(
@@ -535,7 +530,7 @@ impl AllotoApp {
             .child(header)
             .children(rows)
             .when(self.quota.failed, |el| {
-                let time = local(data.as_of, false);
+                let time = local(copy, data.as_of, false);
                 el.child(
                     div()
                         .flex()
@@ -551,30 +546,31 @@ impl AllotoApp {
                                 .child(
                                     div()
                                         .text_color(color(theme.warn))
-                                        .child(copy.text("刷新失败", "Refresh failed")),
+                                        .child(copy.label("desktop-quota-refresh-failed")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.))
                                         .text_color(color(theme.muted))
-                                        .child(format!(
-                                            "{} {time}",
-                                            copy.text("上次更新", "Updated")
-                                        )),
+                                        .child(message!(copy, "desktop-quota-updated-at", time)),
                                 ),
                         )
-                        .child(
-                            self.button(
-                                Button::outline("quota-retry", copy.text("重试", "Retry"))
-                                    .busy(self.quota.busy),
-                                look,
-                                cx,
-                                |this, _, cx| {
-                                    this.refresh_quota(cx);
-                                    cx.notify();
-                                },
-                            ),
-                        ),
+                        .child(self.icon_button(
+                            "quota-retry",
+                            ButtonLabel::Retry,
+                            if self.quota.busy {
+                                spinner(16., color(theme.muted))
+                            } else {
+                                icon(assets::ICON_REFRESH, 16., color(theme.muted))
+                                    .into_any_element()
+                            },
+                            look,
+                            cx,
+                            |this, _, cx| {
+                                this.refresh_quota(cx);
+                                cx.notify();
+                            },
+                        )),
                 )
             })
             .into_any_element()

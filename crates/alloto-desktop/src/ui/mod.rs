@@ -24,6 +24,7 @@ pub mod contract;
 pub mod copy;
 pub mod credential_recovery;
 pub mod credentials;
+mod localization;
 pub mod menu;
 pub mod mock;
 pub mod model;

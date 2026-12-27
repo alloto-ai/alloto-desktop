@@ -229,6 +229,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repositories need v6.0.3+)
         with:
           persist-credentials: false
+      - name: Check translations and the pinned shared language resources
+        run: |
+          npm ci --prefix scripts/i18n --ignore-scripts --no-audit --no-fund
+          node --test scripts/i18n/*.test.mjs
+          node scripts/i18n/cli.mjs check
+          node scripts/sync-locales.mjs --check
       - name: Lint workflows
         run: >-
           docker run --rm -v "$PWD:/repo" --workdir /repo

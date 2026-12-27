@@ -23,6 +23,9 @@ zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 # Reads the user's language list from the operating system. Already in
 # Cargo.lock through GPUI's text layout.
 sys-locale = "0.3.2"
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+unic-langid = "0.9"
 # Format gateway reset times in the local time zone.
 jiff = "0.2"
 # Used only by the CI screenshot validator; png is already in Cargo.lock as a
@@ -62,10 +65,13 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [build-dependencies]
+serde_json = "1"
 # Puts the app icon in the Windows executable. Already in Cargo.lock through GPUI.
 embed-resource = "3.0.12"
 
 [dev-dependencies]
+# Parse view code for the untranslated-label regression test.
+syn = { version = "2", features = ["full", "visit"] }
 # The ordinary UI tests need the literal loopback model endpoint. Enabling the
 # feature here applies only to test/example targets; production builds keep the
 # immutable HTTPS literal and cannot construct any other endpoint.

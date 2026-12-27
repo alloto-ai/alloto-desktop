@@ -32,7 +32,8 @@ impl AllotoApp {
         let tab_widths: Vec<f32> = STEP_TABS
             .iter()
             .map(|(_, label, _)| {
-                text_width(window, label, 12., WEIGHT_REGULAR).ceil() + 2. * TAB_PADDING
+                text_width(window, copy.language, label, 12., WEIGHT_REGULAR).ceil()
+                    + 2. * TAB_PADDING
             })
             .collect();
         let segments_width = TAB_CONTROL_PADDING + tab_widths.iter().sum::<f32>();
@@ -47,6 +48,7 @@ impl AllotoApp {
             .map(|(_, _, id)| {
                 text_width(
                     window,
+                    copy.language,
                     &copy.manual_title(ClientId::from_static(id)),
                     22.,
                     WEIGHT_SEMIBOLD,
@@ -55,6 +57,8 @@ impl AllotoApp {
             .fold(0.0, f32::max);
         let client_fits = widest_title + 1. <= available_title;
         let title = copy.manual_heading(client, client_fits);
+        let stack =
+            text_width(window, copy.language, &title, 22., WEIGHT_SEMIBOLD) + 1. > available_title;
         let title_selector = if client_fits {
             "steps-title-specific"
         } else {
@@ -104,6 +108,7 @@ impl AllotoApp {
             .child(
                 page_header("")
                     .gap(px(HEADER_GAP))
+                    .when(stack, |row| row.flex_wrap())
                     .child(div().ml(px(-BACK_PULL)).child(self.icon_button(
                         "btn-back-to-clients",
                         ButtonLabel::Back,
@@ -115,7 +120,10 @@ impl AllotoApp {
                     .child(
                         page_title(title)
                             .debug_selector(move || title_selector.to_owned())
-                            .flex_1(),
+                            .when(!stack, |title| title.flex_1())
+                            .when(stack, |title| {
+                                title.w(px(content_width - BACK_BUTTON - HEADER_GAP))
+                            }),
                     )
                     .child(self.segments_sized(
                         "steps",

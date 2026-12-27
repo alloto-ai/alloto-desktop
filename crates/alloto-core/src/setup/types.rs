@@ -56,6 +56,7 @@ pub enum IssueReason {
     CherryLayout,
     CherryConflict,
     CherryRunning,
+    CherryCommitted,
     AntigravityAdminSettings,
     AntigravityUndoLegacy,
     AntigravityGatewayCredentials,

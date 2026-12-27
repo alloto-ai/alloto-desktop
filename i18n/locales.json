@@ -1,0 +1,11 @@
+[
+  {"tag":"en","id":"en","path":"","name":"English","region":"en-AU","aliases":["en"]},
+  {"tag":"zh-Hans","id":"zh","path":"zh","name":"简体中文","region":"zh-CN","aliases":["zh-Hans","zh-CN","zh-SG","zh"]},
+  {"tag":"zh-Hant","id":"zh-Hant","path":"zh-hant","name":"繁體中文","region":"zh-TW","aliases":["zh-Hant","zh-TW","zh-HK","zh-MO"]},
+  {"tag":"ja","id":"ja","path":"ja","name":"日本語","region":"ja-JP","aliases":["ja"]},
+  {"tag":"ko","id":"ko","path":"ko","name":"한국어","region":"ko-KR","aliases":["ko"]},
+  {"tag":"es","id":"es","path":"es","name":"Español","region":"es-ES","aliases":["es"]},
+  {"tag":"pt-BR","id":"pt-BR","path":"pt-br","name":"Português (Brasil)","region":"pt-BR","aliases":["pt-BR","pt"]},
+  {"tag":"de","id":"de","path":"de","name":"Deutsch","region":"de-DE","aliases":["de"]},
+  {"tag":"fr","id":"fr","path":"fr","name":"Français","region":"fr-FR","aliases":["fr"]}
+]

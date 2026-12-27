@@ -1,7 +1,9 @@
-//! Embeds the app icon in the Windows executable. Other platforms take the
-//! icon from the app bundle, so this does nothing there.
+//! Embed the language registry on every platform and the icon on Windows.
+mod locales;
 
 fn main() {
+    println!("cargo:rerun-if-changed=locales.rs");
+    locales::generate();
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

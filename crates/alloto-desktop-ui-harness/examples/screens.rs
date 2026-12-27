@@ -10,7 +10,7 @@
 //!   --features screens --example screens -- /tmp/alloto-screens
 //! ```
 //!
-//! A second argument renders only the pictures whose name contains it.
+//! An optional name filters pictures. Add --all-languages for the full locale matrix.
 
 #[path = "../../alloto-desktop/src/ui/mod.rs"]
 mod ui;
@@ -501,16 +501,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(
         arguments
             .next()
-            .ok_or("usage: screens OUTPUT_DIRECTORY [NAME]")?,
+            .ok_or("usage: screens OUTPUT_DIRECTORY [NAME] [--all-languages]")?,
     );
-    let only = arguments
-        .next()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let mut only = String::new();
+    let mut all_languages = false;
+    for argument in arguments {
+        if argument == "--all-languages" {
+            all_languages = true;
+        } else {
+            only = argument.to_string_lossy().into_owned();
+        }
+    }
     std::fs::create_dir_all(&out)?;
 
     let shots = [
         ("gate", Shot::Gate),
+        ("language-picker", Shot::Gate),
         ("gate-typed", Shot::Typed),
         ("gate-refused", Shot::Refused),
         ("clients", Shot::Page(Screen::Clients)),
@@ -553,16 +559,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let ordinary = (1080.0, 700.0, "");
     let smallest = (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, "-small");
-    for (language, language_name) in [
-        (LanguageSetting::Chinese, "zh"),
-        (LanguageSetting::English, "en"),
-    ] {
+    // Preserve the existing baseline names and default two-language captures.
+    let languages = if all_languages {
+        Language::ALL
+    } else {
+        &[Language::Chinese, Language::English]
+    };
+    for &locale in languages {
+        let language = locale.setting();
+        let language_name = if locale == Language::Chinese {
+            "zh"
+        } else {
+            locale.tag()
+        };
         for (appearance, appearance_name) in [
             (WindowAppearance::Dark, "dark"),
             (WindowAppearance::Light, "light"),
         ] {
             for (width, height, size_name) in [ordinary, smallest] {
                 for (name, shot) in shots {
+                    let picker = name == "language-picker";
+                    if picker && !all_languages {
+                        continue;
+                    }
                     let name = format!("{name}-{language_name}-{appearance_name}{size_name}");
                     if !name.contains(&only) {
                         continue;
@@ -613,6 +632,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if matches!(shot, Shot::ButtonFocused) {
                         tab_to(&mut cx, window, "btn-write-claude-code")?;
                         finish_transitions(&mut cx, window)?;
+                    }
+                    if picker {
+                        tab_to(&mut cx, window, "language-picker")?;
+                        let keystroke = Keystroke::parse("enter")?;
+                        cx.update_window(window.into(), |_, window, cx| {
+                            window.dispatch_keystroke(keystroke.clone(), cx);
+                            window.dispatch_event(
+                                gpui::KeyUpEvent { keystroke }.to_platform_input(),
+                                cx,
+                            );
+                        })?;
+                        finish_transitions(&mut cx, window)?;
+                        if !cx.update(|cx| {
+                            window.read_with(cx, |app, _| {
+                                app.focus_handle_for("language-system").is_some()
+                            })
+                        })? {
+                            return Err("language menu did not open".into());
+                        }
                     }
                     let path = out.join(format!("{name}.png"));
                     cx.capture_screenshot(window.into())?.save(&path)?;

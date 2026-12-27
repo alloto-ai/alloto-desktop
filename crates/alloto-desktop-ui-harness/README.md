@@ -44,9 +44,11 @@ cargo run --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml \
   --features screens --example screens -- /tmp/alloto-screens
 ```
 
-This renders every screen in both languages, both appearances and two window
-sizes to PNG files without opening a window. A name after the folder, such as
-`clients`, draws only the pictures whose name contains it.
+This renders every screen in English and Simplified Chinese, both appearances
+and two window sizes to PNG files without opening a window. Add
+`--all-languages` after the output directory to cover every locale in
+`i18n/locales.json`. An optional substring filters the filenames. For example,
+`/tmp/alloto-screens settings-fr --all-languages` filters to French settings.
 
 ## Real macOS window
 

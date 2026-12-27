@@ -335,19 +335,34 @@ impl ClipboardStandIn {
 
 #[test]
 fn system_language_is_the_first_supported_preferred_language() {
-    use Language::{Chinese, English};
+    use Language::{Chinese, De, English, Es, Fr, Ja, Ko, PtBr, ZhHant};
     for (preferred, expected) in [
         // Recorded shapes: macOS, Windows, and POSIX.
         (&["zh-Hans-CN", "en-CN"][..], Chinese),
         (&["en-CN", "zh-Hans-CN"], English),
         (&["zh-CN"], Chinese),
-        (&["zh-Hant-TW"], Chinese),
+        (&["zh-Hant-TW"], ZhHant),
+        (&["zh-TW-u-ca-chinese"], ZhHant),
+        (&["ja-JP-x-test"], Ja),
+        (&["zh-TW"], ZhHant),
+        (&["zh_HK"], ZhHant),
+        (&["zh-MO"], ZhHant),
+        (&["zh-Hans-HK"], Chinese),
+        (&["zh-Hant-CN"], ZhHant),
+        (&["zh-SG"], Chinese),
+        (&["ko-KR"], Ko),
+        (&["es-MX"], Es),
+        (&["pt_BR.UTF-8"], PtBr),
+        (&["pt-PT"], PtBr),
+        (&["de-AT"], De),
+        (&["fr-FR", "de-DE"], Fr),
+        (&["ja-JP", "zh-Hans-JP", "en-JP"], Ja),
         (&["ZH_hans"], Chinese),
         (&["zh_CN.UTF-8"], Chinese),
         (&["en-US"], English),
         // A language the app does not have is skipped, like the system does.
-        (&["ja-JP", "zh-Hans-JP", "en-JP"], Chinese),
-        (&["fr-FR", "de-DE"], English),
+        (&["und", "zh-Hans-JP", "en-JP"], Chinese),
+        (&["zz-ZZ", "und"], English),
         (&["zha-CN"], English),
         (&["C"], English),
         (&[], English),
@@ -5456,6 +5471,26 @@ fn failed_remove_keeps_the_active_key_and_reports_the_failure() {
         session.key_entry_accepts_edits(),
         "editing resumes once the failed write is released"
     );
+    session.set_screen(Screen::Key);
+    let calls = api.calls();
+    for &language in Language::ALL {
+        session.set_language_setting(language.setting());
+        let expected = session.copy().settings_key_remove_failed();
+        assert_eq!(session.settings_notice(), Some(expected));
+        assert_eq!(session.key_message().unwrap().1, expected);
+        assert!(session.connection_notice().is_none());
+        assert_eq!(
+            session
+                .text_snapshot()
+                .iter()
+                .filter(|line| *line == expected)
+                .count(),
+            1
+        );
+        assert!(session.key_entry_has_active());
+        assert!(api.stored_is_some());
+        assert_eq!(api.calls(), calls);
+    }
     // The failed write releases the Change Key gate as well.
     session.change_key();
     assert_eq!(session.state.screen, Screen::Key);
@@ -5617,7 +5652,10 @@ fn interaction_required_status_is_neutral_and_suggests_load_or_reentry() {
 
 #[test]
 fn a_refused_key_says_what_to_do_and_blames_nothing_else() {
-    for language in [Language::English, Language::Chinese] {
+    for (language, next_step) in [
+        (Language::English, "create a new one"),
+        (Language::Chinese, "新建一个"),
+    ] {
         let copy = Copy::new(language);
         let text = copy.key_problem(&Issue::new(ErrorCode::InvalidKey));
         let lower = text.to_ascii_lowercase();
@@ -5631,10 +5669,6 @@ fn a_refused_key_says_what_to_do_and_blames_nothing_else() {
         ] {
             assert!(!lower.contains(forbidden), "{forbidden}: {text}");
         }
-        let next_step = match language {
-            Language::English => "create a new one",
-            Language::Chinese => "新建一个",
-        };
         assert!(text.contains(next_step), "{text}");
     }
 }
@@ -7326,6 +7360,19 @@ fn ordinary_file_preferences_restore_language_remember_and_independent_switches(
     assert!(!restarted.state.settings.remember_key);
     assert!(!restarted.remember_key_on());
 
+    // A later change to any supported locale still updates only this field.
+    for &setting in LanguageSetting::ALL {
+        let mut window = make(store.clone());
+        window.set_language_setting(setting);
+        drop(window);
+        let reopened = make(store.clone());
+        assert_eq!(reopened.state.language_setting, setting);
+        assert_eq!(reopened.state.language, setting.resolve(Language::Chinese));
+        assert!(reopened.state.settings.sync_new_models);
+        assert!(reopened.state.settings.auto_update);
+        assert!(!reopened.remember_key_on());
+    }
+
     fs::remove_dir_all(&root).expect("clean temporary preferences tree");
 }
 
@@ -7384,10 +7431,7 @@ fn windows_storage_copy_is_the_exact_approved_copy_where_a_key_is_in_use() {
 
         let api = Arc::new(SyntheticCredentials::persistent(None));
         let mut session = connected_session(api.clone(), CopyPlatform::Windows, None);
-        session.set_language_setting(match language {
-            Language::English => LanguageSetting::English,
-            Language::Chinese => LanguageSetting::Chinese,
-        });
+        session.set_language_setting(language.setting());
         assert!(session.key_entry_has_active(), "Continue saved the key");
         assert_eq!(session.connected_key_storage_line(), note);
 

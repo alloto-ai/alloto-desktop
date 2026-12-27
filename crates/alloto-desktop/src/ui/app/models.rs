@@ -206,8 +206,9 @@ impl AllotoApp {
             ("all", copy.menu_mode_all(), false),
             ("only", copy.menu_mode_only(), true),
         ];
-        let widths = items
-            .map(|(_, label, _)| (text_width(window, label, 12., WEIGHT_REGULAR) + 24.).ceil());
+        let widths = items.map(|(_, label, _)| {
+            (text_width(window, copy.language, label, 12., WEIGHT_REGULAR) + 24.).ceil()
+        });
         let note = copy.menu_mode_note(only);
         card(theme)
             .rounded(px(10.))
