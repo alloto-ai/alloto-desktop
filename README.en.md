@@ -36,7 +36,9 @@ You don't need to turn off SmartScreen or Defender.
 2. The app lists the programs on your computer. Press **Turn on** next to each one you want to use with Alloto.
 3. If Claude or ChatGPT is open, the app asks you first and then reopens it for you. Reopen other programs yourself.
 
-The next time you open Alloto, it connects by itself.
+The next time you open Alloto, it connects by itself. Alloto checks your account when you sign in, reopen the app or
+paste a key. If you have no plan or balance, buy a plan or add funds before turning a program on. If the check fails,
+you can retry or switch your programs back to their original settings.
 
 After connecting, the sidebar shows your account’s subscription usage and local reset times.
 In short windows, select the summary or **Quota** next to **My account** for details. Exhausted
@@ -235,8 +237,11 @@ The Alloto folder holds the backups and the `claude-desktop` folder above. There
 ## Where your key is kept
 
 - After you sign in with your browser, or paste a key with **Remember on this computer** on, the key is kept in the macOS
-  Keychain or Windows Credential Manager. With it off, the key is used only until you quit. **Sign out** removes it, and
-  a key from the browser sign-in stops working at the same time.
+  Keychain or Windows Credential Manager. With it off, the key is used only until you quit. **Sign out** removes the
+  saved key and asks the service to deactivate keys issued through browser sign-in. Keys you pasted stay valid.
+- When you sign in again, Alloto asks the service to deactivate the previous key once your programs have switched.
+  If you quit Alloto during the switch or lose the connection during deactivation, check
+  [your keys](https://alloto.ai/console/keys) and deactivate any you no longer use.
 - On Windows, other programs running under the same Windows account may be able to read it.
 - After setup, the key is also in the files listed above, in plain text. The clients need it to connect to Alloto. Keep
   those files and their backups private.
@@ -246,8 +251,9 @@ The Alloto folder holds the backups and the `claude-desktop` folder above. There
 New versions download in the background. When the bottom left says a new version is ready, click **Restart to update**.
 You can also install new versions from the download links above.
 
-Before you uninstall, press **Sign out** in **Settings**. This gives the programs you turned on their original settings
-back, and this computer no longer keeps your key.
+Before you uninstall, press **Sign out** in **Settings**. Alloto restores your programs' original settings first.
+If this fails, you stay signed in. Choose **Cancel**, fix the problem and try again. Choosing **Sign out anyway**
+may leave the affected programs unable to connect.
 Removing the app alone does not bring back the clients' original settings.
 
 ## Feedback

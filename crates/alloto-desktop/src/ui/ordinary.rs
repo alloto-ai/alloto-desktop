@@ -119,8 +119,7 @@ impl ModelValidator {
         }
         let key = model_api::ApiKey::parse(key.expose()).map_err(map_models_issue)?;
         let catalog = match &self.route {
-            ModelRoute::Production => model_api::fetch_models(&key)
-                .map_err(|issue| models_issue(issue, &key, &model_api::Endpoint::production())),
+            ModelRoute::Production => model_api::fetch_models(&key).map_err(map_models_issue),
             ModelRoute::Disabled => Err(not_wired()),
             #[cfg(any(test, feature = "test-endpoint"))]
             ModelRoute::Loopback(endpoint) => {
@@ -166,23 +165,6 @@ impl KeyValidator for ModelValidator {
     fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         self.fetch(key)
     }
-}
-
-/// The service lists no models for an account that cannot pay for any, and
-/// says so only when asked about the account.
-fn models_issue(
-    issue: model_api::Issue,
-    key: &model_api::ApiKey,
-    endpoint: &model_api::Endpoint,
-) -> Issue {
-    if matches!(
-        issue.code,
-        model_api::ErrorCode::Network | model_api::ErrorCode::NoModels
-    ) && sign_in::account(endpoint, key) == Ok(Account::Empty)
-    {
-        return Issue::new(ErrorCode::NoPlan);
-    }
-    map_models_issue(issue)
 }
 
 /// Signing in through the browser, for the service at `endpoint`.

@@ -192,6 +192,25 @@ impl Desk {
         self.press(cx, "btn-sign-in");
         self.assert_in_the_list(cx);
     }
+
+    fn change_via_browser(&self, cx: &mut TestAppContext) {
+        self.start_change_via_browser(cx);
+        self.assert_in_the_list(cx);
+    }
+
+    fn start_change_via_browser(&self, cx: &mut TestAppContext) {
+        for control in [
+            "nav-settings",
+            "btn-more-settings",
+            "btn-open-key",
+            "btn-change-key",
+            "btn-use-browser",
+            "btn-sign-in",
+        ] {
+            self.press(cx, control);
+        }
+        self.rest(cx);
+    }
 }
 
 // ---- signing in -----------------------------------------------------------
@@ -370,10 +389,11 @@ async fn the_next_start_goes_on_where_the_last_one_stopped(cx: &mut TestAppConte
     desk.assert_in_the_list(cx);
     assert_eq!(cx.opened_url(), None);
 
-    // Signed in, closed before buying, and bought while the app was closed.
-    let desk = start(cx, Some(ErrorCode::NoPlan), vec![Ok(Account::Ready)]);
+    // A discoverable catalog says nothing about the customer's funds.
+    let desk = start(cx, None, vec![Ok(Account::Empty), Ok(Account::Ready)]);
     desk.assert_stage(cx, SignInStage::NoPlan);
-    *desk.refused.lock().unwrap() = None;
+    assert!(!desk.has(cx, "btn-write-claude-desktop"));
+    assert!(desk.keys.stored_matches(KEY));
     desk.pass(cx, 5);
     desk.assert_in_the_list(cx);
 
@@ -392,6 +412,86 @@ async fn the_next_start_goes_on_where_the_last_one_stopped(cx: &mut TestAppConte
     *desk.refused.lock().unwrap() = None;
     desk.press(cx, "btn-retry-connection");
     desk.assert_in_the_list(cx);
+}
+
+#[gpui::test]
+async fn a_saved_browser_key_waits_for_funds_even_when_models_are_visible(cx: &mut TestAppContext) {
+    let desk = Setup {
+        stored: Some(KEY),
+        account: Some((alloto_core::sign_in::fingerprint(KEY), EMAIL.into())),
+        accounts: vec![Ok(Account::Empty), Ok(Account::Ready)],
+        ..Setup::default()
+    }
+    .start(cx);
+    desk.assert_stage(cx, SignInStage::NoPlan);
+    assert!(!desk.has(cx, "btn-write-claude-desktop"));
+    assert!(desk.session(cx, UiSession::signed_in));
+    desk.press(cx, "btn-bought");
+    desk.assert_in_the_list(cx);
+    desk.press(cx, "btn-write-claude-desktop");
+    assert_eq!(desk.set_up(cx), ["claude-desktop"]);
+    assert!(desk.keys.stored_matches(KEY));
+}
+
+#[gpui::test]
+async fn an_unreadable_account_does_not_unlock_a_saved_key(cx: &mut TestAppContext) {
+    let desk = Setup {
+        stored: Some(KEY),
+        accounts: vec![Err(SignInProblem::Offline), Ok(Account::Ready)],
+        ..Setup::default()
+    }
+    .start(cx);
+    assert!(!desk.session(cx, UiSession::connected));
+    assert!(desk.keys.stored_matches(KEY));
+    desk.press(cx, "btn-retry-connection");
+    desk.assert_in_the_list(cx);
+}
+
+#[gpui::test]
+async fn an_empty_replacement_account_keeps_restore_and_retry_available(cx: &mut TestAppContext) {
+    let desk = Setup {
+        answers: vec![Ok((KEY, EMAIL)), Ok(("sk-alloto-test-second", EMAIL))],
+        accounts: vec![Ok(Account::Ready), Ok(Account::Empty), Ok(Account::Ready)],
+        ..Setup::default()
+    }
+    .start(cx);
+    desk.sign_in(cx);
+    desk.press(cx, "btn-write-claude-desktop");
+    desk.start_change_via_browser(cx);
+    assert!(!desk.session(cx, UiSession::connected));
+    assert_eq!(desk.writes(), 1);
+    assert!(desk.service.signed_out.lock().unwrap().is_empty());
+    assert!(desk.has(cx, "btn-choose-plan"));
+    assert!(desk.has(cx, "btn-undo-claude-desktop"));
+    desk.press(cx, "btn-retry-connection");
+    desk.assert_in_the_list(cx);
+    assert_eq!(desk.writes(), 2);
+    assert_eq!(*desk.service.signed_out.lock().unwrap(), [KEY]);
+}
+
+#[gpui::test]
+async fn a_pasted_key_with_models_still_needs_funds(cx: &mut TestAppContext) {
+    let desk = Setup {
+        accounts: vec![Ok(Account::Empty), Ok(Account::Ready)],
+        ..Setup::default()
+    }
+    .start(cx);
+    desk.press(cx, "btn-enter-key");
+    desk.window
+        .update(cx, |app, _, cx| {
+            app.session_mut()
+                .paste_key_text("sk-alloto-test-pasted")
+                .unwrap();
+            cx.notify();
+        })
+        .unwrap();
+    desk.press(cx, "btn-continue-key");
+    desk.assert_stage(cx, SignInStage::NoPlan);
+    assert!(!desk.has(cx, "btn-write-claude-desktop"));
+    assert_eq!(desk.writes(), 0);
+    desk.pass(cx, 5);
+    desk.assert_in_the_list(cx);
+    assert!(!desk.session(cx, UiSession::signed_in));
 }
 
 #[gpui::test]
@@ -427,6 +527,62 @@ async fn a_key_can_still_be_pasted(cx: &mut TestAppContext) {
 }
 
 // ---- signing out ----------------------------------------------------------
+
+#[gpui::test]
+async fn failed_restore_keeps_the_login_until_an_explicit_decision(cx: &mut TestAppContext) {
+    let desk = Setup {
+        scenario: Scenario::ActionRequestFailed,
+        ..Setup::default()
+    }
+    .start(cx);
+    desk.sign_in(cx);
+    desk.press(cx, "btn-write-claude-desktop");
+    desk.press(cx, "nav-settings");
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    assert_eq!(desk.stats.borrow().undo_calls, 1);
+    assert!(desk.keys.stored_matches(KEY));
+    assert!(desk.service.signed_out.lock().unwrap().is_empty());
+    assert_eq!(desk.set_up(cx), ["claude-desktop"]);
+    assert!(desk.session(cx, |s| s.state.notice.is_some()));
+    assert!(desk.has(cx, "dialog-sign-out-anyway"));
+    assert!(!desk.has(cx, "dialog-confirm"));
+    desk.key(cx, "enter");
+    assert!(desk.keys.stored_matches(KEY));
+    assert!(desk.service.signed_out.lock().unwrap().is_empty());
+    desk.key(cx, "escape");
+    assert!(desk.session(cx, UiSession::signed_in));
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    assert_eq!(desk.stats.borrow().undo_calls, 2);
+    desk.press(cx, "dialog-sign-out-anyway");
+    desk.assert_stage(cx, SignInStage::Welcome);
+    assert_eq!(*desk.service.signed_out.lock().unwrap(), [KEY]);
+}
+
+#[gpui::test]
+async fn a_partial_restore_retries_only_the_remaining_program(cx: &mut TestAppContext) {
+    let desk = Setup::default().start(cx);
+    desk.sign_in(cx);
+    desk.press(cx, "btn-write-claude-desktop");
+    desk.press(cx, "btn-write-codex");
+    let claude = Target::native(ui::ClientId::from_static("claude-desktop"));
+    desk.stats.borrow_mut().fail_next_restore = Some(claude.clone());
+    desk.press(cx, "nav-settings");
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    assert!(desk.has(cx, "dialog-sign-out-anyway"));
+    assert!(desk.keys.stored_matches(KEY));
+    assert!(desk.service.signed_out.lock().unwrap().is_empty());
+    assert!(desk.session(cx, |s| s.state.notice.as_ref().unwrap().contains("Claude")));
+    desk.press(cx, "dialog-cancel");
+    assert_eq!(desk.set_up(cx), ["claude-desktop"]);
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    desk.assert_stage(cx, SignInStage::Welcome);
+    assert_eq!(desk.stats.borrow().last_undo_targets, [claude]);
+    assert_eq!(*desk.service.signed_out.lock().unwrap(), [KEY]);
+}
 
 #[gpui::test]
 async fn signing_out_puts_everything_back(cx: &mut TestAppContext) {
@@ -572,25 +728,110 @@ async fn signing_in_again_gives_the_new_key_to_what_is_turned_on(cx: &mut TestAp
     let before = desk.writes();
     desk.apps.running.lock().unwrap().push(DesktopApp::Claude);
 
-    for control in [
-        "nav-settings",
-        "btn-more-settings",
-        "btn-open-key",
-        "btn-change-key",
-        "btn-use-browser",
-    ] {
-        desk.press(cx, control);
-    }
-    desk.sign_in(cx);
-    desk.rest(cx);
+    desk.change_via_browser(cx);
     assert_eq!(desk.writes(), before + 2);
     // The open one still has the old key.
+    assert!(desk.service.signed_out.lock().unwrap().is_empty());
     let logged = desk.apps.log().len();
     desk.press(cx, "btn-reopen-claude-desktop");
     desk.press(cx, "dialog-confirm");
     assert_eq!(desk.apps.log()[logged..], ["quit Claude", "open Claude"]);
     assert_eq!(desk.writes(), before + 2, "opening it again is enough");
     assert!(!desk.has(cx, "btn-reopen-claude-desktop"));
+    assert_eq!(*desk.service.signed_out.lock().unwrap(), [KEY]);
+    assert!(desk.keys.stored_matches("sk-alloto-test-second"));
+    desk.press(cx, "nav-settings");
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    assert_eq!(
+        *desk.service.signed_out.lock().unwrap(),
+        [KEY, "sk-alloto-test-second"]
+    );
+}
+
+#[gpui::test]
+async fn signing_out_before_reopening_retires_both_browser_keys(cx: &mut TestAppContext) {
+    let desk = Setup {
+        answers: vec![Ok((KEY, EMAIL)), Ok(("sk-alloto-test-second", EMAIL))],
+        ..Setup::default()
+    }
+    .start(cx);
+    desk.sign_in(cx);
+    desk.press(cx, "btn-write-claude-desktop");
+    desk.apps.running.lock().unwrap().push(DesktopApp::Claude);
+    desk.change_via_browser(cx);
+    assert!(desk.service.signed_out.lock().unwrap().is_empty());
+    assert!(desk.has(cx, "btn-review-keys"));
+    desk.press(cx, "nav-settings");
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    desk.assert_stage(cx, SignInStage::Welcome);
+    assert_eq!(
+        *desk.service.signed_out.lock().unwrap(),
+        [KEY, "sk-alloto-test-second"]
+    );
+}
+
+#[gpui::test]
+async fn a_failed_rewrite_does_not_disable_the_key_still_on_disk(cx: &mut TestAppContext) {
+    let desk = Setup {
+        scenario: Scenario::ActionRequestFailed,
+        answers: vec![Ok((KEY, EMAIL)), Ok(("sk-alloto-test-second", EMAIL))],
+        ..Setup::default()
+    }
+    .start(cx);
+    desk.sign_in(cx);
+    desk.press(cx, "btn-write-claude-desktop");
+    desk.change_via_browser(cx);
+    assert_eq!(desk.writes(), 2);
+    assert!(desk.service.signed_out.lock().unwrap().is_empty());
+    desk.press(cx, "btn-review-keys");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://alloto.ai/zh/console/keys")
+    );
+}
+
+#[gpui::test]
+async fn a_failed_retirement_points_to_keys_and_leaves_the_new_login_usable(
+    cx: &mut TestAppContext,
+) {
+    let desk = Setup {
+        answers: vec![Ok((KEY, EMAIL)), Ok(("sk-alloto-test-second", EMAIL))],
+        ..Setup::default()
+    }
+    .start(cx);
+    desk.sign_in(cx);
+    desk.service.sign_out_fails.store(true, Ordering::Relaxed);
+    desk.change_via_browser(cx);
+    desk.assert_in_the_list(cx);
+    assert!(desk.keys.stored_matches("sk-alloto-test-second"));
+    assert!(desk.has(cx, "btn-review-keys"));
+    desk.service.sign_out_fails.store(false, Ordering::Relaxed);
+    desk.press(cx, "nav-settings");
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    assert_eq!(
+        *desk.service.signed_out.lock().unwrap(),
+        ["sk-alloto-test-second"]
+    );
+    assert_eq!(desk.notice(cx), Some(SignInNotice::KeyStillWorks));
+}
+
+#[gpui::test]
+async fn replacing_a_saved_manual_key_never_revokes_it(cx: &mut TestAppContext) {
+    let desk = Setup {
+        stored: Some("sk-alloto-test-pasted"),
+        ..Setup::default()
+    }
+    .start(cx);
+    desk.assert_in_the_list(cx);
+    desk.change_via_browser(cx);
+    assert!(desk.service.signed_out.lock().unwrap().is_empty());
+    desk.press(cx, "nav-settings");
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    assert_eq!(*desk.service.signed_out.lock().unwrap(), [KEY]);
 }
 
 #[gpui::test]
@@ -633,7 +874,7 @@ async fn every_step_fits_the_smallest_window_in_every_language(cx: &mut TestAppC
         Arc::new(gpui_platform_apple::AppleTextSystem::new()),
     );
     assert!(cx.update(ui::assets::install_fonts));
-    let steps: [(&[&str], &[&'static str]); 5] = [
+    let steps: [(&[&str], &[&'static str]); 6] = [
         (&[], &["btn-sign-in", "btn-enter-key", "btn-help"]),
         (
             &["btn-sign-in"],
@@ -651,10 +892,26 @@ async fn every_step_fits_the_smallest_window_in_every_language(cx: &mut TestAppC
             &["btn-sign-in", "nav-settings", "btn-sign-out"],
             &["dialog", "dialog-cancel", "dialog-confirm"],
         ),
+        (
+            &[
+                "btn-sign-in",
+                "btn-write-claude-desktop",
+                "dialog-confirm",
+                "nav-settings",
+                "btn-sign-out",
+                "dialog-confirm",
+            ],
+            &["dialog", "dialog-cancel", "dialog-sign-out-anyway"],
+        ),
     ];
     for &language in Language::ALL {
         for (index, (presses, controls)) in steps.into_iter().enumerate() {
             let desk = Setup {
+                scenario: if index == 5 {
+                    Scenario::ActionRequestFailed
+                } else {
+                    Scenario::Full
+                },
                 accounts: vec![Ok(if index == 1 {
                     Account::Empty
                 } else {

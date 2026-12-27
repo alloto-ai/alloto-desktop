@@ -108,6 +108,8 @@ pub struct FakeStats {
     pub last_undo_targets: Vec<Target>,
     pub last_undo_backups: Vec<BackupRef>,
     pub recorded_targets: Vec<Target>,
+    /// Fail just this row on the next bulk restore, leaving its record in place.
+    pub fail_next_restore: Option<Target>,
 }
 
 pub fn fake_catalog() -> Catalog {
@@ -667,12 +669,28 @@ impl CoreApi for FakeCore {
                 .backups
                 .retain(|backup| !exact_backups.contains(&backup.reference));
         }
+        let failed = if selection.all_recorded_changes {
+            let mut stats = self.stats.borrow_mut();
+            let failed = stats
+                .fail_next_restore
+                .take()
+                .filter(|t| effective_targets.contains(t));
+            stats.recorded_targets.extend(failed.iter().cloned());
+            failed
+        } else {
+            None
+        };
         let outcomes = effective_targets
             .iter()
             .map(|target| TargetOutcome {
                 target: target.clone(),
-                status: OutcomeStatus::Undone,
-                issue: None,
+                status: if failed.as_ref() == Some(target) {
+                    OutcomeStatus::Failed
+                } else {
+                    OutcomeStatus::Undone
+                },
+                issue: (failed.as_ref() == Some(target))
+                    .then(|| Issue::new(ErrorCode::PermissionDenied)),
                 backup: (target.client.as_str() != "cherry-studio")
                     .then(|| Self::backup_for(target)),
                 note: None,

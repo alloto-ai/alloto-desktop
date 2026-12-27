@@ -126,6 +126,14 @@ desktop-ask-reopens = Apps you turned on get their own settings back. Open ones 
 desktop-ask-sign-out-key = The key of this computer stops working. You get a new one the next time you sign in.
 # For a key that was pasted by hand. The website still lists it.
 desktop-ask-sign-out-pasted-key = This computer forgets the key. The key itself keeps working until you delete it in My account.
+# Explicit choice after a failed restore during sign-out.
+desktop-button-sign-out-anyway = Sign out anyway
+# Heading shown when one or more apps did not switch back.
+desktop-restore-incomplete = Some settings could not be restored
+# Cancel returns to Settings and leaves the person signed in.
+desktop-restore-before-logout = You’re still signed in. Cancel to fix the problem and try again. If you sign out now, some apps may stop working.
+# After a key change, an app may still need its old key or revocation may have failed.
+desktop-previous-login = A previous sign-in key may still work. After switching your apps, check your keys and turn off any unused ones.
 # The app did not quit when it was asked to.
 desktop-wait-text-mac = It may be waiting for you to confirm something. You can also press ⌘Q in it. This continues by itself once it has quit.
 # Quit is the word in the menu of the icon beside the clock.

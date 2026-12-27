@@ -483,8 +483,9 @@ impl AllotoApp {
                     this.run_key_check(check, KeyCheck::Startup, cx);
                 }
                 if this.session.sign_in_needs_account() {
-                    this.check_account(true, cx);
+                    this.start_key_continue(cx);
                 }
+                this.retire_previous_logins(cx);
                 cx.notify();
             });
         })
@@ -529,6 +530,7 @@ impl AllotoApp {
                     this.run_key_job(job, cx);
                 }
                 this.to_write.extend(this.session.take_targets_to_renew());
+                this.retire_previous_logins(cx);
                 cx.notify();
             });
         })

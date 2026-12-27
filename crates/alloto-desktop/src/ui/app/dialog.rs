@@ -15,6 +15,8 @@ enum Stage {
     Closing,
     /// This one stayed; the person has to quit it.
     Waiting(DesktopApp),
+    /// A separate decision, never reached by repeating the original confirm.
+    RestoreFailed,
 }
 
 pub(super) struct Dialog {
@@ -56,13 +58,8 @@ impl AllotoApp {
                 let _ = self.session.write_target(target);
             }
             Change::Restore(target) => self.session.undo_target(target.clone()),
-            Change::Reopen(_) => {}
+            Change::Reopen(_) | Change::SignOut => {}
             Change::RestoreAll => self.session.undo_all(),
-            Change::SignOut => {
-                if !self.session.targets_set_up().is_empty() {
-                    self.session.undo_all();
-                }
-            }
         }
         self.session.settle_apps();
         match change {
@@ -70,6 +67,7 @@ impl AllotoApp {
             Change::SignOut => self.sign_out(cx),
             _ => {}
         }
+        self.retire_previous_logins(cx);
         self.follow_earlier_chats(cx);
         cx.notify();
     }
@@ -156,9 +154,16 @@ impl AllotoApp {
 
     /// Every program is closed: change its settings and open it again.
     fn finish_dialog(&mut self, round: usize, cx: &mut Context<Self>) {
-        let Some(dialog) = self.dialog.take_if(|dialog| dialog.round == round) else {
+        let Some(mut dialog) = self.dialog.take_if(|dialog| dialog.round == round) else {
             return;
         };
+        if dialog.change == Change::SignOut && !self.session.restore_before_sign_out() {
+            self.session.settle_apps();
+            dialog.stage = Stage::RestoreFailed;
+            self.dialog = Some(dialog);
+            cx.notify();
+            return;
+        }
         self.make_change(&dialog.change, cx);
         self.open_apps(dialog.apps, cx);
         cx.notify();
@@ -172,12 +177,18 @@ impl AllotoApp {
             _ => None,
         };
         let closing = dialog.stage == Stage::Closing;
+        let failed = dialog.stage == Stage::RestoreFailed;
         let title = match waiting {
             Some(app) => copy.wait_title(app),
+            None if failed => copy.restore_incomplete().to_owned(),
             None => copy.ask_title(&dialog.change, dialog.apps.first().copied()),
         };
         let lines = match waiting {
             Some(_) => vec![copy.wait_text()],
+            None if failed => vec![
+                copy.restore_before_logout(),
+                copy.ask_sign_out_key(self.session.signed_in()),
+            ],
             None => self.dialog_lines(dialog, copy),
         };
         let confirm = match &dialog.change {
@@ -207,7 +218,26 @@ impl AllotoApp {
                     |this, _, cx| this.cancel_dialog(cx),
                 ),
             )
-            .children(waiting.is_none().then(|| {
+            .children(failed.then(|| {
+                self.button(
+                    Button::outline(
+                        "dialog-sign-out-anyway",
+                        look.label(ButtonLabel::SignOutAnyway),
+                    )
+                    .large(),
+                    look,
+                    cx,
+                    |this, _, cx| {
+                        if let Some(dialog) =
+                            this.dialog.take_if(|d| d.stage == Stage::RestoreFailed)
+                        {
+                            this.sign_out(cx);
+                            this.open_apps(dialog.apps, cx);
+                        }
+                    },
+                )
+            }))
+            .children((waiting.is_none() && !failed).then(|| {
                 self.button(
                     Button::primary("dialog-confirm", look.label(confirm)).busy(closing),
                     look,
@@ -229,6 +259,22 @@ impl AllotoApp {
                     .line_height(px(25.))
                     .font_weight(WEIGHT_SEMIBOLD)
                     .child(title.clone()),
+            )
+            .children(
+                self.session
+                    .state
+                    .notice
+                    .as_ref()
+                    .filter(|_| failed)
+                    .map(|detail| {
+                        div()
+                            .id("dialog-restore-detail")
+                            .max_h(px(64.))
+                            .overflow_y_scroll()
+                            .text_size(px(13.))
+                            .line_height(px(21.))
+                            .child(detail.clone())
+                    }),
             )
             .children(lines.into_iter().map(|line| {
                 div()

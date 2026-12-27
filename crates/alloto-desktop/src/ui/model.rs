@@ -1271,12 +1271,21 @@ impl UiSession {
         }
     }
 
-    /// Whether Continue is checking or storing the key right now.
-    pub fn offline(&self) -> bool {
-        matches!(&self.state.key_state, KeyState::Invalid(issue)
-            if issue.code == super::contract::ErrorCode::Network)
-            && self.key_entry_has_active()
-            && !self.key_entry_has_draft()
+    /// Keep the client list usable for restoring an earlier configuration,
+    /// even if the account currently cannot pay for new requests.
+    pub fn can_retry_connection(&self) -> bool {
+        use super::contract::ErrorCode;
+        let KeyState::Invalid(issue) = &self.state.key_state else {
+            return false;
+        };
+        match issue.code {
+            ErrorCode::NoPlan => self.state.screen == Screen::Clients,
+            ErrorCode::Network => {
+                self.state.screen == Screen::Clients
+                    || (self.key_entry_has_active() && !self.key_entry_has_draft())
+            }
+            _ => false,
+        }
     }
 
     pub fn connecting(&self) -> bool {
@@ -1771,7 +1780,7 @@ impl UiSession {
     }
 
     fn begin_key_test_request(&mut self) -> Option<KeyValidationJob> {
-        let validator = self.validator.clone()?;
+        let validator = self.connection_check()?;
         let job = self.key_entry.as_mut()?.begin_test(validator)?;
         self.key_continue_unsaved = false;
         self.withdraw_validation_evidence();
@@ -2755,24 +2764,60 @@ impl UiSession {
     }
 
     pub fn undo_all(&mut self) {
-        if !self.capabilities().undo {
-            self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
-            return;
-        }
-        if !self.begin_setup_request() {
-            return;
-        }
-        self.undo_all_inner();
-        self.finish_setup_request();
+        self.try_undo_all(&[]);
     }
 
-    fn undo_all_inner(&mut self) {
+    /// Only a fresh, complete undo may authorize the automatic part of sign-out.
+    pub fn restore_before_sign_out(&mut self) -> bool {
+        let targets = self.targets_set_up();
+        targets.is_empty() || self.try_undo_all(&targets)
+    }
+
+    fn try_undo_all(&mut self, expected: &[Target]) -> bool {
+        if !self.capabilities().undo {
+            self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
+            return false;
+        }
+        if !self.begin_setup_request() {
+            return false;
+        }
+        let restored = self.undo_all_inner(expected);
+        self.finish_setup_request();
+        restored
+    }
+
+    fn undo_all_inner(&mut self, expected: &[Target]) -> bool {
         // D1's `undo --all` means every recorded change, not only the rows
         // currently rendered. The adapter owns that lookup.
         let report = self.core.undo(Selection::all_recorded());
         self.observe_network(report.network);
         self.forget_undone(&report);
-        let issue = report.issue.clone();
+        let incomplete = expected.iter().filter(|target| {
+            !report
+                .outcome_for(target)
+                .is_some_and(|row| row.status == OutcomeStatus::Undone)
+        });
+        let mut unfinished: Vec<_> = incomplete.map(|target| self.target_label(target)).collect();
+        for row in &report.outcomes {
+            if (row.status == OutcomeStatus::Failed || row.issue.is_some())
+                && !expected.contains(&row.target)
+            {
+                unfinished.push(self.target_label(&row.target));
+            }
+        }
+        let issue = report
+            .issue
+            .as_ref()
+            .or_else(|| report.outcomes.iter().find_map(|row| row.issue.as_ref()));
+        let complete = issue.is_none() && unfinished.is_empty();
+        let mut notice = issue.map(|issue| self.copy().error(issue).combined());
+        if !unfinished.is_empty() {
+            let names = unfinished.join(", ");
+            notice = Some(match notice {
+                Some(detail) => format!("{names} — {detail}"),
+                None => format!("{names} — {}", self.copy().restore_incomplete()),
+            });
+        }
         // If the bulk undo report names only WSL rows, do not touch unrelated
         // native Codex chats; an empty or native-containing report keeps the
         // existing native sync behavior.
@@ -2790,7 +2835,8 @@ impl UiSession {
         if !wsl_only {
             self.change_earlier_chats(None);
         }
-        self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
+        self.state.notice = notice;
+        complete
     }
 
     pub fn refresh_status(&mut self) {
@@ -3889,6 +3935,11 @@ impl UiSession {
     /// What stops the list from being useful, most important first.
     pub fn clients_guidance(&self) -> Option<(Tone, String)> {
         let copy = self.copy();
+        if let KeyState::Invalid(issue) = &self.state.key_state
+            && issue.code == super::contract::ErrorCode::NoPlan
+        {
+            return Some((Tone::Warn, copy.no_plan_text(self.account_email())));
+        }
         if self.key_entry_has_active()
             && !self.key_entry_has_draft()
             && let KeyState::Invalid(issue) = &self.state.key_state
