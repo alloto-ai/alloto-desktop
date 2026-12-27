@@ -53,6 +53,9 @@ impl ErrorCode {
 /// In-process detail for localizing a conflict without inspecting its message or path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueReason {
+    CherryLayout,
+    CherryConflict,
+    CherryRunning,
     AntigravityAdminSettings,
     AntigravityUndoLegacy,
     AntigravityGatewayCredentials,

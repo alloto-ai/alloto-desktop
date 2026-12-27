@@ -140,8 +140,6 @@ button_labels! {
     Rescan => "Scan again", "重新检测";
     Retry => "Retry", "重试";
     Replace => "Set up", "替换";
-    Add => "Add", "添加";
-    OpenAgain => "Open again", "再打开一次";
     ReplaceAgain => "Set up again", "重新替换";
     Undo => "Undo", "撤销";
     UndoAll => "Undo all", "全部撤销";
@@ -865,38 +863,33 @@ impl Copy {
         }
     }
 
-    /// The pill in a client row. Zed and Cherry Studio have their own waiting
-    /// state because the key is pasted there rather than written by Alloto.
+    /// Zed waits for the user to paste the key.
     pub fn row_state_for(self, client: ClientId, state: RowState) -> Option<&'static str> {
         match (client.as_str(), state) {
             ("zed", RowState::NeedsConfirmation) => Some(self.zed_waiting_for_key()),
-            ("cherry-studio", RowState::NeedsConfirmation) => {
-                Some(self.cherry_studio_waiting_for_key())
-            }
             _ => self.row_state(state),
         }
     }
 
-    pub fn cherry_studio_waiting_for_key(self) -> &'static str {
-        self.text("等待填密钥", "Waiting for key")
+    pub fn cherry_before(self) -> &'static str {
+        self.text("请完全退出 Cherry Studio 2.2.12。密钥会明文保存在它的本地数据库中。","Quit Cherry Studio 2.2.12 first. It stores the key in plain text in its local database.")
     }
 
-    /// Adding Alloto a second time would mix the placeholder in with the key
-    /// that is already there, so the line says when not to.
-    pub fn cherry_studio_before_add(self) -> &'static str {
+    pub fn cherry_undone(self) -> &'static str {
         self.text(
-            "点“添加”后在 Cherry Studio 里确认。它里面已经有 Alloto 的，不用再添加，直接在那里换密钥。",
-            "Choose Add, then confirm in Cherry Studio. If it already lists Alloto, change the key there instead.",
+            "已移除本次配置的密钥。已有对话用过的模型会保留。",
+            "The configured key was removed. Models used in existing chats are kept.",
         )
     }
 
-    /// Cherry Studio got a placeholder instead of a key. The names of its
-    /// controls are the ones it shows.
-    pub fn cherry_studio_after_add(self) -> &'static str {
-        self.text(
-            "确认添加后，把“API 密钥”里的占位文字换成你的密钥，再点“同步模型”，把要用的模型加进去。不想用了，在 Cherry Studio 里删掉 Alloto。",
-            "After adding it, replace the placeholder under API Key with your key, then choose Sync models and add the ones you want. To remove it, delete Alloto in Cherry Studio.",
-        )
+    pub fn cherry_issue(self, issue: &Issue) -> Option<&'static str> {
+        use alloto_core::setup::IssueReason;
+        match issue.reason {
+            Some(IssueReason::CherryRunning)=>Some(self.text("请从菜单或系统托盘完全退出 Cherry Studio，再重试。","Quit Cherry Studio from its menu or system tray, then retry.")),
+            Some(IssueReason::CherryLayout)=>Some(self.text("仅支持 Cherry Studio 2.2.12 的默认数据目录。请先打开一次，再完全退出。","Only the default data folder of Cherry Studio 2.2.12 is supported. Open it once, then quit completely.")),
+            Some(IssueReason::CherryConflict)=>Some(self.text("已有密钥或配置发生了变化。为避免覆盖，请在 Cherry Studio 中检查 Alloto 服务商。","There is an existing key or the setup has changed. Check the Alloto provider in Cherry Studio.")),
+            _=>None,
+        }
     }
 
     /// Zed keeps the key in its own keychain. The row stays in this state
@@ -1150,6 +1143,7 @@ impl Copy {
     /// configuration. `chatgpt_app` says whether the app may be here.
     pub fn restart_client(self, client: ClientId, chatgpt_app: bool) -> &'static str {
         match (client.as_str(), chatgpt_app) {
+            ("cherry-studio",_)=>self.text("打开 Cherry Studio，选择 Alloto 下的模型即可使用。","Open Cherry Studio and select a model under Alloto."),
             // A chat keeps the provider it was started with.
             ("codex", true) => self.text(
                 "完全退出 ChatGPT 客户端再打开。新会话才用 Alloto，旧会话仍用原来的服务。",
@@ -2446,14 +2440,8 @@ mod tests {
                 copy.row_state_for(zed, RowState::NeedsConfirmation),
                 Some(copy.zed_waiting_for_key())
             );
-            assert_eq!(
-                copy.row_state_for(client("cherry-studio"), RowState::NeedsConfirmation),
-                Some(copy.cherry_studio_waiting_for_key())
-            );
-            assert_ne!(
-                copy.cherry_studio_before_add(),
-                copy.cherry_studio_after_add()
-            );
+            assert!(copy.cherry_before().contains("2.2.12"));
+            assert_ne!(copy.cherry_before(), copy.cherry_undone());
             assert_eq!(
                 copy.row_state_for(zed, RowState::Written),
                 copy.row_state(RowState::Written)

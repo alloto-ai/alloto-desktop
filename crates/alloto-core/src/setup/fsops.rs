@@ -1802,6 +1802,27 @@ fn ensure_retention(path: &Path, legacy: bool) -> Result<(), Issue> {
     }
 }
 
+/// Check the default SQLite profile before opening it. On Unix, do not
+/// reopen/close the file once SQLite holds process-scoped record locks.
+pub(super) fn verify_profile_database(profile: &Path, path: &Path) -> Result<(), Issue> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let parent = PinnedParent::open(dir)?;
+    verify_retention_eligible_in(&parent, name, false)?;
+    #[cfg(not(windows))]
+    verify_private_directory(profile)?;
+    #[cfg(windows)]
+    {
+        PinnedParent::open(profile)?.verify_restricted(None)?;
+        parent.verify_restricted(Some(name))?;
+    }
+    Ok(())
+}
+
 /// The same retention proof, but through a parent descriptor the caller will
 /// keep using for the move. No path component is re-resolved between the
 /// eligibility check and the rename.

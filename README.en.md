@@ -56,7 +56,7 @@ The app is in English and Chinese. It follows your system, or you can pick a lan
 | Qwen Code, Copilot CLI, Antigravity (experimental), Zed (experimental), Kimi Code, Grok Build | Written for you, with Undo; after Zed is set up, paste your key once inside Zed |
 | Hermes Agent, oh-my-pi, Goose, ZCode | Written for you, with Undo; after ZCode is set up, pick an Alloto model in its model picker |
 | Cursor, Cline, OpenHands, Zoo Code, Qoder | By hand, following the steps in the app |
-| Cherry Studio | "Add" opens Cherry Studio's own import window; confirm there, then enter your key |
+| Cherry Studio 2.2.12 | Quit completely, click Set up, then reopen and select an Alloto model. Supports Undo. |
 
 Clients marked experimental are still being checked against the real apps. Setup and Undo work the same way. Real-client checks were done on macOS; Windows only ran fixture tests.
 
@@ -109,8 +109,10 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 | Goose | `~/.config/goose/custom_providers/alloto.json` and `~/.config/goose/config.yaml`; `<XDG_CONFIG_HOME>/goose` on macOS and Linux when `XDG_CONFIG_HOME` is set to an absolute path; `%APPDATA%\Block\goose\config\` on Windows; `<GOOSE_PATH_ROOT>/config` when `GOOSE_PATH_ROOT` is set, taking priority over `XDG_CONFIG_HOME` | Writes a model provider named Alloto in `alloto.json`, and enables it and makes one model the default in `config.yaml` (uses the new layout when `providers` or `active_provider` is already present, otherwise the older `GOOSE_PROVIDER` and `GOOSE_MODEL` keys). If `GOOSE_PROVIDER` or `GOOSE_MODEL` is set in your environment, it takes precedence. The command line and desktop app share this configuration |
 | Strix | `~/.strix/cli-config.json` | Writes the service address, your key and a model (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `STRIX_LLM`) under `env`, and takes out the address and key of the previous provider |
 | ZCode | `~/.zcode/v2/provider_config.json`; when the data folder was moved in ZCode's settings (`dataBaseDir`), the moved location is used | Adds a provider named Alloto (`providerId` is `alloto`) with the service address, your key and the models in your plan. The default model is not changed: after setup, pick an Alloto model in ZCode's model picker. The file is strict JSON, and other settings and rules stay as they are |
+| Cherry Studio | `~/Library/Application Support/CherryStudio/Data/cherrystudio.sqlite` on macOS or `%APPDATA%\CherryStudio\Data\cherrystudio.sqlite` on Windows | Sets up the Alloto provider, key and models. Keeps other providers and chats. |
 
-- Every write makes a backup first. Your other settings stay as they are.
+- Alloto backs up regular settings files before changing them. For Cherry Studio it uses a database transaction and
+  saves only verification data and any recognized old placeholder. It never copies the chat database.
 - If you change other settings or sign in again later, Undo keeps that and only takes out what Alloto wrote.
 - Claude Desktop's settings folder is `~/Library/Application Support/Claude-3p` on macOS and `%LOCALAPPDATA%\Claude-3p` on
   Windows. The app works with Claude models only, so nothing is written if your plan has none.
@@ -185,12 +187,14 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 - The sub-agent models, extra headers and extra body fields saved for the previous provider, and a deduplication or
   approval model without an address of its own, cannot work with Alloto. Setup takes them out, the main model takes over,
   and Undo puts them back. Strix does not read a file with comments, so such a file is left alone.
-- Cherry Studio keeps its settings in its own database. Alloto changes none of its files, so there is no Undo. "Add" makes
-  Cherry Studio ask you to confirm a provider named Alloto. The address is filled in, and the key field holds the
-  placeholder `REPLACE-WITH-YOUR-ALLOTO-KEY`: your key is never put in the link. After you confirm, click "Copy key" and
-  replace the placeholder in Cherry Studio, then choose "Sync models" there and add the ones you want. If Alloto is already
-  there, don't add it again, because that stores the placeholder next to your key. To stop using it, delete the provider in
-  Cherry Studio.
+- Cherry Studio requires 2.2.12 and the default installation and data folders. Open it once, then quit completely,
+  including the system tray. Click Set up to add the provider or update the key and models. Reopen Cherry Studio
+  and select an Alloto model. Cherry stores the key in plain text. Other processes under the same account and backup
+  tools may read it. Alloto keeps it out of links and the clipboard.
+  Alloto refuses to overwrite existing personal keys, manually edited settings or unfamiliar database layouts.
+  Quit Cherry Studio before Undo. Undo removes the key and deletes the new provider or restores a recognized old
+  placeholder. If chats or settings still refer to models, Undo disables the provider and keeps those models.
+  Undo does not revoke the key or remove copies in existing backups.
 - OpenHands Agent Canvas stores LLM profiles encrypted in its backend and has no file that can be written safely, so
   setup only shows manual steps. The older OpenHands command-line app is no longer maintained and is not supported.
 - Zoo Code is manual steps only: its key stays in VS Code Secret Storage, and the automatic settings import was removed
@@ -222,8 +226,8 @@ The Alloto folder holds the backups and the `claude-desktop` folder above. There
 - With **Remember on this computer** on, the key is kept in the macOS Keychain or Windows Credential Manager. With it
   off, the key is used only until you quit.
 - On Windows, other programs running under the same Windows account may be able to read it.
-- After setup, the key is also in the files listed above, in plain text. The clients need it to connect to Alloto. Only
-  your account on this computer can read those files.
+- After setup, the key is also in the files listed above, in plain text. The clients need it to connect to Alloto. Keep
+  those files and their backups private.
 
 ## Updating and uninstalling
 

@@ -48,7 +48,8 @@ use super::types::{
 use crate::models::ClaudeModel;
 
 /// Clients with an adapter in this batch.
-pub const IMPLEMENTED: [&str; 21] = [
+pub const IMPLEMENTED: [&str; 22] = [
+    "cherry-studio",
     "claude-code",
     "claude-desktop",
     "codex",
@@ -216,7 +217,7 @@ pub fn mode(client: &ClientId) -> SetupMode {
         "claude-code" | "codex" | "opencode" | "kilo-code" | "openclaw" | "codebuddy"
         | "workbuddy" | "pi" | "qwen-code" | "copilot-cli" | "antigravity" | "kimi-code"
         | "grok-build" => SetupMode::Automatic,
-        "claude-desktop" => SetupMode::RestartRequired,
+        "claude-desktop" | "cherry-studio" => SetupMode::RestartRequired,
         // Zed's settings file is written like any other, but its key lives in
         // the system keychain. Alloto never writes the keychain, so the user
         // finishes the connection by pasting the key inside Zed.
@@ -232,7 +233,7 @@ pub fn mode(client: &ClientId) -> SetupMode {
 /// start. The command-line tools do that on every run.
 pub fn default_action(context: &TargetContext) -> Option<NextAction> {
     let restart = match context.client.as_str() {
-        "claude-desktop" => true,
+        "claude-desktop" | "cherry-studio" => true,
         // The app keeps this file next to the settings it shares with the
         // command line.
         "codex" => codex_home(context)
@@ -747,6 +748,7 @@ pub fn detect_configured(context: &TargetContext) -> bool {
         "omp" => omp::address(context).is_some_and(|url| url == Endpoint::production().v1()),
         "goose" => goose::detect_configured(context),
         "strix" => strix::address(context).is_some_and(|url| url == Endpoint::production().v1()),
+        "cherry-studio" => super::cherry::configured(context),
         "zcode" => zcode::address(context).is_some_and(|url| url == Endpoint::production().v1()),
         _ => false,
     }
@@ -774,6 +776,7 @@ pub fn config_path(context: &TargetContext) -> Option<PathBuf> {
         "omp" => Some(omp::path(context)),
         "goose" => Some(goose::path(context)),
         "strix" => Some(strix::path(context)),
+        "cherry-studio" => Some(super::cherry::database(context)),
         "zcode" => Some(zcode::path(context)),
         _ => None,
     }

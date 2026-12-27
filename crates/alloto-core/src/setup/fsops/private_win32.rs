@@ -560,6 +560,15 @@ fn is_owner_controlled(
     user: &UserSid,
     allow_privileged_owner: bool,
 ) -> bool {
+    controlled_access(security, user, allow_privileged_owner, WRITE_ACCESS_MASK)
+}
+
+fn controlled_access(
+    security: &SecurityInfo,
+    user: &UserSid,
+    allow_privileged_owner: bool,
+    mask: u32,
+) -> bool {
     let owner_ok = owner_is_current(security.owner, user)
         || (allow_privileged_owner && is_privileged_owner(security.owner));
     if !owner_ok || security.dacl.is_null() {
@@ -587,7 +596,7 @@ fn is_owner_controlled(
             return false;
         }
         let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        if allowed.Mask & WRITE_ACCESS_MASK == 0 {
+        if allowed.Mask & mask == 0 {
             continue;
         }
         let sid = ace_sid(ace);
@@ -977,6 +986,26 @@ impl PinnedParent {
             STATUS_SUCCESS | STATUS_INVALID_DEVICE_REQUEST | STATUS_NOT_SUPPORTED => Ok(()),
             _ => Err(status_issue(&self.path, status)),
         }
+    }
+
+    /// A database contains credentials. Even read-only grants to other
+    /// accounts are unacceptable, including on its containing directories.
+    pub(super) fn verify_restricted(&self, name: Option<&OsStr>) -> Result<(), Issue> {
+        let user = current_user_sid()?;
+        let check = |file: &File| {
+            if !volume_has_persistent_acls(file)
+                || !security_info(file)
+                    .is_some_and(|info| controlled_access(&info, &user, true, u32::MAX))
+            {
+                return Err(security_denied(&self.path));
+            }
+            Ok(())
+        };
+        check(&self.dir)?;
+        if let Some(name) = name {
+            check(&self.open_metadata(name)?)?;
+        }
+        Ok(())
     }
 
     pub(super) fn verify_private(&self) -> Result<(), Issue> {

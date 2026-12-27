@@ -869,7 +869,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 
     let closed = session.text_snapshot();
     assert!(closed.iter().any(|line| line == "另外 16 个没有检测到"));
-    assert!(closed.iter().any(|line| line == "Cherry Studio — 添加"));
+    assert!(closed.iter().any(|line| line == "Cherry Studio — 替换"));
     assert!(closed.iter().any(|line| line == "Claude Code — 替换"));
     assert!(closed.iter().any(|line| line == "Cursor — 需要手动填写"));
     for name in ["OpenHands", "Zoo Code", "Qoder"] {
@@ -906,7 +906,7 @@ fn the_list_groups_clients_by_what_can_be_done_with_them() {
 }
 
 #[test]
-fn batch_four_manual_clients_are_steps_and_cherry_studio_is_never_written() {
+fn batch_four_manual_clients_are_steps_and_cherry_studio_is_automatic() {
     let (session, _) = session_with_key(Scenario::Full);
     let method = |id: &'static str| {
         let status = session
@@ -928,102 +928,50 @@ fn batch_four_manual_clients_are_steps_and_cherry_studio_is_never_written() {
         );
     }
     let cherry = Target::native(ClientId::from_static("cherry-studio"));
-    assert_eq!(method("cherry-studio"), ConfigureMethod::Confirm);
-    assert!(
-        !session.is_setup_supported(&cherry),
-        "it takes a link, so no write route may accept it"
-    );
+    assert_eq!(method("cherry-studio"), ConfigureMethod::AutomaticRestart);
+    assert!(session.is_setup_supported(&cherry));
 }
 
 #[test]
-fn cherry_studio_opens_a_link_and_waits_for_the_key_there() {
-    let (mut session, _changed) = batch_two_session(&["cherry-studio"], &[], ZED_CATALOG);
+fn cherry_studio_sets_up_and_undoes_without_handing_off_the_key() {
+    let (mut session, stats) = session_with_key(Scenario::Full);
     let cherry = Target::native(ClientId::from_static("cherry-studio"));
-    let copy = session.copy();
-
-    assert_eq!(session.row_state(&cherry), RowState::NotWritten);
-    assert_eq!(session.write_label(&cherry), Some(ButtonLabel::Add));
+    assert_eq!(session.write_label(&cherry), Some(ButtonLabel::Replace));
     assert!(session.can_write(&cherry));
-    assert!(!session.can_copy_key(&cherry));
     assert_eq!(
         row_text(&session, &cherry).as_deref(),
-        Some(copy.cherry_studio_before_add())
+        Some(session.copy().cherry_before())
     );
-
-    let link = session.open_import(&cherry).expect("the link to open");
-    assert_eq!(Some(link), ui::import_link::import_link(cherry.client));
-    assert!(!link.contains(ZED_SAMPLE_KEY));
-    assert_eq!(session.row_state(&cherry), RowState::NeedsConfirmation);
-    assert_eq!(session.write_label(&cherry), Some(ButtonLabel::OpenAgain));
-    assert!(!session.can_undo(&cherry), "nothing was written");
-    let snapshot = session.text_snapshot();
-    for line in [
-        "Cherry Studio — 等待填密钥 · 再打开一次",
-        copy.cherry_studio_after_add(),
-    ] {
-        assert!(snapshot.iter().any(|value| value == line), "{snapshot:?}");
-    }
-
-    let mut copied = ClipboardStandIn::default();
-    assert!(session.copy_key(&cherry, |value| copied.write(value)));
-    assert_eq!(copied.entries, vec![ZED_SAMPLE_KEY.to_owned()]);
-    session.rescan();
-    assert_eq!(session.row_state(&cherry), RowState::NeedsConfirmation);
-    assert!(session.open_import(&cherry).is_some());
+    session.write_target(&cherry).expect("setup");
+    assert_eq!(stats.borrow().last_configure_targets, vec![cherry.clone()]);
+    assert_eq!(session.row_state(&cherry), RowState::NeedsRestart);
+    assert!(session.can_undo(&cherry));
+    assert!(!session.copy_key(&cherry, |_| panic!("no key handoff")));
+    session.undo_target(cherry.clone());
+    assert_eq!(session.row_state(&cherry), RowState::NotWritten);
+    assert!(!session.can_undo(&cherry));
+    assert_eq!(
+        row_text(&session, &cherry).as_deref(),
+        Some(session.copy().cherry_undone())
+    );
 }
 
 #[test]
-fn cherry_studio_link_needs_a_connection_an_install_and_a_real_session() {
+fn cherry_studio_needs_a_connection_and_an_installed_native_target() {
     let cherry = Target::native(ClientId::from_static("cherry-studio"));
-
-    let (core, _changed) = BatchTwoCore::new(&["cherry-studio"], &[], None);
-    let mut unconnected = UiSession::new(Box::new(core), Language::Chinese);
-    assert!(!unconnected.can_write(&cherry));
-    assert_eq!(unconnected.open_import(&cherry), None);
-    assert!(unconnected.state.results.is_none());
-
-    let (mut absent, _changed) = batch_two_session(&["zed"], &[], ZED_CATALOG);
-    assert!(!absent.opens_link(&cherry));
-    assert_eq!(absent.open_import(&cherry), None);
-    assert!(!absent.opens_link(&Target::native(ClientId::from_static("zed"))));
-
-    let (mut elsewhere, _changed) = batch_two_session(&["cherry-studio"], &[], ZED_CATALOG);
-    assert_eq!(
-        elsewhere.open_import(&Target::wsl(cherry.client, "Ubuntu")),
-        None
-    );
-
-    // The preview shows the same row but has nothing to open.
-    let (mut preview, _) = session_with_key(Scenario::Full);
-    preview.mark_preview(true);
-    assert_eq!(preview.open_import(&cherry), None);
-    assert_eq!(preview.row_state(&cherry), RowState::NeedsConfirmation);
-    assert!(!preview.can_copy_key(&cherry));
+    let (core, _) = BatchTwoCore::new(&["cherry-studio"], &[], None);
+    let session = UiSession::new(Box::new(core), Language::Chinese);
+    assert!(!session.can_write(&cherry));
+    let (absent, _) = batch_two_session(&["zed"], &[], ZED_CATALOG);
+    assert!(!absent.can_write(&cherry));
+    let (connected, _) = session_with_key(Scenario::Full);
+    assert!(!connected.can_write(&Target::wsl(cherry.client, "Ubuntu")));
 }
 
 #[test]
 fn the_backup_note_is_only_shown_for_files_alloto_writes() {
-    struct LinkOnly(BatchTwoCore);
-    impl CoreApi for LinkOnly {
-        fn status(&self) -> Report {
-            self.0.status()
-        }
-        fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
-            self.0.fetch_models(key)
-        }
-        fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
-            self.0.configure(key, catalog, targets)
-        }
-        fn undo(&mut self, selection: Selection) -> Report {
-            self.0.undo(selection)
-        }
-        fn capabilities(&self) -> Capabilities {
-            self.0.capabilities()
-        }
-    }
     let (core, _changed) = BatchTwoCore::new(&["cherry-studio"], &[], None);
-    let session = UiSession::new(Box::new(LinkOnly(core)), Language::Chinese);
-    assert_eq!(session.writable_clients().len(), 1);
+    let session = UiSession::new(Box::new(core), Language::Chinese);
     let note = session.copy().backup_note();
     assert!(!session.clients_notes().iter().any(|line| line == note));
 
@@ -1153,7 +1101,7 @@ fn one_fetch_validates_and_the_same_catalog_is_reused() {
 
     write_all(&mut session).expect("configured");
     assert_eq!(stats.borrow().fetch_calls, 1, "configure must not refetch");
-    assert_eq!(stats.borrow().configure_calls, 5, "one for each client");
+    assert_eq!(stats.borrow().configure_calls, 6, "one for each client");
     let expected: Vec<String> = fake_catalog()
         .models
         .iter()
@@ -1189,7 +1137,7 @@ fn results_show_only_the_supported_preview_rows() {
     let report = session.state.results.as_ref().expect("results");
     assert_eq!(report.failed_count(), 2);
     assert_eq!(report.manual_count(), 0);
-    assert_eq!(report.configured_count(), 3);
+    assert_eq!(report.configured_count(), 4);
     assert_eq!(report.stats().awaiting, 0);
 
     let codex = report
@@ -1216,14 +1164,7 @@ fn results_show_only_the_supported_preview_rows() {
         Some(ErrorCode::InvalidConfig)
     );
 
-    for client in [
-        "cursor",
-        "cline",
-        "cherry-studio",
-        "openhands",
-        "zoo-code",
-        "qoder",
-    ] {
+    for client in ["cursor", "cline", "openhands", "zoo-code", "qoder"] {
         assert!(
             report
                 .outcomes
@@ -2968,17 +2909,12 @@ fn unsupported_preview_targets_are_never_routed() {
             codex,
             Target::native(ClientId::from_static("opencode")),
             Target::native(ClientId::from_static("kilo-code")),
+            Target::native(cherry_studio),
         ],
         "only native supported clients have a button"
     );
-    assert!(!session.is_setup_supported(&Target::native(cherry_studio)));
+    assert!(session.is_setup_supported(&Target::native(cherry_studio)));
     assert!(!session.is_setup_supported(&wsl));
-
-    assert!(
-        session
-            .write_target(&Target::native(cherry_studio))
-            .is_none()
-    );
     assert!(session.write_target(&wsl).is_none());
     assert_eq!(
         session.state.notice.as_deref(),
@@ -3482,12 +3418,12 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (5, 5, 0, 0, 0)
+        (6, 6, 0, 0, 0)
     );
-    assert_eq!(stats.needs_restart, 1);
+    assert_eq!(stats.needs_restart, 2);
 
     let unique: BTreeSet<Target> = report.outcomes.iter().map(|o| o.target.clone()).collect();
-    assert_eq!(unique.len(), 5, "each client + scope appears once");
+    assert_eq!(unique.len(), 6, "each client + scope appears once");
 
     let lines = session.text_snapshot();
     for line in [
@@ -3496,6 +3432,7 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
         "ChatGPT 客户端 / Codex — 已替换",
         "OpenCode — 已替换",
         "Kilo Code — 已替换",
+        "Cherry Studio — 已替换",
     ] {
         assert_eq!(lines.iter().filter(|text| *text == line).count(), 1);
     }
@@ -3524,7 +3461,7 @@ fn partial_failure_summary_adds_up_for_supported_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (5, 3, 2, 0, 0)
+        (6, 4, 2, 0, 0)
     );
 }
 
@@ -3557,9 +3494,9 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
 
     let report = session.state.results.as_ref().expect("results");
     let stats = report.stats();
-    assert_eq!(stats.total(), 5);
+    assert_eq!(stats.total(), 6);
     assert_eq!(stats.failed, 0);
-    assert_eq!(stats.configured, 5);
+    assert_eq!(stats.configured, 6);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)

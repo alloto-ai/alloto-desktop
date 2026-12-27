@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::adapters::{self, Plan, Wire};
+use super::cherry;
 use super::fsops::{self, StagedWrite};
 use super::paths::read_view::WorldReads;
 use super::paths::{self, Platform, TargetContext, ensure_safe_path, state_root};
@@ -408,6 +409,17 @@ fn without_lost_credential(record: &Record) -> Record {
 }
 
 fn status_row(context: &TargetContext, store: &Store) -> Row {
+    if context.client.as_str() == cherry::ID {
+        if cherry::configured(context) {
+            return configured_row(context, status_action(SetupMode::RestartRequired), true);
+        }
+        let state = if cherry::database(context).is_file() {
+            RowState::NotConfigured
+        } else {
+            RowState::NotInstalled
+        };
+        return Row::new(&context.client, &context.scope, state);
+    }
     let mode = adapters::mode(&context.client);
     let record = match store.load_record(&context.key()) {
         Ok(record) => record,
@@ -819,6 +831,9 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
     };
     if let Err(issue) = store.recover_target(context) {
         return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+    }
+    if context.client.as_str() == cherry::ID {
+        return cherry::run(context, &mut lock, Some(&wire));
     }
     // Hold the client's own writer locks across the final read, conflict
     // check and commit, so an editor inside the client cannot interleave.
@@ -1814,6 +1829,20 @@ fn undo_internal_routed(
                     UndoPolicy::AllowMerge,
                 ));
             }
+            if cherry::tracked(&state) {
+                let target = Target::native(cherry::ID).expect("registered client");
+                match resolve(&target) {
+                    Ok(context) => {
+                        let row = cherry::run(&context, &mut lock, None);
+                        if row.error.is_some() || row.undo_completed {
+                            rows.push(row);
+                        }
+                    }
+                    Err(issue) => rows.push(
+                        Row::new(&target.client, &target.scope, RowState::Error).with_error(issue),
+                    ),
+                }
+            }
             // Recovery-only failures belong to a pending journal entry with no
             // active target record. They must still be reported instead of
             // making `undo --all` look clean because nothing was configured.
@@ -1871,6 +1900,10 @@ fn undo_internal_routed(
                     };
                 if let Err(issue) = store.recover_target(&context) {
                     rows.push(row(issue));
+                    continue;
+                }
+                if context.client.as_str() == cherry::ID {
+                    rows.push(cherry::run(&context, &mut lock, None));
                     continue;
                 }
                 let record = match store.load_record(&context.key()) {

@@ -85,9 +85,9 @@ string. `expected_absent` lists paths that the desired behavior must not create
 
 - No real data, keys, login state, account names, machine paths, or client
   databases.
-- No pending/confirmed/undo semantics beyond staging. For Cherry Studio,
-  Alloto can open a deep link; it cannot claim the client accepted the import.
-- No Claude Desktop third-party mode, restart proof, Cherry Studio deep-link
+- No pending/confirmed/undo semantics beyond staging. Cherry Studio uses a
+  versioned SQLite adapter with separate in-memory tests.
+- No Claude Desktop third-party mode, restart proof, Cherry Studio GUI
   confirmation, manual-page proof, WorkBuddy edition detection,
   or `/v1/models` response is represented here. V and D4 own those
   observations.

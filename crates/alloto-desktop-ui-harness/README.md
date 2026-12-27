@@ -154,6 +154,6 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
   refreshed status is reused, and WSL-only actions do not sync native Codex
   chats. Real detection and scopes belong to the core and the separate
   Windows `windows-2025` acceptance lane.
-- Restart, Cherry Studio confirmation, update checks, and backup restore are
+- Restart, Cherry Studio setup and undo, update checks, and backup restore are
   UI-only state changes in this slice. The client list says what to do next but
   does not launch an app. They do not affect the host.

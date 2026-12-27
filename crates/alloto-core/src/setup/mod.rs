@@ -9,12 +9,12 @@
 //! restore_selected(&[BackupRef]) -> Report            (offline, exact)
 //! ```
 //!
-//! `configure` and `undo` are disabled in this build. The draft executor
-//! targets Claude Code and Codex only. `Catalog` can only be built by
-//! `fetch_models`. Reports never contain the key or a rendered client
-//! configuration.
+//! Configuration uses a key-bound catalog. File adapters keep recovery
+//! records. Cherry Studio uses a private row receipt and a SQLite transaction.
+//! Reports never contain the key or a rendered client configuration.
 
 mod adapters;
+mod cherry;
 mod codex_chats;
 mod codex_menu;
 mod dsh_restore;

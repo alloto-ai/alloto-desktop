@@ -472,15 +472,14 @@
       "format": {
         "parser": null,
         "sample": null,
-        "note": "Cherry Studio is configured through a deep link plus its own confirmation UI; no file format is asserted here."
+        "note": "The setup adapter edits only the known 2.2.12 SQLite schema. This inventory never parses a client database."
       },
       "reload_expectation": {
-        "text": "The plan uses a deep link and asks the user to confirm in Cherry Studio.",
-        "source": "D1 plan; not verified by this slice"
+        "text": "Quit Cherry Studio completely before setup or undo, then reopen it to use the models.",
+        "source": "Cherry Studio 2.2.12 native VM checks"
       },
       "interactive_gaps": [
-        "The deep-link confirmation dialog text and resulting provider state require GUI/user confirmation.",
-        "Whether a restart is needed after confirmation is not observed."
+        "This read-only inventory cannot confirm that Cherry Studio loads a provider or authenticates model requests."
       ],
       "install_reference": {
         "manager": "none",

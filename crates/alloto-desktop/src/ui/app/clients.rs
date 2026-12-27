@@ -363,7 +363,7 @@ impl AllotoApp {
         let idle = self.writing.is_none();
         let write = self.session.write_label(target).map(|label| {
             let id = format!("btn-write-{key}");
-            let button = if matches!(label, ButtonLabel::Replace | ButtonLabel::Add) {
+            let button = if label == ButtonLabel::Replace {
                 Button::primary(id, look.label(label))
             } else {
                 Button::outline(id, look.label(label))
@@ -599,13 +599,6 @@ impl AllotoApp {
         cx: &mut Context<Self>,
     ) {
         if self.writing.is_some() {
-            return;
-        }
-        if self.session.opens_link(&target) {
-            if let Some(link) = self.session.open_import(&target) {
-                cx.open_url(link);
-            }
-            cx.notify();
             return;
         }
         self.writing = Some(target);
