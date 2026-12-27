@@ -16,12 +16,12 @@ pub struct ClientSpec {
 /// The clients listed in the README.
 pub const CLIENTS: [ClientSpec; 27] = [
     ClientSpec {
-        id: "claude-code",
-        display_name: "Claude Code",
-    },
-    ClientSpec {
         id: "claude-desktop",
         display_name: "Claude 桌面端",
+    },
+    ClientSpec {
+        id: "claude-code",
+        display_name: "Claude Code",
     },
     ClientSpec {
         id: "codex",
@@ -222,7 +222,11 @@ mod tests {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(zcode_positions, [26]);
-        assert_eq!(CLIENTS[0].id, "claude-code", "existing order is kept");
+        assert_eq!(
+            [CLIENTS[0].id, CLIENTS[1].id],
+            ["claude-desktop", "claude-code"],
+            "Claude Code is listed right below Claude Desktop"
+        );
         assert_eq!(
             CLIENTS[25].id, "strix",
             "Strix stays right before the appended follow-up client"

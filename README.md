@@ -68,8 +68,8 @@ macOS 版已签名，并通过了 Apple 公证。
 <summary>会检测的全部客户端</summary>
 
 <!-- clients:start -->
-- Claude Code
 - Claude 桌面端
+- Claude Code
 - ChatGPT 客户端 / Codex
 - DeepSeek Harness
 - OpenCode
