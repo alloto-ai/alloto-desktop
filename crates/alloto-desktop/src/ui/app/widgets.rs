@@ -760,7 +760,6 @@ pub(super) fn page_header(title: impl Into<SharedString>) -> Div {
 pub(super) fn page_title(title: impl Into<SharedString>) -> Div {
     div()
         .min_w(px(0.))
-        .truncate()
         .text_size(px(22.))
         .line_height(px(28.))
         .font_weight(WEIGHT_SEMIBOLD)

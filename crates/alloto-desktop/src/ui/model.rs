@@ -3565,17 +3565,6 @@ impl UiSession {
         self.state.steps_focus = Some(client);
     }
 
-    /// What a person should know before writing to the listed clients.
-    fn client_notes(&self) -> impl Iterator<Item = String> {
-        let copy = self.copy();
-        self.writable_clients()
-            .into_iter()
-            .filter_map(move |status| match status.client.as_str() {
-                "claude-desktop" => Some(copy.claude_desktop_note().to_owned()),
-                _ => None,
-            })
-    }
-
     fn sign_in_lines(&self, copy: Copy, lines: &mut Vec<String>) {
         lines.extend(
             self.sign_in_notice()
@@ -3702,9 +3691,7 @@ impl UiSession {
                     lines.push(copy.recommended().to_owned());
                 }
                 if self.is_offered(&target) {
-                    let state = copy
-                        .row_state_for(target.client, self.row_state(&target))
-                        .into_iter();
+                    let state = self.row_state_label(&target).into_iter();
                     let button = self.write_label(&target);
                     let words = state.chain(button.map(|button| button.text(copy.language)));
                     lines.push(format!(
@@ -3765,8 +3752,19 @@ impl UiSession {
         self.dsh_default.clone()
     }
 
+    /// The state next to a row's buttons. A program that still works with its
+    /// earlier settings does not use Alloto yet, whatever its file says.
+    pub fn row_state_label(&self, target: &Target) -> Option<&'static str> {
+        (!self.can_reopen(target))
+            .then(|| {
+                self.copy()
+                    .row_state_for(target.client, self.row_state(target))
+            })
+            .flatten()
+    }
+
     /// The small line under a client's name: why it failed, what is left to
-    /// do, or the file a write changes.
+    /// do, or what the program is for.
     pub fn row_detail(&self, status: &ClientStatus, target: &Target) -> Option<(Tone, String)> {
         let copy = self.copy();
         let state = self.row_state(target);
@@ -3917,15 +3915,25 @@ impl UiSession {
     pub fn clients_notes(&self) -> Vec<String> {
         let copy = self.copy();
         let mut notes = Vec::new();
-        if self
-            .writable_clients()
-            .iter()
-            .any(|status| super::copy::is_experimental_client(status.client))
+        // Notes about folded rows wait until the rows are shown.
+        let tools_open = self.tools_open();
+        if tools_open
+            && self
+                .writable_clients()
+                .iter()
+                .any(|status| super::copy::is_experimental_client(status.client))
         {
             notes.push(copy.experimental_setup_note().to_owned());
         }
-        notes.extend(self.client_notes());
-        if self.has_wsl_scopes() {
+        // Where the earlier chats are, once somebody can miss them.
+        if self
+            .targets_set_up()
+            .iter()
+            .any(|target| target.client.as_str() == "claude-desktop")
+        {
+            notes.push(copy.claude_desktop_note().to_owned());
+        }
+        if tools_open && self.has_wsl_scopes() {
             notes.push(copy.wsl_note(self.wsl_setup_supported()).to_owned());
         }
         if self.state.status.install_detection == super::contract::InstallDetection::Partial {

@@ -27,6 +27,7 @@ use gpui::{
     AppContext as _, HeadlessAppContext, InputEvent as _, Keystroke, MouseMoveEvent, ScrollDelta,
     ScrollEvent, WindowAppearance, WindowHandle, point, px, size,
 };
+use ui::contract::{Account, DesktopApp, SignInApi, SignInProblem};
 use ui::contract::{ApiKey, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Report};
 use ui::contract::{
     AvailableUpdate, ChatSync, EarlierChats, Selection, StagedUpdate, Target, UpdateAvailability,
@@ -34,7 +35,8 @@ use ui::contract::{
 };
 use ui::copy::Language;
 use ui::credentials::SyntheticCredentials;
-use ui::mock::{FakeCore, catalog_of, fake_catalog, preview_session, unbound};
+use ui::mock::{FakeApps, FakeCore, FakeSignIn};
+use ui::mock::{catalog_of, fake_catalog, preview_session, unbound};
 use ui::model::UiSession;
 use ui::preferences::SyntheticPreferences;
 use ui::{AllotoApp, Capabilities, ErrorCode, LanguageSetting, Scenario, Screen};
@@ -47,6 +49,7 @@ struct PictureCore {
     accepts: bool,
     codex_alone: bool,
     catalog: Catalog,
+    sign_in: Arc<dyn SignInApi>,
 }
 
 struct PictureValidator {
@@ -119,6 +122,10 @@ impl CoreApi for PictureCore {
         }))
     }
 
+    fn sign_in(&self) -> Option<Arc<dyn SignInApi>> {
+        Some(self.sign_in.clone())
+    }
+
     fn model_choice(&self) -> ModelChoice {
         self.inner.model_choice()
     }
@@ -169,6 +176,22 @@ impl UpdateBackend for PictureUpdates {
 /// What to do to a fresh session before taking its picture.
 #[derive(Clone, Copy)]
 enum Shot {
+    /// Signing in through the browser: the first page, and what follows.
+    Welcome,
+    Waiting,
+    Denied,
+    NoPlan,
+    StillNoPlan,
+    /// The first program turned on, and the question before that.
+    Asking,
+    Stubborn,
+    Done,
+    Reopen,
+    SigningOut,
+    /// The settings with everything open.
+    More,
+    /// Nothing installed, and only programs for writing code.
+    NoApps,
     /// The key field, with nothing typed, a key typed, or that key refused.
     Gate,
     Typed,
@@ -273,6 +296,7 @@ thread_local! {
 fn new_session(shot: Shot, language: LanguageSetting, system: Language) -> UiSession {
     let scenario = match shot {
         Shot::PartlyWritten => Scenario::PartialFailure,
+        Shot::NoApps => Scenario::EmptyMachine,
         _ => Scenario::Full,
     };
     if matches!(shot, Shot::Page(Screen::Steps)) {
@@ -292,8 +316,29 @@ fn new_session(shot: Shot, language: LanguageSetting, system: Language) -> UiSes
         Shot::Models(_) => catalog_of(&MODELS),
         _ => fake_catalog(),
     };
+    let sign_in = FakeSignIn::new(
+        match shot {
+            Shot::Denied => vec![Err(SignInProblem::Denied)],
+            _ => vec![Ok(("sk-alloto-picture-only-signed-in", "mei@example.com"))],
+        },
+        [Ok(match shot {
+            Shot::NoPlan | Shot::StillNoPlan => Account::Empty,
+            _ => Account::Ready,
+        })],
+    );
+    let apps = match shot {
+        Shot::Asking | Shot::Stubborn | Shot::Reopen | Shot::SigningOut => {
+            FakeApps::running(&[DesktopApp::Claude, DesktopApp::ChatGpt])
+        }
+        _ => FakeApps::running(&[]),
+    };
+    apps.stubborn.store(
+        matches!(shot, Shot::Stubborn),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut session = UiSession::new(
         Box::new(PictureCore {
+            sign_in,
             inner,
             catalog,
             accepts: !matches!(shot, Shot::Refused),
@@ -305,9 +350,24 @@ fn new_session(shot: Shot, language: LanguageSetting, system: Language) -> UiSes
     .with_preferences(Arc::new(SyntheticPreferences::default()))
     .with_update_backend(Arc::new(PictureUpdates {
         newer: matches!(shot, Shot::UpdateGate | Shot::Update(_)),
-    }));
+    }))
+    .with_apps(Some(apps));
     session.set_language_setting(language);
     session
+}
+
+/// What a person presses after opening the app to get to the picture.
+fn presses(shot: Shot) -> &'static [&'static str] {
+    match shot {
+        Shot::Denied | Shot::NoPlan | Shot::NoApps => &["btn-sign-in"],
+        Shot::StillNoPlan => &["btn-sign-in", "btn-bought"],
+        Shot::Asking => &["btn-sign-in", "btn-write-claude-desktop"],
+        Shot::Stubborn => &["btn-sign-in", "btn-write-claude-desktop", "dialog-confirm"],
+        Shot::Done => &["btn-sign-in", "btn-write-claude-desktop"],
+        Shot::SigningOut => &["nav-settings", "btn-sign-out"],
+        Shot::More => &["nav-settings", "btn-more-settings"],
+        _ => &[],
+    }
 }
 
 /// Press the button of every client the list offers one for.
@@ -319,6 +379,7 @@ fn write_all(session: &mut UiSession) {
 
 /// Check a key and save it, as Continue does.
 fn connect(session: &mut UiSession, key: &str) {
+    session.enter_key_by_hand();
     session
         .paste_key_text(key)
         .expect("the picture key is well formed");
@@ -331,13 +392,32 @@ fn connect(session: &mut UiSession, key: &str) {
 
 /// Take the steps a person would take to get to the picture.
 fn prepare(session: &mut UiSession, shot: Shot) {
-    if matches!(
+    if matches!(shot, Shot::Gate | Shot::UpdateGate) {
+        session.enter_key_by_hand();
+        return;
+    }
+    if matches!(shot, Shot::Waiting) {
+        // The browser never answers.
+        let (round, api) = session.begin_sign_in().expect("signing in starts");
+        drop(session.sign_in_started(round, api.start()));
+        return;
+    }
+    let starts_signed_out = matches!(
         shot,
-        Shot::Gate | Shot::UpdateGate | Shot::Page(Screen::Steps)
-    ) {
+        Shot::Welcome
+            | Shot::Denied
+            | Shot::NoPlan
+            | Shot::StillNoPlan
+            | Shot::Asking
+            | Shot::Stubborn
+            | Shot::Done
+            | Shot::NoApps
+    );
+    if starts_signed_out || matches!(shot, Shot::Page(Screen::Steps)) {
         return;
     }
     if matches!(shot, Shot::Typed) {
+        session.enter_key_by_hand();
         session
             .paste_key_text("sk-alloto-picture-only-not-a-real-key")
             .expect("the picture key is well formed");
@@ -351,7 +431,12 @@ fn prepare(session: &mut UiSession, shot: Shot) {
     match shot {
         Shot::Models(shot) => prepare_models(session, shot),
         Shot::Page(screen) | Shot::Update(screen) => session.set_screen(screen),
-        Shot::Written | Shot::PartlyWritten | Shot::CodexAloneWritten => {
+        Shot::Written
+        | Shot::PartlyWritten
+        | Shot::CodexAloneWritten
+        | Shot::Reopen
+        | Shot::SigningOut
+        | Shot::More => {
             session.set_screen(Screen::Clients);
             write_all(session);
         }
@@ -469,6 +554,28 @@ fn point_at(
     Err(format!("{control} is not under the pointer anywhere").into())
 }
 
+/// Press a control with the keyboard.
+fn press(
+    cx: &mut HeadlessAppContext,
+    window: WindowHandle<AllotoApp>,
+    control: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tab_to(cx, window, control)?;
+    let keystroke = Keystroke::parse("enter")?;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_keystroke(keystroke.clone(), cx);
+        window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
+    })?;
+    // A write starts two frames later.
+    for _ in 0..2 {
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })?;
+    }
+    finish_transitions(cx, window)
+}
+
 /// Press Tab until a control has the focus.
 fn tab_to(
     cx: &mut HeadlessAppContext,
@@ -515,6 +622,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&out)?;
 
     let shots = [
+        ("sign-in", Shot::Welcome),
+        ("sign-in-waiting", Shot::Waiting),
+        ("sign-in-denied", Shot::Denied),
+        ("sign-in-no-plan", Shot::NoPlan),
+        ("sign-in-still-no-plan", Shot::StillNoPlan),
+        ("clients-no-apps", Shot::NoApps),
+        ("clients-asking", Shot::Asking),
+        ("clients-stubborn", Shot::Stubborn),
+        ("clients-done", Shot::Done),
+        ("clients-reopen", Shot::Reopen),
+        ("settings-signing-out", Shot::SigningOut),
+        ("settings-more", Shot::More),
         ("gate", Shot::Gate),
         ("language-picker", Shot::Gate),
         ("settings-language-picker", Shot::Page(Screen::Settings)),
@@ -613,13 +732,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         })
                     })?;
                     finish_transitions(&mut cx, window)?;
+                    for control in presses(shot) {
+                        press(&mut cx, window, control)?;
+                    }
                     if matches!(shot, Shot::OthersHovered) {
                         scroll_to_the_end(&mut cx, window, (width, height))?;
                         point_at(&mut cx, window, "btn-other-clients", width * 0.6, height)?;
                         finish_transitions(&mut cx, window)?;
                     }
                     if matches!(shot, Shot::ButtonHovered) {
-                        let button = "btn-write-claude-code";
+                        let button = "btn-write-claude-desktop";
                         point_at(&mut cx, window, button, width - 80., height)?;
                         finish_transitions(&mut cx, window)?;
                     }
@@ -638,7 +760,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         finish_transitions(&mut cx, window)?;
                     }
                     if matches!(shot, Shot::ButtonFocused) {
-                        tab_to(&mut cx, window, "btn-write-claude-code")?;
+                        tab_to(&mut cx, window, "btn-write-claude-desktop")?;
                         finish_transitions(&mut cx, window)?;
                     }
                     if picker {

@@ -169,7 +169,7 @@ impl AllotoApp {
                     .gap(px(8.))
                     .pt(px(8.))
                     .child(self.button(
-                        Button::outline("btn-open-app", copy.open_app(app)),
+                        Button::primary("btn-open-app", copy.open_app(app)),
                         look,
                         cx,
                         move |this, _, cx| this.open_app(app, cx),
@@ -185,7 +185,7 @@ impl AllotoApp {
             card(theme)
                 .debug_selector(|| "done-card".to_owned())
                 .rounded(px(10.))
-                .border_color(color(theme.success))
+                .border_color(color(theme.success).opacity(0.4))
                 .bg(color(theme.success_bg))
                 .p(px(16.))
                 .flex_row()
@@ -577,7 +577,7 @@ impl AllotoApp {
             RowState::NeedsConfirmation => Tone::Warn,
             RowState::Failed => Tone::Bad,
         };
-        copy.row_state_for(target.client, state).map(|label| {
+        self.session.row_state_label(target).map(|label| {
             chip(
                 label,
                 Some(tone),

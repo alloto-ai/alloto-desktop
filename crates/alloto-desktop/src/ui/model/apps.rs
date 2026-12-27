@@ -131,7 +131,7 @@ impl UiSession {
         self.app_of(target).is_some()
             && !self.is_settled(target)
             && match self.outcome(target).map(|outcome| outcome.status) {
-                Some(OutcomeStatus::NeedsRestart) => true,
+                Some(OutcomeStatus::NeedsRestart | OutcomeStatus::Configured) => true,
                 Some(OutcomeStatus::Undone) => !self.set_up_on_disk(target),
                 _ => false,
             }

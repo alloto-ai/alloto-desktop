@@ -866,10 +866,13 @@ fn claude_desktop_gets_one_note_about_its_account() {
             .count()
     };
     let note = copy.claude_desktop_note();
-    assert_eq!(count(&session, note), 1);
+    assert_eq!(count(&session, note), 0, "nobody misses a chat yet");
     write_all(&mut session).expect("configuration report");
-    assert_eq!(count(&session, note), 1, "it stays after the write");
+    assert_eq!(count(&session, note), 1);
     session.set_screen(Screen::Settings);
+    assert_eq!(count(&session, note), 0);
+    session.set_screen(Screen::Clients);
+    session.undo_all();
     assert_eq!(count(&session, note), 0);
 }
 

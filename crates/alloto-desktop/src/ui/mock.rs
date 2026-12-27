@@ -15,8 +15,8 @@ use alloto_core::setup::ModelChoice;
 use super::contract::{
     Account, ApiKey, AppControl, Backup, BackupRef, Capabilities, Catalog, ChatSync, ClientId,
     ClientStatus, ConfigureMethod, CoreApi, DesktopApp, EarlierChats, ErrorCode, InstallDetection,
-    Issue, KeyValidation, Model, NetworkState, OutcomeStatus, Report, Scope, Selection, SignInApi,
-    SignInAttempt, SignInProblem, SignedIn, Target, TargetOutcome,
+    Issue, KeyValidation, KeyValidator, Model, NetworkState, OutcomeStatus, Report, Scope,
+    Selection, SignInApi, SignInAttempt, SignInProblem, SignedIn, Target, TargetOutcome,
 };
 use super::copy::{LanguageSetting, detect_system_language};
 use super::model::{Screen, UiSession};
@@ -250,6 +250,28 @@ pub struct FakeCore {
     choice_fails: bool,
     /// Clients whose next writes fail, until the entry is taken away.
     failures: Failures,
+    service: Option<FakeService>,
+}
+
+/// Signing in, and what is wrong with every key while the test says so.
+type FakeService = (Arc<FakeSignIn>, Arc<Mutex<Option<ErrorCode>>>);
+
+struct FakeValidator {
+    catalog: Catalog,
+    refused: Arc<Mutex<Option<ErrorCode>>>,
+}
+
+impl KeyValidator for FakeValidator {
+    fn validate(&self, _: &ApiKey) -> Result<KeyValidation, Issue> {
+        match *self.refused.lock().expect("fake answer") {
+            Some(code) => Err(Issue::new(code)),
+            None => Ok(KeyValidation {
+                catalog: self.catalog.clone(),
+                shared_catalog: Some(unbound(&self.catalog)),
+                endpoint: None,
+            }),
+        }
+    }
 }
 
 type Failures = Rc<RefCell<BTreeMap<&'static str, ErrorCode>>>;
@@ -271,7 +293,18 @@ impl FakeCore {
             choice: Rc::default(),
             choice_fails: false,
             failures: Rc::default(),
+            service: None,
         }
+    }
+
+    /// Sign in through the browser, and check keys in the background.
+    pub fn with_sign_in(
+        mut self,
+        api: Arc<FakeSignIn>,
+        refused: Arc<Mutex<Option<ErrorCode>>>,
+    ) -> Self {
+        self.service = Some((api, refused));
+        self
     }
 
     pub fn with_failures(mut self, failures: Failures) -> Self {
@@ -337,6 +370,19 @@ impl FakeCore {
 }
 
 impl CoreApi for FakeCore {
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        let (_, refused) = self.service.as_ref()?;
+        Some(Arc::new(FakeValidator {
+            catalog: self.catalog.clone(),
+            refused: refused.clone(),
+        }))
+    }
+
+    fn sign_in(&self) -> Option<Arc<dyn SignInApi>> {
+        let (api, _) = self.service.as_ref()?;
+        Some(api.clone())
+    }
+
     fn status(&self) -> Report {
         self.stats.borrow_mut().status_calls += 1;
         let mut status = self.status.clone();

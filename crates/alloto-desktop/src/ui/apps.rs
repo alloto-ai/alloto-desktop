@@ -342,20 +342,24 @@ fn main_processes(found: &[(u32, u32)]) -> Vec<u32> {
 mod tests {
     use super::*;
 
-    /// The paths are the ones seen on Windows Server 2025 with Claude
-    /// 19.39161.7 and ChatGPT 26.1218.6710.0.
+    /// The paths are the ones seen on Windows Server 2025 and Windows 11 with
+    /// Claude 19.39161.7 and 20.3155.1, and ChatGPT 26.1218.6710.0.
     #[test]
     fn a_window_is_told_from_the_tools_with_the_same_name() {
         let is = |app, path| is_program(app, path);
         let claude = "C:\\Users\\Lin\\AppData\\Local\\AnthropicClaude\\app-19.39161.7\\claude.exe";
         let chatgpt = "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe";
+        let store = "C:\\Program Files\\WindowsApps\\Claude_20.3155.1.0_arm64__pzs8sxrjxfjjc\\app\\Claude.exe";
         assert!(is(DesktopApp::Claude, claude));
+        assert!(is(DesktopApp::Claude, store));
+        assert!(!is(DesktopApp::ChatGpt, store));
         assert!(is(DesktopApp::ChatGpt, chatgpt));
         assert!(!is(DesktopApp::ChatGpt, claude));
         assert!(!is(DesktopApp::Claude, chatgpt));
         for path in [
             "C:\\Users\\Lin\\.local\\bin\\claude.exe",
             "C:\\Users\\Lin\\AppData\\Local\\AnthropicClaude\\Update.exe",
+            "C:\\Program Files\\WindowsApps\\Claude_20.3155.1.0_arm64__pzs8sxrjxfjjc\\app\\resources\\cowork-svc.exe",
             "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe",
             "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\resources\\codex-windows-sandbox-service.exe",
         ] {
