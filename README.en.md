@@ -133,7 +133,8 @@ default. Switch to **Only selected**, tick the ones you want and save: every cli
 - DeepSeek Harness keeps its settings in `~/.dsh`, or the folder in `DSH_HOME` when set. You do not have to restart it:
   new sessions use Alloto. Setup writes the model list as it was at that moment. New sessions use DeepSeek V4.1 Flash when
   your plan has it, otherwise the first model in the list. Pick other models in the model picker; set it up again to pick
-  up models added to your plan later.
+  up models added to your plan later. If you've already set input types such as images for an Alloto model,
+  setup keeps them for matching model IDs in each web and desktop profile separately.
 - Your original DeepSeek key and login stay as they are. You can switch back to them in the model picker at any time.
 - New OpenCode sessions use Alloto by default. Old ones keep their model, and you can change it in the model menu. The list
   of models is written during setup, so set OpenCode up again when the models in your plan change. Models you chose for one
