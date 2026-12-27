@@ -133,6 +133,9 @@ impl UiSession {
     /// Whether the open program still works with the settings before the last
     /// change.
     pub fn can_reopen(&self, target: &Target) -> bool {
+        if self.awaiting_restart(target) {
+            return true;
+        }
         self.app_of(target).is_some()
             && !self.is_settled(target)
             && match self.outcome(target).map(|outcome| outcome.status) {

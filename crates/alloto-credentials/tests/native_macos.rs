@@ -307,6 +307,23 @@ fn missing_first_create_replace_reopen_delete_and_failures() {
     assert!(matches!(store.read(), Ok(ReadOutcome::Missing)));
     assert_eq!(store.remove().expect("remove"), RemoveOutcome::Missing);
 
+    // Reopening and deleting the cleanup item must leave the login intact.
+    let cleanup = alloto_credentials::CleanupStore::native().unwrap();
+    assert!(matches!(cleanup.read(), Ok(ReadOutcome::Missing)));
+    cleanup.replace(Some(&first)).unwrap();
+    assert!(matches!(
+        store.read_noninteractive(),
+        Ok(ReadOutcome::Missing)
+    ));
+    store.store(&second).unwrap();
+    let reopened = alloto_credentials::CleanupStore::native().unwrap();
+    assert_found(reopened.read().unwrap(), FIRST_KEY);
+    reopened.replace(Some(&third)).unwrap();
+    assert_found(cleanup.read().unwrap(), THIRD_KEY);
+    reopened.replace(None).unwrap();
+    assert_found(store.read_noninteractive().unwrap(), SECOND_KEY);
+    assert_eq!(store.remove().unwrap(), RemoveOutcome::Removed);
+
     // A changed default is refused before either keychain is written.
     // `set_default` waits for this process's legacy preference cache to see the
     // external change (up to 30 seconds); the refusal itself is unchanged.

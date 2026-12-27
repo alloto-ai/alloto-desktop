@@ -99,6 +99,13 @@ mod platform {
             !running(bundle(app)).is_empty()
         }
 
+        fn running_ids(&self, app: DesktopApp) -> Option<Vec<u32>> {
+            running(bundle(app))
+                .iter()
+                .map(|p| u32::try_from(p.processIdentifier()).ok())
+                .collect()
+        }
+
         fn quit(&self, app: DesktopApp) -> bool {
             quit(bundle(app))
         }
@@ -133,7 +140,9 @@ mod platform {
     use std::os::windows::ffi::OsStringExt;
     use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -203,24 +212,27 @@ mod platform {
 
     /// The first process of a program that this person has open. It starts the
     /// others, and they go with it.
-    fn running(app: DesktopApp) -> Vec<u32> {
+    fn running(app: DesktopApp) -> Option<Vec<u32>> {
         // SAFETY: takes no pointers.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot.is_null() || snapshot as isize == -1 {
-            return Vec::new();
+            return None;
         }
         let snapshot = Closed(snapshot);
         // SAFETY: a structure of numbers, for which zero is valid.
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         // SAFETY: reads the process's own number.
-        let own = session_of(unsafe { GetCurrentProcessId() });
+        let own = session_of(unsafe { GetCurrentProcessId() })?;
         let mut found = Vec::new();
         // SAFETY: `entry` is live and carries its size.
         let mut more = unsafe { Process32FirstW(snapshot.0, &raw mut entry) } != 0;
+        if !more {
+            return None;
+        }
         while more {
             let id = entry.th32ProcessID;
-            if session_of(id) == own
+            if session_of(id) == Some(own)
                 && open_process(id)
                     .and_then(|process| path_of(&process))
                     .is_some_and(|path| is_program(app, &path))
@@ -230,7 +242,9 @@ mod platform {
             // SAFETY: as above.
             more = unsafe { Process32NextW(snapshot.0, &raw mut entry) } != 0;
         }
-        main_processes(&found)
+        // SAFETY: no intervening Windows call since Process32NextW returned 0.
+        // A truncated snapshot cannot prove that a program exited.
+        (unsafe { GetLastError() } == ERROR_NO_MORE_FILES).then(|| main_processes(&found))
     }
 
     /// Ask one process to quit the way Windows does before an update: it can
@@ -275,14 +289,21 @@ mod platform {
 
     impl AppControl for Apps {
         fn is_running(&self, app: DesktopApp) -> bool {
-            !running(app).is_empty()
+            running(app).is_none_or(|ids| !ids.is_empty())
+        }
+
+        fn running_ids(&self, app: DesktopApp) -> Option<Vec<u32>> {
+            running(app)
         }
 
         fn quit(&self, app: DesktopApp) -> bool {
-            for id in running(app) {
+            let Some(ids) = running(app) else {
+                return false;
+            };
+            for id in ids {
                 ask_to_quit(id);
             }
-            wait_until(|| running(app).is_empty())
+            wait_until(|| running(app).is_some_and(|ids| ids.is_empty()))
         }
 
         fn open(&self, app: DesktopApp) -> bool {

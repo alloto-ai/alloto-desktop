@@ -129,6 +129,7 @@ impl AllotoApp {
     /// The person came back to the window, maybe from paying.
     pub(super) fn window_returned(&mut self, cx: &mut Context<Self>) {
         self.session.settle_apps();
+        self.session.allow_cleanup_retry();
         self.retire_previous_logins(cx);
         self.sync_earlier_chats(cx);
         if self.waits_for_plan() {
@@ -151,38 +152,78 @@ impl AllotoApp {
     }
 
     pub(super) fn retire_previous_logins(&mut self, cx: &mut Context<Self>) {
-        let Some(revoke) = self.session.retire_previous_logins() else {
+        let job = self.session.retire_previous_logins();
+        self.schedule_cleanup(cx);
+        let Some(run) = job else {
             return;
         };
-        let task = cx.background_spawn(async move { revoke() });
+        let task = cx.background_spawn(async move { run() });
         cx.spawn(async move |this, cx| {
-            if !task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.session.note_previous_login_active();
-                    cx.notify();
-                });
-            }
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.session.cleanup_completed(result) {
+                    // Persist successful removals, including a partial batch.
+                    this.retire_previous_logins(cx);
+                } else {
+                    this.schedule_cleanup(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_cleanup(&mut self, cx: &mut Context<Self>) {
+        if !self.session.previous_login_active() {
+            self.cleanup_delay = 5;
+            return;
+        }
+        if self.cleanup_timer {
+            return;
+        }
+        self.cleanup_timer = true;
+        let delay = Duration::from_secs(self.cleanup_delay);
+        self.cleanup_delay = (self.cleanup_delay * 2).min(60);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let Ok(read) = this.update(cx, |this, cx| {
+                if !this.session.cleanup_unreadable() {
+                    return None;
+                }
+                this.session
+                    .read_cleanup()
+                    .map(|load| cx.background_spawn(async move { load() }))
+            }) else {
+                return;
+            };
+            let loaded = match read {
+                Some(task) => Some(task.await),
+                None => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.cleanup_timer = false;
+                if let Some(read) = loaded {
+                    this.session.cleanup_loaded(read);
+                    this.to_write.extend(this.session.resume_pending_writes());
+                }
+                if !this.session.previous_login_active() {
+                    return;
+                }
+                this.session.allow_cleanup_retry();
+                this.retry_connection(cx);
+                this.retire_previous_logins(cx);
+                cx.notify();
+            });
         })
         .detach();
     }
 
     /// Restore has succeeded or the customer has explicitly chosen to leave.
-    pub(super) fn sign_out(&mut self, cx: &mut Context<Self>) {
-        let (revoke, remove) = self.session.sign_out();
-        if let Some(job) = remove {
+    pub(super) fn sign_out(&mut self, restored: bool, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.sign_out(restored) {
             self.run_key_job(job, cx);
-        }
-        if let Some(revoke) = revoke {
-            let task = cx.background_spawn(async move { revoke() });
-            cx.spawn(async move |this, cx| {
-                if !task.await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.session.note_key_still_works();
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
+        } else {
+            self.retire_previous_logins(cx);
         }
         cx.notify();
     }

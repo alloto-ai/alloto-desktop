@@ -1,6 +1,6 @@
 //! Windows Credential Manager backend.
 //!
-//! The backend uses one fixed generic target, `ai.alloto.desktop/api-key`,
+//! The backend uses separate fixed generic targets for login and cleanup,
 //! with `CRED_PERSIST_LOCAL_MACHINE` for the current machine and user. It
 //! calls `CredReadW`, `CredWriteW`, and `CredDeleteW` for that target only in
 //! the product; an ignored unit-test fixture uses a disjoint target instead.
@@ -39,6 +39,7 @@ use crate::{ACCOUNT, WINDOWS_TARGET};
 mod native_test;
 
 pub(crate) struct NativeBackend {
+    target: &'static str,
     #[cfg(test)]
     test_target: Option<String>,
 }
@@ -48,6 +49,7 @@ impl NativeBackend {
         // Construction is inert. The fixed target is opened only by an
         // explicit read, status, save, or remove call.
         Ok(Self {
+            target: WINDOWS_TARGET,
             #[cfg(test)]
             test_target: None,
         })
@@ -58,7 +60,22 @@ impl NativeBackend {
         if let Some(target) = &self.test_target {
             return target;
         }
-        WINDOWS_TARGET
+        self.target
+    }
+
+    pub(crate) fn cleanup() -> Result<Self, CredentialError> {
+        Ok(Self {
+            target: "ai.alloto.desktop/pending-browser-revocations",
+            #[cfg(test)]
+            test_target: None,
+        })
+    }
+
+    pub(crate) fn replace_cleanup(&self, record: Option<&ApiKey>) -> Result<(), CredentialError> {
+        match record {
+            Some(record) => self.store(record),
+            None => self.remove().map(|_| ()),
+        }
     }
 }
 
@@ -241,6 +258,7 @@ mod tests {
 
     #[test]
     fn identity_is_null_terminated_utf16() {
+        assert_ne!(NativeBackend::cleanup().unwrap().target(), WINDOWS_TARGET);
         let encoded = wide(WINDOWS_TARGET);
         assert_eq!(encoded.last(), Some(&0));
         assert_eq!(

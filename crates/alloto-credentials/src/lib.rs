@@ -1,7 +1,7 @@
 //! Alloto-only credential storage for the Alloto API key.
 //!
-//! The crate has one fixed identity and one native store per supported
-//! platform:
+//! The active login uses a fixed identity. A separate, noninteractive
+//! [`CleanupStore`] holds pending browser revocations on the same platform.
 //!
 //! | Platform | Native store | Identity |
 //! | --- | --- | --- |
@@ -47,8 +47,7 @@
 //! backend returns an error without looking for or deleting a rollback target.
 //! There is no plaintext fallback.
 //!
-//! On Windows, [`CredentialStore::native`] succeeds and uses only the fixed
-//! generic target with `CRED_PERSIST_LOCAL_MACHINE` for the current machine and
+//! On Windows each fixed generic target uses `CRED_PERSIST_LOCAL_MACHINE` for the current machine and
 //! user. Construction is inert; a read, status, save, or remove call opens the
 //! target. The backend does not enumerate credentials, migrate from another
 //! store, or fall back. A generic credential is scoped to the logged-in Windows
@@ -121,6 +120,33 @@ pub const ACCOUNT: &str = "api-key";
 /// prove it equals `SERVICE/ACCOUNT`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const WINDOWS_TARGET: &str = "ai.alloto.desktop/api-key";
+
+/// A separate fixed native item for browser logins waiting to be retired.
+/// This item can never be used as a fallback login. All operations suppress
+/// prompts, run under the same native gate and must be called off the UI thread.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub struct CleanupStore(platform::NativeBackend);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl CleanupStore {
+    /// Open the cleanup item on this machine, without enumerating credentials.
+    pub fn native() -> Result<Self, CredentialError> {
+        let _gate = lock_native();
+        platform::NativeBackend::cleanup().map(Self)
+    }
+
+    /// Read just the pending revocations, without OS prompts.
+    pub fn read(&self) -> Result<ReadOutcome, CredentialError> {
+        let _gate = lock_native();
+        self.0.read_noninteractive()
+    }
+
+    /// Replace the protected record or remove it once the queue is empty.
+    pub fn replace(&self, record: Option<&ApiKey>) -> Result<(), CredentialError> {
+        let _gate = lock_native();
+        self.0.replace_cleanup(record)
+    }
+}
 
 /// Serializes every native credential operation in this process.
 ///

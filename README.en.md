@@ -239,9 +239,11 @@ The Alloto folder holds the backups and the `claude-desktop` folder above. There
 - After you sign in with your browser, or paste a key with **Remember on this computer** on, the key is kept in the macOS
   Keychain or Windows Credential Manager. With it off, the key is used only until you quit. **Sign out** removes the
   saved key and asks the service to deactivate keys issued through browser sign-in. Keys you pasted stay valid.
-- When you sign in again, Alloto asks the service to deactivate the previous key once your programs have switched.
-  If you quit Alloto during the switch or lose the connection during deactivation, check
-  [your keys](https://alloto.ai/console/keys) and deactivate any you no longer use.
+- When you sign in again, Alloto waits for all configured programs to switch before deactivating the previous
+  browser sign-in key. Save your work and reopen any program still using the old settings. If you quit Alloto
+  or lose your connection, Alloto retries automatically the next time it opens or gets back online.
+- Keys awaiting deactivation are kept separately in the system credential store. Alloto never uses them to sign in
+  and removes each record after deactivation succeeds. You can also [review your keys](https://alloto.ai/console/keys).
 - On Windows, other programs running under the same Windows account may be able to read it.
 - After setup, the key is also in the files listed above, in plain text. The clients need it to connect to Alloto. Keep
   those files and their backups private.

@@ -88,7 +88,7 @@ desktop-sign-in-unavailable = Signing in does not work right now. Please try aga
 # The key of this computer was deleted on the website, or replaced.
 desktop-sign-in-signed-out = You were signed out. Please sign in again.
 # After signing out without a connection. My account and Keys are pages of the website.
-desktop-sign-in-key-still-works = You are signed out here, but the key of this computer still works. Delete it in My account, under Keys.
+desktop-sign-in-key-still-works = You’re signed out. The key is still active. Alloto will try again when it gets back online or next opens.
 # The first of two steps for a key made by hand.
 desktop-paste-create-title = Create a key
 desktop-paste-create-text = Sign in on the Alloto website, create a key and copy it. A key opens your account, so do not send it to anyone.
@@ -133,7 +133,7 @@ desktop-restore-incomplete = Some settings could not be restored
 # Cancel returns to Settings and leaves the person signed in.
 desktop-restore-before-logout = You’re still signed in. Cancel to fix the problem and try again. If you sign out now, some apps may stop working.
 # After a key change, an app may still need its old key or revocation may have failed.
-desktop-previous-login = A previous sign-in key may still work. After switching your apps, check your keys and turn off any unused ones.
+desktop-previous-login = Alloto will deactivate the old key once all apps have switched. If you go offline, Alloto will retry when you reconnect.
 # The app did not quit when it was asked to.
 desktop-wait-text-mac = It may be waiting for you to confirm something. You can also press ⌘Q in it. This continues by itself once it has quit.
 # Quit is the word in the menu of the icon beside the clock.

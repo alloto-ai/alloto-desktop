@@ -173,6 +173,10 @@ pub struct AllotoApp {
     following_chats: bool,
     /// The same for the plan a new account still has to buy.
     following_plan: bool,
+    /// One non-interactive startup read and one bounded retry timer per window.
+    loading_cleanup: bool,
+    cleanup_timer: bool,
+    cleanup_delay: u64,
     /// The question that covers the page.
     dialog: Option<dialog::Dialog>,
     dialogs: usize,
@@ -223,6 +227,9 @@ impl AllotoApp {
             to_write: VecDeque::new(),
             following_chats: false,
             following_plan: false,
+            loading_cleanup: false,
+            cleanup_timer: false,
+            cleanup_delay: 5,
             dialog: None,
             dialogs: 0,
             more_settings: false,
@@ -466,10 +473,33 @@ impl AllotoApp {
     /// leave the save unconfirmed.
     fn run_key_job(&mut self, job: CredentialJob, cx: &mut Context<Self>) {
         let startup = self.session.reading_startup_key();
-        let task = cx.background_spawn(async move { job.execute().await });
+        let checkpoint = self.session.prepare_cleanup(&job);
+        let task = cx.background_spawn(async move {
+            if let Some(save) = checkpoint
+                && let Err(error) = save()
+            {
+                use super::credentials::CredentialOutcome;
+                let outcome = match job {
+                    CredentialJob::Save { generation, .. } => CredentialOutcome::Save {
+                        generation,
+                        result: Err(error),
+                    },
+                    CredentialJob::Remove { generation, .. } => CredentialOutcome::Remove {
+                        generation,
+                        result: Err(error),
+                    },
+                    CredentialJob::Load { .. } => unreachable!("loads do not replace credentials"),
+                };
+                return (outcome, true);
+            }
+            (job.execute().await, false)
+        });
         cx.spawn(async move |this, cx| {
-            let outcome = task.await;
+            let (outcome, failed) = task.await;
             let _ = this.update(cx, |this, cx| {
+                if failed {
+                    this.session.cleanup_write_failed();
+                }
                 if this.session.apply_key_outcome(outcome)
                     && startup
                     && this.session.key_entry_status() == Some(&KeyEntryStatus::Loaded)
@@ -705,8 +735,29 @@ impl AllotoApp {
 
     /// Start the single non-interactive read before choosing the first page.
     fn start_startup_key_load(&mut self, cx: &mut Context<Self>) {
+        if let Some(load) = self.session.read_cleanup() {
+            self.loading_cleanup = true;
+            let task = cx.background_spawn(async move { load() });
+            cx.spawn(async move |this, cx| {
+                let read = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.loading_cleanup = false;
+                    this.session.cleanup_loaded(read);
+                    this.load_saved_login(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.load_saved_login(cx);
+        }
+    }
+
+    fn load_saved_login(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.session.begin_startup_key_load() {
             self.run_key_job(job, cx);
+        } else {
+            self.retire_previous_logins(cx);
         }
     }
 
@@ -1357,7 +1408,9 @@ impl Render for AllotoApp {
         };
         // Only the local read decides which page to mount. Never flash the
         // key form or focus its field while a saved key is being restored.
-        if self.session.state.screen == Screen::Key && self.session.reading_startup_key() {
+        if self.session.state.screen == Screen::Key
+            && (self.loading_cleanup || self.session.reading_startup_key())
+        {
             return div()
                 .size_full()
                 .bg(color(look.theme.app_bg))

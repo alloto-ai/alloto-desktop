@@ -758,6 +758,7 @@ impl UiSession {
     /// Attach the explicit Key entry lifecycle. The ordinary launch uses this
     /// with the platform credential API; preview sessions deliberately do not.
     pub fn with_key_entry(mut self, api: std::sync::Arc<dyn CredentialApi>) -> Self {
+        self.attach_cleanup(&api);
         self.key_entry = Some(KeyEntry::new(api));
         self
     }
@@ -1582,6 +1583,9 @@ impl UiSession {
             None => Err(KeyEditError::Invalid(alloto_credentials::KeyIssue::Empty)),
         };
         self.sync_key_entry_revision(before);
+        if result.is_ok() {
+            self.protect_pasted_key();
+        }
         result
     }
 
