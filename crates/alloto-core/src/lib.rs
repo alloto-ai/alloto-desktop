@@ -14,6 +14,7 @@ pub mod install;
 pub mod models;
 mod probe;
 pub mod setup;
+pub mod sign_in;
 #[cfg_attr(not(windows), allow(dead_code))] // only Windows reaches WSL2
 pub mod wsl;
 
