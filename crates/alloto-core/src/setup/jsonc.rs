@@ -278,6 +278,32 @@ impl Doc {
         }
     }
 
+    /// Read one subtree using the same parser that validated the file.
+    /// In particular, a comment or trailing comma must not hide model settings.
+    pub(crate) fn value_at(&self, path: &[&str]) -> Option<Value> {
+        fn read(source: &str, node: &Node) -> Option<Value> {
+            Some(match &node.kind {
+                Kind::Null => Value::Null,
+                Kind::Bool(value) => Value::Bool(*value),
+                Kind::Number => serde_json::from_str(&source[node.start..node.end]).ok()?,
+                Kind::String(value) => Value::String(value.clone()),
+                Kind::Array(items) => Value::Array(
+                    items
+                        .iter()
+                        .map(|v| read(source, v))
+                        .collect::<Option<_>>()?,
+                ),
+                Kind::Object(members) => Value::Object(
+                    members
+                        .iter()
+                        .map(|m| Some((m.key.clone(), read(source, &m.value)?)))
+                        .collect::<Option<_>>()?,
+                ),
+            })
+        }
+        read(self.source(), self.get(path)?)
+    }
+
     pub fn get_str(&self, path: &[&str]) -> Option<&str> {
         match &self.get(path)?.kind {
             Kind::String(value) => Some(value),
@@ -800,6 +826,19 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn unicode_unit(&mut self) -> Result<u32, ParseError> {
+        let mut code = 0;
+        for _ in 0..4 {
+            let digit = self
+                .peek()
+                .and_then(|byte| (byte as char).to_digit(16))
+                .ok_or_else(|| self.error("invalid unicode escape"))?;
+            self.pos += 1;
+            code = code * 16 + digit;
+        }
+        Ok(code)
+    }
+
     fn string(&mut self) -> Result<String, ParseError> {
         let quote = self.peek().expect("string starts with a quote");
         self.pos += 1;
@@ -823,18 +862,21 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let mut code = 0u32;
-                            for _ in 0..4 {
-                                let digit = self
-                                    .peek()
-                                    .and_then(|byte| (byte as char).to_digit(16))
-                                    .ok_or_else(|| self.error("invalid unicode escape"))?;
-                                self.pos += 1;
-                                code = code * 16 + digit;
-                            }
-                            let ch = char::from_u32(code)
-                                .ok_or_else(|| self.error("invalid unicode scalar"))?;
-                            out.push(ch);
+                            let first = self.unicode_unit()?;
+                            let code = if (0xd800..=0xdbff).contains(&first) {
+                                self.literal("\\u")?;
+                                let second = self.unicode_unit()?;
+                                if !(0xdc00..=0xdfff).contains(&second) {
+                                    return Err(self.error("invalid unicode surrogate pair"));
+                                }
+                                0x10000 + ((first - 0xd800) << 10) + second - 0xdc00
+                            } else {
+                                first
+                            };
+                            out.push(
+                                char::from_u32(code)
+                                    .ok_or_else(|| self.error("invalid unicode scalar"))?,
+                            );
                         }
                         _ => return Err(self.error("invalid string escape")),
                     }
@@ -917,6 +959,22 @@ fn is_ident_continue(byte: u8) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn supplementary_escapes_decode_once_and_duplicate_keys_still_fail() {
+        let doc = Doc::parse(r#"{"\ud83d\ude80":"\uD800\uDC00\udbff\udfff"}"#).unwrap();
+        assert_eq!(doc.get_str(&["🚀"]), Some("\u{10000}\u{10ffff}"));
+        for invalid in [
+            r#"{"🚀":1,"\ud83d\ude80":2}"#,
+            r#""\ud800""#,
+            r#""\udc00""#,
+            r#""\ud800\u0061""#,
+            r#""\ud800\ud800""#,
+            r#""\ud800\udc0""#,
+        ] {
+            assert!(Doc::parse(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn edits_members_and_preserves_comments_and_key_order() {

@@ -1006,8 +1006,21 @@ pub(super) fn plan_with_record(
     let mut entries = Vec::with_capacity(wire.models.len());
     for model in wire.models {
         let group = Group::model_group(&model.id);
-        let entry = entry_model(model, group, wire.endpoint);
+        let mut entry = entry_model(model, group, wire.endpoint);
         let base = group.base(wire.endpoint);
+        if let Some(index) = find_entry_index(&original_doc, group, &model.id, &base)
+            && let Some(node) = original_doc
+                .array_items(&["modelProviders", group.name()])
+                .and_then(|rows| rows.get(index))
+            && object_member_str(node, "envKey") == Some(KEY_ENV)
+            && let Some(old) = node_value(&original_doc, node)
+        {
+            super::model_settings::carry_limits(
+                &old["generationConfig"],
+                &mut entry["generationConfig"],
+                &["contextWindowSize"],
+            );
+        }
         ensure_object(&mut document, &["modelProviders"], &file, "modelProviders")?;
         if document.get(&["modelProviders", group.name()]).is_none() {
             document

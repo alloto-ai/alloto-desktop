@@ -13,6 +13,7 @@
 //! written at Zed's defaults; every other model keeps Zed's default chat
 //! completions behaviour. The provider key is `Alloto`, with Zed's capital A.
 
+use super::model_settings::Format::Zed as ModelSettings;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -203,7 +204,8 @@ pub(super) fn plan(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Iss
         load_jsonc_snapshot(&path).map_err(|issue| plan_invalid(&path, issue))?;
     validate_shape(&document, &path)?;
 
-    let provider_value = provider(wire, &base);
+    let mut provider_value = provider(wire, &base);
+    ModelSettings.carry(&document, &PROVIDER_PATH, &mut provider_value)?;
     let default_value = json!({ "provider": PROVIDER, "model": model.as_str() });
     ensure_object(&mut document, &["language_models", "openai_compatible"])
         .map_err(|issue| plan_edit(&path, at_path(path.as_path(), issue)))?;

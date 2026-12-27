@@ -101,7 +101,7 @@ pub(super) fn address(context: &TargetContext) -> Option<String> {
     if text.trim().is_empty() || comment_only(&text) {
         return None;
     }
-    let document = yaml::parse(&text).ok()?;
+    let document = yaml::parse_client(&text).ok()?;
     let scalar = document
         .root
         .lookup(&["providers", PROVIDER_KEY, "api"])?
@@ -180,7 +180,7 @@ fn comment_only(text: &str) -> bool {
 }
 
 fn parse_for_edit(text: &str, path: &Path) -> Result<Document, Issue> {
-    yaml::parse(text).map_err(|issue| at_path(issue, path))
+    yaml::parse_client(text).map_err(|issue| at_path(issue, path))
 }
 
 fn plan_config_text(
@@ -190,7 +190,9 @@ fn plan_config_text(
     models: &[Model],
     selected: &str,
 ) -> Result<(String, Vec<ManagedField>), Issue> {
-    let text = snapshot.text.as_str();
+    let expanded = yaml::expand_sections(&snapshot.text, &["providers", "model"])
+        .map_err(|e| at_path(e, path))?;
+    let text = expanded.as_str();
     if text.trim().is_empty() || comment_only(text) {
         let newline = newline_for(&snapshot.style, text);
         let mut body = text.to_owned();
@@ -629,6 +631,8 @@ pub(crate) fn validate_final_files(
         return Ok(());
     };
     let (_, text) = decode_text(bytes).map_err(|issue| at_path(issue, config_path))?;
+    let text = yaml::expand_sections(&text, &["providers", "model"])
+        .map_err(|e| at_path(e, config_path))?;
     let Some(document) = parse_optional_yaml(&text).map_err(|issue| at_path(issue, config_path))?
     else {
         return Ok(());
@@ -1878,7 +1882,7 @@ fn parse_optional_yaml(text: &str) -> Result<Option<Document>, Issue> {
     if text.trim().is_empty() || comment_only(text) {
         return Ok(None);
     }
-    yaml::parse(text).map(Some)
+    yaml::parse_client(text).map(Some)
 }
 
 fn find_managed<'a>(managed: &'a [ManagedField], path: &str) -> Result<&'a ManagedField, Issue> {
@@ -2029,7 +2033,8 @@ fn restore_config(
         // The user replaced the file with comments only; that is their edit.
         return Ok(Some(current.to_vec()));
     }
-    let document = yaml::parse(&text)?;
+    let text = yaml::expand_sections(&text, &["providers", "model"])?;
+    let document = yaml::parse_client(&text)?;
     let root = document.root.as_mapping().ok_or_else(|| {
         conflict("Hermes Agent's config.yaml is no longer a mapping; nothing was changed.")
     })?;
@@ -2037,6 +2042,7 @@ fn restore_config(
     let baseline_parsed = match baseline {
         Some(bytes) => {
             let (_, base_text) = decode_text(bytes)?;
+            let base_text = yaml::expand_sections(&base_text, &["providers", "model"])?;
             Some((base_text.clone(), parse_optional_yaml(&base_text)?))
         }
         None => None,
@@ -2092,7 +2098,7 @@ fn restore_config(
     }
     // The result must still be the YAML subset Hermes' next edit can parse.
     if !body.trim().is_empty() && !comment_only(&body) {
-        yaml::parse(&body).map_err(|_| {
+        yaml::parse_client(&body).map_err(|_| {
             Issue::code(ErrorCode::RecoveryRequired).at_path("Hermes Agent's config.yaml")
         })?;
     }
@@ -2160,7 +2166,7 @@ fn restore_provider_entry(
     baseline: Option<&Document>,
     baseline_text: Option<&str>,
 ) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = yaml::parse_client(text)?;
     let newline = document.newline;
     let root = document
         .root
@@ -2214,7 +2220,7 @@ fn restore_provider_entry(
             text: String::new(),
         }],
     )?;
-    let document = yaml::parse(&body)?;
+    let document = yaml::parse_client(&body)?;
     let root = document
         .root
         .as_mapping()
@@ -2284,7 +2290,7 @@ fn apply_model_field(
     baseline_text: Option<&str>,
     key: &str,
 ) -> Result<String, Issue> {
-    let document = yaml::parse(body)?;
+    let document = yaml::parse_client(body)?;
     let newline = document.newline;
     let root = document
         .root
@@ -2382,7 +2388,7 @@ fn restore_model_entry(
     baseline: Option<&Document>,
     baseline_text: Option<&str>,
 ) -> Result<String, Issue> {
-    let document = yaml::parse(text)?;
+    let document = yaml::parse_client(text)?;
     let newline = document.newline;
     let root = document
         .root
@@ -2405,7 +2411,7 @@ fn restore_model_entry(
             }
             // If nothing but later user keys remain, keep the mapping; if the
             // mapping itself is empty, remove the `model` key Alloto created.
-            let document = yaml::parse(&body)?;
+            let document = yaml::parse_client(&body)?;
             let root = document
                 .root
                 .as_mapping()
@@ -2506,7 +2512,7 @@ fn restore_old_model_field(
         Some(text) => text,
         None => return Ok(body.to_owned()),
     };
-    let document = yaml::parse(body)?;
+    let document = yaml::parse_client(body)?;
     let current_model = model_mapping(&document)
         .ok_or_else(|| conflict("Hermes Agent's model section has an unsupported layout."))?;
     if current_model.get(key).is_some() {
@@ -2557,7 +2563,7 @@ fn restore_old_model_field(
 }
 
 fn remove_model_field_from_body(body: &str, key: &str) -> Result<String, Issue> {
-    let document = yaml::parse(body)?;
+    let document = yaml::parse_client(body)?;
     let Some(entry) = model_mapping(&document).and_then(|model| model.get(key)) else {
         return Ok(body.to_owned());
     };

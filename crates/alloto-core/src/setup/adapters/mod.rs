@@ -22,6 +22,7 @@ pub(super) mod goose;
 pub(super) mod grok;
 pub(super) mod hermes;
 pub(super) mod kimi;
+mod model_settings;
 pub(crate) mod omp;
 pub(crate) mod openclaw;
 mod opencode;

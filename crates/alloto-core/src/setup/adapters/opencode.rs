@@ -7,6 +7,7 @@
 //! `kilo.json` when that is the file the user has, and merges higher-priority
 //! configurations over it.
 
+use super::model_settings::Format::OpenCode as ModelSettings;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -57,10 +58,25 @@ pub(super) fn path(context: &TargetContext) -> PathBuf {
     }
 }
 
-/// Alloto's address in OpenCode's configuration, if it is there.
+/// Undo can retain user-edited model definitions. Their URL alone does
+/// not mean that a key is installed or that the provider is selected.
+fn configured_address(document: &Doc) -> Option<String> {
+    let base = document.get_str(&ADDRESS)?;
+    let selected = document
+        .get_str(&["model"])
+        .is_some_and(|m| m.starts_with("alloto/"));
+    if !selected
+        && document
+            .get(&["provider", PROVIDER, "options", "apiKey"])
+            .is_none()
+    {
+        return None;
+    }
+    Some(base.to_owned())
+}
+
 pub(super) fn address(context: &TargetContext) -> Option<String> {
-    let document = read_jsonc(&path(context)).ok()?;
-    document.get_str(&ADDRESS).map(str::to_owned)
+    configured_address(&read_jsonc(&path(context)).ok()?)
 }
 
 fn check(context: &ReadContext<'_>, path: &Path) -> Result<(), Issue> {
@@ -181,7 +197,7 @@ pub(super) fn kilo_address(context: &TargetContext) -> Option<String> {
     let chosen = kilo_path(context);
     [chosen, jsonc, json]
         .into_iter()
-        .find_map(|path| read_jsonc(&path).ok()?.get_str(&ADDRESS).map(str::to_owned))
+        .find_map(|path| configured_address(&read_jsonc(&path).ok()?))
 }
 
 /// The file an OpenCode plan writes, chosen through the operation's read view:
@@ -332,8 +348,12 @@ fn provider_plan(context: &ReadContext<'_>, path: PathBuf, wire: &Wire<'_>) -> R
     let base = wire.openai_base();
     let model = format!("{PROVIDER}/{}", wire.primary_model()?);
     ensure_object(&mut document, &ENTRY[..1])?;
+    let mut value = provider(wire, &base);
+    ModelSettings.carry(&document, &ENTRY, &mut value)?;
+    let mut fields = vec![managed("provider.alloto", &base), managed("model", &model)];
+    fields.extend(ModelSettings.receipt(&value)?);
     document
-        .set(&ENTRY, &provider(wire, &base))
+        .set(&ENTRY, &value)
         .and_then(|()| document.set(&["model"], &json!(model)))
         .map_err(|error| json_error(&path, error))?;
     Ok(Plan::default().write_snapshot(
@@ -342,7 +362,7 @@ fn provider_plan(context: &ReadContext<'_>, path: PathBuf, wire: &Wire<'_>) -> R
         true,
         &snapshot,
         ManagedFormat::OpenCode,
-        vec![managed("provider.alloto", &base), managed("model", &model)],
+        fields,
     ))
 }
 
@@ -406,9 +426,7 @@ pub(super) fn restore(
             // Someone pointed the provider elsewhere, so it is theirs now.
             return Ok(Some(current.to_vec()));
         }
-        document
-            .put_back(&ENTRY, before.as_ref())
-            .map_err(jsonc_parse_issue)?;
+        ModelSettings.restore(&mut document, &ENTRY, before.as_ref(), managed)?;
     }
     if document
         .get_str(&["model"])

@@ -683,11 +683,25 @@ fn parse_strict(text: &str) -> Result<Value, serde_json::Error> {
 }
 
 /// The ordered fields of one model entry as Alloto writes it.
-fn model_entry(model: &crate::setup::Model, url: &str, key: &str, indent: &str) -> String {
+fn model_entry(
+    model: &crate::setup::Model,
+    url: &str,
+    key: &str,
+    indent: &str,
+    prior: Option<&Value>,
+) -> String {
+    let prior = prior.filter(|row| row["vendor"] == VENDOR && row["url"] == url);
+    let limit = |name: &str, default: u32| {
+        prior
+            .and_then(|row| super::model_settings::limit(&row[name]))
+            .unwrap_or(default.into())
+    };
+    let input = limit("maxInputTokens", MAX_INPUT_TOKENS);
+    let output = limit("maxOutputTokens", MAX_OUTPUT_TOKENS);
     let name = model.name.as_deref().unwrap_or(&model.id);
     let child = format!("{indent}  ");
     format!(
-        "{{\n{child}\"id\": {},\n{child}\"name\": {},\n{child}\"vendor\": {},\n{child}\"url\": {},\n{child}\"apiKey\": {},\n{child}\"maxInputTokens\": {MAX_INPUT_TOKENS},\n{child}\"maxOutputTokens\": {MAX_OUTPUT_TOKENS},\n{child}\"supportsToolCall\": true\n{indent}}}",
+        "{{\n{child}\"id\": {},\n{child}\"name\": {},\n{child}\"vendor\": {},\n{child}\"url\": {},\n{child}\"apiKey\": {},\n{child}\"maxInputTokens\": {input},\n{child}\"maxOutputTokens\": {output},\n{child}\"supportsToolCall\": true\n{indent}}}",
         json_string(&model.id),
         json_string(name),
         json_string(VENDOR),
@@ -793,7 +807,7 @@ fn render_models_array(
         }
         out.push('\n');
         out.push_str(&child);
-        out.push_str(&model_entry(model, url, key, &child));
+        out.push_str(&model_entry(model, url, key, &child, None));
     }
     out.push('\n');
     out.push_str(indent);
@@ -902,7 +916,10 @@ fn plan_models(
                         continue;
                     }
                     let indent = doc.line_indent(item.start);
-                    let rendered = doc.format_insert(model_entry(model, &url, key, &indent));
+                    let prior = parse_strict(&doc.source[item.start..item.end])
+                        .map_err(|e| strict_json_issue(path, workbuddy, &e))?;
+                    let rendered =
+                        doc.format_insert(model_entry(model, &url, key, &indent, Some(&prior)));
                     let (start, end) = (item.start, item.end);
                     doc.replace_span(start, end, &rendered).map_err(|_| {
                         conflict(format!(
@@ -912,7 +929,7 @@ fn plan_models(
                         .at_path(path.display().to_string())
                     })?;
                 } else {
-                    doc.append_item(&array, |indent| model_entry(model, &url, key, indent))
+                    doc.append_item(&array, |indent| model_entry(model, &url, key, indent, None))
                         .map_err(|_| {
                             conflict(format!(
                                 "{} models.json could not be edited safely; nothing was changed.",
@@ -984,7 +1001,14 @@ fn plan_models(
     {
         entries.push(BuddyEntry {
             id_hash: managed_value_hash(&model.id),
-            entry_hash: entry_hash(&model_entry(model, &url, key, "")),
+            entry_hash: {
+                let entry = find_entry(
+                    models_items(&doc.root, workbuddy).unwrap_or_default(),
+                    &model.id,
+                )
+                .ok_or_else(missing_ownership)?;
+                entry_hash(&doc.source[entry.start..entry.end])
+            },
             added_available: owned_available.contains(&model.id),
         });
     }

@@ -449,3 +449,5 @@ fn the_codex_list_is_written_first_and_removed_last() {
         [(1, "config.toml".into()), (0, "alloto-models.json".into())]
     );
 }
+
+mod compatibility;
