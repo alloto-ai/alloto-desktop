@@ -1,8 +1,8 @@
 # Config-write tests — hosted runner standard (Round 5)
 
-The 31 ignored config-write cases run only as the last steps of the required
-`macos-15-intel` desktop job (`macos_suites` in
-`.github/workflows/desktop-probe.yml`), on a GitHub-hosted runner. A hosted
+The 31 ignored config-write cases run at the end of each assigned queue Mac
+job and on macOS 15 Intel for scheduled and manual CI. They use `macos_suites`
+in `.github/workflows/desktop-probe.yml`. A hosted
 runner is a disposable virtual machine; that is
 the isolation standard for these tests. Tart, throwaway accounts, cold or offline builds, pinned source
 archives, trusted pins, and post-cancellation cleanup are not required and are
@@ -39,12 +39,11 @@ not used by this standard.
   the two markers to make it run. Production write gates stay closed in this
   change.
 
-macOS 15 runs all 31 cases. The Cherry Studio case verifies that undo rejects
+Each participating Mac runs all 31 cases. The Cherry Studio case verifies that undo rejects
 public or hard-linked receipts. Eight cases are Unix-only, so a Windows job
 would only compile and run 23. The four
 round trips preserve the existing 0644 and 0600 modes of a config inside a
-0755 directory; they are Unix-only (Linux/macOS), and macOS 15 remains the
-required hosted run. Add Windows later only as a complete matrix.
+0755 directory; they are Unix-only (Linux/macOS). Add Windows later only as a complete matrix.
 
 ## Optional manual CLI setup smoke
 
