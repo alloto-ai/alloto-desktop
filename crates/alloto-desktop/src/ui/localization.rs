@@ -254,6 +254,19 @@ mod tests {
     }
 
     #[test]
+    fn the_setup_button_never_shares_its_name_with_the_settings_page() {
+        for &language in Language::ALL {
+            let args = FluentArgs::new();
+            assert_ne!(
+                language.format("desktop-button-replace", &args),
+                language.format("shared-settings", &args),
+                "{}",
+                language.tag()
+            );
+        }
+    }
+
+    #[test]
     fn locale_plural_categories_and_placeholders_are_resolved_by_fluent() {
         use Language::*;
         for (language, one, multiple) in [
