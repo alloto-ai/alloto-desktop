@@ -649,6 +649,6 @@ mod tests {
         assert_eq!(fit(700., 0., 210., true), Layout::Summary);
         assert_eq!(fit(480., 0., 210., false), Layout::Summary);
         assert_eq!(fit(480., 0., 98., false), Layout::Expanded);
-        assert_eq!(fit(480., 116., 262., false), Layout::Shared);
+        assert_eq!(fit(480., 136., 262., false), Layout::Shared);
     }
 }
