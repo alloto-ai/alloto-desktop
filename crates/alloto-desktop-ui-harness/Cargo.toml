@@ -15,6 +15,7 @@ description = "Development-only GPUI headless harness for the Alloto D2 UI slice
 serde_json = "1"
 
 [dependencies]
+serde_json = "1"
 alloto-core = { path = "../alloto-core", features = ["test-endpoint"] }
 alloto-credentials = { path = "../alloto-credentials" }
 sys-locale = "0.3.2"
@@ -49,6 +50,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSPasteboardItem",
     "NSResponder",
     "NSRunningApplication",
+    "libc",
     "NSWindow",
     "NSWorkspace",
 ] }

@@ -453,6 +453,10 @@ pub trait AppControl: Send + Sync {
     /// Quick enough for the UI thread.
     fn is_running(&self, app: DesktopApp) -> bool;
 
+    /// A short quit/reopen can happen entirely while Alloto is closed.
+    /// Return None when it is unsafe to conclude that an old reader stopped.
+    fn running_ids(&self, app: DesktopApp) -> Option<Vec<u32>>;
+
     /// Ask the program to quit and wait until it has. `false` when it is still
     /// open after a while. Blocks.
     fn quit(&self, app: DesktopApp) -> bool;

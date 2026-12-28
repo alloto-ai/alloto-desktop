@@ -64,7 +64,7 @@ impl AllotoApp {
         self.session.settle_apps();
         match change {
             Change::Enable(target) => self.session.note_done(target),
-            Change::SignOut => self.sign_out(cx),
+            Change::SignOut => self.sign_out(true, cx),
             _ => {}
         }
         self.retire_previous_logins(cx);
@@ -231,7 +231,7 @@ impl AllotoApp {
                         if let Some(dialog) =
                             this.dialog.take_if(|d| d.stage == Stage::RestoreFailed)
                         {
-                            this.sign_out(cx);
+                            this.sign_out(false, cx);
                             this.open_apps(dialog.apps, cx);
                         }
                     },

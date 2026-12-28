@@ -229,7 +229,7 @@ impl AllotoApp {
                 Button::quiet("btn-other-account", look.label(ButtonLabel::OtherAccount)),
                 look,
                 cx,
-                |this, _, cx| this.sign_out(cx),
+                |this, _, cx| this.sign_out(true, cx),
             ),
         ]
     }

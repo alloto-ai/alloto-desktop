@@ -118,16 +118,43 @@ pub(crate) struct NativeBackend<K = FileKeychain>(K);
 pub(crate) struct FileKeychain {
     keychain: SecKeychain,
     path: String,
+    account: &'static str,
 }
 
 impl NativeBackend {
     pub(crate) fn new() -> Result<Self, CredentialError> {
+        Self::for_account(ACCOUNT)
+    }
+
+    pub(crate) fn cleanup() -> Result<Self, CredentialError> {
+        Self::for_account("pending-browser-revocations")
+    }
+
+    pub(crate) fn replace_cleanup(&self, record: Option<&ApiKey>) -> Result<(), CredentialError> {
+        let _guard = if self.0.interaction_allowed()? {
+            Some(self.0.disable_interaction()?)
+        } else {
+            None
+        };
+        // Keep the previous item intact on an access failure. In particular
+        // do not run the interactive login's cross-build ACL replacement.
+        match record {
+            Some(record) => self.0.store(record),
+            None => self.0.remove().map(|_| ()),
+        }
+    }
+
+    fn for_account(account: &'static str) -> Result<Self, CredentialError> {
         // Pin the user-domain default file keychain; it does not rely on a
         // Data Protection Keychain entitlement.
         let keychain =
             SecKeychain::default_for_domain(SecPreferencesDomain::User).map_err(map_error)?;
         let path = keychain_path(&keychain)?;
-        let file = FileKeychain { keychain, path };
+        let file = FileKeychain {
+            keychain,
+            path,
+            account,
+        };
         file.ensure_pinned_file()?;
         Ok(Self(file))
     }
@@ -140,7 +167,7 @@ impl FileKeychain {
             .keychains(std::slice::from_ref(&self.keychain))
             .class(ItemClass::generic_password())
             .service(SERVICE)
-            .account(ACCOUNT)
+            .account(self.account)
             .cloud_sync(Some(false));
         options
     }
@@ -202,8 +229,8 @@ impl FileKeychain {
                 self.keychain.as_CFTypeRef(),
                 SERVICE.len() as u32,
                 SERVICE.as_ptr().cast(),
-                ACCOUNT.len() as u32,
-                ACCOUNT.as_ptr().cast(),
+                self.account.len() as u32,
+                self.account.as_ptr().cast(),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 &mut item,
@@ -229,8 +256,8 @@ impl FileKeychain {
             },
             SecKeychainAttribute {
                 tag: K_SEC_ACCOUNT_ITEM_ATTR,
-                length: ACCOUNT.len() as u32,
-                data: ACCOUNT.as_ptr().cast_mut().cast(),
+                length: self.account.len() as u32,
+                data: self.account.as_ptr().cast_mut().cast(),
             },
         ];
         let mut attribute_list = SecKeychainAttributeList {

@@ -784,6 +784,7 @@ impl SignInApi for FakeSignIn {
 #[derive(Default)]
 pub struct FakeApps {
     pub running: Mutex<Vec<DesktopApp>>,
+    pub process_id: std::sync::atomic::AtomicU32,
     /// They ignore being asked to quit.
     pub stubborn: AtomicBool,
     pub log: Mutex<Vec<String>>,
@@ -817,6 +818,14 @@ impl FakeApps {
 impl AppControl for FakeApps {
     fn is_running(&self, app: DesktopApp) -> bool {
         self.running.lock().expect("fake apps").contains(&app)
+    }
+
+    fn running_ids(&self, app: DesktopApp) -> Option<Vec<u32>> {
+        Some(if self.is_running(app) {
+            vec![self.process_id.load(std::sync::atomic::Ordering::Relaxed)]
+        } else {
+            Vec::new()
+        })
     }
 
     fn quit(&self, app: DesktopApp) -> bool {

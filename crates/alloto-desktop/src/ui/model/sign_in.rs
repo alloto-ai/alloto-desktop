@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloto_core::sign_in::{encode, fingerprint};
-use zeroize::Zeroizing;
+mod cleanup;
 
 use super::super::contract::{
     Account, ApiKey, ErrorCode, KeyValidator, SignInApi, SignInAttempt, SignInProblem, SignedIn,
@@ -99,14 +99,7 @@ pub(super) struct SignIn {
     asking: bool,
     /// Programs set up earlier still have the key before this one.
     renew: bool,
-    // Never persist an extra credential or put one in the display state.
-    previous: Vec<PreviousLogin>,
-    previous_revoke_failed: bool,
-}
-
-struct PreviousLogin {
-    key: Zeroizing<String>,
-    targets: Vec<Target>,
+    cleanup: cleanup::Cleanup,
 }
 
 impl SignIn {
@@ -365,8 +358,11 @@ impl UiSession {
 
     /// Programs that still have the key before this sign-in.
     pub fn take_targets_to_renew(&mut self) -> Vec<Target> {
-        if !self.connected() || !std::mem::take(&mut self.sign_in.renew) {
+        if !self.connected() {
             return Vec::new();
+        }
+        if !std::mem::take(&mut self.sign_in.renew) {
+            return self.resume_pending_writes();
         }
         self.state
             .status
@@ -439,96 +435,13 @@ impl UiSession {
         Some(Box::new(move || api.sign_out(&key).is_ok()))
     }
 
-    /// Remember only a key known to have come from this browser sign-in.
-    /// Opening the change page or cancelling a login must not retire it.
-    fn remember_browser_login(&mut self) {
-        if !self.signed_in() {
-            return;
-        }
-        let Some(key) = self.key_entry.as_ref().and_then(KeyEntry::test_candidate) else {
-            return;
-        };
-        if !self
-            .sign_in
-            .previous
-            .iter()
-            .any(|prior| prior.key.as_str() == key.expose())
-        {
-            self.sign_in.previous.push(PreviousLogin {
-                key: Zeroizing::new(key.expose().to_owned()),
-                targets: self.targets_set_up(),
-            });
-        }
-    }
-
-    /// The old key is still needed after a failed write or while an open
-    /// program has not read its new configuration. A later retry, reopen or
-    /// successful restore can finish the handoff.
-    pub fn retire_previous_logins(&mut self) -> Option<Job<bool>> {
-        if self.sign_in.previous.is_empty() || !self.connected() {
-            return None;
-        }
-        let current = self.key_entry.as_ref()?.test_candidate()?;
-        let mut ready = Vec::new();
-        for prior in std::mem::take(&mut self.sign_in.previous) {
-            if prior.key.as_str() == current.expose() {
-                continue;
-            }
-            if prior.targets.iter().all(|target| {
-                !self.can_reopen(target)
-                    && match self.outcome(target).map(|row| row.status) {
-                        Some(OutcomeStatus::Undone) => true,
-                        Some(OutcomeStatus::Configured | OutcomeStatus::NeedsRestart) => {
-                            self.written_with.get(target) == Some(&self.evidence_request)
-                        }
-                        _ => false,
-                    }
-            }) {
-                ready.push(prior.key);
-            } else {
-                self.sign_in.previous.push(prior);
-            }
-        }
-        self.revoke_logins(ready)
-    }
-
-    fn revoke_logins(&self, keys: Vec<Zeroizing<String>>) -> Option<Job<bool>> {
-        if keys.is_empty() {
-            return None;
-        }
-        let api = self.sign_in.api.clone()?;
-        Some(Box::new(move || {
-            let mut ok = true;
-            for key in keys {
-                // Always attempt the others even if one request fails.
-                ok &= api.sign_out(&ApiKey::new(key.as_str())).is_ok();
-            }
-            ok
-        }))
-    }
-
-    pub fn previous_login_active(&self) -> bool {
-        self.sign_in.previous_revoke_failed || !self.sign_in.previous.is_empty()
-    }
-
-    pub fn note_previous_login_active(&mut self) {
-        self.sign_in.previous_revoke_failed = true;
-        self.note_key_still_works();
-    }
-
-    /// Forget the key on this computer. The first job makes the service refuse
-    /// a key that signing in made, the second takes it out of the system's
-    /// store. A key the person pasted may be in use elsewhere, so it stays
-    /// valid.
-    pub fn sign_out(&mut self) -> (Option<Job<bool>>, Option<CredentialJob>) {
+    /// Only explicit sign-out can retire the current browser login. A
+    /// previously pasted key is removed locally, never submitted for revocation.
+    pub fn sign_out(&mut self, restored: bool) -> Option<CredentialJob> {
         if self.key_entry_is_writing() || self.refuse_restart_write() {
-            return (None, None);
+            return None;
         }
-        // A sign-out can also follow an unfinished switch, e.g. before the
-        // customer reopened Claude. Restore has already run at this point.
-        self.remember_browser_login();
-        let keys = self.sign_in.previous.drain(..).map(|old| old.key).collect();
-        let revoke = self.revoke_logins(keys);
+        self.queue_logout(restored);
         self.sign_in.renew = false;
         self.sign_in.account = None;
         if let Some(api) = &self.preferences {
@@ -552,9 +465,8 @@ impl UiSession {
         self.withdraw_validation_evidence();
         self.state.key_state = KeyState::Missing;
         self.state.results = None;
-        let warning = std::mem::take(&mut self.sign_in.previous_revoke_failed);
-        self.show_welcome(warning.then_some(SignInNotice::KeyStillWorks));
-        (revoke, remove)
+        self.show_welcome(None);
+        remove
     }
 
     /// Signed out here, but the service could not be told.

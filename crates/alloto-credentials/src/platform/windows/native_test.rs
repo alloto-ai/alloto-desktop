@@ -59,6 +59,14 @@ fn test_target(nonce: &str) -> Option<String> {
 fn fixture_store(nonce: &str) -> CredentialStore {
     CredentialStore::with_backend(NativeBackend {
         test_target: Some(test_target(nonce).expect("invalid fixture nonce")),
+        ..NativeBackend::new().unwrap()
+    })
+}
+
+fn fixture_cleanup(nonce: &str) -> crate::CleanupStore {
+    crate::CleanupStore(NativeBackend {
+        test_target: Some(test_target(nonce).expect("invalid cleanup fixture nonce")),
+        ..NativeBackend::cleanup().unwrap()
     })
 }
 
@@ -135,6 +143,19 @@ fn windows_credential_lifecycle() {
     store.store(&second).expect("replace");
     assert_read_matches(&store, SECOND_KEY);
 
+    let cleanup_nonce = fresh_nonce();
+    assert_ne!(nonce, cleanup_nonce);
+    let cleanup = fixture_cleanup(&cleanup_nonce);
+    assert!(matches!(cleanup.read(), Ok(ReadOutcome::Missing)));
+    cleanup.replace(Some(&first)).unwrap();
+    let reopened = fixture_cleanup(&cleanup_nonce);
+    assert!(
+        matches!(reopened.read(), Ok(ReadOutcome::Found(value)) if value.expose() == FIRST_KEY)
+    );
+    reopened.replace(None).unwrap();
+    assert!(matches!(cleanup.read(), Ok(ReadOutcome::Missing)));
+    assert_read_matches(&store, SECOND_KEY);
+
     // CredDeleteW cannot compare and delete. This explicit delete names only
     // the randomly generated fixture target; there is no rollback delete.
     assert_eq!(
@@ -170,6 +191,9 @@ fn child_fresh_process_read() {
 
 #[test]
 fn child_target_requires_a_nonce_and_is_disjoint_from_product() {
+    let cleanup = NativeBackend::cleanup().unwrap();
+    assert_ne!(cleanup.target(), NativeBackend::new().unwrap().target());
+    assert!(test_target(cleanup.target()).is_none());
     let target = test_target("0123456789abcdef0123456789abcdef").expect("fixture target");
     assert_eq!(
         target,

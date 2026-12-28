@@ -163,6 +163,16 @@ pub trait CredentialApi: Send + Sync {
 
     /// Delete only the fixed Alloto item. Missing is an outcome, not an error.
     fn remove(&self) -> Result<RemoveOutcome, CredentialError>;
+
+    /// Independent of the saved login. Cleanup must never fall back to the
+    /// login item, an interactive read or the ordinary preferences file.
+    fn read_cleanup(&self) -> Result<Option<ApiKey>, CredentialError> {
+        Err(CredentialError::Unavailable)
+    }
+
+    fn write_cleanup(&self, _record: Option<&ApiKey>) -> Result<(), CredentialError> {
+        Err(CredentialError::Unavailable)
+    }
 }
 
 /// Production credentials. Construction is cheap and does not touch the native
@@ -203,6 +213,7 @@ fn cache_only_success<T, E>(
 #[derive(Default)]
 struct NativeCredentials {
     store: OnceLock<CredentialStore>,
+    cleanup: OnceLock<alloto_credentials::CleanupStore>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -232,6 +243,15 @@ impl CredentialApi for NativeCredentials {
 
     fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
         self.store()?.remove()
+    }
+
+    fn read_cleanup(&self) -> Result<Option<ApiKey>, CredentialError> {
+        let store = cache_only_success(&self.cleanup, alloto_credentials::CleanupStore::native)?;
+        read_outcome(store.read()?)
+    }
+
+    fn write_cleanup(&self, record: Option<&ApiKey>) -> Result<(), CredentialError> {
+        cache_only_success(&self.cleanup, alloto_credentials::CleanupStore::native)?.replace(record)
     }
 }
 
@@ -469,6 +489,13 @@ impl KeyEntry {
 
     pub fn has_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// A replacement draft can be valid even though saving it failed.
+    pub(crate) fn active_matches(&self, candidate: &str) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|key| key.expose() == candidate)
     }
 
     pub fn is_pending(&self) -> bool {
@@ -1189,6 +1216,7 @@ pub enum CredentialOutcome {
 #[derive(Default)]
 pub struct SyntheticCredentials {
     state: Mutex<SyntheticState>,
+    cleanup: Mutex<Option<ApiKey>>,
     availability: Mutex<CredentialAvailability>,
     failure: Mutex<Option<CredentialError>>,
     calls: Mutex<Vec<&'static str>>,
@@ -1297,6 +1325,22 @@ impl SyntheticCredentials {
 }
 
 impl CredentialApi for SyntheticCredentials {
+    fn read_cleanup(&self) -> Result<Option<ApiKey>, CredentialError> {
+        self.cleanup
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|record| ApiKey::parse(record.expose()))
+            .transpose()
+    }
+
+    fn write_cleanup(&self, record: Option<&ApiKey>) -> Result<(), CredentialError> {
+        *self.cleanup.lock().unwrap() = record
+            .map(|value| ApiKey::parse(value.expose()))
+            .transpose()?;
+        Ok(())
+    }
+
     fn availability(&self) -> CredentialAvailability {
         *self.availability.lock().expect("synthetic availability")
     }
