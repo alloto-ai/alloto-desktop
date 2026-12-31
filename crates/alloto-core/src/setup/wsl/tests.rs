@@ -551,6 +551,57 @@ fn the_codex_list_lands_beside_its_settings_and_goes_with_undo() {
     }
 }
 
+/// The same Codex model-reference cleanup and undo run inside WSL through the
+/// shared adapter and restore path.
+#[test]
+fn codex_wsl_cleans_model_choices_outside_its_menu_and_undo_restores_the_original() {
+    let f = fixture();
+    let own = "# mine\nmodel = \"old-model\"\nreview_model = \"retired-review-model\"\n\n[agents]\ndefault_subagent_model = \"retired-subagent-model\"\ndefault_subagent_reasoning_effort = \"ultra\"\nmax_threads = 2\n";
+    let logical = format!("{HOME}/.codex");
+    f.world.write_file(
+        "Ubuntu",
+        &format!("{logical}/config.toml"),
+        own.as_bytes(),
+        0o600,
+    );
+    let context = wsl_context(&f.world, "Ubuntu", "codex", &f.state);
+    let key = key();
+    let catalog = Catalog::new(
+        vec![Model {
+            id: "fable-wsl-agent".to_owned(),
+            name: None,
+        }],
+        Endpoint::production(),
+        &key,
+    )
+    .with_client_lists(None, Some(Vec::new()));
+    let menu =
+        crate::setup::menu::menu_for("codex", &catalog, &crate::setup::ModelChoice::All).unwrap();
+    let store = Store::new(&f.state);
+    let read = |name: &str| f.world.read_file("Ubuntu", &format!("{logical}/{name}"));
+    let mut existing: Option<Record> = None;
+    for _ in 0..2 {
+        let wire = Wire {
+            menu: Some(&menu),
+            ..wire_for(&key, &catalog)
+        };
+        let distro = f.world.distro("Ubuntu", true).expect("distro");
+        let reads = WorldReads::new(&f.world, &distro);
+        let plan =
+            adapters::plan_with_view(&context, &wire, existing.as_ref(), &reads).expect("plan");
+        let record = super::configure_world(&context, &store, plan, existing.as_ref(), &f.world)
+            .expect("configure");
+        existing = Some(record);
+        let config = String::from_utf8(read("config.toml").unwrap()).unwrap();
+        assert!(!config.contains("retired-review-model"), "{config}");
+        assert!(!config.contains("retired-subagent-model"), "{config}");
+        assert!(!config.contains("ultra"), "{config}");
+        assert!(config.contains("max_threads = 2"), "{config}");
+    }
+    undo(&f.world, &context, &f.state, UndoPolicy::AllowMerge).expect("undo");
+    assert_eq!(read("config.toml"), Some(own.as_bytes().to_vec()));
+}
+
 #[test]
 fn collisions_with_other_distro_and_native_absent_targets_are_rejected() {
     let f = fixture();

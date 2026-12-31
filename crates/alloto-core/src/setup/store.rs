@@ -95,6 +95,19 @@ pub struct ManagedField {
 }
 
 impl ManagedField {
+    /// A key Alloto removed, whose original value undo puts back while the key
+    /// is still absent. Its hash is not any configuration value's hash.
+    pub(crate) fn removed(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            value_hash: managed_removed_value_hash(),
+        }
+    }
+
+    pub(crate) fn is_removed(&self) -> bool {
+        self.value_hash == managed_removed_value_hash()
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         !self.path.is_empty()
             && self.path.len() <= 128
@@ -133,6 +146,19 @@ pub fn managed_value_hash(value: &str) -> String {
     hasher.update(b"alloto-managed-value-v1\0");
     hasher.update(value.as_bytes());
     let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The recorded state of a managed field Alloto removed. Domain-separated from
+/// [`managed_value_hash`] so no configuration string can share its digest.
+pub(crate) fn managed_removed_value_hash() -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(b"alloto-managed-removed-state-v1\0");
     let mut out = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write;
@@ -3070,6 +3096,24 @@ mod journal_tests {
         // Not the same digest as a plain SHA-256 of the value.
         let plain = fsops::hash_bytes(b"model-a").hex();
         assert_ne!(managed_value_hash("model-a"), plain);
+    }
+
+    #[test]
+    fn a_removed_key_marker_is_a_valid_managed_field_apart_from_value_hashes() {
+        let field = ManagedField::removed("agents.default_subagent_model");
+        assert!(field.is_valid());
+        assert!(field.is_removed());
+        assert!(managed_fields_valid(
+            ManagedFormat::Toml,
+            std::slice::from_ref(&field)
+        ));
+        assert_ne!(field.value_hash, managed_value_hash("removed-model"));
+        assert_ne!(field.value_hash, fsops::hash_bytes(b"removed-model").hex());
+        let present = ManagedField {
+            path: field.path.clone(),
+            value_hash: managed_value_hash("present-model"),
+        };
+        assert!(!present.is_removed());
     }
 }
 

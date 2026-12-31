@@ -237,22 +237,144 @@ pub fn refresh_codex_menu(catalog: &Catalog) -> Result<bool, Issue> {
 }
 
 fn refresh_codex_menu_at(context: &TargetContext, catalog: &Catalog) -> Result<bool, Issue> {
+    refresh_codex_menu_at_between(
+        context,
+        catalog,
+        #[cfg(test)]
+        || {},
+    )
+}
+
+fn refresh_codex_menu_at_between(
+    context: &TargetContext,
+    catalog: &Catalog,
+    #[cfg(test)] before_config_use: impl Fn(),
+) -> Result<bool, Issue> {
     let choice = super::menu::load(&context.state_root);
     let Some(menu) = super::menu::menu_for("codex", catalog, &choice)?.codex else {
         return Ok(false);
     };
     let path = adapters::codex_menu_path(context);
     super::paths::ensure_safe_path(&context.allowed_roots(), &path)?;
-    let _lock =
+    let mut lock =
         super::lock::SetupLock::acquire(&context.state_root, adapters::potential_paths(context))?;
-    if !adapters::codex_menu_in_use(context) {
+    Store::for_context(context).recover_target(context)?;
+    // Menu ownership and the settings cleanup share one read of the config.
+    let config_path = adapters::codex_config_path(context);
+    let config_snapshot = adapters::load_snapshot(&config_path, "")?;
+    #[cfg(test)]
+    before_config_use();
+    let Ok(mut document) = adapters::parse_codex_config(&config_snapshot.text, &config_path) else {
         return Ok(false);
+    };
+    if !adapters::codex_menu_named(context, &document) {
+        return Ok(false);
+    }
+    if refresh_codex_model_references(
+        context,
+        &mut lock,
+        &menu,
+        &config_path,
+        &config_snapshot,
+        &mut document,
+    )? {
+        return Ok(true);
     }
     let now = fsops::read_optional(&path)?;
     if now.as_deref() == Some(menu.as_slice()) {
         return Ok(false);
     }
     fsops::replace_locked_state(&path, &menu, now.as_deref().map(fsops::hash_bytes))?;
+    Ok(true)
+}
+
+/// The refreshed list is the menu Codex actually gets. While it still names
+/// Alloto's list and this target has an intact record, take out settings that
+/// name a model the new list no longer has, or a subagent reasoning effort not
+/// every new model offers, through the same configure transaction and
+/// managed-field record as a write. Nothing else is touched.
+fn refresh_codex_model_references(
+    context: &TargetContext,
+    lock: &mut super::lock::SetupLock,
+    menu: &[u8],
+    config_path: &Path,
+    config_snapshot: &adapters::Snapshot,
+    document: &mut toml_edit::DocumentMut,
+) -> Result<bool, Issue> {
+    let Some(menu_models) = super::codex_menu::menu_models(menu) else {
+        return Ok(false);
+    };
+    let store = Store::for_context(context);
+    let Some(existing) = store.load_record(&context.key())?.filter(|record| {
+        record.is_applied()
+            && record.is_v2()
+            && record.client_id == "codex"
+            && store.validate_record(context, record).is_ok()
+    }) else {
+        return Ok(false);
+    };
+    let menu_path = adapters::codex_menu_path(context);
+    let find = |path: &Path| {
+        existing
+            .files
+            .iter()
+            .find(|file| Path::new(&file.path) == path)
+    };
+    let (Some(menu_file), Some(config_file)) = (find(&menu_path), find(config_path)) else {
+        return Ok(false);
+    };
+    let (changed, reference_fields) =
+        adapters::codex_clean_model_references(document, Some(&menu_models), &config_file.managed);
+    if !changed {
+        return Ok(false);
+    }
+    // The write would replace the recorded baseline. Refuse unless the backup
+    // undo needs is still the exact object it was, so a setting removed here
+    // can always be put back.
+    if !store.verify_eligible_baseline(&existing)? {
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "The retained backup no longer matches its record; nothing was changed.",
+        )
+        .at_path(config_path.display().to_string()));
+    }
+    let mut managed: Vec<super::store::ManagedField> = config_file
+        .managed
+        .iter()
+        .filter(|field| !adapters::codex_cleaned_field(&field.path))
+        .cloned()
+        .collect();
+    managed.extend(reference_fields);
+    let menu_snapshot = adapters::load_raw_snapshot(&menu_path)?;
+    let config_bytes = config_snapshot.style.encode(&document.to_string());
+    let plan = Plan::default()
+        .write_snapshot(
+            menu_path,
+            menu.to_vec(),
+            true,
+            &menu_snapshot,
+            ManagedFormat::Own,
+            menu_file.managed.clone(),
+        )
+        .write_snapshot(
+            config_path.to_path_buf(),
+            config_bytes,
+            true,
+            config_snapshot,
+            ManagedFormat::Toml,
+            managed,
+        );
+    let _client_locks = adapters::lock_client_for_configure(context)?;
+    // Reject stale input before journaling: rollback cannot treat a concurrent
+    // edit as either the snapshot or Alloto's staged output.
+    if fsops::read_verified(config_path)? != config_snapshot.identity.zip(config_snapshot.hash) {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The Codex config changed during refresh; nothing was changed.",
+        )
+        .at_path(config_path.display().to_string()));
+    }
+    execute_plan_locked(context, &store, plan, Some(&existing), lock)?;
     Ok(true)
 }
 

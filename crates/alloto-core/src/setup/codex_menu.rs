@@ -172,6 +172,44 @@ pub(super) fn valid(bytes: &[u8]) -> bool {
         })
 }
 
+/// What a list Codex accepts tells Codex about its models: the model ids it
+/// names and the reasoning levels every entry in it offers.
+pub(super) struct MenuModels {
+    pub(super) ids: HashSet<String>,
+    pub(super) common_levels: HashSet<String>,
+}
+
+/// Read a list Codex accepts. `None` when the bytes are not one.
+pub(super) fn menu_models(bytes: &[u8]) -> Option<MenuModels> {
+    if !valid(bytes) {
+        return None;
+    }
+    let file = serde_json::from_slice::<Value>(bytes).ok()?;
+    let entries = file.get("models")?.as_array()?;
+    let ids = entries.iter().map(|entry| slug(entry).to_owned()).collect();
+    let mut common_levels: Option<HashSet<String>> = None;
+    for entry in entries {
+        let levels: HashSet<String> = entry
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|level| level.get("effort")?.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        common_levels = Some(match common_levels {
+            Some(common) => common.intersection(&levels).cloned().collect(),
+            None => levels,
+        });
+    }
+    Some(MenuModels {
+        ids,
+        common_levels: common_levels.unwrap_or_default(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +340,32 @@ mod tests {
             file["models"][0].as_object_mut().unwrap().remove(field);
             assert!(!valid(file.to_string().as_bytes()), "{field}");
         }
+    }
+
+    #[test]
+    fn menu_models_reports_the_levels_every_entry_offers() {
+        let mut first = gpt("fable-alpha", "list");
+        first["supported_reasoning_levels"] = json!([
+            { "effort": "low", "description": "x" },
+            { "effort": "high", "description": "x" },
+        ]);
+        let mut hidden = gpt("fable-hidden", "hide");
+        hidden["supported_reasoning_levels"] = json!([
+            { "effort": "high", "description": "x" },
+            { "effort": "max", "description": "x" },
+        ]);
+        let bytes = render(&[first, hidden], &[model("fable-alpha")]).unwrap();
+        let models = menu_models(&bytes).unwrap();
+        assert_eq!(
+            models.ids,
+            HashSet::from(["fable-alpha".to_owned(), "fable-hidden".to_owned()])
+        );
+        assert_eq!(models.common_levels, HashSet::from(["high".to_owned()]));
+
+        let mut none = gpt("fable-c", "list");
+        none["supported_reasoning_levels"] = json!([]);
+        let bytes = render(&[none], &[model("fable-c")]).unwrap();
+        assert!(menu_models(&bytes).unwrap().common_levels.is_empty());
+        assert!(menu_models(b"").is_none());
     }
 }

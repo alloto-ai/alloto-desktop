@@ -1122,7 +1122,7 @@ pub(super) fn codex_home(context: &TargetContext) -> PathBuf {
     context.client_dir(|| context.home.join(".codex"))
 }
 
-fn codex_config_path(context: &TargetContext) -> PathBuf {
+pub(super) fn codex_config_path(context: &TargetContext) -> PathBuf {
     codex_home(context).join("config.toml")
 }
 
@@ -1147,7 +1147,7 @@ fn codex_menu_value(context: &TargetContext) -> Option<String> {
     })
 }
 
-fn codex_menu_named(context: &TargetContext, document: &toml_edit::DocumentMut) -> bool {
+pub(super) fn codex_menu_named(context: &TargetContext, document: &toml_edit::DocumentMut) -> bool {
     codex_menu_value(context).is_some_and(|value| toml_str(document, CODEX_MENU) == Some(&value))
 }
 
@@ -1159,11 +1159,6 @@ fn codex_menu_broken(context: &TargetContext, document: &toml_edit::DocumentMut)
             .ok()
             .flatten()
             .is_some_and(|bytes| super::codex_menu::valid(&bytes))
-}
-
-/// Whether Codex's settings name Alloto's list now.
-pub(super) fn codex_menu_in_use(context: &TargetContext) -> bool {
-    codex_document(context).is_some_and(|document| codex_menu_named(context, &document))
 }
 
 /// Whether they name it while the list cannot be used.
@@ -1247,22 +1242,24 @@ fn codex(
     let mut document = if text.trim().is_empty() {
         toml_edit::DocumentMut::new()
     } else {
-        text.parse::<toml_edit::DocumentMut>().map_err(|error| {
-            // Never echo the file body: it may contain a credential. Only the
-            // span-derived line number is exposed.
-            Issue::new(
-                ErrorCode::InvalidConfig,
-                "The existing Codex config.toml is not valid TOML.",
-            )
-            .at_path(path.display().to_string())
-            .at_line(line_from_span(text, error.span()))
-        })?
+        // Never echo the file body: it may contain a credential. Only the
+        // span-derived line number is exposed.
+        parse_codex_config(text, &path)?
     };
     check_codex_profile(&document, &path)?;
     let base = wire.openai_base();
     let model = wire.primary_model()?;
 
     let mut provider = toml_edit::Table::new();
+    let previous_provider_decor = document
+        .get("model_providers")
+        .and_then(|item| item.as_table_like())
+        .and_then(|table| table.get(CODEX_PROVIDER))
+        .and_then(|item| item.as_table())
+        .map(|table| table.decor().clone());
+    if let Some(decor) = previous_provider_decor {
+        *provider.decor_mut() = decor;
+    }
     provider["name"] = toml_edit::value("Alloto");
     provider["base_url"] = toml_edit::value(&base);
     provider["wire_api"] = toml_edit::value("responses");
@@ -1304,6 +1301,16 @@ fn codex(
     let menu_path = codex_menu_path(context);
     let before = context.read_captured(&menu_path)?;
     let named = codex_menu_named(context, &document);
+    let theirs = !named
+        && !wire.menu.is_some_and(|menu| menu.only)
+        && document.contains_key(CODEX_MENU)
+        && wrote_field(existing, &path, CODEX_MENU).is_some();
+    if theirs {
+        // Keep the user's choice in the undo baseline and in the record, even
+        // when the service has no list now and another enable has one again.
+        let current = toml_str(&document, CODEX_MENU).unwrap_or("");
+        fields.push(managed(CODEX_MENU, current));
+    }
     let menu = match (wire.menu.and_then(|menu| menu.codex.clone()), &before) {
         (Some(menu), _) => Some(menu),
         // The service's list could not be read now, so the last one stays.
@@ -1318,15 +1325,12 @@ fn codex(
         }
         (None, _) => None,
     };
-    if let (Some(menu), Some(value)) = (menu, codex_menu_value(context)) {
-        // While every model is shown, a list the user chose since stays theirs.
-        let theirs = !named
-            && !wire.menu.is_some_and(|menu| menu.only)
-            && document.contains_key(CODEX_MENU)
-            && wrote_field(existing, &path, CODEX_MENU).is_some();
+    let mut menu_models = None;
+    if let (Some(menu_bytes), Some(value)) = (menu.as_ref(), codex_menu_value(context)) {
         if !theirs {
             document[CODEX_MENU] = toml_edit::value(&value);
             fields.push(managed(CODEX_MENU, &value));
+            menu_models = super::codex_menu::menu_models(menu_bytes);
         }
         // The list comes first: Codex must never be told of a missing file.
         let snapshot = Snapshot {
@@ -1344,16 +1348,497 @@ fn codex(
         };
         plan = plan.write_snapshot(
             menu_path,
-            menu,
+            menu_bytes.clone(),
             true,
             &snapshot,
             ManagedFormat::Own,
             vec![managed("url", &base)],
         );
     }
+    let previous = existing
+        .and_then(|record| {
+            record
+                .files
+                .iter()
+                .find(|file| Path::new(&file.path) == path)
+        })
+        .map(|file| file.managed.as_slice())
+        .unwrap_or(&[]);
+    let (_, reference_fields) =
+        codex_clean_model_references(&mut document, menu_models.as_ref(), previous);
+    fields.extend(reference_fields);
 
     let bytes = snapshot.style.encode(&document.to_string());
     Ok(plan.write_snapshot(path, bytes, true, &snapshot, ManagedFormat::Toml, fields))
+}
+
+/// Model settings Codex reads from its configuration instead of a provider
+/// request. A value outside the menu Alloto wrote makes `spawn_agent` fail
+/// with an unknown model, so it is removed while the menu is in use.
+pub(super) const CODEX_MODEL_REFERENCE_PATHS: [&str; 4] = [
+    "agents.default_subagent_model",
+    "review_model",
+    "memories.extract_model",
+    "memories.consolidation_model",
+];
+
+/// The reasoning effort Codex applies to subagents. Codex refuses or ignores it
+/// when any model in its list does not offer that level, so Alloto takes it out
+/// while its menu is in use. The top-level reasoning effort is never touched.
+pub(super) const CODEX_SUBAGENT_REASONING_EFFORT_PATH: &str =
+    "agents.default_subagent_reasoning_effort";
+
+/// Whether Alloto cleans this setting while its Codex menu is in use, and so
+/// replaces its managed-field record with what the last cleanup found.
+pub(super) fn codex_cleaned_field(path: &str) -> bool {
+    CODEX_MODEL_REFERENCE_PATHS.contains(&path) || path == CODEX_SUBAGENT_REASONING_EFFORT_PATH
+}
+
+/// Remove the named Codex model settings whose string value is not in the menu
+/// written this time, and `agents.default_subagent_reasoning_effort` unless
+/// every model in that menu offers its level. Only non-empty string values,
+/// never missing keys, values the menu supports, or anything when `menu` is
+/// `None` (no valid menu was written). Each removal is recorded as a marker so
+/// undo puts the original value back only while the key is still absent. A
+/// marker already recorded stays while its key is still absent, so a repeated
+/// write keeps the original baseline.
+pub(super) fn codex_clean_model_references(
+    document: &mut toml_edit::DocumentMut,
+    menu: Option<&super::codex_menu::MenuModels>,
+    previous: &[ManagedField],
+) -> (bool, Vec<ManagedField>) {
+    let mut changed = false;
+    let mut managed = Vec::new();
+    let paths = CODEX_MODEL_REFERENCE_PATHS
+        .into_iter()
+        .chain([CODEX_SUBAGENT_REASONING_EFFORT_PATH]);
+    for path in paths {
+        let value = toml_item(document, path)
+            .and_then(|item| item.as_str())
+            .map(str::to_owned);
+        match value {
+            Some(value) if !value.is_empty() => {
+                let outside = menu.is_some_and(|menu| {
+                    if path == CODEX_SUBAGENT_REASONING_EFFORT_PATH {
+                        !menu.common_levels.contains(value.as_str())
+                    } else {
+                        !menu.ids.contains(value.as_str())
+                    }
+                });
+                if outside && remove_toml_key(document, path) {
+                    changed = true;
+                    managed.push(ManagedField::removed(path));
+                }
+            }
+            Some(_) => {}
+            None => {
+                if toml_item(document, path).is_none()
+                    && let Some(field) = previous
+                        .iter()
+                        .find(|field| field.path == path && field.is_removed())
+                {
+                    managed.push(field.clone());
+                }
+            }
+        }
+    }
+    (changed, managed)
+}
+
+fn remove_toml_key(document: &mut toml_edit::DocumentMut, path: &str) -> bool {
+    match path.split_once('.') {
+        None => {
+            let root = document.as_table_mut();
+            let Some(block) = key_comment_block(root, path) else {
+                return root.remove(path).is_some();
+            };
+            let next = next_table_key_name(root, path);
+            if root.remove(path).is_none() {
+                return false;
+            }
+            if !prepend_to_key_or_item(root, next.as_deref(), &block) {
+                prepend_to_root_suffix(root, &block);
+            }
+            true
+        }
+        Some((parent, key)) => {
+            let (block, next, remove_parent, parent_dotted) = {
+                let Some(toml_edit::Item::Table(table)) = document.get_mut(parent) else {
+                    return match document.get_mut(parent) {
+                        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => {
+                            table.remove(key).is_some()
+                        }
+                        _ => false,
+                    };
+                };
+                let block = key_comment_block(table, key);
+                let next = next_table_key_name(table, key);
+                let parent_dotted = table.is_dotted();
+                if table.remove(key).is_none() {
+                    return false;
+                }
+                let remove_parent = table.is_empty() && (table.is_dotted() || table.is_implicit());
+                (block, next, remove_parent, parent_dotted)
+            };
+            let Some(block) = block else {
+                if remove_parent {
+                    document.as_table_mut().remove(parent);
+                }
+                return true;
+            };
+            let mut placed = false;
+            if let Some(next) = next.as_deref()
+                && let Some(toml_edit::Item::Table(table)) = document.get_mut(parent)
+            {
+                placed = prepend_to_key_or_item(table, Some(next), &block);
+            }
+            if placed {
+                if remove_parent {
+                    document.as_table_mut().remove(parent);
+                }
+                return true;
+            }
+            // A table body sits after all root values: its tail comment goes
+            // before the next table, not before an unrelated root key.
+            let next_root = if parent_dotted {
+                next_root_item_name(document.as_table(), parent)
+            } else {
+                next_root_table_name(document.as_table(), parent)
+            };
+            if remove_parent {
+                document.as_table_mut().remove(parent);
+            }
+            if let Some(next_root) = next_root.as_deref() {
+                placed = prepend_to_key_or_item(document.as_table_mut(), Some(next_root), &block);
+            }
+            if !placed {
+                prepend_to_root_suffix(document.as_table_mut(), &block);
+            }
+            true
+        }
+    }
+}
+
+fn key_comment_block(table: &toml_edit::Table, key: &str) -> Option<String> {
+    let prefix = table
+        .key(key)
+        .and_then(|key| key.leaf_decor().prefix())
+        .and_then(|prefix| prefix.as_str())
+        .unwrap_or("");
+    let mut block = String::new();
+    if prefix
+        .lines()
+        .any(|line| line.trim_start().starts_with('#'))
+    {
+        block.push_str(prefix);
+        if !block.ends_with('\n') {
+            block.push('\n');
+        }
+    }
+    match table.get(key) {
+        Some(toml_edit::Item::Value(value)) => {
+            if let Some(comment) = value
+                .decor()
+                .suffix()
+                .and_then(|suffix| suffix.as_str())
+                .and_then(comment_line_from_text)
+            {
+                block.push_str(&comment);
+            }
+        }
+        Some(toml_edit::Item::Table(child)) => {
+            let prefix = child
+                .decor()
+                .prefix()
+                .and_then(|prefix| prefix.as_str())
+                .unwrap_or("");
+            if prefix
+                .lines()
+                .any(|line| line.trim_start().starts_with('#'))
+            {
+                block.push_str(prefix);
+                if !block.ends_with('\n') {
+                    block.push('\n');
+                }
+            }
+            if let Some(comment) = child
+                .decor()
+                .suffix()
+                .and_then(|suffix| suffix.as_str())
+                .and_then(comment_line_from_text)
+            {
+                block.push_str(&comment);
+            }
+        }
+        _ => {}
+    }
+    if block.is_empty() {
+        None
+    } else {
+        if !block.ends_with('\n') {
+            block.push('\n');
+        }
+        Some(block)
+    }
+}
+
+fn comment_line_from_text(text: &str) -> Option<String> {
+    let start = text.find('#')?;
+    let line = text[start..]
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    (!line.is_empty()).then(|| format!("{line}\n"))
+}
+
+fn moved_comment_block(prefix: &str, trailing: Option<&str>) -> Option<String> {
+    let mut block = String::new();
+    if prefix
+        .lines()
+        .any(|line| line.trim_start().starts_with('#'))
+    {
+        block.push_str(prefix);
+        if !block.ends_with('\n') {
+            block.push('\n');
+        }
+    }
+    if let Some(trailing) = trailing {
+        block.push_str(trailing);
+    }
+    if block.is_empty() {
+        return None;
+    }
+    if !block.ends_with('\n') {
+        block.push('\n');
+    }
+    Some(block)
+}
+
+fn trailing_comment_line(item: &toml_edit::Item) -> Option<String> {
+    let toml_edit::Item::Value(value) = item else {
+        return None;
+    };
+    comment_line_from_text(value.decor().suffix()?.as_str()?)
+}
+
+fn next_table_key_name(table: &toml_edit::Table, key: &str) -> Option<String> {
+    let mut after = false;
+    table.iter().find_map(|(name, _)| {
+        if after {
+            Some(name.to_owned())
+        } else {
+            after = name == key;
+            None
+        }
+    })
+}
+
+fn next_root_item_name(root: &toml_edit::Table, parent: &str) -> Option<String> {
+    let mut after = false;
+    root.iter().find_map(|(name, _)| {
+        if after {
+            Some(name.to_owned())
+        } else {
+            after = name == parent;
+            None
+        }
+    })
+}
+
+fn next_root_table_name(root: &toml_edit::Table, parent: &str) -> Option<String> {
+    let mut after = false;
+    root.iter().find_map(|(name, item)| {
+        if after {
+            let visible_table = match item {
+                toml_edit::Item::Table(table) => !table.is_dotted(),
+                toml_edit::Item::ArrayOfTables(_) => true,
+                _ => false,
+            };
+            if visible_table {
+                return Some(name.to_owned());
+            }
+        } else {
+            after = name == parent;
+        }
+        None
+    })
+}
+
+fn prepend_to_key_or_item(table: &mut toml_edit::Table, name: Option<&str>, block: &str) -> bool {
+    let Some(name) = name else {
+        return false;
+    };
+    let hidden_or_dotted = match table.get(name) {
+        Some(toml_edit::Item::Table(child)) => {
+            child.is_dotted() || (child.is_implicit() && child.get_values().is_empty())
+        }
+        _ => false,
+    };
+    if hidden_or_dotted {
+        let first = match table.get(name) {
+            Some(toml_edit::Item::Table(child)) => {
+                child.iter().next().map(|(name, _)| name.to_owned())
+            }
+            _ => None,
+        };
+        let Some(first) = first else {
+            return false;
+        };
+        if let Some(toml_edit::Item::Table(child)) = table.get_mut(name) {
+            return prepend_to_key_or_item(child, Some(&first), block);
+        }
+        return false;
+    }
+    let is_value = matches!(table.get(name), Some(toml_edit::Item::Value(_)));
+    if is_value {
+        let existing = table
+            .key(name)
+            .and_then(|key| key.leaf_decor().prefix())
+            .and_then(|prefix| prefix.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if let Some(mut key) = table.key_mut(name) {
+            key.leaf_decor_mut()
+                .set_prefix(format!("{block}{existing}"));
+            return true;
+        }
+        return false;
+    }
+    let is_table = matches!(table.get(name), Some(toml_edit::Item::Table(_)));
+    if is_table && let Some(toml_edit::Item::Table(child)) = table.get_mut(name) {
+        let existing = child
+            .decor()
+            .prefix()
+            .and_then(|prefix| prefix.as_str())
+            .unwrap_or("")
+            .to_owned();
+        child.decor_mut().set_prefix(format!("{block}{existing}"));
+        return true;
+    }
+    false
+}
+
+fn prepend_to_root_suffix(root: &mut toml_edit::Table, block: &str) {
+    let existing = root
+        .decor()
+        .suffix()
+        .and_then(|suffix| suffix.as_str())
+        .unwrap_or("")
+        .to_owned();
+    root.decor_mut().set_suffix(format!("{block}{existing}"));
+}
+
+fn take_prepended_comment(
+    original: &toml_edit::Decor,
+    current: &mut toml_edit::Decor,
+    block: &str,
+) -> bool {
+    let later_match = |text: &str| {
+        text.match_indices('\n')
+            .any(|(at, _)| text[at + 1..].starts_with(block))
+    };
+    let Some(text) = current.prefix().and_then(toml_edit::RawString::as_str) else {
+        return false;
+    };
+    // The write prepended whole lines. If the same lines were already present
+    // on this neighbour or now occur twice, we cannot tell which are ours.
+    if !block.ends_with('\n')
+        || later_match(text)
+        || original
+            .prefix()
+            .and_then(toml_edit::RawString::as_str)
+            .is_some_and(|text| text.starts_with(block) || later_match(text))
+    {
+        return false;
+    }
+    let Some(rest) = text.strip_prefix(block) else {
+        return false;
+    };
+    current.set_prefix(rest.to_owned());
+    true
+}
+
+fn take_comment_before_item(
+    original: &toml_edit::Table,
+    current: &mut toml_edit::Table,
+    name: &str,
+    block: &str,
+) -> bool {
+    let hidden = |table: &toml_edit::Table| {
+        table.is_dotted() || (table.is_implicit() && table.get_values().is_empty())
+    };
+    match (original.get(name), current.get_mut(name)) {
+        (Some(toml_edit::Item::Value(_)), Some(toml_edit::Item::Value(_))) => original
+            .key(name)
+            .zip(current.key_mut(name))
+            .is_some_and(|(old, mut now)| {
+                take_prepended_comment(old.leaf_decor(), now.leaf_decor_mut(), block)
+            }),
+        (Some(toml_edit::Item::Table(old)), Some(toml_edit::Item::Table(now))) => {
+            match (hidden(old), hidden(now)) {
+                (false, false) => take_prepended_comment(old.decor(), now.decor_mut(), block),
+                (true, true) => {
+                    let first = old.iter().next().map(|(name, _)| name);
+                    first.is_some_and(|name| {
+                        now.iter().next().is_some_and(|(first, _)| first == name)
+                            && take_comment_before_item(old, now, name, block)
+                    })
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn take_comment_block(
+    document: &mut toml_edit::DocumentMut,
+    original: &toml_edit::DocumentMut,
+    path: &str,
+    block: &str,
+) -> bool {
+    let root = original.as_table();
+    let current = document.as_table_mut();
+    let (parent, key) = match path.split_once('.') {
+        Some(parts) => parts,
+        None => {
+            return next_table_key_name(root, path)
+                .is_some_and(|name| take_comment_before_item(root, current, &name, block));
+        }
+    };
+    let Some(table) = root.get(parent).and_then(toml_edit::Item::as_table) else {
+        return false;
+    };
+    if current.get(parent).is_some_and(|item| !item.is_table()) {
+        return false;
+    }
+    if let Some(name) = next_table_key_name(table, key) {
+        return current
+            .get_mut(parent)
+            .and_then(toml_edit::Item::as_table_mut)
+            .is_some_and(|now| take_comment_before_item(table, now, &name, block));
+    }
+    // The tail of a table can only move to its original successor. If the
+    // baseline cannot identify the exact destination, leave the comment alone.
+    let next = if table.is_dotted() {
+        next_root_item_name(root, parent)
+    } else {
+        next_root_table_name(root, parent)
+    };
+    next.is_some_and(|name| take_comment_before_item(root, current, &name, block))
+}
+
+/// Parse Codex's settings the one way its adapter and menu refresh do.
+pub(super) fn parse_codex_config(text: &str, path: &Path) -> Result<toml_edit::DocumentMut, Issue> {
+    text.parse::<toml_edit::DocumentMut>().map_err(|error| {
+        Issue::new(
+            ErrorCode::InvalidConfig,
+            "The existing Codex config.toml is not valid TOML.",
+        )
+        .at_path(path.display().to_string())
+        .at_line(line_from_span(text, error.span()))
+    })
 }
 
 /// What Codex's configuration selects now.
@@ -1411,6 +1896,36 @@ pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issu
         source: Some(captured.file),
     });
     snapshot_from_capture(path, default, capture)
+}
+
+/// A snapshot of raw bytes, without decoding them as text. For files Alloto
+/// replaces whole, such as the Codex model list, that may be damaged.
+pub(crate) fn load_raw_snapshot(path: &Path) -> Result<Snapshot, Issue> {
+    let capture = super::fsops::read_optional_captured(path)?;
+    Ok(match capture {
+        Some(captured) => {
+            let (style, _) = TextStyle::detect(&captured.bytes);
+            Snapshot {
+                hash: Some(super::fsops::hash_bytes(&captured.bytes)),
+                identity: Some(captured.identity),
+                source: Some(captured.file),
+                raw: Some(captured.bytes),
+                style,
+                text: String::new(),
+            }
+        }
+        None => Snapshot {
+            raw: None,
+            hash: None,
+            identity: None,
+            source: None,
+            style: TextStyle {
+                bom: false,
+                newline: super::text::Newline::Lf,
+            },
+            text: String::new(),
+        },
+    })
 }
 
 fn snapshot_from_capture(
@@ -1727,6 +2242,11 @@ fn fields_to_restore(
     managed
         .iter()
         .filter(|field| {
+            // A removed key is ours only while it is still absent; a value the
+            // user put back later is theirs even while the connection is ours.
+            if field.is_removed() {
+                return holds(field);
+            }
             let menu = [CLAUDE_CODE_MENU, CODEX_MENU].contains(&field.path.as_str());
             holds(field) || (connected && !menu)
         })
@@ -1794,21 +2314,59 @@ fn restore_toml(
         }
     }
     let fields = fields_to_restore(managed, |field| {
+        if field.is_removed() {
+            return toml_item(&document, &field.path).is_none();
+        }
         // A provider table goes as a whole and is told by its address.
         toml_item(&document, &field.path)
             .and_then(|item| item.as_str().or_else(|| item.get("base_url")?.as_str()))
             .is_some_and(|value| managed_value_hash(value) == field.value_hash)
     });
-    for field in fields {
-        let original = |path| {
+    // Reclaim moved comments before other managed fields are removed with the
+    // neighbour they were left on.
+    let ordered: Vec<&ManagedField> = fields
+        .iter()
+        .copied()
+        .filter(|field| field.is_removed())
+        .chain(fields.iter().copied().filter(|field| !field.is_removed()))
+        .collect();
+    for field in ordered {
+        if field.is_removed() {
+            restore_removed_toml_key(&mut document, original.as_ref(), &field.path);
+            continue;
+        }
+        let original_item = |path| {
             original
                 .as_ref()
                 .and_then(|document| toml_item(document, path))
         };
+        if original_item(&field.path).is_some() && toml_item(&document, &field.path).is_none() {
+            restore_removed_toml_key(&mut document, original.as_ref(), &field.path);
+            continue;
+        }
         let (parent, key) = match field.path.split_once('.') {
             Some((parent, key)) => (Some(parent), key),
             None => (None, field.path.as_str()),
         };
+        if original_item(&field.path).is_none() {
+            remove_toml_key(&mut document, &field.path);
+            if let Some(parent) = parent
+                && original_item(parent).is_none()
+                && document
+                    .get(parent)
+                    .and_then(toml_edit::Item::as_table)
+                    .is_some_and(toml_edit::Table::is_empty)
+            {
+                document.remove(parent);
+            }
+            continue;
+        }
+        let parent_inline = parent.is_some_and(|parent| {
+            matches!(
+                document.get(parent),
+                Some(toml_edit::Item::Value(value)) if value.is_inline_table()
+            )
+        });
         let table: Option<&mut dyn toml_edit::TableLike> = match parent {
             Some(parent) => document
                 .get_mut(parent)
@@ -1816,26 +2374,278 @@ fn restore_toml(
             None => Some(document.as_table_mut()),
         };
         let Some(table) = table else { continue };
-        match original(&field.path) {
-            Some(item) => match table.get_mut(key) {
-                // Not `insert`: that drops the comment above the key.
-                Some(current) => *current = item.clone(),
-                None => {
-                    table.insert(key, item.clone());
-                }
-            },
-            None => {
-                table.remove(key);
+        if let Some(item) = original_item(&field.path) {
+            let mut item = item.clone();
+            if parent_inline {
+                strip_trailing_comment(&mut item);
             }
-        }
-        if let Some(parent) = parent
-            && table.is_empty()
-            && original(parent).is_none()
-        {
-            document.remove(parent);
+            match table.get_mut(key) {
+                // Not `insert`: that drops the comment above the key.
+                Some(current) => *current = item,
+                None => {
+                    table.insert(key, item);
+                }
+            }
         }
     }
     Ok(style.encode(&document.to_string()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlParentShape {
+    Root,
+    Table,
+    Dotted,
+    Inline,
+}
+
+struct OriginalTomlField {
+    key: toml_edit::Key,
+    item: toml_edit::Item,
+    shape: TomlParentShape,
+    table_decor: Option<toml_edit::Decor>,
+    table_implicit: bool,
+    table_position: Option<usize>,
+    inline_decor: Option<toml_edit::Decor>,
+}
+
+fn original_toml_field(document: &toml_edit::DocumentMut, path: &str) -> Option<OriginalTomlField> {
+    match path.split_once('.') {
+        None => {
+            let table = document.as_table();
+            Some(OriginalTomlField {
+                key: table.key(path)?.clone(),
+                item: table.get(path)?.clone(),
+                shape: TomlParentShape::Root,
+                table_decor: None,
+                table_implicit: false,
+                table_position: None,
+                inline_decor: None,
+            })
+        }
+        Some((parent, key)) => match document.get(parent)? {
+            toml_edit::Item::Table(table) => Some(OriginalTomlField {
+                key: table.key(key)?.clone(),
+                item: table.get(key)?.clone(),
+                shape: if table.is_dotted() {
+                    TomlParentShape::Dotted
+                } else {
+                    TomlParentShape::Table
+                },
+                table_decor: Some(table.decor().clone()),
+                table_implicit: table.is_implicit(),
+                table_position: table.position(),
+                inline_decor: None,
+            }),
+            toml_edit::Item::Value(value) => {
+                let toml_edit::Value::InlineTable(table) = value else {
+                    return None;
+                };
+                Some(OriginalTomlField {
+                    key: table.key(key)?.clone(),
+                    item: toml_edit::Item::Value(table.get(key)?.clone()),
+                    shape: TomlParentShape::Inline,
+                    table_decor: None,
+                    table_implicit: false,
+                    table_position: None,
+                    inline_decor: Some(value.decor().clone()),
+                })
+            }
+            _ => None,
+        },
+    }
+}
+
+fn original_comment_block(field: &OriginalTomlField) -> Option<String> {
+    let prefix = field
+        .key
+        .leaf_decor()
+        .prefix()
+        .and_then(|prefix| prefix.as_str())
+        .unwrap_or("");
+    let trailing = trailing_comment_line(&field.item);
+    moved_comment_block(prefix, trailing.as_deref())
+}
+
+fn strip_trailing_comment(item: &mut toml_edit::Item) {
+    if let toml_edit::Item::Value(value) = item
+        && value
+            .decor()
+            .suffix()
+            .and_then(|suffix| suffix.as_str())
+            .is_some_and(|suffix| suffix.contains('#'))
+    {
+        value.decor_mut().set_suffix("");
+    }
+}
+
+fn insert_field_into_table(
+    table: &mut toml_edit::Table,
+    mut field: OriginalTomlField,
+    plain: bool,
+) -> bool {
+    if table.contains_key(field.key.get()) {
+        return false;
+    }
+    if plain {
+        field.key.leaf_decor_mut().clear();
+        field.key.dotted_decor_mut().clear();
+        if let toml_edit::Item::Value(value) = &mut field.item {
+            value.decor_mut().clear();
+        }
+    }
+    table.insert_formatted(&field.key, field.item).is_none()
+}
+
+fn insert_field_into_inline(
+    inline: &mut toml_edit::InlineTable,
+    mut field: OriginalTomlField,
+) -> bool {
+    if inline.contains_key(field.key.get()) {
+        return false;
+    }
+    field.key.leaf_decor_mut().clear();
+    field.key.dotted_decor_mut().clear();
+    let mut value = match field.item {
+        toml_edit::Item::Value(value) => value,
+        // A table from the original document still fits an inline parent.
+        toml_edit::Item::Table(table) => toml_edit::Value::InlineTable(table.into_inline_table()),
+        _ => return false,
+    };
+    value.decor_mut().clear();
+    inline.insert_formatted(&field.key, value).is_none()
+}
+
+fn restore_removed_toml_key(
+    document: &mut toml_edit::DocumentMut,
+    original: Option<&toml_edit::DocumentMut>,
+    path: &str,
+) {
+    let Some(original) = original else {
+        return;
+    };
+    let Some(mut field) = original_toml_field(original, path) else {
+        return;
+    };
+    if toml_item(document, path).is_some() {
+        return;
+    }
+    let prefix_has_comment = field
+        .key
+        .leaf_decor()
+        .prefix()
+        .and_then(|prefix| prefix.as_str())
+        .is_some_and(|prefix| {
+            prefix
+                .lines()
+                .any(|line| line.trim_start().starts_with('#'))
+        });
+    let trailing_has_comment = trailing_comment_line(&field.item).is_some();
+    let block = original_comment_block(&field);
+    let comments_moved_back = block
+        .as_deref()
+        .is_some_and(|block| take_comment_block(document, original, path, block));
+    if block.is_some() && !comments_moved_back {
+        if prefix_has_comment {
+            field.key.leaf_decor_mut().set_prefix("");
+        }
+        if trailing_has_comment {
+            strip_trailing_comment(&mut field.item);
+        }
+    }
+    let Some(parent) = path.split_once('.').map(|(parent, _)| parent) else {
+        let plain = field.shape == TomlParentShape::Inline;
+        insert_field_into_table(document.as_table_mut(), field, plain);
+        return;
+    };
+    enum Place {
+        Table,
+        Inline,
+        Missing,
+        Conflict,
+    }
+    let place = match document.get(parent) {
+        Some(toml_edit::Item::Table(_)) => Place::Table,
+        Some(toml_edit::Item::Value(value)) if value.is_inline_table() => Place::Inline,
+        Some(_) => Place::Conflict,
+        None => Place::Missing,
+    };
+    match place {
+        Place::Table => {
+            let plain = field.shape == TomlParentShape::Inline;
+            if let Some(toml_edit::Item::Table(table)) = document.get_mut(parent) {
+                insert_field_into_table(table, field, plain);
+            }
+        }
+        Place::Inline => {
+            let inserted =
+                if let Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) =
+                    document.get_mut(parent)
+                {
+                    insert_field_into_inline(table, field)
+                } else {
+                    false
+                };
+            if inserted
+                && comments_moved_back
+                && let Some(block) = block.as_deref()
+            {
+                prepend_to_key_or_item(document.as_table_mut(), Some(parent), block);
+            }
+        }
+        Place::Missing => {
+            let mut attach_outside = false;
+            let inserted = match field.shape {
+                TomlParentShape::Table | TomlParentShape::Dotted => {
+                    let mut table = toml_edit::Table::new();
+                    if let Some(decor) = field.table_decor.clone() {
+                        *table.decor_mut() = decor;
+                    }
+                    if field.shape == TomlParentShape::Dotted {
+                        table.set_dotted(true);
+                    } else if let Some(position) = field.table_position {
+                        table.set_position(position);
+                    }
+                    table.set_implicit(field.table_implicit);
+                    let inserted = insert_field_into_table(&mut table, field, false);
+                    if inserted {
+                        document
+                            .as_table_mut()
+                            .insert(parent, toml_edit::Item::Table(table));
+                    }
+                    inserted
+                }
+                TomlParentShape::Inline => {
+                    let mut value = toml_edit::Value::InlineTable(toml_edit::InlineTable::new());
+                    if let Some(decor) = field.inline_decor.clone() {
+                        *value.decor_mut() = decor;
+                    }
+                    let inserted = match &mut value {
+                        toml_edit::Value::InlineTable(table) => {
+                            insert_field_into_inline(table, field)
+                        }
+                        _ => false,
+                    };
+                    if inserted {
+                        document
+                            .as_table_mut()
+                            .insert(parent, toml_edit::Item::Value(value));
+                        attach_outside = true;
+                    }
+                    inserted
+                }
+                TomlParentShape::Root => false,
+            };
+            if inserted
+                && attach_outside
+                && comments_moved_back
+                && let Some(block) = block.as_deref()
+            {
+                prepend_to_key_or_item(document.as_table_mut(), Some(parent), block);
+            }
+        }
+        Place::Conflict => {}
+    }
 }
 
 fn field_path(path: &str) -> Result<Vec<&str>, Issue> {
@@ -3197,6 +4007,189 @@ mod restore_tests {
         let text = String::from_utf8(restored).unwrap();
         assert!(text.contains("\r\n"));
         assert!(text.contains("model = \"gpt-5\""));
+    }
+
+    #[test]
+    fn toml_restores_a_removed_model_setting_only_while_still_absent() {
+        let baseline =
+            "[agents]\n# note\ndefault_subagent_model = \"retired-model\"\nmax_threads = 2\n";
+        let fields = vec![
+            field("model_provider", "alloto"),
+            ManagedField::removed("agents.default_subagent_model"),
+        ];
+        let restored = restore(
+            ManagedFormat::Toml,
+            b"model_provider = \"alloto\"\n[agents]\nmax_threads = 2\n",
+            Some(baseline.as_bytes()),
+            &fields,
+        )
+        .unwrap();
+        let text = String::from_utf8(restored).unwrap();
+        assert!(
+            text.contains("default_subagent_model = \"retired-model\""),
+            "{text}"
+        );
+        assert!(text.contains("max_threads = 2"), "{text}");
+        assert!(!text.contains("model_provider"), "{text}");
+
+        // The key is present now, so it belongs to whoever set it: the
+        // connected provider is restored without touching that value.
+        let theirs = "model_provider = \"alloto\"\n[agents]\nmax_threads = 2\ndefault_subagent_model = \"their-model\"\n";
+        let restored = restore(
+            ManagedFormat::Toml,
+            theirs.as_bytes(),
+            Some(baseline.as_bytes()),
+            &fields,
+        )
+        .unwrap();
+        let text = String::from_utf8(restored).unwrap();
+        assert!(
+            text.contains("default_subagent_model = \"their-model\""),
+            "{text}"
+        );
+        assert!(!text.contains("retired-model"), "{text}");
+        assert!(!text.contains("model_provider"), "{text}");
+    }
+
+    #[test]
+    fn toml_leaves_a_removed_setting_out_when_an_old_baseline_never_had_it() {
+        let baseline = "[agents]\nmax_threads = 2\n";
+        let fields = vec![
+            field("model_provider", "alloto"),
+            ManagedField::removed("agents.default_subagent_reasoning_effort"),
+        ];
+        let restored = restore(
+            ManagedFormat::Toml,
+            b"model_provider = \"alloto\"\n[agents]\nmax_threads = 2\n",
+            Some(baseline.as_bytes()),
+            &fields,
+        )
+        .unwrap();
+        let text = String::from_utf8(restored).unwrap();
+        assert!(
+            !text.contains("default_subagent_reasoning_effort"),
+            "{text}"
+        );
+        assert!(text.contains("max_threads = 2"), "{text}");
+        assert!(!text.contains("model_provider"), "{text}");
+    }
+
+    #[test]
+    fn toml_restores_a_dotted_setting_without_overwriting_other_values() {
+        let baseline = "# note\nagents.default_subagent_model = \"retired-model\" # trail\napproval_policy = \"on-request\"\n";
+        let mut current: toml_edit::DocumentMut = baseline.parse().unwrap();
+        assert!(remove_toml_key(
+            &mut current,
+            "agents.default_subagent_model"
+        ));
+        current["model_provider"] = toml_edit::value("alloto");
+        let current = format!("{current}\n[tools]\nx = 1\n");
+        let fields = vec![
+            field("model_provider", "alloto"),
+            field("agents.default_subagent_model", "retired-model"),
+        ];
+        let restored = restore(
+            ManagedFormat::Toml,
+            current.as_bytes(),
+            Some(baseline.as_bytes()),
+            &fields,
+        )
+        .unwrap();
+        let text = String::from_utf8(restored).unwrap();
+        assert!(text.parse::<toml_edit::DocumentMut>().is_ok(), "{text}");
+        assert!(
+            text.contains("agents.default_subagent_model = \"retired-model\" # trail"),
+            "{text}"
+        );
+        assert!(text.contains("approval_policy = \"on-request\""), "{text}");
+        assert!(text.contains("[tools]\nx = 1"), "{text}");
+        assert!(!text.contains("model_provider"), "{text}");
+        assert_eq!(
+            text.lines().filter(|line| *line == "# note").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn toml_restores_a_field_into_an_inline_table_without_commenting_the_brace() {
+        let baseline = "[agents]\n# note\ndefault_subagent_model = \"retired-model\" # trail\nmax_threads = 2\n";
+        let current = "model_provider = \"alloto\"\nagents = { max_threads = 2 }\n";
+        let fields = vec![
+            field("model_provider", "alloto"),
+            field("agents.default_subagent_model", "retired-model"),
+        ];
+        let restored = restore(
+            ManagedFormat::Toml,
+            current.as_bytes(),
+            Some(baseline.as_bytes()),
+            &fields,
+        )
+        .unwrap();
+        let text = String::from_utf8(restored).unwrap();
+        let parsed: toml_edit::DocumentMut = text
+            .parse()
+            .unwrap_or_else(|_| panic!("inline table stays valid: {text}"));
+        assert_eq!(
+            parsed["agents"]["default_subagent_model"].as_str(),
+            Some("retired-model"),
+            "{text}"
+        );
+        assert_eq!(
+            parsed["agents"]["max_threads"].as_integer(),
+            Some(2),
+            "{text}"
+        );
+        assert!(!text.contains("model_provider"), "{text}");
+    }
+
+    #[test]
+    fn toml_restores_an_original_provider_table_inside_an_inline_parent() {
+        let baseline = "approval_policy = \"on-request\"\n\n[model_providers.alloto]\nname = \"Mine\"\nbase_url = \"https://old.example/v1\"\nenv_key = \"OLD\"\n";
+        let current = "model = \"alloto-model-a\"\nmodel_provider = \"alloto\"\napproval_policy = \"on-request\"\nmodel_providers = { other = { base_url = \"https://other.example/v1\" } }\n";
+        let fields = vec![
+            field("model_provider", "alloto"),
+            field("model_providers.alloto", "https://api.alloto.ai/v1"),
+            field("model", "alloto-model-a"),
+        ];
+        let restored = restore(
+            ManagedFormat::Toml,
+            current.as_bytes(),
+            Some(baseline.as_bytes()),
+            &fields,
+        )
+        .unwrap();
+        let text = String::from_utf8(restored).unwrap();
+        let parsed: toml_edit::DocumentMut = text
+            .parse()
+            .unwrap_or_else(|_| panic!("inline parent must stay valid TOML: {text}"));
+        assert_eq!(
+            parsed["model_providers"]["alloto"]["base_url"].as_str(),
+            Some("https://old.example/v1"),
+            "{text}"
+        );
+        assert_eq!(
+            parsed["model_providers"]["alloto"]["name"].as_str(),
+            Some("Mine"),
+            "{text}"
+        );
+        assert_eq!(
+            parsed["model_providers"]["alloto"]["env_key"].as_str(),
+            Some("OLD"),
+            "{text}"
+        );
+        assert_eq!(
+            parsed["model_providers"]["other"]["base_url"].as_str(),
+            Some("https://other.example/v1"),
+            "{text}"
+        );
+        assert_eq!(
+            parsed["approval_policy"].as_str(),
+            Some("on-request"),
+            "{text}"
+        );
+        assert!(parsed.get("model_provider").is_none(), "{text}");
+        assert!(parsed.get("model").is_none(), "{text}");
     }
 
     #[test]
