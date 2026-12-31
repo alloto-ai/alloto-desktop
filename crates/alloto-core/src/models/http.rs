@@ -779,6 +779,15 @@ mod loopback_tests {
         assert!(quota.window_7d.is_none());
         assert_eq!(quota.window_5h.unwrap().used_percent, 100);
         assert_eq!(quota.month.used_percent, 58);
+        assert_eq!(quota.term_elapsed_percent, None);
+        let mut fixed: serde_json::Value = serde_json::from_slice(body).unwrap();
+        fixed["term_elapsed_percent"] = 43.into();
+        let snapshot = read(response_with_body(&serde_json::to_vec(&fixed).unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.term_elapsed_percent, Some(43));
+        fixed["term_elapsed_percent"] = 101.into();
+        assert!(read(response_with_body(&serde_json::to_vec(&fixed).unwrap())).is_err());
         for status in [204, 401, 403, 404, 405] {
             assert!(
                 read(format!("HTTP/1.1 {status} Hidden\r\nContent-Length: 0\r\n\r\n").into_bytes())

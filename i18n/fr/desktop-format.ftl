@@ -56,6 +56,7 @@ desktop-quota-limit = Limite { $label }{ $time }
 desktop-quota-month-used = { $used } % ce mois-ci
 desktop-quota-reset = Remise à zéro : { $at }
 desktop-quota-used-percent = Utilisé : { $used } %
+desktop-quota-term-elapsed = Période écoulée à { $elapsed } %
 desktop-quota-updated-at = Mise à jour : { $time }
 desktop-no-plan-text = Connecté en tant que { $email }. Votre compte n’a pas encore d’offre ni de solde.
 desktop-tools-summary = Outils de développement et autres : { $count }

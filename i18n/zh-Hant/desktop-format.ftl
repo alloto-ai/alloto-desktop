@@ -32,6 +32,7 @@ desktop-quota-limit = { $label }已用完{ $time }
 desktop-quota-month-used = 本月已用 { $used }%
 desktop-quota-reset = { $at } 重設
 desktop-quota-used-percent = 已用 { $used }%
+desktop-quota-term-elapsed = 本期時間已過 { $elapsed }%
 desktop-quota-updated-at = 上次更新 { $time }
 desktop-no-plan-text = 已登入 { $email }，您的帳號尚無方案或餘額。
 desktop-tools-summary = 程式開發工具與其他軟體 { $count } 個

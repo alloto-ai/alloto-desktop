@@ -5970,6 +5970,7 @@ async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &m
         let quota = SubscriptionQuota {
             plan: "A long display name for the current plan".into(),
             as_of: at,
+            term_elapsed_percent: Some(43),
             window_5h: Some(QuotaWindow {
                 used_percent: 100,
                 resets_at: Some(at + 1800),
@@ -6046,6 +6047,12 @@ async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &m
         resize(cx, &window, 1080., 700.);
         settle(cx, &window);
         assert!(debug_bounds(cx, &window, "quota-details").right() <= gpui::px(200.));
+        let term = debug_bounds(cx, &window, "quota-term-elapsed");
+        let updated = debug_bounds(cx, &window, "quota-updated");
+        assert!(
+            term.bottom() <= updated.top()
+                && updated.bottom() <= debug_bounds(cx, &window, "quota-details").bottom()
+        );
         click(cx, &window, "quota-fold");
         resize(cx, &window, 760., 480.);
         resize(cx, &window, 1080., 700.);

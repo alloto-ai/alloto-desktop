@@ -32,6 +32,7 @@ desktop-quota-limit = { $label }上限{ $time }
 desktop-quota-month-used = 今月 { $used }% 使用
 desktop-quota-reset = { $at } にリセット
 desktop-quota-used-percent = { $used }% 使用済み
+desktop-quota-term-elapsed = 今期の { $elapsed }% が経過
 desktop-quota-updated-at = 最終更新 { $time }
 desktop-no-plan-text = { $email } でログインしています。アカウントにプランも残高もまだありません。
 desktop-tools-summary = 開発ツールとその他のアプリ：{ $count } 個

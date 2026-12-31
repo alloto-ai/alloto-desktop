@@ -11,6 +11,7 @@ const STATUS: f32 = 1. + 12. + 18.;
 const CONSOLE_BOTTOM: f32 = 14. + STATUS + GAP;
 const ROW: f32 = 56.;
 const NOTICE: f32 = 52.;
+const META: f32 = 18.;
 const REFRESH: u64 = 60;
 const MAX_STALE: i64 = 300;
 
@@ -226,8 +227,17 @@ impl AllotoApp {
         let rows = self.quota.data.as_ref().map_or(0, |q| {
             1 + usize::from(q.window_5h.is_some()) + usize::from(q.window_7d.is_some())
         });
-        let details =
-            2. + 16. + 24. + ROW * rows as f32 + if self.quota.failed { NOTICE } else { 0. };
+        let elapsed = self
+            .quota
+            .data
+            .as_ref()
+            .is_some_and(|q| q.term_elapsed_percent.is_some());
+        let details = 2.
+            + 16.
+            + 24.
+            + ROW * rows as f32
+            + if self.quota.failed { NOTICE } else { META }
+            + if elapsed { META } else { 0. };
         fit(
             window.viewport_size().height.into(),
             update,
@@ -519,6 +529,18 @@ impl AllotoApp {
                         .child(time),
                 )
         });
+        let time = local(copy, data.as_of, true);
+        let updated = message!(copy, "desktop-quota-updated-at", time);
+        let meta = |text: String| {
+            div()
+                .h(px(META))
+                .px(px(3.))
+                .text_size(px(11.))
+                .line_height(px(META))
+                .text_color(color(theme.muted))
+                .truncate()
+                .child(text)
+        };
         card(theme)
             .debug_selector(|| "quota-details".to_owned())
             .flex_none()
@@ -529,8 +551,16 @@ impl AllotoApp {
             .line_height(px(18.))
             .child(header)
             .children(rows)
+            .when_some(data.term_elapsed_percent, |el, elapsed| {
+                el.child(
+                    meta(message!(copy, "desktop-quota-term-elapsed", elapsed))
+                        .debug_selector(|| "quota-term-elapsed".to_owned()),
+                )
+            })
+            .when(!self.quota.failed, |el| {
+                el.child(meta(updated.clone()).debug_selector(|| "quota-updated".to_owned()))
+            })
             .when(self.quota.failed, |el| {
-                let time = local(copy, data.as_of, false);
                 el.child(
                     div()
                         .flex()
@@ -552,7 +582,7 @@ impl AllotoApp {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(color(theme.muted))
-                                        .child(message!(copy, "desktop-quota-updated-at", time)),
+                                        .child(updated),
                                 ),
                         )
                         .child(self.icon_button(
@@ -608,6 +638,7 @@ mod tests {
         SubscriptionQuota {
             plan: "Go".to_owned(),
             as_of: 1000,
+            term_elapsed_percent: None,
             window_5h: None,
             window_7d: None,
             month: QuotaWindow {

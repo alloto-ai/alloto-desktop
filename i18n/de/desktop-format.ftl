@@ -56,6 +56,7 @@ desktop-quota-limit = Limit { $label }{ $time }
 desktop-quota-month-used = Diesen Monat { $used } %
 desktop-quota-reset = Reset: { $at }
 desktop-quota-used-percent = Genutzt: { $used } %
+desktop-quota-term-elapsed = Zeitraum zu { $elapsed } % vorbei
 desktop-quota-updated-at = Aktualisiert: { $time }
 desktop-no-plan-text = Angemeldet als { $email }. Ihr Konto hat noch keinen Tarif und kein Guthaben.
 desktop-tools-summary = Programmierwerkzeuge und andere Apps: { $count }

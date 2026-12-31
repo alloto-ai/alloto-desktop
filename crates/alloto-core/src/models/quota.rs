@@ -14,6 +14,8 @@ pub struct QuotaWindow {
 pub struct SubscriptionQuota {
     pub plan: String,
     pub as_of: i64,
+    /// Only the fixed subscription period. Older servers omit this field.
+    pub term_elapsed_percent: Option<u32>,
     pub window_5h: Option<QuotaWindow>,
     pub window_7d: Option<QuotaWindow>,
     pub month: QuotaWindow,
@@ -34,6 +36,7 @@ pub fn fetch_quota(key: &ApiKey, endpoint: &Endpoint) -> Result<Option<Subscript
         || quota.plan.chars().any(char::is_control)
         || quota.plan.contains(key.expose())
         || !valid_date(quota.as_of)
+        || quota.term_elapsed_percent.is_some_and(|p| p > 100)
         || !quota.month.resets_at.is_some_and(valid_date)
         || [quota.window_5h, quota.window_7d]
             .into_iter()

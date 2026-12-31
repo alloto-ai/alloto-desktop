@@ -32,6 +32,7 @@ desktop-quota-limit = { $label } 한도{ $time }
 desktop-quota-month-used = 이번 달 { $used }% 사용
 desktop-quota-reset = { $at } 초기화
 desktop-quota-used-percent = { $used }% 사용
+desktop-quota-term-elapsed = 이번 기간 { $elapsed }% 경과
 desktop-quota-updated-at = 최근 업데이트 { $time }
 desktop-no-plan-text = { $email }(으)로 로그인했습니다. 계정에 아직 요금제나 잔액이 없습니다.
 desktop-tools-summary = 코딩 도구와 기타 앱 { $count }개

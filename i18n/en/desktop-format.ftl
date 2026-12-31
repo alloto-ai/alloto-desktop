@@ -58,6 +58,8 @@ desktop-quota-limit = { $label } limit{ $time }
 desktop-quota-month-used = { $used }% this month
 desktop-quota-reset = Resets { $at }
 desktop-quota-used-percent = Used { $used }%
+# $elapsed is the percentage of time elapsed in the fixed subscription period.
+desktop-quota-term-elapsed = Period elapsed { $elapsed }%
 desktop-quota-updated-at = Updated { $time }
 # $email is the address of the account that signed in.
 desktop-no-plan-text = Signed in as { $email }. Your account has no plan or balance yet.
