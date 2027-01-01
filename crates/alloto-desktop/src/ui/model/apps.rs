@@ -20,6 +20,17 @@ pub enum Change {
     SignOut,
 }
 
+impl Change {
+    pub fn restores_native_codex(&self) -> bool {
+        match self {
+            Self::Restore(target) => *target == UiSession::codex(),
+            Self::RestoreBackup(backup) => backup.reference.target == UiSession::codex(),
+            Self::RestoreAll => true,
+            _ => false,
+        }
+    }
+}
+
 /// A local check cannot authorize a write. An unprovable backup cannot
 /// silently fall back to an ordinary undo.
 #[derive(Debug, PartialEq, Eq)]
@@ -182,7 +193,7 @@ impl UiSession {
         &mut self,
         change: &Change,
         preview: &RestorePreview,
-    ) -> Result<(), ErrorCode> {
+    ) -> Result<bool, ErrorCode> {
         let (target, exact) = match change {
             Change::Restore(target) => (target, None),
             Change::RestoreBackup(backup) => (
@@ -204,9 +215,9 @@ impl UiSession {
         }
         let result = self.core.confirm_restore(preview).map(|report| {
             if let Change::RestoreBackup(backup) = change {
-                self.apply_backup_restore(backup.clone(), report);
+                self.apply_backup_restore(backup.clone(), report)
             } else {
-                self.apply_undo(target.clone(), report);
+                self.apply_undo(target.clone(), report)
             }
         });
         self.finish_setup_request();

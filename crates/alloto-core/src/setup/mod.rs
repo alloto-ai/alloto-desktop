@@ -39,7 +39,7 @@ pub(crate) const DSH_CLIENT_ID: &str = adapters::dsh_ids::CLIENT_ID;
 pub use adapters::dsh::default_model as dsh_default_model;
 pub use codex_chats::{ChatSync, EarlierChats};
 pub use execute::inspect::{
-    ConfigStatus, ConnectionCheck, OverrideSource, SettingOverride, inspect_connection,
+    ConfigStatus, ConnectionCheck, LoginStatus, OverrideSource, SettingOverride, inspect_connection,
 };
 pub use execute::preview::{
     RestoreAction, RestoreChange, RestoreItem, RestorePreview, confirm_restore,

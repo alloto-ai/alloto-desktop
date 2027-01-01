@@ -270,12 +270,9 @@ fn describe(
             });
             continue;
         };
-        if bytes == captured.bytes {
-            changes.push(RestoreChange {
-                action: RestoreAction::Keep,
-                item,
-            });
-        } else if item == RestoreItem::Config {
+        // Both Exact and Merged publish a new file and set its mode, even
+        // when the current bytes already match the planned output.
+        if item == RestoreItem::Config && bytes != captured.bytes {
             let before = changes.len();
             describe_fields(context, file, &captured.bytes, bytes, &mut changes)?;
             if before == changes.len() {

@@ -6159,6 +6159,7 @@ async fn connection_checks_are_read_only_and_undo_waits_for_a_separate_confirmat
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
     open_tools(cx, &window);
+    let chat_syncs = stats.borrow().chat_sync_calls;
     for button in ["btn-inspect-claude-code", "btn-inspect-codex"] {
         tab_to(cx, &window, button);
         press(cx, &window, "enter");
@@ -6187,5 +6188,55 @@ async fn connection_checks_are_read_only_and_undo_waits_for_a_separate_confirmat
     }
     assert_eq!(stats.borrow().undo_calls, 1);
     assert_eq!(stats.borrow().fetch_calls, 1);
+    assert_eq!(stats.borrow().chat_sync_calls, chat_syncs);
     assert_eq!(cx.opened_url(), None);
+}
+
+#[gpui::test]
+async fn restoring_without_a_detailed_preview_rechecks_which_apps_are_open(
+    cx: &mut TestAppContext,
+) {
+    use ui::contract::DesktopApp;
+    use ui::mock::FakeApps;
+
+    let apps = FakeApps::running(&[DesktopApp::Claude]);
+    let core = FakeCore::new(Scenario::Full);
+    let stats = core.stats();
+    let mut session =
+        UiSession::new(Box::new(core), Language::Chinese).with_apps(Some(apps.clone()));
+    session.use_demo_token().unwrap();
+    session.set_screen(Screen::Clients);
+    session
+        .write_target(&Target::native(ui::ClientId::from_static("claude-desktop")))
+        .unwrap();
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    tab_to(cx, &window, "btn-undo-claude-desktop");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+
+    // The user closes the app, then starts it again. Neither changed list
+    // authorizes a write or a quit, even for an adapter without a preview.
+    for running in [false, true] {
+        if running {
+            apps.running.lock().unwrap().push(DesktopApp::Claude);
+            tab_to(cx, &window, "dialog-confirm");
+        } else {
+            apps.close(DesktopApp::Claude);
+        }
+        press(cx, &window, "enter");
+        draw(&window, cx);
+        assert_eq!(stats.borrow().undo_calls, 0);
+        assert!(apps.log().is_empty());
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.is_focus_mounted("dialog-confirm"));
+                assert!(app.is_focus_mounted("dialog-cancel"));
+            })
+            .unwrap();
+    }
+    press(cx, &window, "escape");
+    draw(&window, cx);
+    assert!(apps.log().is_empty());
+    assert_eq!(stats.borrow().undo_calls, 0);
 }

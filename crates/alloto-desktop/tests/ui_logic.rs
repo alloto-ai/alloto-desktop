@@ -9379,7 +9379,7 @@ fn connection_evidence_survives_neither_key_changes_nor_an_offline_wake() {
     let review = Review::Connection(Ok(alloto_core::setup::ConnectionCheck {
         config: alloto_core::setup::ConfigStatus::Alloto,
         menu_broken: true,
-        login_changed: false,
+        login: alloto_core::setup::LoginStatus::FileMissing,
         config_changed: true,
         overrides: vec![],
         incomplete: false,
@@ -9394,6 +9394,8 @@ fn connection_evidence_survives_neither_key_changes_nor_an_offline_wake() {
     for expected in [
         "配置文件指向 Alloto",
         "模型列表文件",
+        "重新检测",
+        "登录文件",
         "上次检查时",
         "能读取模型列表",
         "尚未确认客户端向 Alloto 发出请求",
@@ -9436,4 +9438,122 @@ fn inspect_and_restore_prompts_never_display_backend_details_or_backup_paths() {
     assert!(text.contains("重新核对") && text.contains("需要手动处理") && text.contains("冲突"));
     assert!(!text.contains("CANARY"));
     assert_eq!(stats.borrow().undo_calls, 0);
+}
+
+#[test]
+fn codex_setup_prompts_distinguish_configuration_from_a_verified_request_and_offer_repair() {
+    use ui::contract::DesktopApp;
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    let codex = native("codex");
+    session.write_target(&codex).unwrap();
+    let copy = session.copy();
+    assert_eq!(copy.done_title(DesktopApp::ChatGpt), "Codex 已配置 Alloto");
+    let body = copy.done_text(DesktopApp::ChatGpt);
+    assert!(body.contains("新会话") && body.contains("旧会话"));
+    assert!(!body.contains("有回复就成功"));
+    assert!(session.write_label(&codex).is_none());
+    session
+        .state
+        .status
+        .clients
+        .iter_mut()
+        .find(|row| row.client == codex.client)
+        .unwrap()
+        .menu_broken = true;
+    assert_eq!(session.write_label(&codex), Some(ButtonLabel::ReplaceAgain));
+    assert_eq!(stats.borrow().configure_calls, 1);
+}
+
+#[test]
+fn single_restores_only_sync_chats_after_a_successful_native_codex_change() {
+    use ui::model::{Change, Review};
+    for exact in [false, true] {
+        let open = Rc::new(Cell::new(2));
+        let core = FakeCore::new(Scenario::Full).with_earlier_chats(5, open.clone());
+        let stats = core.stats();
+        let mut session = UiSession::new(Box::new(core), Language::Chinese);
+        session.use_demo_token().unwrap();
+        let claude = native("claude-code");
+        let codex = native("codex");
+        session.write_target(&claude).unwrap();
+        session.toggle_earlier_chats();
+        session.write_target(&codex).unwrap();
+        let previous = stats.borrow().chat_sync_calls;
+        assert_eq!(
+            earlier_chats_text(&session),
+            session.copy().earlier_chats_moved(3, 2, true)
+        );
+        // Two chats became available. Restoring Claude must not move them.
+        open.set(0);
+        for target in [&claude, &codex] {
+            let backup = session
+                .state
+                .status
+                .backups
+                .iter()
+                .find(|backup| backup.reference.target == *target)
+                .unwrap()
+                .clone();
+            let change = if exact {
+                Change::RestoreBackup(backup.clone())
+            } else {
+                Change::Restore(target.clone())
+            };
+            let review = session.review(&change);
+            let warns = |review| {
+                session
+                    .review_lines(&change, review, false)
+                    .iter()
+                    .any(|(_, line)| line.contains("旧会话") && line.contains("占用"))
+            };
+            assert_eq!(warns(&review), *target == codex);
+            assert!(!warns(&Review::Manual(ErrorCode::Conflict)));
+            assert_eq!(stats.borrow().chat_sync_calls, previous);
+            if *target == codex {
+                open.set(1);
+            }
+            let restored = if exact {
+                session.restore_backup(backup)
+            } else {
+                session.undo_target(target.clone())
+            };
+            assert!(restored);
+            if *target == claude {
+                assert_eq!(stats.borrow().chat_sync_calls, previous);
+                assert_eq!(
+                    earlier_chats_text(&session),
+                    session.copy().earlier_chats_moved(3, 2, true)
+                );
+            }
+        }
+        assert_eq!(stats.borrow().undo_calls, 2);
+        assert_eq!(stats.borrow().chat_sync_calls, previous + 1);
+        assert_eq!(
+            earlier_chats_text(&session),
+            session.copy().earlier_chats_still_moved(1, true)
+        );
+        open.set(0);
+        assert!(session.sync_earlier_chats());
+        assert!(!session.earlier_chats_waiting());
+
+        let (mut failed, stats) = session_with_key(Scenario::ActionRequestFailed);
+        for target in [native("codex"), native("claude-code")] {
+            let backup = failed
+                .state
+                .status
+                .backups
+                .iter()
+                .find(|backup| backup.reference.target == target)
+                .unwrap()
+                .clone();
+            let restored = if exact {
+                failed.restore_backup(backup)
+            } else {
+                failed.undo_target(target)
+            };
+            assert!(!restored);
+        }
+        assert_eq!(stats.borrow().undo_calls, 2);
+        assert_eq!(stats.borrow().chat_sync_calls, 0);
+    }
 }

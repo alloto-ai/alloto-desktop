@@ -1,6 +1,6 @@
 use super::*;
 use crate::setup::execute::{
-    inspect::{ConfigStatus, OverrideSource, SettingOverride, inspect_in},
+    inspect::{ConfigStatus, LoginStatus, OverrideSource, SettingOverride, inspect_in},
     preview::{RestoreAction, RestoreChange, RestoreItem, confirm_in, preview_in},
 };
 use crate::setup::{inspect_connection, preview_restore};
@@ -78,7 +78,8 @@ fn connection_check_reports_only_matching_persisted_names_and_known_sources() {
     let before = snapshot(fixture._temp.path());
     let check = inspect_in(&fixture.context);
     assert_eq!(check.config, ConfigStatus::Alloto);
-    assert!(!check.config_changed && !check.login_changed && !check.incomplete);
+    assert!(!check.config_changed && !check.incomplete);
+    assert_eq!(check.login, LoginStatus::NotChecked);
     assert_eq!(
         check.overrides,
         [
@@ -182,6 +183,79 @@ fn absent_baseline_removes_only_the_generated_file_and_requires_fresh_consent_af
     let actual = fixture.json(CLAUDE);
     assert_eq!(actual["custom"], "different CANARY");
     assert!(actual["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+}
+
+#[test]
+fn restoring_identical_bytes_still_replaces_the_file_and_restores_its_mode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    for exact in [false, true] {
+        let fixture = Fixture::new("claude-code");
+        let original = r#"{"other":1}"#;
+        put(&fixture, CLAUDE, original);
+        let path = fixture.path(CLAUDE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        fixture.write_ok(&plain_catalog());
+        let record = Store::for_context(&fixture.context)
+            .load_record(&fixture.context.key())
+            .unwrap()
+            .unwrap();
+        // The user has already put back the old bytes, but the file still
+        // has the private mode that was applied when enabling Alloto.
+        put(&fixture, CLAUDE, original);
+        let before = std::fs::metadata(&path).unwrap();
+        let preview = preview_in(
+            &fixture.context,
+            exact.then_some(record.mutation_id.as_str()),
+        )
+        .unwrap();
+        assert_eq!(
+            preview.changes(),
+            [RestoreChange {
+                action: RestoreAction::Restore,
+                item: RestoreItem::Config,
+            }]
+        );
+        let after_preview = std::fs::metadata(&path).unwrap();
+        assert_eq!(after_preview.ino(), before.ino());
+        assert_eq!(after_preview.mode() & 0o777, 0o600);
+        assert_eq!(fixture.text(CLAUDE), original);
+        assert!(confirm_in(&fixture.context, &preview).unwrap().results[0].undo_completed);
+        let after = std::fs::metadata(&path).unwrap();
+        assert_ne!(after.ino(), before.ino());
+        assert_eq!(after.mode() & 0o777, 0o644);
+        assert_eq!(fixture.text(CLAUDE), original);
+    }
+}
+
+#[test]
+fn codex_checks_only_the_presence_of_a_required_chatgpt_login_file() {
+    let fixture = Fixture::new("codex");
+    let auth = ".codex/auth.json";
+    put(
+        &fixture,
+        auth,
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"login-CANARY"}}"#,
+    );
+    fixture.write_ok(&catalog());
+    let before = inspect_in(&fixture.context);
+    assert_eq!(before.login, LoginStatus::Unverified);
+    assert!(!before.config_changed);
+    put(&fixture, auth, "unparseable-CANARY");
+    assert_eq!(inspect_in(&fixture.context), before);
+    std::fs::remove_file(fixture.path(auth)).unwrap();
+    let after = inspect_in(&fixture.context);
+    assert_eq!(after.login, LoginStatus::FileMissing);
+    assert!(!after.config_changed);
+    assert!(!fixture.path(auth).exists());
+    assert!(!format!("{after:?}").contains("CANARY"));
+
+    let no_account = Fixture::new("codex");
+    no_account.write_ok(&catalog());
+    assert_eq!(
+        inspect_in(&no_account.context).login,
+        LoginStatus::NotChecked
+    );
 }
 
 #[test]

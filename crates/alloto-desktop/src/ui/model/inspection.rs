@@ -3,7 +3,7 @@
 
 use super::super::contract::{ConnectionCheck, ErrorCode, RestorePreview};
 use super::*;
-use alloto_core::setup::{ConfigStatus, OverrideSource, RestoreAction, RestoreItem};
+use alloto_core::setup::{ConfigStatus, LoginStatus, OverrideSource, RestoreAction, RestoreItem};
 
 impl UiSession {
     pub fn review_lines(
@@ -24,6 +24,16 @@ impl UiSession {
         }
         if refreshed {
             lines.push((Tone::Warn, copy.label("desktop-preview-stale").to_owned()));
+        }
+        if matches!(review, Review::Preview(_) | Review::Unavailable)
+            && change.restores_native_codex()
+        {
+            // A survey counts only visible chats and can be unavailable. A
+            // zero count does not prove the sync ledger is empty.
+            lines.push((
+                Tone::Warn,
+                copy.label("desktop-preview-codex-chats").to_owned(),
+            ));
         }
         match review {
             Review::None => {}
@@ -103,11 +113,25 @@ impl UiSession {
         if check.config_changed {
             lines.push((Tone::Warn, copy.label("desktop-inspect-edited").to_owned()));
         }
-        if check.login_changed {
-            lines.push((Tone::Warn, copy.label("desktop-inspect-login").to_owned()));
+        match check.login {
+            LoginStatus::Changed => {
+                lines.push((Tone::Warn, copy.label("desktop-inspect-login").to_owned()))
+            }
+            LoginStatus::FileMissing => lines.push((
+                Tone::Warn,
+                copy.label("desktop-inspect-login-missing").to_owned(),
+            )),
+            LoginStatus::Unverified => lines.push((
+                Tone::Quiet,
+                copy.label("desktop-inspect-login-unverified").to_owned(),
+            )),
+            LoginStatus::NotChecked => {}
         }
         if check.menu_broken {
-            lines.push((Tone::Warn, copy.codex_list_lost().to_owned()));
+            lines.push((
+                Tone::Warn,
+                copy.label("desktop-inspect-menu-broken").to_owned(),
+            ));
         }
         if !check.overrides.is_empty() {
             lines.push((

@@ -63,20 +63,21 @@ impl AllotoApp {
     }
 
     fn make_change(&mut self, change: &Change, cx: &mut Context<Self>) {
-        match change {
-            Change::Enable(target) => {
-                let _ = self.session.write_target(target);
-            }
+        let completed = match change {
+            Change::Enable(target) => self.session.write_target(target).is_some(),
             Change::Inspect(_) => return,
             Change::Restore(target) => self.session.undo_target(target.clone()),
             Change::RestoreBackup(backup) => self.session.restore_backup(backup.clone()),
-            Change::Reopen(_) | Change::SignOut => {}
-            Change::RestoreAll => self.session.undo_all(),
-        }
-        self.after_change(change, cx);
+            Change::Reopen(_) | Change::SignOut => true,
+            Change::RestoreAll => {
+                self.session.undo_all();
+                true
+            }
+        };
+        self.after_change(change, completed, cx);
     }
 
-    fn after_change(&mut self, change: &Change, cx: &mut Context<Self>) {
+    fn after_change(&mut self, change: &Change, completed: bool, cx: &mut Context<Self>) {
         self.session.settle_apps();
         match change {
             Change::Enable(target) => self.session.note_done(target),
@@ -84,7 +85,9 @@ impl AllotoApp {
             _ => {}
         }
         self.retire_previous_logins(cx);
-        self.follow_earlier_chats(cx);
+        if completed && (change.restores_native_codex() || matches!(change, Change::Enable(_))) {
+            self.follow_earlier_chats(cx);
+        }
         cx.notify();
     }
 
@@ -135,7 +138,9 @@ impl AllotoApp {
         // Check before asking even one app to quit. A new generation or a
         // content-only change still needs new consent, even when its list of
         // field names is identical to the previous list.
-        if matches!(dialog.review, Review::Preview(_)) {
+        // Also recheck open apps for restores without a detailed preview.
+        // An app opened or closed since the question needs fresh consent.
+        if matches!(dialog.review, Review::Preview(_) | Review::Unavailable) {
             let review = self.session.review(&dialog.change);
             let apps = self.session.apps_to_close(&dialog.change);
             if review != dialog.review || apps != dialog.apps {
@@ -201,20 +206,22 @@ impl AllotoApp {
         if let Review::Preview(preview) = &dialog.review {
             // Quitting a client can itself change its files. Commit only
             // through the locked, capture-bound route. Never retry as undo.
-            if let Err(code) = self.session.confirm_preview(&dialog.change, preview) {
-                dialog.review = if code == ErrorCode::Conflict {
-                    self.session.review(&dialog.change)
-                } else {
-                    Review::Manual(code)
-                };
-                dialog.stage = Stage::Asking;
-                dialog.refreshed = true;
-                self.open_apps(dialog.apps.clone(), cx);
-                self.dialog = Some(dialog);
-                cx.notify();
-                return;
+            match self.session.confirm_preview(&dialog.change, preview) {
+                Ok(restored) => self.after_change(&dialog.change, restored, cx),
+                Err(code) => {
+                    dialog.review = if code == ErrorCode::Conflict {
+                        self.session.review(&dialog.change)
+                    } else {
+                        Review::Manual(code)
+                    };
+                    dialog.stage = Stage::Asking;
+                    dialog.refreshed = true;
+                    self.open_apps(dialog.apps.clone(), cx);
+                    self.dialog = Some(dialog);
+                    cx.notify();
+                    return;
+                }
             }
-            self.after_change(&dialog.change, cx);
         } else if dialog.review.can_confirm() {
             self.make_change(&dialog.change, cx);
         }

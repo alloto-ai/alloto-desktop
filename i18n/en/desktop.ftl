@@ -116,7 +116,7 @@ desktop-empty-chatgpt = Write code with the Codex inside it
 desktop-empty-note = Come back here once it is installed. Alloto finds it by itself.
 # What Claude shows when it opens for the first time is in English. Keep the names of its page and button.
 desktop-done-claude = Ask Claude anything. If it replies, it works. If you see Welcome to Claude, choose Continue.
-desktop-done-chatgpt = Only Codex uses Alloto. Open Codex and ask anything. If it replies, it works.
+desktop-done-chatgpt = Start a new Codex chat and check the provider and model. Earlier chats may still use the previous provider.
 # The questions before open apps close.
 desktop-ask-restore-all = Switch everything back?
 desktop-ask-sign-out = Sign out?
@@ -402,6 +402,12 @@ desktop-inspect-unreadable = Could not read the configuration. Check file permis
 desktop-inspect-wsl = This check cannot read WSL settings. The distribution was not started.
 # Read-only client connection check. Network and account evidence is historical.
 desktop-inspect-login = The client’s sign-in file has changed since setup.
+# Codex settings require ChatGPT sign-in. Only file metadata was checked.
+desktop-inspect-login-missing = Codex requires ChatGPT sign-in. The sign-in file was not found.
+# A file on disk does not establish a valid ChatGPT session.
+desktop-inspect-login-unverified = Codex requires ChatGPT sign-in. This check did not verify the session.
+# Quote the Scan again button. Only the user can request an explicit repair.
+desktop-inspect-menu-broken = The Codex model list file is missing or damaged. Choose Scan again, then turn Codex on again to repair it.
 # Read-only client connection check. Network and account evidence is historical.
 desktop-inspect-edited = The configuration has changed since Alloto wrote it.
 # Read-only client connection check. Network and account evidence is historical.
@@ -443,7 +449,7 @@ desktop-preview-manual = Manual review required. Nothing has been restored.
 # Restore confirmation. Operations describe file roles and field names only.
 desktop-preview-unavailable = A detailed preview is unavailable for this action. Continue only if you want to restore without one.
 # Restore confirmation. Operations describe file roles and field names only.
-desktop-preview-stale = The settings or backup changed. Review again before confirming.
+desktop-preview-stale = The settings, backup, or open apps changed. Review again before confirming.
 # Restore confirmation. Operations describe file roles and field names only.
 desktop-preview-config = Configuration file
 # Restore confirmation. Operations describe file roles and field names only.
@@ -452,3 +458,5 @@ desktop-preview-models = Model list file
 desktop-preview-login = Client sign-in
 # Restore confirmation. Operations describe file roles and field names only.
 desktop-preview-other = Other settings
+# A previous opt-in may cause Codex chat data to be updated after restore.
+desktop-preview-codex-chats = Depending on your previous choice, Alloto may update earlier Codex chat files, providers and models. Chats in use are updated later.

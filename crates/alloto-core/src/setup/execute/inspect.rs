@@ -15,6 +15,14 @@ pub enum ConfigStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginStatus {
+    NotChecked,
+    Changed,
+    FileMissing,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverrideSource {
     Shell,
     UserEnvironment,
@@ -33,7 +41,7 @@ pub struct ConnectionCheck {
     pub config: ConfigStatus,
     pub menu_broken: bool,
     pub config_changed: bool,
-    pub login_changed: bool,
+    pub login: LoginStatus,
     pub overrides: Vec<SettingOverride>,
     pub incomplete: bool,
 }
@@ -74,6 +82,29 @@ impl ConnectionCheck {
                 self.note(OverrideSource::Client, "profile");
             }
             self.menu_broken = adapters::codex_menu_broken(context, &document);
+            // Current Codex writes leave the user's ChatGPT sign-in alone.
+            // Its absence cannot be inferred from the legacy setup record.
+            // Inspect only metadata. A file does not prove a valid session.
+            if document
+                .get("model_provider")
+                .and_then(|item| item.as_str())
+                == Some(adapters::CODEX_PROVIDER)
+                && adapters::toml_item(&document, "model_providers.alloto.requires_openai_auth")
+                    .and_then(|item| item.as_bool())
+                    == Some(true)
+                && let Some(path) = adapters::credential_path(context)
+            {
+                self.login = match std::fs::symlink_metadata(path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        LoginStatus::FileMissing
+                    }
+                    Ok(meta) if meta.is_file() => LoginStatus::Unverified,
+                    _ => {
+                        self.incomplete = true;
+                        LoginStatus::Unverified
+                    }
+                };
+            }
             adapters::codex_points_at_alloto(&document)
         };
         Ok(if alloto {
@@ -99,7 +130,7 @@ pub(super) fn inspect_in(context: &TargetContext) -> ConnectionCheck {
         config: ConfigStatus::Unreadable,
         menu_broken: false,
         config_changed: false,
-        login_changed: false,
+        login: LoginStatus::NotChecked,
         overrides: Vec::new(),
         incomplete: false,
     };
@@ -115,7 +146,11 @@ pub(super) fn inspect_in(context: &TargetContext) -> ConnectionCheck {
         {
             for file in &record.files {
                 if file.credential {
-                    check.login_changed |= credential_state(file) != CredentialState::Ours;
+                    if credential_state(file) != CredentialState::Ours
+                        && check.login != LoginStatus::FileMissing
+                    {
+                        check.login = LoginStatus::Changed;
+                    }
                 } else {
                     match fsops::file_hash(&file.path()) {
                         Ok(hash) => check.config_changed |= hash != file.after(),

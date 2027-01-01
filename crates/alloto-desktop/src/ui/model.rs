@@ -2281,8 +2281,13 @@ impl UiSession {
             RowState::Failed if self.antigravity_undo_first(target) => None,
             RowState::Failed => Some(ButtonLabel::Retry),
             RowState::Written | RowState::NeedsRestart | RowState::NeedsConfirmation => {
-                (self.connected() && self.written_with.get(target) != Some(&self.evidence_request))
-                    .then_some(ButtonLabel::ReplaceAgain)
+                let repair = *target == Self::codex()
+                    && self
+                        .status_for(target.client)
+                        .is_some_and(|status| status.menu_broken);
+                (self.connected()
+                    && (repair || self.written_with.get(target) != Some(&self.evidence_request)))
+                .then_some(ButtonLabel::ReplaceAgain)
             }
         }
     }
@@ -2639,20 +2644,30 @@ impl UiSession {
         self.state.notice = None;
     }
 
-    pub fn undo_target(&mut self, target: Target) {
+    pub fn undo_target(&mut self, target: Target) -> bool {
         if !self.capabilities().undo {
             self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
-            return;
+            return false;
         }
         if !self.begin_setup_request() {
-            return;
+            return false;
         }
         let report = self.core.undo(Selection::new([target.clone()]));
-        self.apply_undo(target, report);
+        let restored = self.apply_undo(target, report);
         self.finish_setup_request();
+        restored
     }
 
-    fn apply_undo(&mut self, target: Target, report: Report) {
+    // A failed, missing or unrelated outcome cannot authorize any subsequent
+    // writes to Codex chat files, even if other chats were already waiting.
+    fn refresh_after_restore(&mut self, target: &Target, restored: bool) {
+        self.refresh_status();
+        if restored && *target == Self::codex() {
+            self.change_earlier_chats(None);
+        }
+    }
+
+    fn apply_undo(&mut self, target: Target, report: Report) -> bool {
         self.observe_network(report.network);
         self.forget_undone(&report);
         let issue = report.issue.clone().or_else(|| {
@@ -2680,7 +2695,8 @@ impl UiSession {
             .outcome_for(&target)
             .filter(|outcome| outcome.status == super::contract::OutcomeStatus::Undone)
             .cloned();
-        let changed = undone.is_some();
+        let changed =
+            report.issue.is_none() && undone.as_ref().is_some_and(|row| row.issue.is_none());
         if let Some(results) = self.state.results.as_mut() {
             // A single undo changes only the target the adapter explicitly
             // reported as undone; every other row keeps its status.
@@ -2697,11 +2713,7 @@ impl UiSession {
         // A request-level failure changes no row and is shown once. A success
         // is claimed only when the adapter explicitly reported this target as
         // undone.
-        self.refresh_status();
-        // Only a native target can affect earlier native Codex chats.
-        if target.scope.is_native() {
-            self.change_earlier_chats(None);
-        }
+        self.refresh_after_restore(&target, changed);
         self.state.notice = match issue {
             Some(issue) => {
                 let hint = match target.client.as_str() {
@@ -2718,6 +2730,7 @@ impl UiSession {
             None if changed => None,
             None => Some(self.copy().undo_nothing_changed().to_owned()),
         };
+        changed
     }
 
     /// Restore exactly the backup selected in Settings.
@@ -2726,22 +2739,23 @@ impl UiSession {
     /// undone after its journaled terminal verification. The list and report
     /// are then refreshed from the core; a restore error and a refresh error
     /// are both kept in the keyed feedback rather than one replacing the other.
-    pub fn restore_backup(&mut self, backup: Backup) {
+    pub fn restore_backup(&mut self, backup: Backup) -> bool {
         if !self.capabilities().undo {
             self.state.settings.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
-            return;
+            return false;
         }
         if !self.begin_setup_request() {
-            return;
+            return false;
         }
         let report = self
             .core
             .undo(Selection::for_backups([backup.backup_ref()]));
-        self.apply_backup_restore(backup, report);
+        let restored = self.apply_backup_restore(backup, report);
         self.finish_setup_request();
+        restored
     }
 
-    fn apply_backup_restore(&mut self, backup: Backup, report: Report) {
+    fn apply_backup_restore(&mut self, backup: Backup, report: Report) -> bool {
         let target = backup.reference.target.clone();
         self.observe_network(report.network);
         self.forget_undone(&report);
@@ -2751,9 +2765,10 @@ impl UiSession {
                 .and_then(|outcome| outcome.issue.clone())
         });
         let outcome = report.outcome_for(&target).cloned();
-        let restored = outcome
-            .as_ref()
-            .is_some_and(|outcome| outcome.status == super::contract::OutcomeStatus::Undone);
+        let restored = issue.is_none()
+            && outcome
+                .as_ref()
+                .is_some_and(|outcome| outcome.status == super::contract::OutcomeStatus::Undone);
         if let Some(results) = self.state.results.as_mut()
             && let Some(outcome) =
                 outcome.filter(|outcome| outcome.status == super::contract::OutcomeStatus::Undone)
@@ -2764,11 +2779,7 @@ impl UiSession {
             results.replace_outcomes(replacement);
         }
 
-        self.refresh_status();
-        // An exact WSL backup restore never touches earlier native Codex chats.
-        if target.scope.is_native() {
-            self.change_earlier_chats(None);
-        }
+        self.refresh_after_restore(&target, restored);
         let refresh_issue = self.state.status.issue.clone();
         let label = self.target_label(&target);
         let mut message = match (issue, restored) {
@@ -2784,6 +2795,7 @@ impl UiSession {
             restored,
             message,
         });
+        restored
     }
 
     pub fn undo_all(&mut self) {

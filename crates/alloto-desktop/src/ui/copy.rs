@@ -339,7 +339,11 @@ impl Copy {
     }
 
     pub fn done_title(self, app: DesktopApp) -> String {
-        let app = app.name();
+        // Only the Codex part of ChatGPT receives these settings.
+        let app = match app {
+            DesktopApp::ChatGpt => "Codex",
+            DesktopApp::Claude => app.name(),
+        };
         message!(self, "desktop-done-title", app)
     }
 
