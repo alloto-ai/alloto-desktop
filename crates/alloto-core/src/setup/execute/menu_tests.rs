@@ -1719,3 +1719,5 @@ fn a_refresh_does_not_write_when_journal_recovery_fails() {
 }
 
 mod compatibility;
+
+mod inspections;

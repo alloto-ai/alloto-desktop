@@ -657,7 +657,20 @@ impl AllotoApp {
                 move |this, _, cx| this.copy_key(target.clone(), cx),
             )
         });
-        let undo = self.session.can_undo(target).then(|| {
+        let inspect = matches!(target.client.as_str(), "claude-code" | "codex").then(|| {
+            let target = target.clone();
+            self.button(
+                Button::quiet(
+                    format!("btn-inspect-{key}"),
+                    look.label(ButtonLabel::Inspect),
+                )
+                .enabled(idle),
+                look,
+                cx,
+                move |this, window, cx| this.request(Change::Inspect(target.clone()), window, cx),
+            )
+        });
+        let undo = self.session.can_review_restore(target).then(|| {
             let target = target.clone();
             self.button(
                 Button::quiet(format!("btn-undo-{key}"), look.label(ButtonLabel::Undo))
@@ -683,6 +696,7 @@ impl AllotoApp {
             .into_iter()
             .chain(copy_key)
             .chain(reopen)
+            .chain(inspect)
             .chain(undo)
             .chain(contact)
             .collect()

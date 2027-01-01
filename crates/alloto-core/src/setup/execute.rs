@@ -1,5 +1,8 @@
 //! Transactional execution, status, configure and undo.
 
+pub(super) mod inspect;
+pub(super) mod preview;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -382,16 +385,19 @@ fn codex_context() -> Result<TargetContext, Issue> {
     if !SETUP_WRITES_AVAILABLE || !mutations_supported() {
         return Err(Issue::code(ErrorCode::UnsupportedReplace));
     }
-    let target = Target::native("codex")?;
+    inspection_context(&Target::native("codex")?)
+}
+
+fn inspection_context(target: &Target) -> Result<TargetContext, Issue> {
     // The acceptance build proves its synthetic root and stays inside it.
     #[cfg(all(feature = "test-endpoint", not(test)))]
     {
         let root = super::hosted::HostedRoot::validate()?;
         let state = root.core_state().to_path_buf();
-        TargetContext::resolve_hosted(&target, root.home(), state, root.platform())
+        TargetContext::resolve_hosted(target, root.home(), state, root.platform())
     }
     #[cfg(not(all(feature = "test-endpoint", not(test))))]
-    TargetContext::resolve(&target)
+    TargetContext::resolve(target)
 }
 
 /// Read-only state for the two clients this batch can configure.
@@ -2850,6 +2856,13 @@ pub(crate) fn decide_config_restore(
     Ok(RestoreDecision::Plan(restore))
 }
 
+type UndoFiles<'a> = Vec<(usize, &'a FileRecord, UndoFilePlan)>;
+
+enum UndoPlan<'a> {
+    Ready(UndoFiles<'a>),
+    Conflict(Row),
+}
+
 fn undo_record_inner(
     record: &Record,
     context: &TargetContext,
@@ -2857,13 +2870,28 @@ fn undo_record_inner(
     policy: UndoPolicy,
     antigravity_env: &adapters::antigravity::GatewayEnv,
 ) -> Result<Row, Issue> {
-    let client = context.client.clone();
-    let scope = context.scope.clone();
     store.validate_record(context, record)?;
     if !record.is_applied() {
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     }
     let record = &without_lost_credential(record);
+    match plan_undo(record, context, store, policy, antigravity_env)? {
+        UndoPlan::Conflict(row) => Ok(row),
+        UndoPlan::Ready(plans) => commit_undo_plan(record, context, store, plans),
+    }
+}
+
+/// Shared read-only boundary. No locks, recovery, journal, staging or writes.
+/// Both the normal undo and a confirmed preview commit these same captures.
+fn plan_undo<'a>(
+    record: &'a Record,
+    context: &TargetContext,
+    store: &Store,
+    policy: UndoPolicy,
+    antigravity_env: &adapters::antigravity::GatewayEnv,
+) -> Result<UndoPlan<'a>, Issue> {
+    let client = context.client.clone();
+    let scope = context.scope.clone();
     let conflict_row = |issue: Option<Issue>| {
         let issue = issue.unwrap_or_else(|| {
             Issue::new(
@@ -2872,11 +2900,13 @@ fn undo_record_inner(
             )
         });
         if policy == UndoPolicy::ExactOnly {
-            return Row::new(&client, &scope, RowState::Error).with_error(issue);
+            return UndoPlan::Conflict(
+                Row::new(&client, &scope, RowState::Error).with_error(issue),
+            );
         }
         let mut row = Row::new(&client, &scope, RowState::Conflict).with_undo(true);
         row.error = Some(issue);
-        row
+        UndoPlan::Conflict(row)
     };
     let changed_file = |file: &FileRecord| {
         (policy == UndoPolicy::ExactOnly).then(|| {
@@ -3129,6 +3159,19 @@ fn undo_record_inner(
         }
     }
 
+    Ok(UndoPlan::Ready(plans))
+}
+
+fn commit_undo_plan(
+    record: &Record,
+    context: &TargetContext,
+    store: &Store,
+    plans: UndoFiles<'_>,
+) -> Result<Row, Issue> {
+    let client = context.client.clone();
+    let scope = context.scope.clone();
+    let credential = adapters::credential_path(context);
+    let legacy = !record.is_v2();
     let mutation_id = new_mutation_id();
     let rollback_dir = if legacy {
         None
@@ -3539,7 +3582,7 @@ mod tests {
 
     /// Synthetic fixtures in ignored mutation tests are owner-only so the
     /// retention preflight can prove they are private when run under #31.
-    fn write_private_fixture(path: &Path, bytes: &[u8]) {
+    pub(super) fn write_private_fixture(path: &Path, bytes: &[u8]) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
             #[cfg(unix)]

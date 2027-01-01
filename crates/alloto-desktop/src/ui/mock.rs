@@ -396,6 +396,28 @@ impl CoreApi for FakeCore {
         status
     }
 
+    fn inspect_connection(
+        &self,
+        target: &Target,
+    ) -> Result<alloto_core::setup::ConnectionCheck, ErrorCode> {
+        use alloto_core::setup::{ConfigStatus, ConnectionCheck};
+        if !target.scope.is_native() {
+            return Err(ErrorCode::UnsupportedReplace);
+        }
+        Ok(ConnectionCheck {
+            config: if self.stats.borrow().recorded_targets.contains(target) {
+                ConfigStatus::Alloto
+            } else {
+                ConfigStatus::Missing
+            },
+            menu_broken: false,
+            config_changed: false,
+            login_changed: false,
+            overrides: Vec::new(),
+            incomplete: false,
+        })
+    }
+
     fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         self.stats.borrow_mut().fetch_calls += 1;
         match self.scenario {

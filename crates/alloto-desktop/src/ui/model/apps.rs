@@ -4,18 +4,37 @@
 use std::sync::Arc;
 
 use super::super::apps;
-use super::super::contract::{AppControl, DesktopApp};
+use super::super::contract::{AppControl, ConnectionCheck, DesktopApp, ErrorCode, RestorePreview};
 use super::*;
 
 /// A change that a program may only see once it has started again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     Enable(Target),
+    Inspect(Target),
     Restore(Target),
+    RestoreBackup(Backup),
     /// Nothing but the start is left to do.
     Reopen(Target),
     RestoreAll,
     SignOut,
+}
+
+/// A local check cannot authorize a write. An unprovable backup cannot
+/// silently fall back to an ordinary undo.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Review {
+    None,
+    Connection(Result<ConnectionCheck, ErrorCode>),
+    Preview(Box<RestorePreview>),
+    Unavailable,
+    Manual(ErrorCode),
+}
+
+impl Review {
+    pub fn can_confirm(&self) -> bool {
+        !matches!(self, Self::Connection(_) | Self::Manual(_))
+    }
 }
 
 /// One place a client is installed in.
@@ -82,6 +101,10 @@ impl UiSession {
             Change::Enable(target) | Change::Restore(target) | Change::Reopen(target) => {
                 self.app_of(target).into_iter().collect()
             }
+            Change::Inspect(_) => Vec::new(),
+            Change::RestoreBackup(backup) => {
+                self.app_of(&backup.reference.target).into_iter().collect()
+            }
             Change::RestoreAll | Change::SignOut => self
                 .targets_set_up()
                 .iter()
@@ -95,7 +118,99 @@ impl UiSession {
 
     /// Whether the person is asked before `change`.
     pub fn asks_before(&self, change: &Change) -> bool {
-        *change == Change::SignOut || !self.apps_to_close(change).is_empty()
+        matches!(
+            change,
+            Change::SignOut
+                | Change::Inspect(_)
+                | Change::Restore(_)
+                | Change::RestoreBackup(_)
+                | Change::RestoreAll
+        ) || !self.apps_to_close(change).is_empty()
+    }
+
+    pub fn review(&self, change: &Change) -> Review {
+        let preview = match change {
+            Change::Inspect(target) => {
+                return Review::Connection(self.core.inspect_connection(target));
+            }
+            Change::Restore(target) => self.core.preview_restore(target, None),
+            Change::RestoreBackup(backup) => self.core.preview_restore(
+                &backup.reference.target,
+                Some(&backup.reference.mutation_id),
+            ),
+            Change::RestoreAll => return Review::Unavailable,
+            _ => return Review::None,
+        };
+        match preview {
+            Ok(Some(preview)) => Review::Preview(Box::new(preview)),
+            Ok(None) => Review::Unavailable,
+            Err(code) => Review::Manual(code),
+        }
+    }
+
+    /// Only a current successful model-list validation is historical
+    /// connection evidence. Even that says nothing about the client's traffic.
+    pub fn last_model_check(&self) -> (NetworkState, bool) {
+        if self.state.status.network == NetworkState::Offline
+            || matches!(&self.state.key_state, KeyState::Invalid(issue) if issue.code == ErrorCode::Network)
+        {
+            return (NetworkState::Offline, false);
+        }
+        if self.state.simulated || !self.connected() {
+            return (NetworkState::Unknown, false);
+        }
+        let network = self
+            .manual
+            .as_ref()
+            .filter(|e| {
+                e.request != 0
+                    && e.request == self.evidence_request
+                    && self
+                        .key_entry
+                        .as_ref()
+                        .is_none_or(|key| key.revision() == e.revision)
+            })
+            .and_then(|e| e.endpoint.as_ref())
+            .map_or(NetworkState::Unknown, |endpoint| endpoint.network);
+        (
+            network,
+            network == NetworkState::Online && self.model_count() > 0,
+        )
+    }
+
+    pub fn confirm_preview(
+        &mut self,
+        change: &Change,
+        preview: &RestorePreview,
+    ) -> Result<(), ErrorCode> {
+        let (target, exact) = match change {
+            Change::Restore(target) => (target, None),
+            Change::RestoreBackup(backup) => (
+                &backup.reference.target,
+                Some(backup.reference.mutation_id.as_str()),
+            ),
+            _ => return Err(ErrorCode::UnsupportedReplace),
+        };
+        if !self.capabilities().undo || !target.scope.is_native() {
+            return Err(ErrorCode::UnsupportedReplace);
+        }
+        let selected = alloto_core::setup::Target::native(target.client.as_str())
+            .map_err(|_| ErrorCode::InvalidConfig)?;
+        if !preview.matches(&selected, exact) {
+            return Err(ErrorCode::Conflict);
+        }
+        if !self.begin_setup_request() {
+            return Err(ErrorCode::FileBusy);
+        }
+        let result = self.core.confirm_restore(preview).map(|report| {
+            if let Change::RestoreBackup(backup) = change {
+                self.apply_backup_restore(backup.clone(), report);
+            } else {
+                self.apply_undo(target.clone(), report);
+            }
+        });
+        self.finish_setup_request();
+        result
     }
 
     /// Forget what was known about `target` before the change it just had.

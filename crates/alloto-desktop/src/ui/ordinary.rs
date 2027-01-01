@@ -1156,6 +1156,51 @@ impl CoreApi for OrdinaryCore {
         report
     }
 
+    fn inspect_connection(&self, target: &Target) -> Result<setup_api::ConnectionCheck, ErrorCode> {
+        if !self.reaches_own_files() || !target.scope.is_native() {
+            return Err(ErrorCode::UnsupportedReplace);
+        }
+        let target = setup_target(target).map_err(|issue| issue.code)?;
+        setup_api::inspect_connection(&target).map_err(map_setup_code)
+    }
+
+    fn has_restore_preview(&self, target: &Target) -> bool {
+        self.reaches_own_files()
+            && setup_target(target).is_ok_and(|target| setup_api::has_restore_preview(&target))
+    }
+
+    fn preview_restore(
+        &self,
+        target: &Target,
+        exact: Option<&str>,
+    ) -> Result<Option<setup_api::RestorePreview>, ErrorCode> {
+        if !self.reaches_own_files() {
+            return Err(ErrorCode::UnsupportedReplace);
+        }
+        let target = setup_target(target).map_err(|issue| issue.code)?;
+        setup_api::preview_restore(&target, exact).map_err(map_setup_code)
+    }
+
+    fn confirm_restore(
+        &mut self,
+        preview: &setup_api::RestorePreview,
+    ) -> Result<Report, ErrorCode> {
+        if !self.reaches_own_files() {
+            return Err(ErrorCode::UnsupportedReplace);
+        }
+        #[cfg(feature = "test-endpoint")]
+        self.recheck_hosted_root().map_err(|issue| issue.code)?;
+        let report = setup_api::confirm_restore(preview).map_err(map_setup_code)?;
+        let mut report = map_setup_report_kind(Report::default(), report, preview.is_exact());
+        if report.issue.is_none() {
+            report.issue = report
+                .outcomes
+                .iter()
+                .find_map(|outcome| outcome.issue.clone());
+        }
+        Ok(report)
+    }
+
     fn earlier_chats(&self) -> Option<super::contract::EarlierChats> {
         self.reaches_own_files()
             .then(setup_api::codex_chats)

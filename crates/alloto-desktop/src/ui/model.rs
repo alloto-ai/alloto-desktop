@@ -5,6 +5,7 @@
 //! without opening a window.
 
 mod apps;
+mod inspection;
 mod menus;
 mod sign_in;
 
@@ -27,7 +28,7 @@ use super::credentials::{
 };
 use super::preferences::{LoadedPreferences, PreferenceApi, PreferenceError, SettingsChanges};
 
-pub use apps::{AppRow, Change};
+pub use apps::{AppRow, Change, Review};
 pub use menus::{MenuRow, ModelGroup, ModelKind, ModelRow};
 pub use sign_in::{AccountJob, AfterAccount, AfterSignIn, SignInNotice, SignInStage, website_page};
 
@@ -2202,6 +2203,23 @@ impl UiSession {
         }
     }
 
+    /// A later edit can point away from Alloto. Let the person review the
+    /// surviving backup on this row, without adding a disconnected client to
+    /// automatic sign-out cleanup or the count for Undo All.
+    pub fn can_review_restore(&self, target: &Target) -> bool {
+        self.can_undo(target)
+            || (self.capabilities().undo
+                && self.core.has_restore_preview(target)
+                && self.row_state(target) == RowState::NotWritten
+                && self.outcome(target).is_none()
+                && self
+                    .state
+                    .status
+                    .backups
+                    .iter()
+                    .any(|backup| backup.reference.target == *target))
+    }
+
     /// Whether a row may offer to put the original file back. A pending Zed
     /// row can be undone after reopening only when the core's own `can_undo`
     /// or the real backup inventory proves this exact target has one.
@@ -2629,12 +2647,12 @@ impl UiSession {
         if !self.begin_setup_request() {
             return;
         }
-        self.undo_target_inner(target);
+        let report = self.core.undo(Selection::new([target.clone()]));
+        self.apply_undo(target, report);
         self.finish_setup_request();
     }
 
-    fn undo_target_inner(&mut self, target: Target) {
-        let report = self.core.undo(Selection::new([target.clone()]));
+    fn apply_undo(&mut self, target: Target, report: Report) {
         self.observe_network(report.network);
         self.forget_undone(&report);
         let issue = report.issue.clone().or_else(|| {
@@ -2716,14 +2734,15 @@ impl UiSession {
         if !self.begin_setup_request() {
             return;
         }
-        self.restore_backup_inner(backup);
+        let report = self
+            .core
+            .undo(Selection::for_backups([backup.backup_ref()]));
+        self.apply_backup_restore(backup, report);
         self.finish_setup_request();
     }
 
-    fn restore_backup_inner(&mut self, backup: Backup) {
-        let reference = backup.reference.clone();
-        let target = reference.target.clone();
-        let report = self.core.undo(Selection::for_backups([reference]));
+    fn apply_backup_restore(&mut self, backup: Backup, report: Report) {
+        let target = backup.reference.target.clone();
         self.observe_network(report.network);
         self.forget_undone(&report);
         let issue = report.issue.clone().or_else(|| {

@@ -383,3 +383,72 @@ desktop-menu-not-updated-invalid-config = Not updated: its settings file is malf
 desktop-menu-not-updated-conflict = Not updated: conflicting settings
 desktop-menu-not-updated-network = Not updated: its model list was not read
 desktop-menu-not-updated-no-models = Not updated: no model it can use
+
+# Read-only client connection check. Network and account evidence is historical.
+desktop-button-inspect = Check connection
+# Read-only client connection check. Network and account evidence is historical.
+desktop-button-close = Close
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-configured = Alloto configured
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-address = The configuration file points to Alloto.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-other = The configuration file does not point to Alloto.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-missing = No configuration file found. Enable Alloto to create one.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-unreadable = Could not read the configuration. Check file permissions.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-wsl = This check cannot read WSL settings. The distribution was not started.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-login = The client’s sign-in file has changed since setup.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-edited = The configuration has changed since Alloto wrote it.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-override = These settings may override the connection.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-none = No known overrides found in the sources checked.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-shell = Shell startup file
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-user = User environment
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-system = System environment
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-client = Client settings
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-incomplete = Some settings could not be checked.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-restart = If the client was open during setup, reopen it and start a new session.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-network = Alloto responded at the last check.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-network-unknown = Network reachability is unconfirmed.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-models = The account could read the model list at that check.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-models-unknown = Account access to the model list is unconfirmed.
+# Read-only client connection check. Network and account evidence is historical.
+desktop-inspect-request = No client request to Alloto has been verified. This check did not call a model.
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-title = Review changes before restoring
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-restore = Restore
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-remove = Remove
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-keep = Keep
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-manual = Manual review required. Nothing has been restored.
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-unavailable = A detailed preview is unavailable for this action. Continue only if you want to restore without one.
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-stale = The settings or backup changed. Review again before confirming.
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-config = Configuration file
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-models = Model list file
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-login = Client sign-in
+# Restore confirmation. Operations describe file roles and field names only.
+desktop-preview-other = Other settings

@@ -1,7 +1,7 @@
 //! The question before a program closes, and what happens after the answer.
 
-use super::super::contract::DesktopApp;
-use super::super::model::Change;
+use super::super::contract::{DesktopApp, ErrorCode};
+use super::super::model::{Change, Review};
 use super::widgets::*;
 use super::*;
 
@@ -25,6 +25,8 @@ pub(super) struct Dialog {
     /// The programs that were open when the question came up.
     apps: Vec<DesktopApp>,
     stage: Stage,
+    review: Review,
+    refreshed: bool,
 }
 
 impl AllotoApp {
@@ -41,14 +43,22 @@ impl AllotoApp {
             return;
         }
         self.dialogs += 1;
+        let review = self.session.review(&change);
+        let focus = if review.can_confirm() {
+            "dialog-confirm"
+        } else {
+            "dialog-cancel"
+        };
         self.dialog = Some(Dialog {
             round: self.dialogs,
             apps: self.session.apps_to_close(&change),
             change,
             stage: Stage::Asking,
+            review,
+            refreshed: false,
         });
         // The answer is one Return away, and Escape takes it back.
-        self.focus_for("dialog-confirm", cx).focus(window, cx);
+        self.focus_for(focus, cx).focus(window, cx);
         cx.notify();
     }
 
@@ -57,10 +67,16 @@ impl AllotoApp {
             Change::Enable(target) => {
                 let _ = self.session.write_target(target);
             }
+            Change::Inspect(_) => return,
             Change::Restore(target) => self.session.undo_target(target.clone()),
+            Change::RestoreBackup(backup) => self.session.restore_backup(backup.clone()),
             Change::Reopen(_) | Change::SignOut => {}
             Change::RestoreAll => self.session.undo_all(),
         }
+        self.after_change(change, cx);
+    }
+
+    fn after_change(&mut self, change: &Change, cx: &mut Context<Self>) {
         self.session.settle_apps();
         match change {
             Change::Enable(target) => self.session.note_done(target),
@@ -113,6 +129,24 @@ impl AllotoApp {
         else {
             return;
         };
+        if !dialog.review.can_confirm() {
+            return;
+        }
+        // Check before asking even one app to quit. A new generation or a
+        // content-only change still needs new consent, even when its list of
+        // field names is identical to the previous list.
+        if matches!(dialog.review, Review::Preview(_)) {
+            let review = self.session.review(&dialog.change);
+            let apps = self.session.apps_to_close(&dialog.change);
+            if review != dialog.review || apps != dialog.apps {
+                dialog.review = review;
+                dialog.apps = apps;
+                dialog.refreshed = true;
+                self.focus_for("dialog-cancel", cx).focus(window, cx);
+                cx.notify();
+                return;
+            }
+        }
         dialog.stage = Stage::Closing;
         let (round, apps) = (dialog.round, dialog.apps.clone());
         cx.notify();
@@ -164,7 +198,26 @@ impl AllotoApp {
             cx.notify();
             return;
         }
-        self.make_change(&dialog.change, cx);
+        if let Review::Preview(preview) = &dialog.review {
+            // Quitting a client can itself change its files. Commit only
+            // through the locked, capture-bound route. Never retry as undo.
+            if let Err(code) = self.session.confirm_preview(&dialog.change, preview) {
+                dialog.review = if code == ErrorCode::Conflict {
+                    self.session.review(&dialog.change)
+                } else {
+                    Review::Manual(code)
+                };
+                dialog.stage = Stage::Asking;
+                dialog.refreshed = true;
+                self.open_apps(dialog.apps.clone(), cx);
+                self.dialog = Some(dialog);
+                cx.notify();
+                return;
+            }
+            self.after_change(&dialog.change, cx);
+        } else if dialog.review.can_confirm() {
+            self.make_change(&dialog.change, cx);
+        }
         self.open_apps(dialog.apps, cx);
         cx.notify();
     }
@@ -193,7 +246,10 @@ impl AllotoApp {
         };
         let confirm = match &dialog.change {
             Change::Enable(_) => ButtonLabel::EnableAndReopen,
-            Change::Restore(_) => ButtonLabel::RestoreAndReopen,
+            Change::Inspect(_) => ButtonLabel::Inspect,
+            Change::Restore(_) if dialog.apps.is_empty() => ButtonLabel::Undo,
+            Change::RestoreBackup(_) if dialog.apps.is_empty() => ButtonLabel::Restore,
+            Change::Restore(_) | Change::RestoreBackup(_) => ButtonLabel::RestoreAndReopen,
             Change::Reopen(_) => ButtonLabel::Reopen,
             Change::RestoreAll => ButtonLabel::UndoAll,
             Change::SignOut => ButtonLabel::SignOut,
@@ -210,9 +266,16 @@ impl AllotoApp {
             .gap(px(10.))
             .child(
                 self.button(
-                    Button::outline("dialog-cancel", look.label(ButtonLabel::Cancel))
-                        .large()
-                        .enabled(!closing),
+                    Button::outline(
+                        "dialog-cancel",
+                        if dialog.review.can_confirm() {
+                            look.label(ButtonLabel::Cancel)
+                        } else {
+                            copy.label("desktop-button-close")
+                        },
+                    )
+                    .large()
+                    .enabled(!closing),
                     look,
                     cx,
                     |this, _, cx| this.cancel_dialog(cx),
@@ -237,15 +300,38 @@ impl AllotoApp {
                     },
                 )
             }))
-            .children((waiting.is_none() && !failed).then(|| {
-                self.button(
-                    Button::primary("dialog-confirm", look.label(confirm)).busy(closing),
-                    look,
-                    cx,
-                    |this, window, cx| this.confirm_dialog(window, cx),
-                )
-            }))
+            .children(
+                (waiting.is_none() && !failed && dialog.review.can_confirm()).then(|| {
+                    self.button(
+                        Button::primary("dialog-confirm", look.label(confirm)).busy(closing),
+                        look,
+                        cx,
+                        |this, window, cx| this.confirm_dialog(window, cx),
+                    )
+                }),
+            )
             .children(waiting.map(|_| spinner(18., color(theme.muted))));
+        let review = (dialog.stage == Stage::Asking && dialog.review != Review::None).then(|| {
+            let lines = self
+                .session
+                .review_lines(&dialog.change, &dialog.review, dialog.refreshed);
+            div()
+                .id(("dialog-review", dialog.round))
+                .debug_selector(|| "dialog-review".to_owned())
+                .max_h(px(190.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(lines.into_iter().map(|(tone, text)| {
+                    div()
+                        .flex_none()
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .text_color(color(look.tone(tone)))
+                        .child(text)
+                }))
+        });
         let panel = card(theme)
             .debug_selector(|| "dialog".to_owned())
             .w(px(440.))
@@ -283,6 +369,7 @@ impl AllotoApp {
                     .text_color(color(theme.soft))
                     .child(line)
             }))
+            .children(review)
             .children(chats)
             .child(actions.pt(px(8.)));
         Some(
@@ -311,7 +398,7 @@ impl AllotoApp {
         if dialog.change == Change::SignOut {
             lines.push(copy.ask_sign_out_key(self.session.signed_in()));
         }
-        if !dialog.apps.is_empty() {
+        if !dialog.apps.is_empty() && dialog.review.can_confirm() {
             lines.push(copy.ask_unsent());
         }
         if matches!(dialog.change, Change::Enable(_)) && dialog.apps == [DesktopApp::Claude] {

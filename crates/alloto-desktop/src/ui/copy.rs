@@ -85,6 +85,7 @@ button_labels! {
     Retry => "shared-retry";
     Replace => "desktop-button-replace";
     ReplaceAgain => "desktop-button-replace-again";
+    Inspect => "desktop-button-inspect";
     Undo => "desktop-button-undo";
     UndoAll => "desktop-button-undo-all";
     ShowSteps => "desktop-button-show-steps";
@@ -360,7 +361,13 @@ impl Copy {
         let app = app.map_or("", DesktopApp::name);
         match change {
             Change::Enable(_) => message!(self, "desktop-ask-enable", app),
-            Change::Restore(_) => message!(self, "desktop-ask-restore", app),
+            Change::Inspect(_) => self.label("desktop-button-inspect").to_owned(),
+            Change::Restore(_) | Change::RestoreBackup(_) if app.is_empty() => {
+                self.label("desktop-preview-title").to_owned()
+            }
+            Change::Restore(_) | Change::RestoreBackup(_) => {
+                message!(self, "desktop-ask-restore", app)
+            }
             Change::Reopen(_) => message!(self, "desktop-ask-reopen", app),
             Change::RestoreAll => self.label("desktop-ask-restore-all").to_owned(),
             Change::SignOut => self.label("desktop-ask-sign-out").to_owned(),
@@ -818,6 +825,9 @@ impl Copy {
     /// Zed waits for the user to paste the key.
     pub fn row_state_for(self, client: ClientId, state: RowState) -> Option<&'static str> {
         match (client.as_str(), state) {
+            ("claude-code" | "codex", RowState::Written | RowState::NeedsRestart) => {
+                Some(self.label("desktop-inspect-configured"))
+            }
             ("zed", RowState::NeedsConfirmation) => Some(self.zed_waiting_for_key()),
             _ => self.row_state(state),
         }

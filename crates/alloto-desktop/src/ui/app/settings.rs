@@ -374,10 +374,8 @@ impl AllotoApp {
                         Button::outline(id, look.label(ButtonLabel::Restore)),
                         look,
                         cx,
-                        move |this, _, cx| {
-                            this.session.restore_backup(backup.clone());
-                            this.follow_earlier_chats(cx);
-                            cx.notify();
+                        move |this, window, cx| {
+                            this.request(Change::RestoreBackup(backup.clone()), window, cx)
                         },
                     )),
             );

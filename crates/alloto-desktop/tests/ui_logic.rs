@@ -3514,9 +3514,9 @@ fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
 
     let lines = session.text_snapshot();
     for line in [
-        "Claude Code — 正在用 Alloto",
+        "Claude Code — 已配置 Alloto",
         "Claude 桌面端 — 正在用 Alloto",
-        "ChatGPT 客户端 / Codex — 正在用 Alloto",
+        "ChatGPT 客户端 / Codex — 已配置 Alloto",
         "OpenCode — 正在用 Alloto",
         "Kilo Code — 正在用 Alloto",
         "Cherry Studio — 正在用 Alloto",
@@ -3627,7 +3627,11 @@ fn request_level_failure_adds_no_result_rows() {
 
     let snapshot = session.text_snapshot();
     assert!(snapshot.iter().any(|line| line.contains("没有权限")));
-    assert!(!snapshot.iter().any(|line| line.contains("正在用 Alloto")));
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains("正在用 Alloto") || line.contains("已配置 Alloto"))
+    );
 }
 
 #[test]
@@ -9358,4 +9362,78 @@ fn a_codex_that_lost_its_list_says_so_and_is_repaired_by_a_press_or_by_itself() 
             "the reason goes once it is repaired"
         );
     }
+}
+
+#[test]
+fn connection_evidence_survives_neither_key_changes_nor_an_offline_wake() {
+    use ui::model::{Change, Review};
+    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    let status = core.status_network.clone();
+    let fetches = core.inner.stats();
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    let change = Change::Inspect(Target::native(ClientId::from_static("codex")));
+    assert_eq!(session.last_model_check(), (NetworkState::Unknown, false));
+    session.set_test_key_input("sk-test-CANARY");
+    session.submit_key().unwrap();
+    assert_eq!(session.last_model_check(), (NetworkState::Online, true));
+    let review = Review::Connection(Ok(alloto_core::setup::ConnectionCheck {
+        config: alloto_core::setup::ConfigStatus::Alloto,
+        menu_broken: true,
+        login_changed: false,
+        config_changed: true,
+        overrides: vec![],
+        incomplete: false,
+    }));
+    assert!(!review.can_confirm());
+    let text = session
+        .review_lines(&change, &review, false)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    for expected in [
+        "配置文件指向 Alloto",
+        "模型列表文件",
+        "上次检查时",
+        "能读取模型列表",
+        "尚未确认客户端向 Alloto 发出请求",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(!text.contains("CANARY") && !text.contains("127.0.0.1"));
+    status.set(NetworkState::Offline);
+    session.rescan();
+    assert_eq!(session.last_model_check(), (NetworkState::Offline, false));
+    status.set(NetworkState::Online);
+    session.rescan();
+    assert_ne!(session.last_model_check(), (NetworkState::Online, true));
+    assert_eq!(fetches.borrow().fetch_calls, 1);
+    session.set_test_key_input("new-CANARY");
+    assert_eq!(session.last_model_check(), (NetworkState::Unknown, false));
+    session.submit_key().unwrap();
+    assert_eq!(session.last_model_check(), (NetworkState::Online, true));
+}
+
+#[test]
+fn inspect_and_restore_prompts_never_display_backend_details_or_backup_paths() {
+    use ui::model::{Change, Review};
+    let (session, stats) = session_with_key(Scenario::Full);
+    let target = Target::native(ClientId::from_static("claude-code"));
+    let backup = Backup {
+        reference: BackupRef {
+            mutation_id: "CANARY".into(),
+            target: target.clone(),
+        },
+        path: "/private/CANARY".into(),
+        created_at: "CANARY".into(),
+    };
+    let change = Change::RestoreBackup(backup);
+    assert!(session.asks_before(&change) && session.asks_before(&Change::Restore(target)));
+    let review = Review::Manual(ErrorCode::Conflict);
+    assert!(!review.can_confirm());
+    let lines = session.review_lines(&change, &review, true);
+    let text = format!("{lines:?}");
+    assert!(text.contains("重新核对") && text.contains("需要手动处理") && text.contains("冲突"));
+    assert!(!text.contains("CANARY"));
+    assert_eq!(stats.borrow().undo_calls, 0);
 }
