@@ -174,6 +174,14 @@ pub struct BackupRestoreFeedback {
     pub message: String,
 }
 
+/// Only a complete restore permits automatic sign-out. A restored native
+/// Codex row can still have busy chats, even when another row failed.
+#[derive(Default)]
+pub struct BulkRestore {
+    pub complete: bool,
+    pub restored_codex: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsState {
     pub sync_new_models: bool,
@@ -2798,30 +2806,36 @@ impl UiSession {
         restored
     }
 
-    pub fn undo_all(&mut self) {
-        self.try_undo_all(&[]);
+    pub fn undo_all(&mut self) -> BulkRestore {
+        self.try_undo_all(&[])
     }
 
     /// Only a fresh, complete undo may authorize the automatic part of sign-out.
-    pub fn restore_before_sign_out(&mut self) -> bool {
+    pub fn restore_before_sign_out(&mut self) -> BulkRestore {
         let targets = self.targets_set_up();
-        targets.is_empty() || self.try_undo_all(&targets)
+        if targets.is_empty() {
+            return BulkRestore {
+                complete: true,
+                restored_codex: false,
+            };
+        }
+        self.try_undo_all(&targets)
     }
 
-    fn try_undo_all(&mut self, expected: &[Target]) -> bool {
+    fn try_undo_all(&mut self, expected: &[Target]) -> BulkRestore {
         if !self.capabilities().undo {
             self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
-            return false;
+            return BulkRestore::default();
         }
         if !self.begin_setup_request() {
-            return false;
+            return BulkRestore::default();
         }
         let restored = self.undo_all_inner(expected);
         self.finish_setup_request();
         restored
     }
 
-    fn undo_all_inner(&mut self, expected: &[Target]) -> bool {
+    fn undo_all_inner(&mut self, expected: &[Target]) -> BulkRestore {
         // D1's `undo --all` means every recorded change, not only the rows
         // currently rendered. The adapter owns that lookup.
         let report = self.core.undo(Selection::all_recorded());
@@ -2853,25 +2867,28 @@ impl UiSession {
                 None => format!("{names} — {}", self.copy().restore_incomplete()),
             });
         }
-        // If the bulk undo report names only WSL rows, do not touch unrelated
-        // native Codex chats; an empty or native-containing report keeps the
-        // existing native sync behavior.
-        let wsl_only = !report.outcomes.is_empty()
-            && report
-                .outcomes
-                .iter()
-                .all(|outcome| !outcome.target.scope.is_native());
+        // Look only at this report. Previous results may still contain an
+        // older Codex undo when this attempt only restored Claude or WSL.
+        let restored_codex = report
+            .outcome_for(&Self::codex())
+            .is_some_and(|row| row.status == OutcomeStatus::Undone && row.issue.is_none());
+        // Keep the existing resync for an explicit Restore All with no
+        // records. Sign-out never uses this fallback.
+        let sync_empty = expected.is_empty() && report.outcomes.is_empty() && complete;
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
         } else {
             self.state.results = Some(report);
         }
         self.refresh_status();
-        if !wsl_only {
+        if restored_codex || sync_empty {
             self.change_earlier_chats(None);
         }
         self.state.notice = notice;
-        complete
+        BulkRestore {
+            complete,
+            restored_codex,
+        }
     }
 
     pub fn refresh_status(&mut self) {

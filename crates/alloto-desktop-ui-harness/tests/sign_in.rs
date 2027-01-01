@@ -62,6 +62,14 @@ impl Default for Setup {
 
 impl Setup {
     fn start(self, cx: &mut TestAppContext) -> Desk {
+        self.start_with_core(cx, std::convert::identity)
+    }
+
+    fn start_with_core(
+        self,
+        cx: &mut TestAppContext,
+        prepare: impl FnOnce(FakeCore) -> FakeCore,
+    ) -> Desk {
         let service = FakeSignIn::new(self.answers, self.accounts);
         let refused = Arc::new(Mutex::new(self.refused));
         let apps = FakeApps::running(&self.open);
@@ -73,7 +81,7 @@ impl Setup {
         let stats = Rc::new(RefCell::new(FakeStats::default()));
         let core = FakeCore::with_stats(self.scenario, stats.clone())
             .with_sign_in(service.clone(), refused.clone());
-        let mut session = UiSession::new(Box::new(core), Language::Chinese)
+        let mut session = UiSession::new(Box::new(prepare(core)), Language::Chinese)
             .with_key_entry(keys.clone())
             .with_preferences(preferences.clone())
             .with_apps(Some(apps.clone()));
@@ -632,6 +640,69 @@ async fn signing_out_puts_everything_back(cx: &mut TestAppContext) {
     assert_eq!(desk.preferences.load_account(), None);
     assert_eq!(desk.apps.log()[log..], ["quit ChatGPT", "open ChatGPT"]);
     assert!(!desk.session(cx, UiSession::has_key));
+}
+
+#[gpui::test]
+async fn signing_out_retries_busy_codex_chats_without_reopening_the_window(
+    cx: &mut TestAppContext,
+) {
+    let open = Rc::new(std::cell::Cell::new(0));
+    let desk =
+        Setup::default().start_with_core(cx, |core| core.with_earlier_chats(3, open.clone()));
+    desk.sign_in(cx);
+    desk.press(cx, "earlier-chats");
+    desk.press(cx, "btn-write-codex");
+    assert_eq!(desk.set_up(cx), ["codex"]);
+    assert!(desk.session(cx, UiSession::earlier_chats_on));
+    assert!(!desk.session(cx, UiSession::earlier_chats_waiting));
+    let before = desk.stats.borrow().chat_sync_calls;
+    desk.pass(cx, 6);
+    assert_eq!(
+        desk.stats.borrow().chat_sync_calls,
+        before,
+        "no prior retry"
+    );
+
+    // The CLI still has a chat open when the desktop login is retired.
+    open.set(1);
+    desk.press(cx, "nav-settings");
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    desk.assert_stage(cx, SignInStage::Welcome);
+    assert!(!desk.keys.stored_matches(KEY));
+    assert_eq!(*desk.service.signed_out.lock().unwrap(), [KEY]);
+    assert!(desk.session(cx, UiSession::earlier_chats_waiting));
+    assert_eq!(desk.stats.borrow().chat_sync_calls, before + 1);
+
+    open.set(0);
+    desk.pass(cx, 6);
+    assert!(!desk.session(cx, UiSession::earlier_chats_waiting));
+    assert_eq!(desk.stats.borrow().chat_sync_calls, before + 2);
+    desk.pass(cx, 6);
+    assert_eq!(
+        desk.stats.borrow().chat_sync_calls,
+        before + 2,
+        "retry stops"
+    );
+    assert_eq!(desk.stats.borrow().undo_calls, 1);
+    desk.assert_stage(cx, SignInStage::Welcome);
+}
+
+#[gpui::test]
+async fn signing_out_after_only_claude_never_syncs_codex_chats(cx: &mut TestAppContext) {
+    let desk = Setup::default().start(cx);
+    desk.sign_in(cx);
+    desk.press(cx, "btn-tools");
+    desk.press(cx, "btn-write-claude-code");
+    assert_eq!(desk.set_up(cx), ["claude-code"]);
+    let before = desk.stats.borrow().chat_sync_calls;
+    desk.press(cx, "nav-settings");
+    desk.press(cx, "btn-sign-out");
+    desk.press(cx, "dialog-confirm");
+    desk.assert_stage(cx, SignInStage::Welcome);
+    desk.pass(cx, 6);
+    assert_eq!(desk.stats.borrow().undo_calls, 1);
+    assert_eq!(desk.stats.borrow().chat_sync_calls, before);
 }
 
 #[gpui::test]

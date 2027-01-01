@@ -69,10 +69,7 @@ impl AllotoApp {
             Change::Restore(target) => self.session.undo_target(target.clone()),
             Change::RestoreBackup(backup) => self.session.restore_backup(backup.clone()),
             Change::Reopen(_) | Change::SignOut => true,
-            Change::RestoreAll => {
-                self.session.undo_all();
-                true
-            }
+            Change::RestoreAll => self.session.undo_all().restored_codex,
         };
         self.after_change(change, completed, cx);
     }
@@ -196,12 +193,20 @@ impl AllotoApp {
         let Some(mut dialog) = self.dialog.take_if(|dialog| dialog.round == round) else {
             return;
         };
-        if dialog.change == Change::SignOut && !self.session.restore_before_sign_out() {
-            self.session.settle_apps();
-            dialog.stage = Stage::RestoreFailed;
-            self.dialog = Some(dialog);
-            cx.notify();
-            return;
+        if dialog.change == Change::SignOut {
+            let restore = self.session.restore_before_sign_out();
+            // The CLI may still have a chat open after the desktop app quits.
+            // Schedule a retry before sign-out clears the session results.
+            if restore.restored_codex {
+                self.follow_earlier_chats(cx);
+            }
+            if !restore.complete {
+                self.session.settle_apps();
+                dialog.stage = Stage::RestoreFailed;
+                self.dialog = Some(dialog);
+                cx.notify();
+                return;
+            }
         }
         if let Review::Preview(preview) = &dialog.review {
             // Quitting a client can itself change its files. Commit only
