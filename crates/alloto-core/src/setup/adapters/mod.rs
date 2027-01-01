@@ -710,15 +710,7 @@ pub fn detect_configured(context: &TargetContext) -> bool {
             .ok()
             .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
             .is_some_and(|document| {
-                let address = match toml_str(&document, "model_provider") {
-                    // Set up by hand, the way the website describes it.
-                    None | Some("openai") => toml_str(&document, "openai_base_url"),
-                    Some(CODEX_PROVIDER) => toml_item(&document, CODEX_PROVIDER_TABLE)
-                        .and_then(|table| table.get("base_url")?.as_str()),
-                    Some(_) => None,
-                };
-                address == Some(&Endpoint::production().v1())
-                    && !codex_menu_broken(context, &document)
+                codex_points_at_alloto(&document) && !codex_menu_broken(context, &document)
             }),
         "claude-desktop" => claude_desktop_address(context)
             .is_some_and(|url| url.trim_end_matches('/') == Endpoint::PRODUCTION),
@@ -1151,9 +1143,23 @@ pub(super) fn codex_menu_named(context: &TargetContext, document: &toml_edit::Do
     codex_menu_value(context).is_some_and(|value| toml_str(document, CODEX_MENU) == Some(&value))
 }
 
+pub(super) fn codex_points_at_alloto(document: &toml_edit::DocumentMut) -> bool {
+    let address = match toml_str(document, "model_provider") {
+        // Set up by hand, the way the website describes it.
+        None | Some("openai") => toml_str(document, "openai_base_url"),
+        Some(CODEX_PROVIDER) => toml_item(document, CODEX_PROVIDER_TABLE)
+            .and_then(|table| table.get("base_url")?.as_str()),
+        Some(_) => None,
+    };
+    address == Some(&Endpoint::production().v1())
+}
+
 /// Codex is told to use Alloto's list and that file is gone or damaged. Codex
 /// does not start then; writing the client again repairs it.
-fn codex_menu_broken(context: &TargetContext, document: &toml_edit::DocumentMut) -> bool {
+pub(super) fn codex_menu_broken(
+    context: &TargetContext,
+    document: &toml_edit::DocumentMut,
+) -> bool {
     codex_menu_named(context, document)
         && !super::fsops::read_optional(&codex_menu_path(context))
             .ok()
@@ -1182,7 +1188,10 @@ const CODEX_PROVIDER_TABLE: &str = "model_providers.alloto";
 /// Codex layers `[profiles.<profile>]` over the top-level keys Alloto writes. A
 /// selected profile that would make them ineffective is refused before a byte
 /// is written.
-fn check_codex_profile(document: &toml_edit::DocumentMut, path: &Path) -> Result<(), Issue> {
+pub(super) fn check_codex_profile(
+    document: &toml_edit::DocumentMut,
+    path: &Path,
+) -> Result<(), Issue> {
     let conflict = |message: &str| {
         Issue::new(ErrorCode::Conflict, message.to_owned()).at_path(path.display().to_string())
     };
@@ -1873,7 +1882,10 @@ pub(super) fn codex_selection(context: &TargetContext) -> Result<CodexSelection,
     })
 }
 
-fn toml_item<'a>(document: &'a toml_edit::DocumentMut, path: &str) -> Option<&'a toml_edit::Item> {
+pub(super) fn toml_item<'a>(
+    document: &'a toml_edit::DocumentMut,
+    path: &str,
+) -> Option<&'a toml_edit::Item> {
     path.split('.')
         .try_fold(document.as_item(), |item, key| item.get(key))
 }
@@ -2665,7 +2677,7 @@ fn decode_text(bytes: &[u8]) -> Result<String, Issue> {
     })
 }
 
-fn decode_text_without_bom(bytes: &[u8]) -> Result<String, Issue> {
+pub(super) fn decode_text_without_bom(bytes: &[u8]) -> Result<String, Issue> {
     String::from_utf8(bytes_without_bom(bytes).to_vec()).map_err(|_| {
         Issue::new(
             ErrorCode::InvalidConfig,

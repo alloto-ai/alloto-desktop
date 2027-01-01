@@ -1183,6 +1183,9 @@ async fn one_press_writes_one_client(cx: &mut TestAppContext) {
     settle(cx, &window);
     click(cx, &window, "btn-undo-all");
     draw(&window, cx);
+    settle(cx, &window);
+    click(cx, &window, "dialog-confirm");
+    draw(&window, cx);
     window
         .read_with(cx, |app, _| {
             assert!(!app.is_focus_mounted("btn-undo-all"));
@@ -2330,7 +2333,7 @@ async fn ordinary_key_continue_paste_select_and_write_through_visible_controls(
                 Some(OutcomeStatus::Configured)
             );
             let snapshot = app.session().text_snapshot();
-            assert!(snapshot.iter().any(|line| line.contains("正在用 Alloto")));
+            assert!(snapshot.iter().any(|line| line.contains("已配置 Alloto")));
             assert!(
                 !snapshot
                     .iter()
@@ -3846,6 +3849,8 @@ async fn narrow_windows_have_no_horizontal_overflow(cx: &mut TestAppContext) {
                     "btn-refresh-clients",
                     "btn-write-claude-code",
                     "btn-write-codex",
+                    "btn-inspect-codex",
+                    "btn-inspect-claude-code",
                     "client-row-codex",
                     "btn-view-steps-cursor",
                     "btn-other-clients",
@@ -4660,7 +4665,7 @@ async fn reopened_wsl_row_undo_uses_its_exact_backup_and_no_native_sync(cx: &mut
             assert!(
                 snapshot
                     .iter()
-                    .any(|value| value == "Claude Code · WSL · Debian — 正在用 Alloto")
+                    .any(|value| value == "Claude Code · WSL · Debian — 已配置 Alloto")
             );
             assert!(
                 snapshot
@@ -4674,6 +4679,16 @@ async fn reopened_wsl_row_undo_uses_its_exact_backup_and_no_native_sync(cx: &mut
     // Codex chat check) and assert only what the reopened WSL row Undo causes.
     events.borrow_mut().clear();
     click(cx, &window, "btn-undo-claude-code-Debian");
+    draw(&window, cx);
+    settle(cx, &window);
+    assert!(has_debug_bounds(cx, &window, "dialog-review"));
+    assert!(
+        !events
+            .borrow()
+            .iter()
+            .any(|event| event.starts_with("undo"))
+    );
+    click(cx, &window, "dialog-confirm");
     draw(&window, cx);
     settle(cx, &window);
     window
@@ -4883,6 +4898,16 @@ async fn synthetic_wsl_rows_keep_min_layout_and_reroute_only_the_named_scope(
     // Undo sends only the same named WSL target; the native and running rows
     // are still untouched and the refreshed status keeps both WSL rows.
     click(cx, &window, "btn-undo-claude-code-Debian");
+    draw(&window, cx);
+    settle(cx, &window);
+    assert!(has_debug_bounds(cx, &window, "dialog-review"));
+    assert!(
+        !events
+            .borrow()
+            .iter()
+            .any(|event| event.starts_with("undo"))
+    );
+    click(cx, &window, "dialog-confirm");
     draw(&window, cx);
     settle(cx, &window);
     window
@@ -5704,6 +5729,7 @@ async fn zed_row_waits_for_key_and_only_copy_key_click_writes_the_clipboard(
     // Undo restores the row and does not touch the clipboard; the reminder
     // names the key stored in Zed.
     activate(cx, "btn-undo-zed");
+    activate(cx, "dialog-confirm");
     window
         .read_with(cx, |app, _| {
             let session = app.session();
@@ -5970,6 +5996,7 @@ async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &m
         let quota = SubscriptionQuota {
             plan: "A long display name for the current plan".into(),
             as_of: at,
+            term_elapsed_percent: Some(43),
             window_5h: Some(QuotaWindow {
                 used_percent: 100,
                 resets_at: Some(at + 1800),
@@ -6046,6 +6073,12 @@ async fn subscription_quota_keeps_navigation_and_footer_at_minimum_height(cx: &m
         resize(cx, &window, 1080., 700.);
         settle(cx, &window);
         assert!(debug_bounds(cx, &window, "quota-details").right() <= gpui::px(200.));
+        let term = debug_bounds(cx, &window, "quota-term-elapsed");
+        let updated = debug_bounds(cx, &window, "quota-updated");
+        assert!(
+            term.bottom() <= updated.top()
+                && updated.bottom() <= debug_bounds(cx, &window, "quota-details").bottom()
+        );
         click(cx, &window, "quota-fold");
         resize(cx, &window, 760., 480.);
         resize(cx, &window, 1080., 700.);
@@ -6110,4 +6143,100 @@ async fn subscription_quota_tracks_verified_startup_refresh_and_removal(cx: &mut
             .iter()
             .all(|request| request.starts_with("GET /v1/desktop/quota "))
     );
+}
+
+#[gpui::test]
+async fn connection_checks_are_read_only_and_undo_waits_for_a_separate_confirmation(
+    cx: &mut TestAppContext,
+) {
+    let core = FakeCore::new(Scenario::Full);
+    let stats = core.stats();
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_test_key_input("sk-test-CANARY");
+    session.submit_key().unwrap();
+    let target = Target::native(ui::ClientId::from_static("claude-code"));
+    session.write_target(&target).unwrap();
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    open_tools(cx, &window);
+    let chat_syncs = stats.borrow().chat_sync_calls;
+    for button in ["btn-inspect-claude-code", "btn-inspect-codex"] {
+        tab_to(cx, &window, button);
+        press(cx, &window, "enter");
+        draw(&window, cx);
+        window
+            .read_with(cx, |app, _| {
+                assert!(!app.is_focus_mounted("dialog-confirm"));
+                assert!(app.is_focus_mounted("dialog-cancel"));
+            })
+            .unwrap();
+        press(cx, &window, "escape");
+        draw(&window, cx);
+    }
+    assert_eq!(stats.borrow().fetch_calls, 1);
+    assert_eq!(stats.borrow().configure_calls, 1);
+    for confirm in [false, true] {
+        tab_to(cx, &window, "btn-undo-claude-code");
+        press(cx, &window, "enter");
+        draw(&window, cx);
+        assert_eq!(stats.borrow().undo_calls, 0);
+        window
+            .read_with(cx, |app, _| assert!(app.is_focus_mounted("dialog-confirm")))
+            .unwrap();
+        press(cx, &window, if confirm { "enter" } else { "escape" });
+        draw(&window, cx);
+    }
+    assert_eq!(stats.borrow().undo_calls, 1);
+    assert_eq!(stats.borrow().fetch_calls, 1);
+    assert_eq!(stats.borrow().chat_sync_calls, chat_syncs);
+    assert_eq!(cx.opened_url(), None);
+}
+
+#[gpui::test]
+async fn restoring_without_a_detailed_preview_rechecks_which_apps_are_open(
+    cx: &mut TestAppContext,
+) {
+    use ui::contract::DesktopApp;
+    use ui::mock::FakeApps;
+
+    let apps = FakeApps::running(&[DesktopApp::Claude]);
+    let core = FakeCore::new(Scenario::Full);
+    let stats = core.stats();
+    let mut session =
+        UiSession::new(Box::new(core), Language::Chinese).with_apps(Some(apps.clone()));
+    session.use_demo_token().unwrap();
+    session.set_screen(Screen::Clients);
+    session
+        .write_target(&Target::native(ui::ClientId::from_static("claude-desktop")))
+        .unwrap();
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    tab_to(cx, &window, "btn-undo-claude-desktop");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+
+    // The user closes the app, then starts it again. Neither changed list
+    // authorizes a write or a quit, even for an adapter without a preview.
+    for running in [false, true] {
+        if running {
+            apps.running.lock().unwrap().push(DesktopApp::Claude);
+            tab_to(cx, &window, "dialog-confirm");
+        } else {
+            apps.close(DesktopApp::Claude);
+        }
+        press(cx, &window, "enter");
+        draw(&window, cx);
+        assert_eq!(stats.borrow().undo_calls, 0);
+        assert!(apps.log().is_empty());
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.is_focus_mounted("dialog-confirm"));
+                assert!(app.is_focus_mounted("dialog-cancel"));
+            })
+            .unwrap();
+    }
+    press(cx, &window, "escape");
+    draw(&window, cx);
+    assert!(apps.log().is_empty());
+    assert_eq!(stats.borrow().undo_calls, 0);
 }

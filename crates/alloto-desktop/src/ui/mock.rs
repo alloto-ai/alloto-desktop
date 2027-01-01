@@ -101,6 +101,7 @@ pub struct FakeStats {
     pub fetch_calls: usize,
     pub configure_calls: usize,
     pub undo_calls: usize,
+    pub chat_sync_calls: usize,
     pub sync_calls: usize,
     pub update_calls: usize,
     pub last_configure_catalog_model_ids: Vec<String>,
@@ -396,6 +397,28 @@ impl CoreApi for FakeCore {
         status
     }
 
+    fn inspect_connection(
+        &self,
+        target: &Target,
+    ) -> Result<alloto_core::setup::ConnectionCheck, ErrorCode> {
+        use alloto_core::setup::{ConfigStatus, ConnectionCheck};
+        if !target.scope.is_native() {
+            return Err(ErrorCode::UnsupportedReplace);
+        }
+        Ok(ConnectionCheck {
+            config: if self.stats.borrow().recorded_targets.contains(target) {
+                ConfigStatus::Alloto
+            } else {
+                ConfigStatus::Missing
+            },
+            menu_broken: false,
+            config_changed: false,
+            login: alloto_core::setup::LoginStatus::NotChecked,
+            overrides: Vec::new(),
+            incomplete: false,
+        })
+    }
+
     fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         self.stats.borrow_mut().fetch_calls += 1;
         match self.scenario {
@@ -545,6 +568,7 @@ impl CoreApi for FakeCore {
         follow: Option<bool>,
         _catalog: Option<&alloto_core::models::Catalog>,
     ) -> Result<ChatSync, Issue> {
+        self.stats.borrow_mut().chat_sync_calls += 1;
         let Some(chats) = self.chats.as_mut() else {
             return Ok(ChatSync::default());
         };

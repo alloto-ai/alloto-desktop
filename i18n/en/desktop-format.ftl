@@ -58,13 +58,15 @@ desktop-quota-limit = { $label } limit{ $time }
 desktop-quota-month-used = { $used }% this month
 desktop-quota-reset = Resets { $at }
 desktop-quota-used-percent = Used { $used }%
+# $elapsed is the percentage of time elapsed in the fixed subscription period.
+desktop-quota-term-elapsed = Period elapsed { $elapsed }%
 desktop-quota-updated-at = Updated { $time }
 # $email is the address of the account that signed in.
 desktop-no-plan-text = Signed in as { $email }. Your account has no plan or balance yet.
 # Opens the rest of the list. $count is how many apps are in it.
 desktop-tools-summary = Coding tools and other apps: { $count }
-# $app is Claude or ChatGPT here and below.
-desktop-done-title = { $app } now uses Alloto
+# $app is Claude or Codex here. The following buttons use Claude or ChatGPT.
+desktop-done-title = { $app } is configured for Alloto
 desktop-done-open = Open { $app }
 desktop-ask-enable = Turning this on closes and reopens { $app }
 desktop-ask-restore = Switching back closes and reopens { $app }

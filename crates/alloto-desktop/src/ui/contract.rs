@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 
 use alloto_core::CLIENTS;
 use alloto_core::setup::ModelChoice;
-pub use alloto_core::setup::{ChatSync, EarlierChats};
+pub use alloto_core::setup::{ChatSync, ConnectionCheck, EarlierChats, RestorePreview};
 pub use alloto_core::sign_in::{Account, Problem as SignInProblem, SignedIn};
 
 /// One of the thirteen stable D0 client IDs.
@@ -894,6 +894,29 @@ pub trait CoreApi {
     }
 
     fn undo(&mut self, selection: Selection) -> Report;
+
+    /// Neither an injected core nor a disabled setup route may inspect the
+    /// host by default. Only explicitly unsupported previews may continue
+    /// through the existing restore route after the user sees a warning.
+    fn inspect_connection(&self, _target: &Target) -> Result<ConnectionCheck, ErrorCode> {
+        Err(ErrorCode::UnsupportedReplace)
+    }
+
+    fn has_restore_preview(&self, _target: &Target) -> bool {
+        false
+    }
+
+    fn preview_restore(
+        &self,
+        _target: &Target,
+        _exact: Option<&str>,
+    ) -> Result<Option<RestorePreview>, ErrorCode> {
+        Ok(None)
+    }
+
+    fn confirm_restore(&mut self, _preview: &RestorePreview) -> Result<Report, ErrorCode> {
+        Err(ErrorCode::UnsupportedReplace)
+    }
 
     /// Codex chats from before Alloto, or `None` when there are none to move.
     fn earlier_chats(&self) -> Option<EarlierChats> {
